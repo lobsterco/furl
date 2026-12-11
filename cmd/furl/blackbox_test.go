@@ -390,14 +390,39 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 		t.Fatalf("log --show-signature output = %q", logOut)
 	}
 
-	// Regression: `furl diff <deleted-file>` must diff the deleted file against
-	// HEAD instead of failing with `unknown ref`.
+	// Regression: `furl diff` path vs ref disambiguation matrix:
+	// - deleted file against HEAD
+	// - glob pattern against HEAD
+	// - prefix typo (`services/fle`) rejected as unknown ref or path (not silent empty diff)
+	// - file deleted in HEAD still diffable via `furl diff <older-ref> <path>`
+	// - explicit `--` path separator
 	if err := os.Remove(filepath.Join(root, "services/fleet/app.go")); err != nil {
 		t.Fatal(err)
 	}
 	delDiff := mustFurl(t, bin, root, env, "diff", "services/fleet/app.go")
 	if !strings.Contains(delDiff, "D services/fleet/app.go") || !strings.Contains(delDiff, "-package fleet") {
 		t.Fatalf("diff on deleted file = %q", delDiff)
+	}
+	globDiff := mustFurl(t, bin, root, env, "diff", "services/**/*.go")
+	if !strings.Contains(globDiff, "D services/fleet/app.go") {
+		t.Fatalf("diff with glob = %q", globDiff)
+	}
+	typoCmd := exec.Command(bin, "diff", "services/fle")
+	typoCmd.Dir = root
+	typoCmd.Env = append(os.Environ(), env...)
+	if out, err := typoCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "unknown ref or path") {
+		t.Fatalf("prefix typo should error, got err=%v out=%q", err, string(out))
+	}
+	// Commit the deletion; diffing against an older branch that still has the file must work.
+	mustFurl(t, bin, root, env, "branch", "fork", "before-del")
+	mustFurl(t, bin, root, env, "commit", "-S", "delete fleet app", "services/fleet/app.go")
+	oldRefDiff := mustFurl(t, bin, root, env, "diff", "before-del", "services/fleet/app.go")
+	if !strings.Contains(oldRefDiff, "D services/fleet/app.go") {
+		t.Fatalf("diff <old-ref> <deleted-path> = %q", oldRefDiff)
+	}
+	sepDiff := mustFurl(t, bin, root, env, "diff", "before-del", "--", "services/fleet/app.go")
+	if !strings.Contains(sepDiff, "D services/fleet/app.go") {
+		t.Fatalf("diff <old-ref> -- <path> = %q", sepDiff)
 	}
 }
 
