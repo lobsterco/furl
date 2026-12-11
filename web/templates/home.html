@@ -7,20 +7,20 @@
       <div class="lg:col-span-6 space-y-6">
         <div class="flex flex-wrap items-center gap-2">
           <span class="inline-flex items-center gap-1.5 rounded-full bg-[#FFD166] border-2 border-[#14213D] shadow-[2px_2px_0px_#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
-            🪣 BYOBS
+            🪣 BYOBS Version Control
           </span>
           <span class="inline-flex items-center gap-1.5 rounded-full bg-white border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-semibold text-[#14213D]">
             Zero servers · R2 / S3 / GCS · {{.Version}}
           </span>
         </div>
 
-        <h1 class="font-display text-4xl sm:text-5xl lg:text-[56px] font-extrabold tracking-tight text-[#14213D] leading-[1.03]">
-          Bring your own <span class="inline-block bg-[#FF6B4A] text-white px-2.5 py-0.5 rounded-xl border-2 border-[#14213D] shadow-[4px_4px_0px_#14213D] -rotate-1">blob storage.</span>
+        <h1 class="font-display text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight text-[#14213D] leading-[1.05]">
+          Version control on your own <span class="inline-block bg-[#FF6B4A] text-white px-2.5 py-0.5 rounded-xl border-2 border-[#14213D] shadow-[4px_4px_0px_#14213D] -rotate-1">blob storage.</span>
           <span class="block mt-2">Any file size just works.</span>
         </h1>
 
         <p class="text-base sm:text-lg text-[#14213D]/80 leading-relaxed max-w-xl font-medium">
-          <strong class="text-[#14213D]">furl</strong> is one cheerful little static Go binary that turns any S3, Cloudflare R2, or GCS bucket into full version control. Version a 200-byte config file right next to a 40 GB model checkpoint — no Git LFS, no DVC glue, no server to babysit.
+          <strong class="text-[#14213D]">BYOBS — Bring Your Own Blob Storage.</strong> One cheerful static Go binary gives you branches, commits, diffs, and merges straight on S3, Cloudflare R2, or GCS. Version a 200-byte config file right next to a 40 GB checkpoint — no Git LFS, no DVC glue, no server to babysit.
         </p>
 
         <!-- Copyable Install Box -->
@@ -82,7 +82,7 @@
               </svg>
             </div>
             <div>
-              <div class="font-display text-sm font-extrabold text-[#14213D]">Your repo, living happily inside your bucket.</div>
+              <div class="font-display text-sm font-extrabold text-[#14213D]">Commits, branches &amp; merges — living right in your bucket.</div>
               <div class="text-xs font-medium text-[#14213D]/65">Click a tab to peek at real terminal runs →</div>
             </div>
           </div>
@@ -98,7 +98,7 @@
             </div>
             <div class="flex items-center gap-1 font-mono text-[11px] overflow-x-auto">
               <button type="button" data-tab-btn="term" data-tab-key="byobs" data-tab-style="dark" onclick="selectTab('term','byobs')" aria-selected="true"
-                class="px-2.5 py-1 rounded-md bg-[#FFD166] text-[#14213D] font-bold">big + tiny</button>
+                class="px-2.5 py-1 rounded-md bg-[#FFD166] text-[#14213D] font-bold">commit &amp; push</button>
               <button type="button" data-tab-btn="term" data-tab-key="speed" data-tab-style="dark" onclick="selectTab('term','speed')" aria-selected="false"
                 class="px-2.5 py-1 rounded-md text-slate-300 hover:text-white">0.13s status</button>
               <button type="button" data-tab-btn="term" data-tab-key="diff" data-tab-style="dark" onclick="selectTab('term','diff')" aria-selected="false"
@@ -111,14 +111,14 @@
           <pre data-tab-panel="term" data-tab-key="byobs" class="p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl init r2://my-bucket/llama-lab --encrypt</span>
 initialized furl repository (xchacha20poly1305 + age)
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl ls</span>
-<span class="text-[#2EC4B6]">[local ]</span>  <span class="text-slate-400">  412.4 KB</span>  <span class="text-[#BAE6FD] font-semibold">src/</span> <span class="text-slate-400">(48 files)</span>
-<span class="text-[#FFD166]">[mixed ]</span>  <span class="text-slate-400">   18.4 GB</span>  <span class="text-[#BAE6FD] font-semibold">datasets/</span> <span class="text-slate-400">(12 files)</span>
-<span class="text-[#FF6B4A]">[remote]</span>  <span class="text-slate-400">  142.0 GB</span>  <span class="text-[#BAE6FD] font-semibold">weights/</span> <span class="text-slate-400">(18 files)</span>
-<span class="text-[#2EC4B6]">[local ]</span>  <span class="text-slate-400">    1.2 KB</span>  README.md
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl commit -S "add 40 GB weights + train.py"</span>
+[main] <span class="text-[#FFD166]">a91f4c02</span>  <span class="text-slate-400"># FastCDC sliced &amp; deduped in 8 MiB packs</span>
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl fetch weights/ckpt-04.safetensors</span>
-<span class="text-slate-400"># downloads just one checkpoint; everything else stays in R2</span></code></pre>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl push</span>
+pushed main <span class="text-slate-400"># atomic If-Match ref update straight to R2</span>
+
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd -n exp-lr</span>
+<span class="text-slate-400"># CoW reflink branch in 40ms · 40 GB weights stay [remote] until fetched</span></code></pre>
 
           <pre data-tab-panel="term" data-tab-key="speed" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">time furl status</span>
 on <span class="text-white font-semibold">main</span>
