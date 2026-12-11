@@ -67,18 +67,20 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("GET /install.sh unexpected output: code=%d", rec.Code)
 	}
 
-	// 4. /healthz returns JSON with application/json Content-Type.
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
-	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
-		t.Fatalf("GET /healthz = %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
-	}
-	var hz struct {
-		OK      bool   `json:"ok"`
-		Backend string `json:"backend"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &hz); err != nil || !hz.OK {
-		t.Fatalf("healthz json = %+v err=%v", hz, err)
+	// 4. /health and /healthz return JSON with application/json Content-Type.
+	for _, hpath := range []string{"/health", "/healthz"} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", hpath, nil))
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("GET %s = %d ct=%q", hpath, rec.Code, rec.Header().Get("Content-Type"))
+		}
+		var hz struct {
+			OK      bool   `json:"ok"`
+			Backend string `json:"backend"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &hz); err != nil || !hz.OK {
+			t.Fatalf("%s json = %+v err=%v", hpath, hz, err)
+		}
 	}
 
 	// 5. Static assets load cleanly.

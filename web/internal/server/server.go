@@ -82,6 +82,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /docs", s.handleDocsIndex)
 	s.mux.HandleFunc("GET /docs/{slug}", s.handleDocsPage)
 	s.mux.HandleFunc("GET /install.sh", s.handleInstallScript)
+	s.mux.HandleFunc("GET /health", s.handleHealthz)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 }
 

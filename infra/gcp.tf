@@ -4,6 +4,7 @@ locals {
     "cloudresourcemanager.googleapis.com",
     "iam.googleapis.com",
     "iamcredentials.googleapis.com",
+    "orgpolicy.googleapis.com",
     "run.googleapis.com",
     "serviceusage.googleapis.com",
     "sts.googleapis.com",
@@ -122,6 +123,7 @@ resource "google_cloud_run_v2_service" "web" {
       template[0].containers[0].image,
       client,
       client_version,
+      scaling,
     ]
   }
 
@@ -131,6 +133,21 @@ resource "google_cloud_run_v2_service" "web" {
   ]
 }
 
+# Allow public unauthenticated Cloud Run traffic (allUsers) on this isolated
+# project only, overriding the org-level Domain Restricted Sharing policy.
+resource "google_org_policy_policy" "allow_public_invoker" {
+  name   = "projects/${var.project_id}/policies/iam.allowedPolicyMemberDomains"
+  parent = "projects/${var.project_id}"
+
+  spec {
+    rules {
+      allow_all = "TRUE"
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 # Public HTTP access for furl.sh.
 resource "google_cloud_run_v2_service_iam_member" "web_public" {
   project  = var.project_id
@@ -138,6 +155,8 @@ resource "google_cloud_run_v2_service_iam_member" "web_public" {
   name     = google_cloud_run_v2_service.web.name
   role     = "roles/run.invoker"
   member   = "allUsers"
+
+  depends_on = [google_org_policy_policy.allow_public_invoker]
 }
 
 # Custom apex domain mapping (enabled after Google Search Console TXT verification).

@@ -94,6 +94,12 @@ resource "google_project_iam_member" "tf_plan_iam_reviewer" {
   member  = "serviceAccount:${google_service_account.tf_plan.email}"
 }
 
+resource "google_project_iam_member" "tf_plan_orgpolicy_viewer" {
+  project = var.project_id
+  role    = "roles/orgpolicy.policyViewer"
+  member  = "serviceAccount:${google_service_account.tf_plan.email}"
+}
+
 resource "google_storage_bucket_iam_member" "tf_plan_state_read" {
   bucket = "${var.project_id}-tfstate"
   role   = "roles/storage.objectViewer"
@@ -121,6 +127,7 @@ resource "google_project_iam_member" "tf_apply_roles" {
     "roles/iam.securityAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.workloadIdentityPoolAdmin",
+    "roles/orgpolicy.policyViewer",
     "roles/run.admin",
     "roles/serviceusage.serviceUsageAdmin",
   ])

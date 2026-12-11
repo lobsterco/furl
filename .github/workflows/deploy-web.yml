@@ -78,8 +78,8 @@ jobs:
           URL="$(gcloud run services describe "$SERVICE_NAME" --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')"
           echo "url=${URL}" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke-check /healthz
+      - name: Smoke-check /health
         if: steps.check.outputs.ready == 'true'
         run: |
-          curl -fsSL "${{ steps.deploy.outputs.url }}/healthz"
+          curl -fsSL "${{ steps.deploy.outputs.url }}/health"
           echo ""
