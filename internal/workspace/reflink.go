@@ -22,6 +22,15 @@ func CopyFile(src, dst string) error {
 	}
 	defer in.Close()
 
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	mode := fi.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
 	if err != nil {
 		return err
@@ -40,7 +49,7 @@ func CopyFile(src, dst string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(name, 0o644); err != nil {
+	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
 	return os.Rename(name, dst)

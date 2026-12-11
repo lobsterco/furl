@@ -104,18 +104,27 @@ func startRustFS(t testing.TB) *Provider {
 	}
 
 	dataDir := t.TempDir()
+	// Make dataDir writable across container UIDs and run the emulator under
+	// the host UID:GID so Linux bind-mounts work cleanly without root or
+	// teardown permission errors.
+	_ = os.Chmod(dataDir, 0o777)
 	accessKey := "furltest"
 	secretKey := "furltestsecret"
 	bucket := "furl-test"
 
-	out, err := exec.Command(docker,
+	args := []string{
 		"run", "-d", "--rm",
 		"-p", "127.0.0.1:0:9000",
-		"-v", dataDir+":/data",
-		"-e", "RUSTFS_ACCESS_KEY="+accessKey,
-		"-e", "RUSTFS_SECRET_KEY="+secretKey,
-		image,
-	).CombinedOutput()
+		"-v", dataDir + ":/data",
+		"-e", "RUSTFS_ACCESS_KEY=" + accessKey,
+		"-e", "RUSTFS_SECRET_KEY=" + secretKey,
+	}
+	if uid, gid := os.Getuid(), os.Getgid(); uid >= 0 && gid >= 0 {
+		args = append(args, "--user", fmt.Sprintf("%d:%d", uid, gid))
+	}
+	args = append(args, image)
+
+	out, err := exec.Command(docker, args...).CombinedOutput()
 	if err != nil {
 		t.Skipf("could not start emulator: %v (%s)", err, trimWS(string(out)))
 	}
