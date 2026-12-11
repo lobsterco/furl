@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
@@ -22,9 +24,15 @@ type packCountingStore struct {
 	store.Store
 	packBytes atomic.Int64
 	packReads atomic.Int64
+	failPacks atomic.Bool
 }
 
+var errInjectedPackFetch = errors.New("injected pack fetch failure")
+
 func (c *packCountingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if strings.HasPrefix(key, "packs/") && c.failPacks.Load() {
+		return nil, "", errInjectedPackFetch
+	}
 	rc, tag, err := c.Store.Get(ctx, key)
 	if err != nil {
 		return nil, "", err
@@ -37,6 +45,9 @@ func (c *packCountingStore) Get(ctx context.Context, key string) (io.ReadCloser,
 }
 
 func (c *packCountingStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "packs/") && c.failPacks.Load() {
+		return nil, errInjectedPackFetch
+	}
 	rc, err := c.Store.GetRange(ctx, key, offset, length)
 	if err != nil {
 		return nil, err
@@ -354,17 +365,27 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	if gotAfter, _ := repCorrupt.Files[0].Stats["bytes_after"].(int64); gotAfter != corruptSize {
 		t.Fatalf("corrupt safetensors fallback reported bytes_after=%d, want true manifest size %d", gotAfter, corruptSize)
 	}
+	if len(repCorrupt.Files[0].Sections) != 1 || len(repCorrupt.Files[0].Sections[0].Items) != 1 || repCorrupt.Files[0].Sections[0].Items[0].Value != fmt.Sprint(corruptSize) {
+		t.Fatalf("corrupt safetensors fallback sections reported truncated size: %+v", repCorrupt.Files[0].Sections)
+	}
 
-	// 5. Context cancellation / fetch error during writeHeaderPrefix must propagate,
-	//    NOT be swallowed into a misleading `remote blob > ...` stat diff.
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := bob.Diff(canceledCtx, DiffOptions{
+	// 5. Real pack fetch failure during writeHeaderPrefix on a fresh uncached
+	//    multi-chunk .safetensors file (> MaxRemoteBytes) must propagate the
+	//    error rather than silently falling through to remoteStatDiff.
+	writeFile(t, aliceDir, "weights/uncached.safetensors", buildBigSafetensors(404, blobSize, true))
+	mustSnap(t, alice, "v4 uncached st")
+	if err := alice.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	counter.failPacks.Store(true)
+	defer counter.failPacks.Store(false)
+	_, err = bob.Diff(ctx, DiffOptions{
 		From:           "HEAD",
 		To:             "remote/main",
-		Paths:          []string{"weights/model.safetensors"},
+		Paths:          []string{"weights/uncached.safetensors"},
 		MaxRemoteBytes: 512 << 10,
-	}); err == nil {
-		t.Fatal("expected canceled context error to propagate from header-only diff")
+	})
+	if !errors.Is(err, errInjectedPackFetch) {
+		t.Fatalf("expected errInjectedPackFetch to propagate from writeHeaderPrefix, got %v", err)
 	}
 }
