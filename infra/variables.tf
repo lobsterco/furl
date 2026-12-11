@@ -43,7 +43,7 @@ variable "google_site_verification_txt" {
 variable "enable_domain_mapping" {
   description = "Create Cloud Run domain mapping for furl.sh (enable after verifying domain ownership and adding furl-tf-apply as Verified Owner in Google Search Console)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "enable_apex_dns_records" {
