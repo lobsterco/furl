@@ -25,6 +25,9 @@ var version = "0.1.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if isErrHelp(err) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "furl:", err)
 		os.Exit(1)
 	}
@@ -41,60 +44,75 @@ func run(args []string) error {
 		fmt.Println("furl", version)
 		return nil
 	case "help", "--help", "-h":
+		if len(rest) > 0 {
+			// `furl help diff` or `furl help branch fork` -> `furl diff --help`
+			err := run(append(rest, "--help"))
+			if err != nil && isErrHelp(err) {
+				return nil
+			}
+			return err
+		}
 		usage()
 		return nil
 	case "init":
-		return cmdInit(rest)
+		return handleHelpErr(cmdInit(normalizeSubcommandHelp(rest)))
 	case "clone":
-		return cmdClone(rest)
+		return handleHelpErr(cmdClone(normalizeSubcommandHelp(rest)))
 	case "push":
-		return cmdPush(rest)
+		return handleHelpErr(cmdPush(normalizeSubcommandHelp(rest)))
 	case "pull":
-		return cmdPull(rest)
+		return handleHelpErr(cmdPull(normalizeSubcommandHelp(rest)))
 	case "status":
-		return cmdStatus(rest)
+		return handleHelpErr(cmdStatus(normalizeSubcommandHelp(rest)))
 	case "commit":
-		return cmdCommit(rest)
+		return handleHelpErr(cmdCommit(normalizeSubcommandHelp(rest)))
 	case "diff":
-		return cmdDiff(rest)
+		return handleHelpErr(cmdDiff(normalizeSubcommandHelp(rest)))
 	case "log":
-		return cmdLog(rest)
+		return handleHelpErr(cmdLog(normalizeSubcommandHelp(rest)))
 	case "merge":
-		return cmdMerge(rest)
+		return handleHelpErr(cmdMerge(normalizeSubcommandHelp(rest)))
 	case "ls":
-		return cmdLS(rest)
+		return handleHelpErr(cmdLS(normalizeSubcommandHelp(rest)))
 	case "tree":
-		return cmdTree(rest)
+		return handleHelpErr(cmdTree(normalizeSubcommandHelp(rest)))
 	case "fetch":
-		return cmdFetch(rest)
+		return handleHelpErr(cmdFetch(normalizeSubcommandHelp(rest)))
 	case "evict":
-		return cmdEvict(rest)
+		return handleHelpErr(cmdEvict(normalizeSubcommandHelp(rest)))
 	case "rm":
-		return cmdRM(rest)
+		return handleHelpErr(cmdRM(normalizeSubcommandHelp(rest)))
 	case "restore":
-		return cmdRestore(rest)
+		return handleHelpErr(cmdRestore(normalizeSubcommandHelp(rest)))
 	case "check":
-		return cmdCheck(rest)
+		return handleHelpErr(cmdCheck(normalizeSubcommandHelp(rest)))
 	case "clean":
-		return cmdClean(rest)
+		return handleHelpErr(cmdClean(normalizeSubcommandHelp(rest)))
 	case "key":
-		return cmdKey(rest)
+		return handleHelpErr(cmdKey(rest))
 	case "verify":
-		return cmdVerify(rest)
+		return handleHelpErr(cmdVerify(normalizeSubcommandHelp(rest)))
 	case "config":
-		return cmdConfig(rest)
+		return handleHelpErr(cmdConfig(rest))
 	case "watch":
-		return cmdWatch(rest)
+		return handleHelpErr(cmdWatch(normalizeSubcommandHelp(rest)))
 	case "branch":
-		return cmdBranch(rest)
+		return handleHelpErr(cmdBranch(rest))
 	case "cd":
-		return cmdCD(rest)
+		return handleHelpErr(cmdCD(normalizeSubcommandHelp(rest)))
 	case "shell-init":
-		return cmdShellInit(rest)
+		return handleHelpErr(cmdShellInit(normalizeSubcommandHelp(rest)))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
 	}
+}
+
+func handleHelpErr(err error) error {
+	if err != nil && isErrHelp(err) {
+		return nil
+	}
+	return err
 }
 
 func usage() {
@@ -226,6 +244,9 @@ func resolveRepoPaths(r *repo.Repo, args []string) ([]string, error) {
 func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		printFlagSetUsage(os.Stdout, name, fs)
+	}
 	return fs
 }
 
@@ -564,8 +585,15 @@ func cmdLog(args []string) error {
 }
 
 func cmdBranch(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 {
+			return cmdBranch(append(args[1:], "--help"))
+		}
+		printCommandHelp("branch")
+		return nil
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub, rest := args[0], args[1:]
+		sub, rest := args[0], normalizeSubcommandHelp(args[1:])
 		switch sub {
 		case "ls", "list":
 			return cmdBranchList(rest)
@@ -577,26 +605,12 @@ func cmdBranch(args []string) error {
 			return cmdBranchSwitch(rest)
 		case "rm", "drop":
 			return cmdBranchRM(rest)
-		case "help", "--help", "-h":
-			branchUsage()
-			return nil
 		default:
-			branchUsage()
+			printCommandHelp("branch")
 			return fmt.Errorf("unknown branch subcommand %q", sub)
 		}
 	}
 	return cmdBranchList(args)
-}
-
-func branchUsage() {
-	fmt.Print(`usage: furl branch [subcommand] [flags]
-
-  branch                          list branches, active directories, and dirty state
-  branch fork <name> [--here]     create a branch + CoW directory from HEAD
-  branch cd [name] [-n <new>]     resolve/jump to a branch dir (alias: furl cd)
-  branch switch <ref>             switch current folder in-place (1 branch = at most 1 dir)
-  branch rm <name> [-D]           remove forked folder (-D also deletes branch ref)
-`)
 }
 
 func cmdBranchList(args []string) error {
@@ -760,10 +774,15 @@ func cmdCD(args []string) error {
 }
 
 func cmdShellInit(args []string) error {
-	if len(args) == 0 {
+	fs := newFlagSet("shell-init")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
 		return fmt.Errorf("shell-init requires a shell name: zsh, bash, or fish")
 	}
-	switch args[0] {
+	switch pos[0] {
 	case "zsh", "bash":
 		fmt.Print(`furl() {
   if [ "$1" = "cd" ]; then
@@ -801,7 +820,7 @@ end
 `)
 		return nil
 	default:
-		return fmt.Errorf("unsupported shell %q (supported: zsh, bash, fish)", args[0])
+		return fmt.Errorf("unsupported shell %q (supported: zsh, bash, fish)", pos[0])
 	}
 }
 
@@ -1384,10 +1403,17 @@ func cmdDiff(args []string) error {
 }
 
 func cmdKey(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 {
+			return cmdKey(append(args[1:], "--help"))
+		}
+		printCommandHelp("key")
+		return nil
+	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return cmdKeyList(args)
 	}
-	sub, rest := args[0], args[1:]
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
 	switch sub {
 	case "ls", "list":
 		return cmdKeyList(rest)
@@ -1397,16 +1423,8 @@ func cmdKey(args []string) error {
 		return cmdKeyAdd(rest)
 	case "rm", "remove":
 		return cmdKeyRM(rest)
-	case "help", "--help", "-h":
-		fmt.Print(`usage: furl key <subcommand> [flags]
-
-  key ls                              list authorized age / SSH recipient keys
-  key gen [--out <path>]              generate a new X25519 age key file (default ~/.config/furl/keys.txt)
-  key add <pub|file> [--label <name>] wrap the repo master key to another age or SSH public key
-  key rm <id|label> [--force]         remove a recipient key file from the repo
-`)
-		return nil
 	default:
+		printCommandHelp("key")
 		return fmt.Errorf("unknown key subcommand %q (expected ls, gen, add, rm)", sub)
 	}
 }
