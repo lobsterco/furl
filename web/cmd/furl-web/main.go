@@ -1,5 +1,5 @@
-// Command furl-web serves furl.sh (landing page, docs, HTMX plugin discovery
-// registry, JSON API, and /install.sh) from a single zero-CGo Go binary.
+// Command furl-web serves furl.sh (landing page, docs, /install.sh, and /healthz)
+// from a single zero-CGo Go binary.
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,19 +21,14 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", envOr("PORT_ADDR", ":8080"), "HTTP listen address")
-	if port := os.Getenv("PORT"); port != "" && *addr == ":8080" {
-		*addr = ":" + port
-	}
-	dbURL := flag.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL connection URL (empty uses in-memory dev store)")
-	latest := flag.String("latest-release", envOr("FURL_LATEST_RELEASE", "v0.1.0"), "latest furl CLI release tag for /install.sh")
-	flag.Parse()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Optional subcommand: `furl-web migrate` runs embedded goose migrations and exits.
-	if flag.NArg() > 0 && flag.Arg(0) == "migrate" {
+	// Dedicated subcommand: `furl-web migrate [--database-url ...]`
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		mfs := flag.NewFlagSet("migrate", flag.ExitOnError)
+		dbURL := mfs.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL connection URL")
+		_ = mfs.Parse(os.Args[2:])
 		if *dbURL == "" {
 			log.Fatal("furl-web migrate requires DATABASE_URL or --database-url")
 		}
@@ -44,6 +40,12 @@ func main() {
 		fmt.Println("migrations applied cleanly")
 		return
 	}
+
+	defaultAddr := defaultListenAddr()
+	addr := flag.String("addr", defaultAddr, "HTTP listen address")
+	dbURL := flag.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL connection URL (empty uses in-memory dev store)")
+	latest := flag.String("latest-release", envOr("FURL_LATEST_RELEASE", "v0.1.0"), "latest furl CLI release tag for /install.sh")
+	flag.Parse()
 
 	var (
 		st  store.PluginStore
@@ -74,6 +76,10 @@ func main() {
 		Addr:              *addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -83,14 +89,24 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("furl.sh listening on http://localhost%s (backend=%s)", *addr, st.Backend())
+	log.Printf("furl.sh listening on %s (backend=%s)", server.DisplayURL(*addr), st.Backend())
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("listen: %v", err)
 	}
 }
 
+func defaultListenAddr() string {
+	if addr := strings.TrimSpace(os.Getenv("PORT_ADDR")); addr != "" {
+		return addr
+	}
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		return ":" + strings.TrimPrefix(port, ":")
+	}
+	return ":8080"
+}
+
 func envOr(k, fallback string) string {
-	if v := os.Getenv(k); v != "" {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
 	}
 	return fallback

@@ -15,11 +15,11 @@ WHERE
     AND (
         sqlc.arg(query)::text = ''
         OR search_vec @@ websearch_to_tsquery('english', sqlc.arg(query)::text)
-        OR lower(slug) LIKE '%' || lower(sqlc.arg(query)::text) || '%'
-        OR lower(name) LIKE '%' || lower(sqlc.arg(query)::text) || '%'
-        OR lower(summary) LIKE '%' || lower(sqlc.arg(query)::text) || '%'
-        OR EXISTS (SELECT 1 FROM unnest(extensions) e WHERE lower(e) LIKE '%' || lower(sqlc.arg(query)::text) || '%')
-        OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE lower(t) LIKE '%' || lower(sqlc.arg(query)::text) || '%')
+        OR strpos(lower(slug), lower(sqlc.arg(query)::text)) > 0
+        OR strpos(lower(name), lower(sqlc.arg(query)::text)) > 0
+        OR strpos(lower(summary), lower(sqlc.arg(query)::text)) > 0
+        OR EXISTS (SELECT 1 FROM unnest(extensions) e WHERE strpos(lower(e), lower(sqlc.arg(query)::text)) > 0)
+        OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE strpos(lower(t), lower(sqlc.arg(query)::text)) > 0)
     )
 ORDER BY
     CASE WHEN sqlc.arg(sort_by)::text = 'downloads' THEN downloads END DESC NULLS LAST,
@@ -59,3 +59,6 @@ INSERT INTO plugins (
     $14, $15, $16, $17, $18, $19, $20, $21
 )
 ON CONFLICT (slug) DO NOTHING;
+
+-- name: DeletePlugin :exec
+DELETE FROM plugins WHERE slug = $1;

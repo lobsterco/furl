@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+const deletePlugin = `-- name: DeletePlugin :exec
+DELETE FROM plugins WHERE slug = $1
+`
+
+func (q *Queries) DeletePlugin(ctx context.Context, slug string) error {
+	_, err := q.db.Exec(ctx, deletePlugin, slug)
+	return err
+}
+
 const getPlugin = `-- name: GetPlugin :one
 SELECT
     slug, name, summary, description, author, repo_url, homepage_url,
@@ -152,11 +161,11 @@ WHERE
     AND (
         $4::text = ''
         OR search_vec @@ websearch_to_tsquery('english', $4::text)
-        OR lower(slug) LIKE '%' || lower($4::text) || '%'
-        OR lower(name) LIKE '%' || lower($4::text) || '%'
-        OR lower(summary) LIKE '%' || lower($4::text) || '%'
-        OR EXISTS (SELECT 1 FROM unnest(extensions) e WHERE lower(e) LIKE '%' || lower($4::text) || '%')
-        OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE lower(t) LIKE '%' || lower($4::text) || '%')
+        OR strpos(lower(slug), lower($4::text)) > 0
+        OR strpos(lower(name), lower($4::text)) > 0
+        OR strpos(lower(summary), lower($4::text)) > 0
+        OR EXISTS (SELECT 1 FROM unnest(extensions) e WHERE strpos(lower(e), lower($4::text)) > 0)
+        OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE strpos(lower(t), lower($4::text)) > 0)
     )
 ORDER BY
     CASE WHEN $5::text = 'downloads' THEN downloads END DESC NULLS LAST,

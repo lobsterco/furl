@@ -29,19 +29,30 @@ func runPluginStoreContract(t *testing.T, st PluginStore) {
 		t.Fatalf("filter .parquet = %+v err=%v", pq, err)
 	}
 
-	// Origin + category filter.
+	// Origin + category filter, plus unknown origin returns 0 rows consistently.
 	mlComm, err := st.List(ctx, ListFilter{Origin: "community", Category: "ml"})
 	if err != nil || len(mlComm) < 2 {
 		t.Fatalf("filter community+ml = %+v err=%v", mlComm, err)
 	}
+	unk, err := st.List(ctx, ListFilter{Origin: "bogus"})
+	if err != nil || len(unk) != 0 {
+		t.Fatalf("unknown origin want 0 rows, got %d (err=%v)", len(unk), err)
+	}
 
-	// Full-text query match.
+	// Full-text query match + literal '%' must NOT act as a wildcard matching all rows.
 	qRes, err := st.List(ctx, ListFilter{Query: "safetensors"})
 	if err != nil || len(qRes) == 0 || qRes[0].Slug != "safetensors" {
 		t.Fatalf("query safetensors = %+v err=%v", qRes, err)
 	}
+	pctRes, err := st.List(ctx, ListFilter{Query: "%"})
+	if err != nil || len(pctRes) != 0 {
+		t.Fatalf("literal %% query must not match rows as wildcard, got %d (err=%v)", len(pctRes), err)
+	}
 
-	// Create a new community plugin and verify duplicate rejection.
+	// Create a new plugin, verify duplicate rejection, and clean up so repeated runs stay green.
+	_ = st.Delete(ctx, "hdf5")
+	t.Cleanup(func() { _ = st.Delete(context.Background(), "hdf5") })
+
 	created, err := st.Create(ctx, Plugin{
 		Name:       "furl-diff-hdf5",
 		Summary:    "Group hierarchy, dataset shapes, and dtype diffs for HDF5 archives.",

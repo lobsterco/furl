@@ -164,39 +164,28 @@ furl log --show-signature -n 5`,
 			},
 		},
 		{
-			Slug:  "plugins",
-			Title: "Writing a Semantic Diff Plugin",
-			Lead:  "Any executable speaking a 15-line JSON v1 schema works as a furl diff plugin across terminal, JSON, and --web views.",
+			Slug:  "diffs",
+			Title: "Built-in Semantic Diffs",
+			Lead:  "Rich diff views for datasets, notebooks, databases, images, and code ship right inside the furl binary.",
 			Order: 5,
 			Sections: []Section{
 				{
-					Heading: "1. Protocol contract",
-					Body:    "furl invokes `furl-diff-<ext> --old <path> --new <path> --path <repo-rel-path> --scratch <dir>` (either auto-discovered on PATH or declared in .furl/diff.toml) and reads a single JSON object from stdout.",
-					Lang:    "json",
-					Code: `{
-  "version": 1,
-  "adapter": "safetensors",
-  "path": "weights/model.safetensors",
-  "status": "modified",
-  "summary": "7.24B params, 32 tensors changed",
-  "sections": [
-    {
-      "kind": "kv",
-      "title": "Tensors",
-      "items": [
-        { "op": "mod", "key": "layers.31.down_proj", "old_value": "BF16 [4096,14336]", "value": "ΔL2 = 0.0142" }
-      ]
-    }
-  ]
-}`,
+					Heading: "Terminal, JSON, and visual --web diffs",
+					Body:    "Run furl diff on any commit, branch, or working tree. Built-in adapters automatically inspect Parquet schemas and row counts, Jupyter cells (stripping execution noise), SQLite tables, CSV/TSV files, images, and source code.",
+					Lang:    "sh",
+					Code: `furl diff                         # semantic diff against HEAD
+furl diff main exp-lr             # compare two branches or commits
+furl diff --stat                  # fast summary with zero blob downloads
+furl diff --json                  # structured JSON output for scripts and agents
+furl diff --web                   # opens side-by-side images, tables & code in your browser`,
 				},
 				{
-					Heading: "2. Register in .furl/diff.toml (optional)",
-					Body:    "Pin custom commands, arguments, or multi-extension mappings right inside your repository.",
+					Heading: "Optional custom diff commands in .furl/diff.toml",
+					Body:    "If your team has a proprietary internal file format, you can still wire a custom local executable per extension in .furl/diff.toml.",
 					Lang:    "toml",
-					Code: `[adapters.safetensors]
-command = ["furl-diff-safetensors", "--norm", "l2"]
-extensions = [".safetensors"]`,
+					Code: `[adapters.myformat]
+command = ["my-internal-differ"]
+extensions = [".myfmt"]`,
 				},
 			},
 		},

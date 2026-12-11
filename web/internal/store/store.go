@@ -57,6 +57,7 @@ type PluginStore interface {
 	List(ctx context.Context, f ListFilter) ([]Plugin, error)
 	Get(ctx context.Context, slug string) (*Plugin, error)
 	Create(ctx context.Context, p Plugin) (*Plugin, error)
+	Delete(ctx context.Context, slug string) error
 	Ping(ctx context.Context) error
 	Backend() string
 	Close()

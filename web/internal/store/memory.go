@@ -46,10 +46,17 @@ func (m *MemoryStore) List(_ context.Context, f ListFilter) ([]Plugin, error) {
 		if cat != "" && p.Category != cat {
 			continue
 		}
-		if origin == "builtin" && !p.Builtin {
-			continue
-		}
-		if origin == "community" && p.Builtin {
+		switch origin {
+		case "":
+		case "builtin":
+			if !p.Builtin {
+				continue
+			}
+		case "community":
+			if p.Builtin {
+				continue
+			}
+		default:
 			continue
 		}
 		if ext != "" && !hasExtension(p.Extensions, ext) {
@@ -89,6 +96,13 @@ func (m *MemoryStore) Create(_ context.Context, p Plugin) (*Plugin, error) {
 	m.plugins[clean.Slug] = clean
 	cp := clean
 	return &cp, nil
+}
+
+func (m *MemoryStore) Delete(_ context.Context, slug string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.plugins, strings.ToLower(strings.TrimSpace(slug)))
+	return nil
 }
 
 func hasExtension(exts []string, want string) bool {

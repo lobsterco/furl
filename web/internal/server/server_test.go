@@ -5,7 +5,6 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -29,69 +28,82 @@ func newTestServer(t *testing.T) *server.Server {
 	return srv
 }
 
-func TestPagesHTMXAndAPI(t *testing.T) {
+func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 	srv := newTestServer(t)
 
-	// 1. Core HTML pages render with 200.
-	for _, path := range []string{"/", "/plugins", "/plugins/parquet", "/plugins/safetensors", "/docs", "/docs/providers", "/docs/plugins"} {
+	// 1. Core HTML pages render with 200 and baseline security headers.
+	for _, path := range []string{"/", "/docs", "/docs/providers", "/docs/sparse-views", "/docs/security", "/docs/diffs"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("GET %s missing security headers: %v", path, rec.Header())
 		}
 		if !strings.Contains(rec.Body.String(), "furl") {
 			t.Fatalf("GET %s missing expected content", path)
 		}
 	}
 
-	// 2. HTMX partial search filters cleanly.
+	// 2. Removed public plugin marketplace routes return 404 (no unauthenticated write surface).
+	for _, req := range []*http.Request{
+		httptest.NewRequest("GET", "/plugins", nil),
+		httptest.NewRequest("POST", "/plugins/submit", strings.NewReader("name=x")),
+		httptest.NewRequest("GET", "/api/v1/plugins", nil),
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s %s = %d, want 404", req.Method, req.URL.Path, rec.Code)
+		}
+	}
+
+	// 3. /install.sh validates OS & honors pinned version cleanly.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/plugins/partial?q=safetensors", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "furl-diff-safetensors") || strings.Contains(rec.Body.String(), "furl-diff-pdf") {
-		t.Fatalf("HTMX partial search failed: code=%d body=%s", rec.Code, rec.Body.String())
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/install.sh", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "linux|darwin") || !strings.Contains(rec.Body.String(), `PINNED_VERSION="${FURL_VERSION:-}"`) {
+		t.Fatalf("GET /install.sh unexpected output: code=%d", rec.Code)
 	}
 
-	// 3. HTMX publish plugin POST persists and emits HX-Trigger: pluginCreated.
-	form := url.Values{
-		"name":       {"furl-diff-arrow"},
-		"author":     {"taylor"},
-		"extensions": {".arrow, .feather"},
-		"category":   {"data"},
-		"summary":    {"Schema and batch count diffs for Apache Arrow IPC files."},
-		"repo_url":   {"https://github.com/lobsterco/furl-diff-arrow"},
-	}
-	postReq := httptest.NewRequest("POST", "/plugins/submit", strings.NewReader(form.Encode()))
-	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	// 4. /healthz returns JSON with application/json Content-Type.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, postReq)
-	if rec.Code != http.StatusOK || rec.Header().Get("HX-Trigger") != "pluginCreated" {
-		t.Fatalf("POST /plugins/submit = %d trigger=%q body=%s", rec.Code, rec.Header().Get("HX-Trigger"), rec.Body.String())
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("GET /healthz = %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	var hz struct {
+		OK      bool   `json:"ok"`
+		Backend string `json:"backend"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &hz); err != nil || !hz.OK {
+		t.Fatalf("healthz json = %+v err=%v", hz, err)
 	}
 
-	// 4. JSON registry API includes the newly published plugin.
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/plugins.json?q=arrow", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /plugins.json = %d", rec.Code)
-	}
-	var payload struct {
-		Version int            `json:"version"`
-		Count   int            `json:"count"`
-		Plugins []store.Plugin `json:"plugins"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode plugins.json: %v", err)
-	}
-	if payload.Version != 1 || payload.Count != 1 || payload.Plugins[0].Slug != "arrow" {
-		t.Fatalf("plugins.json payload = %+v", payload)
-	}
-
-	// 5. /install.sh and /healthz and static assets.
-	for _, path := range []string{"/install.sh", "/healthz", "/static/app.css", "/static/htmx.min.js"} {
-		rec = httptest.NewRecorder()
+	// 5. Static assets load cleanly.
+	for _, path := range []string{"/static/app.css", "/static/htmx.min.js"} {
+		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Fatalf("GET %s = %d (len=%d)", path, rec.Code, rec.Body.Len())
 		}
+	}
+}
+
+func TestInvalidLatestReleaseRejected(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+	staticSub, err := fs.Sub(furlweb.StaticFS, "static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.New(st, furlweb.TemplatesFS, staticSub, `v0.1.0"; rm -rf /`); err == nil {
+		t.Fatal("expected shell-injection latestRelease to be rejected")
+	}
+	if got := server.DisplayURL(":8080"); got != "http://localhost:8080" {
+		t.Fatalf("DisplayURL(:8080) = %q", got)
+	}
+	if got := server.DisplayURL("127.0.0.1:8787"); got != "http://127.0.0.1:8787" {
+		t.Fatalf("DisplayURL(127.0.0.1:8787) = %q", got)
 	}
 }

@@ -59,12 +59,29 @@ func (p *PostgresStore) Ping(ctx context.Context) error {
 	return p.pool.Ping(ctx)
 }
 
+// migrationLockID is a fixed Postgres advisory lock key serializing concurrent
+// startup migrations across multiple replicas.
+const migrationLockID int64 = 738492014417
+
 // Migrate applies all pending goose SQL migrations embedded in migrations/.
 func (p *PostgresStore) Migrate(ctx context.Context) error {
 	sub, err := fs.Sub(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("store: migrations subfs: %w", err)
 	}
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("store: acquire migration conn: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationLockID); err != nil {
+		return fmt.Errorf("store: acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", migrationLockID)
+	}()
+
 	sqlDB := stdlib.OpenDBFromPool(p.pool)
 	defer func() { _ = sqlDB.Close() }()
 
@@ -221,4 +238,8 @@ func (p *PostgresStore) Create(ctx context.Context, pl Plugin) (*Plugin, error) 
 		return nil, fmt.Errorf("store: insert plugin: %w", err)
 	}
 	return &clean, nil
+}
+
+func (p *PostgresStore) Delete(ctx context.Context, slug string) error {
+	return p.q.DeletePlugin(ctx, strings.ToLower(strings.TrimSpace(slug)))
 }
