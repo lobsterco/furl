@@ -44,16 +44,16 @@ func run(args []string) error {
 		fmt.Println("furl", version)
 		return nil
 	case "help", "--help", "-h":
-		if len(rest) > 0 {
-			// `furl help diff` or `furl help branch fork` -> `furl diff --help`
-			err := run(append(rest, "--help"))
-			if err != nil && isErrHelp(err) {
-				return nil
-			}
-			return err
+		if len(rest) == 0 || isHelpArg(rest[0]) || rest[0] == "version" {
+			usage()
+			return nil
 		}
-		usage()
-		return nil
+		target := []string{rest[0]}
+		if (rest[0] == "branch" || rest[0] == "key") && len(rest) > 1 && !isHelpArg(rest[1]) {
+			target = append(target, rest[1])
+		}
+		target = append(target, "--help")
+		return handleHelpErr(run(target))
 	case "init":
 		return handleHelpErr(cmdInit(normalizeSubcommandHelp(rest)))
 	case "clone":
@@ -93,7 +93,7 @@ func run(args []string) error {
 	case "verify":
 		return handleHelpErr(cmdVerify(normalizeSubcommandHelp(rest)))
 	case "config":
-		return handleHelpErr(cmdConfig(rest))
+		return handleHelpErr(cmdConfig(normalizeSubcommandHelp(rest)))
 	case "watch":
 		return handleHelpErr(cmdWatch(normalizeSubcommandHelp(rest)))
 	case "branch":
@@ -244,9 +244,9 @@ func resolveRepoPaths(r *repo.Repo, args []string) ([]string, error) {
 func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.Usage = func() {
-		printFlagSetUsage(os.Stdout, name, fs)
-	}
+	// Suppress automatic usage dump during fs.Parse so invalid flags keep
+	// stdout clean; parseArgs prints usage to stdout only on flag.ErrHelp.
+	fs.Usage = func() {}
 	return fs
 }
 
@@ -258,6 +258,10 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	rest := args
 	for {
 		if err := fs.Parse(rest); err != nil {
+			if isErrHelp(err) {
+				printFlagSetUsage(os.Stdout, fs.Name(), fs)
+				return nil, flag.ErrHelp
+			}
 			return nil, err
 		}
 		remaining := fs.Args()
@@ -528,8 +532,12 @@ func cmdLog(args []string) error {
 	limit := fs.Int("n", 20, "number of entries")
 	showSig := fs.Bool("show-signature", false, "verify and display SSH commit signatures")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	if err := fs.Parse(args); err != nil {
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("log takes no positional arguments (got %q)", pos[0])
 	}
 	r, err := open()
 	if err != nil {
@@ -586,10 +594,10 @@ func cmdLog(args []string) error {
 
 func cmdBranch(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		if len(args) > 1 {
-			return cmdBranch(append(args[1:], "--help"))
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdBranch([]string{args[1], "--help"})
 		}
-		printCommandHelp("branch")
+		printCommandHelpTo(os.Stdout, "branch")
 		return nil
 	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -606,7 +614,7 @@ func cmdBranch(args []string) error {
 		case "rm", "drop":
 			return cmdBranchRM(rest)
 		default:
-			printCommandHelp("branch")
+			printCommandHelpTo(os.Stderr, "branch")
 			return fmt.Errorf("unknown branch subcommand %q", sub)
 		}
 	}
@@ -616,8 +624,12 @@ func cmdBranch(args []string) error {
 func cmdBranchList(args []string) error {
 	fs := newFlagSet("branch")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	if err := fs.Parse(args); err != nil {
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("branch list takes no positional arguments (got %q)", pos[0])
 	}
 	r, err := open()
 	if err != nil {
@@ -787,11 +799,17 @@ func cmdShellInit(args []string) error {
 		fmt.Print(`furl() {
   if [ "$1" = "cd" ]; then
     shift
+    for _arg in "$@"; do
+      case "$_arg" in -h|--help|help) command furl cd "$@"; return $? ;; esac
+    done
     local target
     target="$(command furl cd "$@")" || return $?
     [ -n "$target" ] && builtin cd "$target"
   elif [ "$1" = "branch" ] && [ "$2" = "cd" ]; then
     shift 2
+    for _arg in "$@"; do
+      case "$_arg" in -h|--help|help) command furl branch cd "$@"; return $? ;; esac
+    done
     local target
     target="$(command furl branch cd "$@")" || return $?
     [ -n "$target" ] && builtin cd "$target"
@@ -804,11 +822,23 @@ func cmdShellInit(args []string) error {
 	case "fish":
 		fmt.Print(`function furl --wraps furl
   if test (count $argv) -ge 1; and test "$argv[1]" = "cd"
+    for _arg in $argv[2..]
+      if contains -- "$_arg" -h --help help
+        command furl $argv
+        return $status
+      end
+    end
     set -l target (command furl cd $argv[2..]); or return $status
     if test -n "$target"
       builtin cd "$target"
     end
   else if test (count $argv) -ge 2; and test "$argv[1]" = "branch"; and test "$argv[2]" = "cd"
+    for _arg in $argv[3..]
+      if contains -- "$_arg" -h --help help
+        command furl $argv
+        return $status
+      end
+    end
     set -l target (command furl branch cd $argv[3..]); or return $status
     if test -n "$target"
       builtin cd "$target"
@@ -939,8 +969,13 @@ func cmdMerge(args []string) error {
 }
 
 func cmdPush(args []string) error {
-	if err := newFlagSet("push").Parse(args); err != nil {
+	fs := newFlagSet("push")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("push takes no positional arguments (got %q)", pos[0])
 	}
 	r, err := open()
 	if err != nil {
@@ -955,8 +990,13 @@ func cmdPush(args []string) error {
 }
 
 func cmdPull(args []string) error {
-	if err := newFlagSet("pull").Parse(args); err != nil {
+	fs := newFlagSet("pull")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("pull takes no positional arguments (got %q)", pos[0])
 	}
 	r, err := open()
 	if err != nil {
@@ -1404,10 +1444,10 @@ func cmdDiff(args []string) error {
 
 func cmdKey(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		if len(args) > 1 {
-			return cmdKey(append(args[1:], "--help"))
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdKey([]string{args[1], "--help"})
 		}
-		printCommandHelp("key")
+		printCommandHelpTo(os.Stdout, "key")
 		return nil
 	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
@@ -1424,7 +1464,7 @@ func cmdKey(args []string) error {
 	case "rm", "remove":
 		return cmdKeyRM(rest)
 	default:
-		printCommandHelp("key")
+		printCommandHelpTo(os.Stderr, "key")
 		return fmt.Errorf("unknown key subcommand %q (expected ls, gen, add, rm)", sub)
 	}
 }
@@ -1505,19 +1545,6 @@ func cmdConfig(args []string) error {
 		case "list", "ls", "get", "set", "path":
 			sub = pos[0]
 			rest = pos[1:]
-		case "help", "--help", "-h":
-			fmt.Print(`usage: furl config [get|set|list|path] [--global] [key] [value]
-
-Keys:
-  user.name                 author display name (falls back to Git user.name)
-  user.email                author email (falls back to Git user.email)
-  user.signing_key          SSH signing key path or public key (falls back to Git user.signingkey)
-  commit.sign               sign commits automatically (true/false)
-  sign.allowed_signers      path to OpenSSH allowed_signers file
-  core.respect_gitignore    honor .gitignore alongside .furlignore (true/false, default true)
-  core.excludes_file        global ignore file (falls back to Git core.excludesFile)
-`)
-			return nil
 		default:
 			if len(pos) == 1 {
 				sub = "get"

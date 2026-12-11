@@ -395,11 +395,17 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 	bin := furlBinary(t)
 	dir := t.TempDir()
 
-	// Every help invocation form must exit 0, print usage, and never leak "flag: help requested".
+	// Every help invocation form (including recursive/repeated forms) must exit
+	// 0, print usage, and never crash or leak "flag: help requested".
 	cases := [][]string{
 		{"-h"},
 		{"--help"},
 		{"help"},
+		{"help", "help"},
+		{"help", "-h"},
+		{"help", "--help"},
+		{"-h", "-h"},
+		{"help", "version"},
 		{"help", "diff"},
 		{"diff", "-h"},
 		{"diff", "--help"},
@@ -407,16 +413,25 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		{"help", "log"},
 		{"log", "-h"},
 		{"log", "help"},
+		{"help", "push", "main"},
+		{"help", "pull", "main"},
 		{"help", "branch"},
 		{"branch", "-h"},
 		{"branch", "help"},
+		{"branch", "help", "help"},
+		{"help", "branch", "help"},
 		{"branch", "fork", "-h"},
 		{"branch", "fork", "help"},
 		{"help", "branch", "fork"},
 		{"help", "restore"},
 		{"restore", "help"},
 		{"key", "-h"},
+		{"key", "help", "help"},
+		{"help", "key", "help"},
 		{"key", "add", "help"},
+		{"config", "-h"},
+		{"config", "help"},
+		{"help", "config"},
 		{"shell-init", "-h"},
 	}
 	for _, args := range cases {
@@ -434,6 +449,56 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 	for _, want := range []string{"furl diff [from] [to] [paths...]", "Examples:", "-web", "-stat"} {
 		if !strings.Contains(diffHelp, want) {
 			t.Fatalf("furl diff -h missing %q:\n%s", want, diffHelp)
+		}
+	}
+
+	// `config -h`, `config help`, and `help config` emit identical output including Keys.
+	cfgH := mustFurl(t, bin, dir, nil, "config", "-h")
+	cfgWord := mustFurl(t, bin, dir, nil, "config", "help")
+	cfgPrefix := mustFurl(t, bin, dir, nil, "help", "config")
+	if cfgH != cfgWord || cfgH != cfgPrefix || !strings.Contains(cfgH, "user.signing_key") || !strings.Contains(cfgH, "-global") {
+		t.Fatalf("config help outputs diverged or incomplete:\n-h=%q\nhelp=%q\nprefix=%q", cfgH, cfgWord, cfgPrefix)
+	}
+
+	// `branch -h` and `key -h` must document `-json`.
+	if !strings.Contains(mustFurl(t, bin, dir, nil, "branch", "-h"), "-json") {
+		t.Fatal("branch -h missing -json")
+	}
+	if !strings.Contains(mustFurl(t, bin, dir, nil, "key", "-h"), "-json") {
+		t.Fatal("key -h missing -json")
+	}
+
+	// Bad flags must keep stdout completely empty and exit non-zero.
+	badCmd := exec.Command(bin, "diff", "--bogus-flag")
+	badCmd.Dir = dir
+	var badStdout, badStderr bytes.Buffer
+	badCmd.Stdout = &badStdout
+	badCmd.Stderr = &badStderr
+	if err := badCmd.Run(); err == nil {
+		t.Fatal("expected bad flag to exit non-zero")
+	}
+	if badStdout.Len() != 0 {
+		t.Fatalf("bad flag wrote to stdout: %q", badStdout.String())
+	}
+
+	// Shell wrapper (`furl shell-init`) must pass `furl cd -h` and `furl branch cd -h`
+	// directly to stdout without feeding help text into `builtin cd`.
+	binDir := filepath.Dir(bin)
+	for _, shell := range []string{"zsh", "bash"} {
+		shellPath, err := exec.LookPath(shell)
+		if err != nil {
+			continue
+		}
+		script := fmt.Sprintf(`eval "$(furl shell-init %s)" && furl cd -h && furl branch cd -h && furl cd help`, shell)
+		cmd := exec.Command(shellPath, "-c", script)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s shell-init cd help failed: %v\n%s", shell, err, string(out))
+		}
+		if !strings.Contains(string(out), "usage: furl cd") {
+			t.Fatalf("%s shell-init cd help missing usage:\n%s", shell, string(out))
 		}
 	}
 }
