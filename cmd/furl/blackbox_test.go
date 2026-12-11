@@ -537,3 +537,143 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		}
 	}
 }
+
+// TestBlackBoxShortLongFlagsAndGroupedHelp verifies both:
+//  1. Cobra-style grouped `-short, --long` help formatting across commands.
+//  2. Real CLI execution of every short and long flag alias (including
+//     `cd --new`, `commit --message/--meta`, `log --limit`, `branch rm -f -D`,
+//     `clone -b`, `evict -f`, `rm -f`, `config -g`, `key gen -o`, `key add -l`,
+//     `key rm -f`, and `init -e`).
+func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+
+	// 1. Grouped `-short, --long` help output check.
+	helpExpectations := []struct {
+		args  []string
+		wants []string
+	}{
+		{[]string{"init", "-h"}, []string{"-e, --encrypt", "-S, --sign"}},
+		{[]string{"clone", "-h"}, []string{"-b, --branch string"}},
+		{[]string{"commit", "-h"}, []string{"-m, --message string", "-k, --meta value", "-S, --sign"}},
+		{[]string{"log", "-h"}, []string{"-n, --limit int"}},
+		{[]string{"branch", "rm", "-h"}, []string{"-D, --delete-branch", "-f, --force"}},
+		{[]string{"cd", "-h"}, []string{"-n, --new"}},
+		{[]string{"ls", "-h"}, []string{"-R, --recursive"}},
+		{[]string{"evict", "-h"}, []string{"-f, --force"}},
+		{[]string{"rm", "-h"}, []string{"-f, --force"}},
+		{[]string{"config", "-h"}, []string{"-g, --global"}},
+		{[]string{"key", "gen", "-h"}, []string{"-o, --out string"}},
+		{[]string{"key", "add", "-h"}, []string{"-l, --label string"}},
+		{[]string{"key", "rm", "-h"}, []string{"-f, --force"}},
+		{[]string{"branch", "new", "-h"}, []string{"furl branch new <name>"}},
+	}
+	for _, tc := range helpExpectations {
+		out := mustFurl(t, bin, tmp, nil, tc.args...)
+		for _, want := range tc.wants {
+			if !strings.Contains(out, want) {
+				t.Fatalf("furl %v help missing %q:\n%s", tc.args, want, out)
+			}
+		}
+	}
+
+	// 2. Functional exercise of every short/long alias.
+	remote := "file://" + filepath.Join(tmp, "remote")
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, repoDir, nil, "init", remote)
+	writeDemoFile(t, repoDir, "a.txt", "v1\n")
+	writeDemoFile(t, repoDir, "b.txt", "v1\n")
+
+	// commit --message + --meta
+	mustFurl(t, bin, repoDir, nil, "commit", "--message", "first commit", "--meta", "lr=1e-4")
+	writeDemoFile(t, repoDir, "a.txt", "v2\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "-m", "second commit", "-k", "lr=3e-4")
+	mustFurl(t, bin, repoDir, nil, "push")
+
+	// log --limit 1 returns only the latest commit (and includes meta).
+	logOut := mustFurl(t, bin, repoDir, nil, "log", "--limit", "1")
+	if !strings.Contains(logOut, "second commit") || !strings.Contains(logOut, "lr=3e-4") || strings.Contains(logOut, "first commit") {
+		t.Fatalf("log --limit 1 unexpected output:\n%s", logOut)
+	}
+
+	// cd --new creates a new branch folder & prints its path; branch rm -f -D deletes even when dirty.
+	expDir := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "cd", "--new", "exp-long"))
+	if _, err := os.Stat(filepath.Join(expDir, "a.txt")); err != nil {
+		t.Fatalf("cd --new checkout missing a.txt: %v", err)
+	}
+	writeDemoFile(t, expDir, "a.txt", "dirty\n")
+	mustFurl(t, bin, repoDir, nil, "branch", "rm", "-f", "-D", "exp-long")
+
+	// branch new + push + clone -b
+	featDir := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "branch", "new", "feat-clone"))
+	writeDemoFile(t, featDir, "feat.txt", "ok\n")
+	mustFurl(t, bin, featDir, nil, "commit", "--message", "feat")
+	mustFurl(t, bin, featDir, nil, "push")
+
+	cloneDir := filepath.Join(tmp, "clone")
+	mustFurl(t, bin, tmp, nil, "clone", "-b", "feat-clone", remote, cloneDir)
+	if _, err := os.Stat(filepath.Join(cloneDir, "feat.txt")); err != nil {
+		t.Fatalf("clone -b feat-clone missing feat.txt: %v", err)
+	}
+
+	// evict -f and rm -f on modified files
+	writeDemoFile(t, cloneDir, "a.txt", "modified-before-evict\n")
+	mustFurl(t, bin, cloneDir, nil, "evict", "-f", "a.txt")
+	if _, err := os.Stat(filepath.Join(cloneDir, "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("evict -f did not remove local a.txt: err=%v", err)
+	}
+	writeDemoFile(t, cloneDir, "b.txt", "modified-before-rm\n")
+	mustFurl(t, bin, cloneDir, nil, "rm", "-f", "b.txt")
+	if _, err := os.Stat(filepath.Join(cloneDir, "b.txt")); !os.IsNotExist(err) {
+		t.Fatalf("rm -f did not remove local b.txt: err=%v", err)
+	}
+
+	// config -g path
+	cfgGlobal := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "config", "-g", "path"))
+	if !strings.HasSuffix(cfgGlobal, filepath.Join(".config", "furl", "config.toml")) {
+		t.Fatalf("config -g path = %q", cfgGlobal)
+	}
+
+	// key gen -o, init -e, key add -l, key rm -f
+	key1 := filepath.Join(tmp, "k1.txt")
+	key2 := filepath.Join(tmp, "k2.txt")
+	gen1 := mustFurl(t, bin, tmp, nil, "key", "gen", "-o", key1)
+	gen2 := mustFurl(t, bin, tmp, nil, "key", "gen", "-o", key2)
+	extractPub := func(out string) string {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "public key: ") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "public key: "))
+			}
+		}
+		t.Fatalf("could not parse public key from %q", out)
+		return ""
+	}
+	pub1 := extractPub(gen1)
+	pub2 := extractPub(gen2)
+	encDir := filepath.Join(tmp, "enc")
+	if err := os.MkdirAll(encDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envKey := []string{"FURL_KEY_FILE=" + key1}
+	mustFurl(t, bin, encDir, envKey, "init", "-e", "--recipient", pub1)
+	mustFurl(t, bin, encDir, envKey, "key", "add", "-l", "teammate", pub2)
+	keysOut := mustFurl(t, bin, encDir, envKey, "key", "ls")
+	if !strings.Contains(keysOut, "teammate") {
+		t.Fatalf("key add -l did not record label: %s", keysOut)
+	}
+	mustFurl(t, bin, encDir, envKey, "key", "rm", "teammate")
+	// Removing the last remaining key succeeds only with -f.
+	if _, _, err := runFurl(t, bin, encDir, envKey, "key", "rm", "default"); err == nil {
+		t.Fatal("expected removing last key without -f to fail")
+	}
+	// List remaining key ID and force-remove with -f.
+	remOut := mustFurl(t, bin, encDir, envKey, "key", "ls")
+	fields := strings.Fields(remOut)
+	if len(fields) == 0 {
+		t.Fatalf("unexpected key ls output: %q", remOut)
+	}
+	mustFurl(t, bin, encDir, envKey, "key", "rm", "-f", fields[0])
+}

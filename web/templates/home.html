@@ -117,7 +117,7 @@ initialized furl repository (xchacha20poly1305 + age)
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl push</span>
 pushed main <span class="text-slate-400"># atomic If-Match ref update straight to R2</span>
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd -n exp-lr</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl branch new exp-lr</span>
 <span class="text-slate-400"># CoW reflink branch in 40ms · 40 GB weights stay [remote] until fetched</span></code></pre>
 
           <pre data-tab-panel="term" data-tab-key="speed" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">time furl status</span>
@@ -126,8 +126,8 @@ on <span class="text-white font-semibold">main</span>
 <span class="text-slate-400">furl status  0.34s user 0.56s system 693% cpu <span class="text-[#2EC4B6] font-bold">0.130 total</span></span>
 <span class="text-slate-400"># 32,381 tracked files, matches git status!</span>
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd -n exp-lr</span>
-<span class="text-slate-400"># CoW reflink branch folder in 40ms, 0 extra bytes on disk</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd --new exp-lr</span>
+<span class="text-slate-400"># CoW reflink branch folder in 40ms &amp; jump in, 0 extra bytes on disk</span>
 
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl restore AGENTS.md</span>
 restored 1 path(s)</code></pre>
@@ -287,7 +287,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#FFD166]/60 border-2 border-[#14213D] text-lg">🌿</div>
       <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Instant CoW branches, zero conflict markers</h3>
       <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
-        <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl cd -n exp</code> forks a real folder in 40ms using APFS/Btrfs reflinks (1 branch = 1 dir). And <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl merge</code> never corrupts your code or binaries with <code class="font-mono">&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers.
+        <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl branch new exp</code> (or <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl cd --new exp</code>) forks a real folder in 40ms using APFS/Btrfs reflinks (1 branch = 1 dir). And <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl merge</code> never corrupts your code or binaries with <code class="font-mono">&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers.
       </p>
     </div>
 

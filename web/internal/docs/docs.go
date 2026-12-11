@@ -52,7 +52,7 @@ furl push`,
 					Heading: "3. Branch, diff, and merge without conflict markers",
 					Body:    "Every branch gets an instant Copy-on-Write directory (APFS clonefile / Linux FICLONE). Merge never writes <<<<<<< markers into your files.",
 					Lang:    "sh",
-					Code: `furl cd -n exp-lr
+					Code: `furl cd --new exp-lr             # or: furl branch new exp-lr (shorthand: -n)
 # edit train.py...
 furl diff --web                  # opens visual semantic diff in your browser
 furl commit "tune lr" -k lr=3e-4
