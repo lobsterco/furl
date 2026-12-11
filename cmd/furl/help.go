@@ -1,0 +1,328 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+type cmdHelpSpec struct {
+	Synopsis string
+	Summary  string
+	Examples []string
+}
+
+var commandHelp = map[string]cmdHelpSpec{
+	"init": {
+		Synopsis: "furl init [remote] [dir] [flags]",
+		Summary:  "Initialize a furl repository in place (or in dir), optionally bound to an object-storage remote (r2://, s3://, gs://, or file://).",
+		Examples: []string{
+			"furl init                                      # local-only repository",
+			"furl init r2://my-bucket/proj --encrypt        # Cloudflare R2 with age/SSH encryption",
+			"furl init gs://my-bucket/proj --sign           # GCS with required SSH commit signing",
+			"furl init s3://my-bucket/proj --no-gitignore   # ignore .gitignore rules",
+		},
+	},
+	"clone": {
+		Synopsis: "furl clone <remote> [dir] [flags]",
+		Summary:  "Clone a remote repository. Applies .furl/views/default.view automatically unless --full, --view, or --only is given.",
+		Examples: []string{
+			"furl clone r2://my-bucket/proj ./proj",
+			"furl clone gs://my-bucket/proj ./proj --full",
+			"furl clone s3://my-bucket/proj ./proj --view code --branch exp-1",
+		},
+	},
+	"push": {
+		Synopsis: "furl push",
+		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes.",
+		Examples: []string{
+			"furl push",
+		},
+	},
+	"pull": {
+		Synopsis: "furl pull",
+		Summary:  "Fast-forward the current branch from the remote. If histories diverged, leaves HEAD untouched and directs you to `furl merge remote/<branch>`.",
+		Examples: []string{
+			"furl pull",
+		},
+	},
+	"status": {
+		Synopsis: "furl status [paths...] [flags]",
+		Summary:  "Show uncommitted working-tree changes, active sparse view, and pending merge links. Paths resolve relative to the current directory.",
+		Examples: []string{
+			"furl status",
+			"furl status .                # scope to current subdirectory",
+			"furl status --json",
+		},
+	},
+	"commit": {
+		Synopsis: "furl commit <message> [paths...] [flags]",
+		Summary:  "Record a snapshot of the working tree (no staging area). Pass paths to commit only selected files/directories while leaving other edits on disk.",
+		Examples: []string{
+			`furl commit "tune learning rate" -k lr=3e-4`,
+			`furl commit -S "signed checkpoint"           # sign with SSH key / ssh-agent`,
+			`furl commit "fleet fix" .                    # commit only current subdirectory`,
+		},
+	},
+	"diff": {
+		Synopsis: "furl diff [from] [to] [paths...] [flags]",
+		Summary:  "Compare working tree against HEAD, or compare two branches/snapshots using built-in semantic adapters (text, parquet, csv, ipynb, sqlite, images).",
+		Examples: []string{
+			"furl diff                        # working tree vs HEAD",
+			"furl diff src/                   # working tree vs HEAD under src/",
+			"furl diff main exp-1             # compare two branches",
+			"furl diff main exp-1 data/       # compare two branches under data/",
+			"furl diff --stat                 # fast summary with zero blob downloads",
+			"furl diff --web                  # open visual diff viewer in browser",
+		},
+	},
+	"log": {
+		Synopsis: "furl log [flags]",
+		Summary:  "Show commit history for the current branch, newest first.",
+		Examples: []string{
+			"furl log",
+			"furl log -n 10 --show-signature",
+			"furl log --json",
+		},
+	},
+	"merge": {
+		Synopsis: "furl merge <ref> [paths...] [flags]",
+		Summary:  "Compute a stateless 3-way merge report against <ref> without conflict markers. Clean base/theirs conflict copies are written under .furl/merge/.",
+		Examples: []string{
+			"furl merge main --dry-run        # preview incoming changes & conflicts",
+			"furl merge main --incoming       # apply non-conflicting files & link parent",
+			"furl merge remote/main --incoming",
+			"furl merge exp-1 src/train.py    # selectively take one path from exp-1",
+			"furl merge --clear exp-1         # unlink pending merge parent before commit",
+		},
+	},
+	"ls": {
+		Synopsis: "furl ls [dir] [flags]",
+		Summary:  "List immediate entries in the current directory (or dir) with [local], [remote], or [mixed] tags and sizes. Use -R for a recursive listing.",
+		Examples: []string{
+			"furl ls",
+			"furl ls services/fleet",
+			"furl ls -R weights/",
+			"furl ls --ref main --json",
+		},
+	},
+	"tree": {
+		Synopsis: "furl tree [dir] [flags]",
+		Summary:  "Display an indented directory tree for the current directory (or dir) annotated with [local] / [remote] status.",
+		Examples: []string{
+			"furl tree --depth 2",
+			"furl tree src/ --ref main",
+		},
+	},
+	"fetch": {
+		Synopsis: "furl fetch <path|glob|--view name|--full>",
+		Summary:  "Materialize [remote] files onto local disk without clobbering local edits.",
+		Examples: []string{
+			"furl fetch weights/ckpt-04.safetensors",
+			"furl fetch --view eval",
+			"furl fetch --full",
+		},
+	},
+	"evict": {
+		Synopsis: "furl evict <path|glob> [flags]",
+		Summary:  "Remove local copies from disk to reclaim space while keeping the files tracked in the repository as [remote].",
+		Examples: []string{
+			"furl evict weights/",
+			"furl evict weights/ckpt-04.safetensors --force",
+		},
+	},
+	"rm": {
+		Synopsis: "furl rm <path|glob> [flags]",
+		Summary:  "Mark [local] or [remote] tracked files for deletion in the next commit (remote files are deleted with zero downloads).",
+		Examples: []string{
+			"furl rm weights/old-ckpt.bin",
+			"furl rm scratch.txt --force",
+		},
+	},
+	"restore": {
+		Synopsis: "furl restore <paths...> [flags]",
+		Summary:  "Discard local modifications/deletions back to HEAD, or copy exact file contents from --from <ref> without recording a merge parent.",
+		Examples: []string{
+			"furl restore AGENTS.md",
+			"furl restore .                         # discard all changes in current dir",
+			"furl restore --from main src/train.py  # cherry-pick file bytes from main",
+		},
+	},
+	"check": {
+		Synopsis: "furl check [flags]",
+		Summary:  "Verify reachability of all branches, snapshots, manifests, and commit signatures. Add --deep to verify BLAKE3 digests of every chunk.",
+		Examples: []string{
+			"furl check",
+			"furl check --deep --remote",
+		},
+	},
+	"clean": {
+		Synopsis: "furl clean [flags]",
+		Summary:  "Clear the local read-through chunk cache (--cache) or garbage-collect unreferenced objects older than the safety grace window (default 24h).",
+		Examples: []string{
+			"furl clean --cache",
+			"furl clean --remote --dry-run",
+			"furl clean --older-than 48h",
+		},
+	},
+	"branch": {
+		Synopsis: "furl branch [ls|fork|cd|switch|rm] [flags]",
+		Summary:  "List branches and active checkout directories, or manage parallel CoW branch checkouts (1 branch = at most 1 directory).",
+		Examples: []string{
+			"furl branch                      # list branches & checkout dirs",
+			"furl branch fork exp-1           # create branch + CoW directory",
+			"furl branch cd exp-1             # print/jump to branch directory",
+			"furl branch switch main          # switch current folder in-place",
+			"furl branch rm exp-1 -D          # remove fork folder & delete branch ref",
+		},
+	},
+	"branch fork": {
+		Synopsis: "furl branch fork <name> [flags]",
+		Summary:  "Create a new branch from HEAD (or --from <ref>) in a Copy-on-Write directory (or switch in-place with --here).",
+		Examples: []string{
+			"furl branch fork exp-1",
+			"furl branch fork exp-1 --from main --view code",
+			"furl branch fork exp-1 --here",
+		},
+	},
+	"branch switch": {
+		Synopsis: "furl branch switch <ref> [flags]",
+		Summary:  "Switch the current checkout directory in-place to another branch or detached snapshot hash (refuses if that branch is already open in another directory).",
+		Examples: []string{
+			"furl branch switch main",
+			"furl branch switch 73d18f0c      # detached snapshot inspection",
+		},
+	},
+	"branch rm": {
+		Synopsis: "furl branch rm <name> [flags]",
+		Summary:  "Remove a forked branch checkout directory (add -D / --delete-branch to also delete the local branch ref).",
+		Examples: []string{
+			"furl branch rm exp-1",
+			"furl branch rm exp-1 -D --force",
+		},
+	},
+	"cd": {
+		Synopsis: "furl cd [branch] [-n <new>] [flags]",
+		Summary:  "Jump to a branch checkout directory (requires `eval \"$(furl shell-init zsh|bash|fish)\"`). Without arguments, jumps to the primary repo root.",
+		Examples: []string{
+			"furl cd -n exp-1                 # fork exp-1 and cd into it",
+			"furl cd main                     # jump back to main",
+			"furl cd                          # jump to primary repo root",
+		},
+	},
+	"shell-init": {
+		Synopsis: "furl shell-init <zsh|bash|fish>",
+		Summary:  "Print the shell wrapper function that enables `furl cd` and `furl branch cd` to change your shell's working directory.",
+		Examples: []string{
+			`eval "$(furl shell-init zsh)"`,
+			`eval "$(furl shell-init bash)"`,
+			`furl shell-init fish | source`,
+		},
+	},
+	"key": {
+		Synopsis: "furl key <ls|gen|add|rm> [flags]",
+		Summary:  "Manage age (X25519) and SSH (Ed25519/RSA) recipient keys for encrypted repositories.",
+		Examples: []string{
+			"furl key ls",
+			"furl key gen",
+			"furl key add ~/.ssh/alice_ed25519.pub --label alice",
+			"furl key rm alice",
+		},
+	},
+	"key gen": {
+		Synopsis: "furl key gen [--out path]",
+		Summary:  "Generate a new X25519 age private key file (default ~/.config/furl/keys.txt).",
+		Examples: []string{"furl key gen", "furl key gen --out ~/.config/furl/work.age"},
+	},
+	"key ls": {
+		Synopsis: "furl key ls [--json]",
+		Summary:  "List authorized recipient keys wrapping this encrypted repository's master key.",
+		Examples: []string{"furl key ls", "furl key ls --json"},
+	},
+	"key add": {
+		Synopsis: "furl key add <pubkey|file> [--label name]",
+		Summary:  "Wrap the repository master key for another age1... or SSH public key.",
+		Examples: []string{"furl key add ~/.ssh/bob_ed25519.pub --label bob"},
+	},
+	"key rm": {
+		Synopsis: "furl key rm <id|label> [--force]",
+		Summary:  "Revoke a recipient key file from the repository (refuses removing the last key without --force).",
+		Examples: []string{"furl key rm bob"},
+	},
+	"verify": {
+		Synopsis: "furl verify [ref] [--json]",
+		Summary:  "Verify the OpenSSH SSHSIG signature on HEAD (or ref) against .furl/allowed_signers and configured allowed signers.",
+		Examples: []string{"furl verify", "furl verify HEAD --json", "furl verify main"},
+	},
+	"config": {
+		Synopsis: "furl config [list|get|set|path] [--global] [key] [value]",
+		Summary:  "Inspect or update user (~/.config/furl/config.toml) and repo-local (.furl/local.toml) configuration. Automatically falls back to Git identity & excludes.",
+		Examples: []string{
+			"furl config list",
+			"furl config get user.email",
+			"furl config --global set commit.sign true",
+			"furl config set user.email work@company.com",
+		},
+	},
+	"watch": {
+		Synopsis: "furl watch [flags]",
+		Summary:  "Poll watermarked push events from the remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS).",
+		Examples: []string{
+			"furl watch --once --json",
+			"furl watch --interval 5s --cursor ~/.cache/furl-watch.json",
+		},
+	},
+}
+
+func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
+	spec, ok := commandHelp[name]
+	if ok {
+		fmt.Fprintf(w, "usage: %s\n", spec.Synopsis)
+		if spec.Summary != "" {
+			fmt.Fprintf(w, "\n%s\n", spec.Summary)
+		}
+		if len(spec.Examples) > 0 {
+			fmt.Fprintln(w, "\nExamples:")
+			for _, ex := range spec.Examples {
+				fmt.Fprintf(w, "  %s\n", ex)
+			}
+		}
+	} else {
+		fmt.Fprintf(w, "usage: furl %s [flags]\n", name)
+	}
+
+	hasFlags := false
+	fs.VisitAll(func(*flag.Flag) { hasFlags = true })
+	if hasFlags {
+		fmt.Fprintln(w, "\nFlags:")
+		prev := fs.Output()
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(prev)
+	}
+}
+
+func printCommandHelp(name string) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	printFlagSetUsage(os.Stdout, name, fs)
+}
+
+func isHelpArg(s string) bool {
+	return s == "help" || s == "-h" || s == "--help"
+}
+
+// normalizeSubcommandHelp translates `<cmd> help` (single positional "help") to
+// `--help` so `furl diff help` and `furl diff -h` behave identically.
+func normalizeSubcommandHelp(args []string) []string {
+	if len(args) == 1 && args[0] == "help" {
+		return []string{"--help"}
+	}
+	return args
+}
+
+// isErrHelp identifies flag.ErrHelp so help exits 0 cleanly without error output.
+func isErrHelp(err error) bool {
+	return err == flag.ErrHelp || strings.Contains(err.Error(), flag.ErrHelp.Error())
+}

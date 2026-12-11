@@ -390,3 +390,50 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 		t.Fatalf("log --show-signature output = %q", logOut)
 	}
 }
+
+func TestBlackBoxHelpConsistency(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+
+	// Every help invocation form must exit 0, print usage, and never leak "flag: help requested".
+	cases := [][]string{
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"help", "diff"},
+		{"diff", "-h"},
+		{"diff", "--help"},
+		{"diff", "help"},
+		{"help", "log"},
+		{"log", "-h"},
+		{"log", "help"},
+		{"help", "branch"},
+		{"branch", "-h"},
+		{"branch", "help"},
+		{"branch", "fork", "-h"},
+		{"branch", "fork", "help"},
+		{"help", "branch", "fork"},
+		{"help", "restore"},
+		{"restore", "help"},
+		{"key", "-h"},
+		{"key", "add", "help"},
+		{"shell-init", "-h"},
+	}
+	for _, args := range cases {
+		out := mustFurl(t, bin, dir, nil, args...)
+		if strings.Contains(out, "flag: help requested") {
+			t.Fatalf("furl %v printed flag.ErrHelp: %q", args, out)
+		}
+		if !strings.Contains(out, "usage:") {
+			t.Fatalf("furl %v missing usage header: %q", args, out)
+		}
+	}
+
+	// `furl diff -h` must include synopsis, examples, and flags.
+	diffHelp := mustFurl(t, bin, dir, nil, "diff", "-h")
+	for _, want := range []string{"furl diff [from] [to] [paths...]", "Examples:", "-web", "-stat"} {
+		if !strings.Contains(diffHelp, want) {
+			t.Fatalf("furl diff -h missing %q:\n%s", want, diffHelp)
+		}
+	}
+}
