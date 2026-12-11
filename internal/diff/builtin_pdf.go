@@ -73,10 +73,20 @@ func inspectPDF(path string) (pdfSummary, bool) {
 	return s, true
 }
 
+const (
+	maxPDFStreams          = 256
+	maxPDFCumulativeDecomp = 16 << 20 // 16 MiB total inflated bytes across all streams
+	maxPDFPerStreamDecomp  = 1 << 20  // 1 MiB per stream
+	maxPDFExtractedLines   = 2000
+)
+
 func extractPDFText(raw []byte) string {
 	var lines []string
 	collect := func(buf []byte) {
 		for _, m := range pdfTextOpRE.FindAllSubmatch(buf, -1) {
+			if len(lines) >= maxPDFExtractedLines {
+				return
+			}
 			txt := strings.Trim(unescapePDFString(string(m[1])), " \t\r\n")
 			if txt != "" {
 				lines = append(lines, txt)
@@ -84,14 +94,17 @@ func extractPDFText(raw []byte) string {
 		}
 	}
 
-	// Scan uncompressed streams and FlateDecode streams.
+	// Scan uncompressed streams and FlateDecode streams within strict caps.
 	collect(raw)
 	pos := 0
-	for len(lines) < 2000 {
+	var totalDecomp int64
+	streams := 0
+	for len(lines) < maxPDFExtractedLines && streams < maxPDFStreams && totalDecomp < maxPDFCumulativeDecomp {
 		idx := bytes.Index(raw[pos:], []byte("stream"))
 		if idx < 0 {
 			break
 		}
+		streams++
 		start := pos + idx + len("stream")
 		if start < len(raw) && raw[start] == '\r' {
 			start++
@@ -106,12 +119,21 @@ func extractPDFText(raw []byte) string {
 		chunk := bytes.TrimRight(raw[start:start+endIdx], "\r\n")
 		pos = start + endIdx + len("endstream")
 		if zr, err := zlib.NewReader(bytes.NewReader(chunk)); err == nil {
-			decoded, err := io.ReadAll(io.LimitReader(zr, 1<<20))
+			rem := maxPDFCumulativeDecomp - totalDecomp
+			capN := int64(maxPDFPerStreamDecomp)
+			if rem < capN {
+				capN = rem
+			}
+			decoded, err := io.ReadAll(io.LimitReader(zr, capN))
 			_ = zr.Close()
+			totalDecomp += int64(len(decoded))
 			if err == nil && len(decoded) > 0 {
 				collect(decoded)
 			}
 		}
+	}
+	if len(lines) == 0 {
+		return ""
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -175,8 +197,15 @@ func PDFAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*F
 		fd.AddSection(Section{Kind: KindKV, Title: "Document Metadata", Items: items})
 	}
 
-	if oldS.text != newS.text && (strings.Trim(oldS.text, "\n") != "" || strings.Trim(newS.text, "\n") != "") {
-		hunks := buildHunks(diffLines(strings.Split(strings.TrimSuffix(oldS.text, "\n"), "\n"), strings.Split(strings.TrimSuffix(newS.text, "\n"), "\n")), 3)
+	if oldS.text != newS.text && (oldS.text != "" || newS.text != "") {
+		splitPDF := func(t string) []string {
+			t = strings.TrimSuffix(t, "\n")
+			if t == "" {
+				return nil
+			}
+			return strings.Split(t, "\n")
+		}
+		hunks := buildHunks(diffLines(splitPDF(oldS.text), splitPDF(newS.text)), 3)
 		if len(hunks) > 0 {
 			fd.AddSection(Section{Kind: KindText, Title: "Extracted Text", Hunks: hunks})
 		}

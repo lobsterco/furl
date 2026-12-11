@@ -456,7 +456,7 @@ function renderImageSection(sec, s, filePath) {
       fig.className = 'img-card';
       const cap = document.createElement('figcaption');
       cap.className = 'mono';
-      cap.textContent = s.diff_pct !== undefined ? `Pixel Diff Heatmap (${s.diff_pct.toFixed(4)}% changed)` : 'Pixel Diff Heatmap';
+      cap.textContent = typeof s.diff_pct === 'number' ? `Pixel Diff Heatmap (${s.diff_pct.toFixed(4)}% changed)` : 'Pixel Diff Heatmap';
       const img = document.createElement('img');
       img.src = s.diff_file; img.alt = 'Diff Heatmap';
       fig.append(cap, img);
@@ -470,7 +470,7 @@ function renderImageSection(sec, s, filePath) {
     b.onclick = () => { mode = key; drawMode(); };
     toolbar.appendChild(b);
   }
-  if (s.diff_pct !== undefined) {
+  if (typeof s.diff_pct === 'number') {
     const meta = document.createElement('span');
     meta.className = 'chip chip-mod mono';
     meta.textContent = `${s.diff_pct.toFixed(2)}% pixels changed`;
