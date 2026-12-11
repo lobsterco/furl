@@ -1,13 +1,21 @@
 package diff
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+)
+
+const (
+	maxNotebookFileBytes    = 32 << 20 // 32 MiB notebook JSON cap
+	maxNotebookEmbedOutputs = 16       // max recursive embedded media diffs per notebook
+	maxNotebookEmbedBytes   = 8 << 20  // 8 MiB max decoded payload per embedded output
 )
 
 type notebook struct {
@@ -15,16 +23,20 @@ type notebook struct {
 	Metadata map[string]json.RawMessage `json:"metadata"`
 }
 
-type notebookCell struct {
-	CellType string          `json:"cell_type"`
-	Source   json.RawMessage `json:"source"`
-	Outputs  []struct {
-		OutputType string                     `json:"output_type"`
-		Data       map[string]json.RawMessage `json:"data"`
-	} `json:"outputs"`
+type notebookOutput struct {
+	OutputType string                     `json:"output_type"`
+	Name       string                     `json:"name"`
+	Text       json.RawMessage            `json:"text"`
+	Data       map[string]json.RawMessage `json:"data"`
 }
 
-func notebookSource(raw json.RawMessage) (string, error) {
+type notebookCell struct {
+	CellType string           `json:"cell_type"`
+	Source   json.RawMessage  `json:"source"`
+	Outputs  []notebookOutput `json:"outputs"`
+}
+
+func notebookStringField(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", nil
 	}
@@ -36,12 +48,19 @@ func notebookSource(raw json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw, &lines); err == nil {
 		return strings.Join(lines, ""), nil
 	}
-	return "", fmt.Errorf("diff: unexpected notebook source shape")
+	return "", fmt.Errorf("diff: unexpected notebook string field shape")
 }
 
 func loadNotebook(path string) (*notebook, error) {
 	if path == "" {
 		return &notebook{}, nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > maxNotebookFileBytes {
+		return nil, fmt.Errorf("diff: notebook exceeds %d MiB cap", maxNotebookFileBytes>>20)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -54,22 +73,101 @@ func loadNotebook(path string) (*notebook, error) {
 	return &nb, nil
 }
 
-func notebookImage(c notebookCell) string {
-	for _, out := range c.Outputs {
-		raw, ok := out.Data["image/png"]
-		if !ok {
+type embeddedAsset struct {
+	kind string // "png", "jpeg", "svg", "wav", "mp3", "json"
+	raw  []byte
+}
+
+var htmlDataAudioRE = regexp.MustCompile(`data:audio/(wav|mpeg|mp3|flac);base64,([A-Za-z0-9+/=\r\n]+)`)
+
+func extractCellAssets(c notebookCell) map[string]embeddedAsset {
+	out := map[string]embeddedAsset{}
+	decodeB64 := func(s string) ([]byte, bool) {
+		clean := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, s)
+		if len(clean) == 0 || base64.StdEncoding.DecodedLen(len(clean)) > maxNotebookEmbedBytes {
+			return nil, false
+		}
+		b, err := base64.StdEncoding.DecodeString(clean)
+		if err != nil || len(b) == 0 || len(b) > maxNotebookEmbedBytes {
+			return nil, false
+		}
+		return b, true
+	}
+
+	for _, o := range c.Outputs {
+		if o.Data == nil {
 			continue
 		}
-		var s string
-		if err := json.Unmarshal(raw, &s); err == nil {
-			return s
+		if raw, ok := o.Data["image/png"]; ok {
+			if s, err := notebookStringField(raw); err == nil {
+				if b, ok := decodeB64(s); ok {
+					out["image/png"] = embeddedAsset{kind: "png", raw: b}
+				}
+			}
+		}
+		if raw, ok := o.Data["image/jpeg"]; ok {
+			if s, err := notebookStringField(raw); err == nil {
+				if b, ok := decodeB64(s); ok {
+					out["image/jpeg"] = embeddedAsset{kind: "jpeg", raw: b}
+				}
+			}
+		}
+		if raw, ok := o.Data["image/svg+xml"]; ok {
+			if s, err := notebookStringField(raw); err == nil && len(s) > 0 && len(s) <= maxNotebookEmbedBytes {
+				out["image/svg+xml"] = embeddedAsset{kind: "svg", raw: []byte(s)}
+			}
+		}
+		for mime, ext := range map[string]string{"audio/wav": "wav", "audio/mpeg": "mp3", "audio/flac": "flac"} {
+			if raw, ok := o.Data[mime]; ok {
+				if s, err := notebookStringField(raw); err == nil {
+					if b, ok := decodeB64(s); ok {
+						out[mime] = embeddedAsset{kind: ext, raw: b}
+					}
+				}
+			}
+		}
+		// IPython.display.Audio embeds base64 audio inside text/html <audio src="data:audio/wav;base64,...">
+		if raw, ok := o.Data["text/html"]; ok {
+			if htmlStr, err := notebookStringField(raw); err == nil && len(htmlStr) <= maxNotebookEmbedBytes*2 {
+				if m := htmlDataAudioRE.FindStringSubmatch(htmlStr); len(m) == 3 {
+					sub := m[1]
+					ext := sub
+					if sub == "mpeg" {
+						ext = "mp3"
+					}
+					if b, ok := decodeB64(m[2]); ok {
+						out["audio/"+sub] = embeddedAsset{kind: ext, raw: b}
+					}
+				}
+			}
+		}
+		if raw, ok := o.Data["application/json"]; ok && len(raw) > 0 && len(raw) <= maxNotebookEmbedBytes {
+			out["application/json"] = embeddedAsset{kind: "json", raw: raw}
 		}
 	}
-	return ""
+	return out
+}
+
+func extractCellStreamText(c notebookCell) string {
+	var parts []string
+	for _, o := range c.Outputs {
+		if o.OutputType == "stream" && len(o.Text) > 0 {
+			if s, err := notebookStringField(o.Text); err == nil && s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.Join(parts, "")
 }
 
 // IPYNBAdapter diffs notebooks cell by cell, ignoring execution counts and
-// other noise that would otherwise dominate the diff.
+// metadata noise, and recursively invokes furl's built-in image, SVG, audio,
+// and JSON adapters on embedded cell outputs.
 func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*FileDiff, error) {
 	oldNB, err := loadNotebook(oldPath)
 	if err != nil {
@@ -80,80 +178,164 @@ func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 		return nil, err
 	}
 
-	status := StatusModified
-	switch {
-	case oldPath == "":
-		status = StatusAdded
-	case newPath == "":
-		status = StatusDeleted
-	}
-
+	status := fileStatus(oldPath, newPath)
 	fd := NewFileDiff("ipynb", path, status, "")
 	fd.Stats = map[string]any{
 		"cells_before": len(oldNB.Cells),
 		"cells_after":  len(newNB.Cells),
 	}
 
-	changed := 0
+	changedCells := 0
+	embeddedCount := 0
 	n := len(oldNB.Cells)
 	if len(newNB.Cells) > n {
 		n = len(newNB.Cells)
 	}
+
 	for i := 0; i < n; i++ {
-		var oldSrc, newSrc string
+		var oldCell, newCell notebookCell
+		var hasOld, hasNew bool
 		var kind string
-		switch {
-		case i >= len(oldNB.Cells):
-			newSrc, _ = notebookSource(newNB.Cells[i].Source)
-			kind = "added"
-		case i >= len(newNB.Cells):
-			oldSrc, _ = notebookSource(oldNB.Cells[i].Source)
-			kind = "deleted"
-		default:
-			oldSrc, _ = notebookSource(oldNB.Cells[i].Source)
-			newSrc, _ = notebookSource(newNB.Cells[i].Source)
-			kind = newNB.Cells[i].CellType
+		if i < len(oldNB.Cells) {
+			oldCell = oldNB.Cells[i]
+			hasOld = true
 		}
-		if oldSrc == newSrc {
+		if i < len(newNB.Cells) {
+			newCell = newNB.Cells[i]
+			hasNew = true
+		}
+		switch {
+		case !hasOld:
+			kind = "added " + newCell.CellType
+		case !hasNew:
+			kind = "deleted " + oldCell.CellType
+		default:
+			kind = newCell.CellType
+		}
+
+		oldSrc, _ := notebookStringField(oldCell.Source)
+		newSrc, _ := notebookStringField(newCell.Source)
+		oldStream := extractCellStreamText(oldCell)
+		newStream := extractCellStreamText(newCell)
+		oldAssets := extractCellAssets(oldCell)
+		newAssets := extractCellAssets(newCell)
+
+		cellChanged := oldSrc != newSrc || oldStream != newStream
+		if !cellChanged {
+			if len(oldAssets) != len(newAssets) {
+				cellChanged = true
+			} else {
+				for mime, oa := range oldAssets {
+					if na, ok := newAssets[mime]; !ok || !bytes.Equal(oa.raw, na.raw) {
+						cellChanged = true
+						break
+					}
+				}
+			}
+		}
+		if !cellChanged {
 			continue
 		}
-		changed++
-		oldLines := splitLines(oldSrc)
-		newLines := splitLines(newSrc)
-		hunks := buildHunks(diffLines(oldLines, newLines), 3)
-		if len(hunks) > 0 {
-			fd.AddSection(Section{
-				Kind:  KindText,
-				Title: fmt.Sprintf("Cell %d [%s]", i+1, kind),
-				Hunks: hunks,
-			})
+		changedCells++
+
+		// 1. Source diff
+		if oldSrc != newSrc {
+			hunks := buildHunks(diffLines(splitLines(oldSrc), splitLines(newSrc)), 3)
+			if len(hunks) > 0 {
+				fd.AddSection(Section{
+					Kind:  KindText,
+					Title: fmt.Sprintf("Cell %d [%s]", i+1, kind),
+					Hunks: hunks,
+				})
+			}
+		}
+
+		// 2. Stream stdout/stderr diff
+		if oldStream != newStream {
+			hunks := buildHunks(diffLines(splitLines(oldStream), splitLines(newStream)), 3)
+			if len(hunks) > 0 {
+				fd.AddSection(Section{
+					Kind:  KindText,
+					Title: fmt.Sprintf("Cell %d stdout", i+1),
+					Hunks: hunks,
+				})
+			}
+		}
+
+		// 3. Recursive semantic diff of embedded media & structured outputs
+		mimeOrder := []string{"image/png", "image/jpeg", "image/svg+xml", "audio/wav", "audio/mpeg", "audio/flac", "application/json"}
+		for _, mime := range mimeOrder {
+			if embeddedCount >= maxNotebookEmbedOutputs {
+				break
+			}
+			oa, okO := oldAssets[mime]
+			na, okN := newAssets[mime]
+			if !okO && !okN {
+				continue
+			}
+			if okO && okN && bytes.Equal(oa.raw, na.raw) {
+				continue
+			}
+			ext := na.kind
+			if ext == "" {
+				ext = oa.kind
+			}
+			var oldAssetPath, newAssetPath string
+			if scratch != "" {
+				base := fmt.Sprintf("nb-%s-cell%d-%s", sanitizeAssetName(path), i+1, ext)
+				if okO {
+					p := filepath.Join(scratch, base+"-old."+ext)
+					if err := os.WriteFile(p, oa.raw, 0o600); err == nil {
+						oldAssetPath = p
+					}
+				}
+				if okN {
+					p := filepath.Join(scratch, base+"-new."+ext)
+					if err := os.WriteFile(p, na.raw, 0o600); err == nil {
+						newAssetPath = p
+					}
+				}
+			}
+			if oldAssetPath == "" && newAssetPath == "" {
+				continue
+			}
+			embeddedCount++
+			subName := fmt.Sprintf("%s#cell-%d.%s", path, i+1, ext)
+			var subFD *FileDiff
+			var subErr error
+			switch ext {
+			case "png", "jpeg":
+				subFD, subErr = ImageAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+			case "svg":
+				subFD, subErr = SVGAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+			case "wav", "mp3", "flac":
+				subFD, subErr = AudioAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+			case "json":
+				subFD, subErr = JSONAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+			}
+			if subErr != nil || subFD == nil {
+				continue
+			}
+			for _, sec := range subFD.Sections {
+				// For SVG inside notebooks, skip redundant raw XML source if visual preview is present.
+				if ext == "svg" && sec.Kind == KindText {
+					continue
+				}
+				label := fmt.Sprintf("Cell %d output (%s)", i+1, mime)
+				if subFD.Summary != "" && (sec.Kind == KindImage || sec.Kind == KindAudio || sec.Kind == KindKV) {
+					label = fmt.Sprintf("Cell %d output (%s) — %s", i+1, mime, subFD.Summary)
+				}
+				sec.Title = label
+				fd.AddSection(sec)
+			}
 		}
 	}
 
-	// Surface changed embedded plots.
-	if oldPath != "" && newPath != "" {
-		n = len(oldNB.Cells)
-		if len(newNB.Cells) < n {
-			n = len(newNB.Cells)
-		}
-		for i := 0; i < n; i++ {
-			before, after := notebookImage(oldNB.Cells[i]), notebookImage(newNB.Cells[i])
-			if before == after || after == "" {
-				continue
-			}
-			imgPath, err := writeBase64PNG(scratch, fmt.Sprintf("cell-%d", i+1), after)
-			if err != nil {
-				continue
-			}
-			fd.AddSection(Section{
-				Kind:    KindImage,
-				Title:   fmt.Sprintf("Cell %d output", i+1),
-				NewFile: imgPath,
-			})
-		}
+	if embeddedCount > 0 {
+		fd.Summary = fmt.Sprintf("%d cell(s) changed (%d embedded output diff(s))", changedCells, embeddedCount)
+	} else {
+		fd.Summary = fmt.Sprintf("%d cell(s) changed", changedCells)
 	}
-
-	fd.Summary = fmt.Sprintf("%d cell(s) changed", changed)
 	return fd, nil
 }
 
@@ -166,16 +348,4 @@ func splitLines(s string) []string {
 		out = out[:len(out)-1]
 	}
 	return out
-}
-
-func writeBase64PNG(dir, name, b64 string) (string, error) {
-	if dir == "" {
-		return "", fmt.Errorf("diff: no scratch dir")
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return "", err
-	}
-	dst := filepath.Join(dir, name+".png")
-	return dst, os.WriteFile(dst, raw, 0o644)
 }

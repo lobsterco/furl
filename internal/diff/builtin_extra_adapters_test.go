@@ -6,8 +6,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -283,5 +287,102 @@ func TestAdaptersAddedDeletedAndAdversarialInputs(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestIPYNBRecursiveEmbeddedOutputs(t *testing.T) {
+	dir := t.TempDir()
+	scratch := t.TempDir()
+
+	mkPNG := func(c color.RGBA) string {
+		img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+		for y := 0; y < 16; y++ {
+			for x := 0; x < 16; x++ {
+				img.SetRGBA(x, y, c)
+			}
+		}
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, img)
+		return base64.StdEncoding.EncodeToString(buf.Bytes())
+	}
+	mkWAV := func(freq float64) string {
+		const sr, n = 8000, 800
+		var buf bytes.Buffer
+		buf.WriteString("RIFF")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(36+n*2))
+		buf.WriteString("WAVEfmt ")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(sr))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(sr*2))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+		buf.WriteString("data")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(n*2))
+		for i := 0; i < n; i++ {
+			s := math.Sin(2 * math.Pi * freq * float64(i) / float64(sr))
+			_ = binary.Write(&buf, binary.LittleEndian, int16(s*20000))
+		}
+		return base64.StdEncoding.EncodeToString(buf.Bytes())
+	}
+
+	writeNB := func(name string, pngB64, wavB64 string, score float64) string {
+		nb := map[string]any{
+			"cells": []any{
+				map[string]any{
+					"cell_type": "code",
+					"source":    []string{"plot()\n"},
+					"outputs": []any{
+						map[string]any{"output_type": "display_data", "data": map[string]any{"image/png": pngB64}},
+					},
+				},
+				map[string]any{
+					"cell_type": "code",
+					"source":    []string{"Audio(x)\n"},
+					"outputs": []any{
+						map[string]any{"output_type": "display_data", "data": map[string]any{
+							"text/html": `<audio controls src="data:audio/wav;base64,` + wavB64 + `"></audio>`,
+						}},
+					},
+				},
+				map[string]any{
+					"cell_type": "code",
+					"source":    []string{"JSON(m)\n"},
+					"outputs": []any{
+						map[string]any{"output_type": "display_data", "data": map[string]any{
+							"application/json": map[string]any{"score": score},
+						}},
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(nb)
+		p := filepath.Join(dir, name)
+		_ = os.WriteFile(p, b, 0o644)
+		return p
+	}
+
+	oldNB := writeNB("old.ipynb", mkPNG(color.RGBA{255, 0, 0, 255}), mkWAV(440), 0.71)
+	newNB := writeNB("new.ipynb", mkPNG(color.RGBA{0, 255, 0, 255}), mkWAV(660), 0.92)
+
+	fd, err := IPYNBAdapter(context.Background(), oldNB, newNB, "exp.ipynb", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotImg, gotAud, gotKV bool
+	for _, s := range fd.Sections {
+		if s.Kind == KindImage && s.OldFile != "" && s.NewFile != "" && s.DiffFile != "" {
+			gotImg = true
+		}
+		if s.Kind == KindAudio && s.OldFile != "" && s.NewFile != "" && s.DiffFile != "" {
+			gotAud = true
+		}
+		if s.Kind == KindKV && len(s.Items) == 1 && s.Items[0].Key == "score" {
+			gotKV = true
+		}
+	}
+	if !gotImg || !gotAud || !gotKV {
+		t.Fatalf("expected recursive image+audio+json sections in ipynb diff (img=%v aud=%v kv=%v): %+v", gotImg, gotAud, gotKV, fd.Sections)
 	}
 }
