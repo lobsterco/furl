@@ -21,11 +21,12 @@ resource "google_iam_workload_identity_pool_provider" "github" {
   }
 
   attribute_mapping = {
-    "google.subject"       = "assertion.sub"
-    "attribute.repository" = "assertion.repository"
-    "attribute.ref"        = "assertion.ref"
-    "attribute.actor"      = "assertion.actor"
-    "attribute.event_name" = "assertion.event_name"
+    "google.subject"           = "assertion.sub"
+    "attribute.repository"     = "assertion.repository"
+    "attribute.ref"            = "assertion.ref"
+    "attribute.repository_ref" = "assertion.repository + ':' + assertion.ref"
+    "attribute.actor"          = "assertion.actor"
+    "attribute.event_name"     = "assertion.event_name"
   }
 
   # Hard gate at the provider level: only tokens minted for lobsterco/furl are accepted.
@@ -44,7 +45,7 @@ resource "google_service_account" "deployer" {
 resource "google_service_account_iam_member" "deployer_wif_main" {
   service_account_id = google_service_account.deployer.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principal://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/subject/repo:${var.github_repository}:ref:refs/heads/main"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.github_repository}:refs/heads/main"
 }
 
 resource "google_artifact_registry_repository_iam_member" "deployer_ar_writer" {
@@ -118,7 +119,7 @@ resource "google_service_account" "tf_apply" {
 resource "google_service_account_iam_member" "tf_apply_wif_main" {
   service_account_id = google_service_account.tf_apply.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principal://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/subject/repo:${var.github_repository}:ref:refs/heads/main"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.github_repository}:refs/heads/main"
 }
 
 resource "google_project_iam_member" "tf_apply_roles" {
