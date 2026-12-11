@@ -1,11 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 )
 
 type cmdHelpSpec struct {
@@ -258,7 +257,16 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"config": {
 		Synopsis: "furl config [list|get|set|path] [--global] [key] [value]",
-		Summary:  "Inspect or update user (~/.config/furl/config.toml) and repo-local (.furl/local.toml) configuration. Automatically falls back to Git identity & excludes.",
+		Summary: `Inspect or update user (~/.config/furl/config.toml) and repo-local (.furl/local.toml) configuration. Automatically falls back to Git identity, signing key, and global excludes.
+
+Keys:
+  user.name                 author display name (falls back to Git user.name)
+  user.email                author email (falls back to Git user.email)
+  user.signing_key          SSH signing key path or public key (falls back to Git user.signingkey)
+  commit.sign               sign commits automatically (true/false)
+  sign.allowed_signers      path to OpenSSH allowed_signers file
+  core.respect_gitignore    honor .gitignore alongside .furlignore (true/false, default true)
+  core.excludes_file        global ignore file (falls back to Git core.excludesFile)`,
 		Examples: []string{
 			"furl config list",
 			"furl config get user.email",
@@ -304,9 +312,12 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 	}
 }
 
-func printCommandHelp(name string) {
+func printCommandHelpTo(w io.Writer, name string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	printFlagSetUsage(os.Stdout, name, fs)
+	if name == "branch" || name == "key" {
+		fs.Bool("json", false, "emit JSON")
+	}
+	printFlagSetUsage(w, name, fs)
 }
 
 func isHelpArg(s string) bool {
@@ -324,5 +335,5 @@ func normalizeSubcommandHelp(args []string) []string {
 
 // isErrHelp identifies flag.ErrHelp so help exits 0 cleanly without error output.
 func isErrHelp(err error) bool {
-	return err == flag.ErrHelp || strings.Contains(err.Error(), flag.ErrHelp.Error())
+	return errors.Is(err, flag.ErrHelp)
 }
