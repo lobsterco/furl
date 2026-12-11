@@ -281,7 +281,7 @@ func renderWaveformPNG(oldEnv, newEnv []float64, scratch, relPath string) string
 }
 
 func sanitizeAssetName(p string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", " ", "_", "..", "_")
+	r := strings.NewReplacer("/", "_", "\\", "_", " ", "_", "..", "_", "#", "_")
 	return r.Replace(p)
 }
 
