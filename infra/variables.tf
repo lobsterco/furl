@@ -61,7 +61,7 @@ variable "cloudflare_proxied" {
 variable "latest_furl_release" {
   description = "Default release tag embedded into https://furl.sh/install.sh."
   type        = string
-  default     = "v0.1.0"
+  default     = "v0.1.1"
 }
 
 variable "initial_image" {

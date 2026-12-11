@@ -29,8 +29,8 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.event_name"     = "assertion.event_name"
   }
 
-  # Hard gate at the provider level: only tokens minted for lobsterco/furl are accepted.
-  attribute_condition = "assertion.repository == '${var.github_repository}'"
+  # Hard gate at the provider level: only tokens minted for lobsterco/furl (never pull_request_target) are accepted.
+  attribute_condition = "assertion.repository == '${var.github_repository}' && assertion.event_name != 'pull_request_target'"
 }
 
 # 1. App deployer SA — used exclusively by deploy-web.yml on pushes to main.

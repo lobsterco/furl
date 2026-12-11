@@ -128,3 +128,9 @@ FURL_TEST_STORE_URI=gs://my-test-bucket \
 - [`docs/04-workspace-and-state.md`](docs/04-workspace-and-state.md) — `.furl/` layout, SQLite state, LRU cache, CoW branches
 - [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) — `.furl/views/*.view` syntax and sparse-snapshot invariants
 - [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) — semantic diff `v1` plugin protocol and renderers
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [`SECURITY.md`](SECURITY.md) to report a security vulnerability.

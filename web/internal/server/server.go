@@ -34,7 +34,7 @@ type Server struct {
 // New constructs a Server from embedded template and static filesystems.
 func New(st store.PluginStore, tmplFS embed.FS, staticFS fs.FS, latestRelease string) (*Server, error) {
 	if latestRelease == "" {
-		latestRelease = "v0.1.0"
+		latestRelease = "v0.1.1"
 	}
 	if !semverTagRE.MatchString(latestRelease) {
 		return nil, fmt.Errorf("server: invalid latestRelease %q (expected semver tag like v0.1.0)", latestRelease)

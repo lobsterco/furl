@@ -44,7 +44,7 @@ func main() {
 	defaultAddr := defaultListenAddr()
 	addr := flag.String("addr", defaultAddr, "HTTP listen address")
 	dbURL := flag.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL connection URL (empty uses in-memory dev store)")
-	latest := flag.String("latest-release", envOr("FURL_LATEST_RELEASE", "v0.1.0"), "latest furl CLI release tag for /install.sh")
+	latest := flag.String("latest-release", envOr("FURL_LATEST_RELEASE", "v0.1.1"), "latest furl CLI release tag for /install.sh")
 	flag.Parse()
 
 	var (
