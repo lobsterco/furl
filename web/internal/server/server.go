@@ -142,8 +142,8 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		featured = featured[:6]
 	}
 	s.renderPage(w, "home.html", map[string]any{
-		"Title":       "furl — Zero-server version control straight to S3, R2, and GCS",
-		"Description": "Single-binary Go version control for code, datasets, and AI workspaces. Direct to object storage, sparse views, age/SSH encryption, and semantic diffs.",
+		"Title":       "furl — BYOBS: Bring Your Own Blob Storage",
+		"Description": "Bring your own blob storage (S3, Cloudflare R2, or GCS). Any file size works natively — FastCDC packs, sparse views, age/SSH encryption, and batteries-included semantic diffs.",
 		"ActiveNav":   "home",
 		"Featured":    featured,
 		"TotalCount":  len(all),

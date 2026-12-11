@@ -1,33 +1,33 @@
 {{define "content"}}
 <section class="mx-auto max-w-6xl px-5 sm:px-8 py-12">
   <div class="grid lg:grid-cols-12 gap-10 items-start">
-    <aside class="lg:col-span-3 lg:sticky lg:top-20 space-y-1">
-      <div class="px-3 pb-2 font-mono text-[11px] uppercase tracking-wider text-zinc-500">Documentation</div>
+    <aside class="lg:col-span-3 lg:sticky lg:top-24 space-y-1.5">
+      <div class="px-3 pb-2 font-mono text-[11px] font-bold uppercase tracking-wider text-[#14213D]/60">Documentation</div>
       {{range .Pages}}
       <a href="/docs/{{.Slug}}"
-         class="block rounded-lg px-3 py-2 text-sm transition-colors {{if eq .Slug $.Page.Slug}}bg-teal-400/12 text-teal-300 font-medium border border-teal-400/25{{else}}text-zinc-400 hover:text-white hover:bg-white/[0.04] border border-transparent{{end}}">
+         class="block rounded-xl px-3.5 py-2.5 text-sm font-bold transition-all {{if eq .Slug $.Page.Slug}}bg-[#FFD166] text-[#14213D] border-2 border-[#14213D] shadow-[2px_2px_0px_#14213D]{{else}}text-[#14213D]/75 hover:text-[#14213D] hover:bg-white border-2 border-transparent{{end}}">
         {{.Title}}
       </a>
       {{end}}
     </aside>
 
     <article class="lg:col-span-9 space-y-10 max-w-3xl">
-      <div class="border-b border-white/[0.07] pb-6">
-        <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-white">{{.Page.Title}}</h1>
-        <p class="mt-2.5 text-base text-zinc-400 leading-relaxed">{{.Page.Lead}}</p>
+      <div class="border-b-2 border-[#14213D]/15 pb-6">
+        <h1 class="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#14213D]">{{.Page.Title}}</h1>
+        <p class="mt-2.5 text-base font-medium text-[#14213D]/75 leading-relaxed">{{.Page.Lead}}</p>
       </div>
 
       {{range .Page.Sections}}
       <div class="space-y-3">
-        <h2 class="text-xl font-semibold text-white">{{.Heading}}</h2>
-        <p class="text-sm leading-relaxed text-zinc-300/90">{{.Body}}</p>
+        <h2 class="font-display text-xl font-extrabold text-[#14213D]">{{.Heading}}</h2>
+        <p class="text-sm leading-relaxed text-[#14213D]/85">{{.Body}}</p>
         {{if .Code}}
-        <div class="relative rounded-xl border border-white/10 bg-[#0B0F14] overflow-hidden">
-          <div class="flex items-center justify-between border-b border-white/[0.06] bg-[#0F141B] px-4 py-1.5 font-mono text-[11px] text-zinc-500">
+        <div class="relative rounded-2xl border-2 border-[#14213D] bg-[#14213D] shadow-[4px_4px_0px_#2EC4B6] overflow-hidden">
+          <div class="flex items-center justify-between border-b border-white/10 bg-[#0F1A30] px-4 py-2 font-mono text-[11px] text-slate-400">
             <span>{{.Lang}}</span>
-            <button type="button" onclick="copyText(this.closest('.relative').querySelector('code').textContent, this)" class="text-zinc-400 hover:text-teal-300">Copy</button>
+            <button type="button" onclick="copyText(this.closest('.relative').querySelector('code').textContent, this)" class="rounded bg-white/10 hover:bg-[#FFD166] hover:text-[#14213D] px-2.5 py-0.5 text-slate-200 font-bold transition-colors">Copy</button>
           </div>
-          <pre class="p-4 font-mono text-xs leading-relaxed text-zinc-200 overflow-x-auto"><code>{{.Code}}</code></pre>
+          <pre class="p-4 font-mono text-xs leading-relaxed text-slate-100 overflow-x-auto"><code>{{.Code}}</code></pre>
         </div>
         {{end}}
       </div>

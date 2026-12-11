@@ -1,223 +1,426 @@
 {{define "content"}}
 <!-- HERO -->
-<section class="relative overflow-hidden border-b border-white/[0.07] bg-grid-subtle">
-  <div class="pointer-events-none absolute inset-x-0 -top-24 h-72 bg-[radial-gradient(ellipse_at_top,rgba(45,212,191,0.14),transparent_65%)]"></div>
-  <div class="mx-auto max-w-6xl px-5 sm:px-8 pt-16 pb-20 lg:pt-24 lg:pb-24">
-    <div class="grid lg:grid-cols-12 gap-12 items-start">
-      <!-- Left copy -->
+<section class="relative overflow-hidden border-b-2 border-[#14213D] bg-dots-warm">
+  <div class="mx-auto max-w-6xl px-5 sm:px-8 pt-12 pb-16 lg:pt-18 lg:pb-22">
+    <div class="grid lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+      <!-- Left: BYOBS Story -->
       <div class="lg:col-span-6 space-y-6">
-        <div class="inline-flex items-center gap-2 rounded-full border border-teal-400/25 bg-teal-400/[0.07] px-3 py-1 font-mono text-xs text-teal-300">
-          <span class="h-1.5 w-1.5 rounded-full bg-teal-400"></span>
-          {{.Version}} · Zero-CGo Go · R2, S3 &amp; GCS
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex items-center gap-1.5 rounded-full bg-[#FFD166] border-2 border-[#14213D] shadow-[2px_2px_0px_#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
+            🪣 BYOBS
+          </span>
+          <span class="inline-flex items-center gap-1.5 rounded-full bg-white border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-semibold text-[#14213D]">
+            Zero servers · R2 / S3 / GCS · {{.Version}}
+          </span>
         </div>
 
-        <h1 class="text-4xl sm:text-5xl font-bold tracking-tight text-white leading-[1.08]">
-          Version control straight to <span class="text-teal-300">your bucket</span>.
+        <h1 class="font-display text-4xl sm:text-5xl lg:text-[56px] font-extrabold tracking-tight text-[#14213D] leading-[1.03]">
+          Bring your own <span class="inline-block bg-[#FF6B4A] text-white px-2.5 py-0.5 rounded-xl border-2 border-[#14213D] shadow-[4px_4px_0px_#14213D] -rotate-1">blob storage.</span>
+          <span class="block mt-2">Any file size just works.</span>
         </h1>
 
-        <p class="text-base sm:text-lg text-zinc-400 leading-relaxed max-w-xl">
-          One static binary for code, massive datasets, and AI workspaces. No Git server, no LFS sidecar, no remote database — just FastCDC packs, sparse views, and atomic refs directly on S3, Cloudflare R2, or GCS.
+        <p class="text-base sm:text-lg text-[#14213D]/80 leading-relaxed max-w-xl font-medium">
+          <strong class="text-[#14213D]">furl</strong> is one cheerful little static Go binary that turns any S3, Cloudflare R2, or GCS bucket into full version control. Version a 200-byte config file right next to a 40 GB model checkpoint — no Git LFS, no DVC glue, no server to babysit.
         </p>
 
         <!-- Copyable Install Box -->
         <div class="space-y-2.5 pt-1">
-          <div class="flex items-center gap-2 font-mono text-xs">
+          <div class="flex items-center gap-2 font-mono text-xs font-bold">
             <button type="button" data-tab-btn="install" data-tab-key="curl" onclick="selectTab('install','curl')" aria-selected="true"
-              class="px-2.5 py-1 rounded-md border border-teal-400/40 bg-teal-400/15 text-teal-300 transition-colors">curl</button>
+              class="px-3 py-1 rounded-lg border-2 border-[#14213D] bg-[#FFD166] shadow-[2px_2px_0px_#14213D] text-[#14213D] transition-all">curl</button>
             <button type="button" data-tab-btn="install" data-tab-key="go" onclick="selectTab('install','go')" aria-selected="false"
-              class="px-2.5 py-1 rounded-md border border-transparent text-zinc-400 hover:text-white transition-colors">go install</button>
+              class="px-3 py-1 rounded-lg border-2 border-[#14213D]/25 bg-white/70 text-[#14213D] transition-all">go install</button>
           </div>
 
-          <div data-tab-panel="install" data-tab-key="curl" class="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0D1117] px-4 py-3 font-mono text-xs sm:text-sm">
-            <code class="text-zinc-200 overflow-x-auto whitespace-nowrap"><span class="text-teal-400 select-none">$ </span>curl -fsSL https://furl.sh/install.sh | sh</code>
+          <div data-tab-panel="install" data-tab-key="curl" class="flex items-center justify-between gap-3 rounded-xl bg-[#14213D] border-2 border-[#14213D] shadow-[4px_4px_0px_#FF6B4A] px-4 py-3 font-mono text-xs sm:text-sm text-[#FBF7EF]">
+            <code class="overflow-x-auto whitespace-nowrap"><span class="text-[#FFD166] select-none">$ </span>curl -fsSL https://furl.sh/install.sh | sh</code>
             <button type="button" onclick="copyText('curl -fsSL https://furl.sh/install.sh | sh', this)"
-              class="shrink-0 rounded border border-white/10 bg-white/[0.04] hover:bg-white/[0.1] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors">Copy</button>
+              class="shrink-0 rounded-lg bg-[#FBF7EF] hover:bg-[#FFD166] text-[#14213D] font-bold px-3 py-1 text-[11px] transition-colors">Copy</button>
           </div>
 
-          <div data-tab-panel="install" data-tab-key="go" class="hidden flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0D1117] px-4 py-3 font-mono text-xs sm:text-sm">
-            <code class="text-zinc-200 overflow-x-auto whitespace-nowrap"><span class="text-teal-400 select-none">$ </span>CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest</code>
+          <div data-tab-panel="install" data-tab-key="go" class="hidden flex items-center justify-between gap-3 rounded-xl bg-[#14213D] border-2 border-[#14213D] shadow-[4px_4px_0px_#FF6B4A] px-4 py-3 font-mono text-xs sm:text-sm text-[#FBF7EF]">
+            <code class="overflow-x-auto whitespace-nowrap"><span class="text-[#FFD166] select-none">$ </span>CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest</code>
             <button type="button" onclick="copyText('CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest', this)"
-              class="shrink-0 rounded border border-white/10 bg-white/[0.04] hover:bg-white/[0.1] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors">Copy</button>
+              class="shrink-0 rounded-lg bg-[#FBF7EF] hover:bg-[#FFD166] text-[#14213D] font-bold px-3 py-1 text-[11px] transition-colors">Copy</button>
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-3 pt-2">
-          <a href="/docs" class="inline-flex items-center gap-2 rounded-lg bg-teal-400 hover:bg-teal-300 text-[#061210] font-semibold text-sm px-4 py-2.5 transition-colors">
-            Read Quickstart →
+        <div class="flex flex-wrap items-center gap-3 pt-1">
+          <a href="/docs" class="inline-flex items-center gap-2 rounded-xl bg-[#2EC4B6] hover:bg-[#26b5a8] text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
+            Get started in 60s →
           </a>
-          <a href="/plugins" class="inline-flex items-center gap-2 rounded-lg border border-white/12 bg-white/[0.03] hover:bg-white/[0.08] text-white font-medium text-sm px-4 py-2.5 transition-colors">
-            Browse {{.TotalCount}} Plugins
+          <a href="#how-it-works" class="inline-flex items-center gap-2 rounded-xl bg-white hover:bg-[#FFD166]/40 text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
+            See how BYOBS works ↓
           </a>
         </div>
       </div>
 
-      <!-- Right interactive terminal -->
-      <div class="lg:col-span-6">
-        <div class="rounded-xl border border-white/10 bg-[#0B0F14] shadow-2xl shadow-black/60 overflow-hidden">
-          <div class="flex items-center justify-between border-b border-white/[0.07] bg-[#0F141B] px-4 py-2.5">
+      <!-- Right: Cute Mascot + Interactive Terminal -->
+      <div class="lg:col-span-6 space-y-4">
+        <!-- Playful floating bucket-boat illustration header -->
+        <div class="flex items-center justify-between px-1">
+          <div class="flex items-center gap-3">
+            <div class="mascot-bob inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-[#BAE6FD] border-2 border-[#14213D] shadow-[3px_3px_0px_#14213D]">
+              <svg class="w-11 h-11" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                <!-- Little wave -->
+                <path d="M5 40C9 37 13 37 17 40C21 43 25 43 29 40C33 37 37 37 43 40" stroke="#2EC4B6" stroke-width="3" stroke-linecap="round"/>
+                <!-- Mast -->
+                <path d="M24 7V29" stroke="#14213D" stroke-width="2.5" stroke-linecap="round"/>
+                <!-- Tiny yellow pennant flag -->
+                <path d="M24 6L32 9L24 12V6Z" fill="#FFD166" stroke="#14213D" stroke-width="1.8" stroke-linejoin="round"/>
+                <!-- Coral sail -->
+                <path d="M25 12C33 15 37 22 36 28H25V12Z" fill="#FF6B4A" stroke="#14213D" stroke-width="2.2" stroke-linejoin="round"/>
+                <!-- Cream jib -->
+                <path d="M22 15C16 18 13 23 13.5 28H22V15Z" fill="#FBF7EF" stroke="#14213D" stroke-width="2.2" stroke-linejoin="round"/>
+                <!-- Smiling bucket-hull -->
+                <path d="M10 29H38L35 37.5C34.5 39 33 40 31.5 40H16.5C15 40 13.5 39 13 37.5L10 29Z" fill="#FFD166" stroke="#14213D" stroke-width="2.2" stroke-linejoin="round"/>
+                <circle cx="19.5" cy="34" r="1.6" fill="#14213D"/>
+                <circle cx="28.5" cy="34" r="1.6" fill="#14213D"/>
+                <circle cx="16.5" cy="36" r="1.8" fill="#FF6B4A" opacity="0.45"/>
+                <circle cx="31.5" cy="36" r="1.8" fill="#FF6B4A" opacity="0.45"/>
+                <path d="M21.5 36.2C22.8 37.8 25.2 37.8 26.5 36.2" stroke="#14213D" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div>
+              <div class="font-display text-sm font-extrabold text-[#14213D]">Your repo, living happily inside your bucket.</div>
+              <div class="text-xs font-medium text-[#14213D]/65">Click a tab to peek at real terminal runs →</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cozy Dark-Navy Terminal Window -->
+        <div class="rounded-2xl bg-[#14213D] border-2 border-[#14213D] shadow-[6px_6px_0px_#2EC4B6] overflow-hidden">
+          <div class="flex items-center justify-between border-b-2 border-white/10 bg-[#0F1A30] px-4 py-2.5">
             <div class="flex items-center gap-1.5">
-              <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
-              <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
-              <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
+              <span class="h-3 w-3 rounded-full bg-[#FF6B4A] border border-black/30"></span>
+              <span class="h-3 w-3 rounded-full bg-[#FFD166] border border-black/30"></span>
+              <span class="h-3 w-3 rounded-full bg-[#2EC4B6] border border-black/30"></span>
             </div>
             <div class="flex items-center gap-1 font-mono text-[11px] overflow-x-auto">
-              <button type="button" data-tab-btn="term" data-tab-key="speed" onclick="selectTab('term','speed')" aria-selected="true"
-                class="px-2 py-0.5 rounded border border-teal-400/40 bg-teal-400/15 text-teal-300">status &amp; ls</button>
-              <button type="button" data-tab-btn="term" data-tab-key="sparse" onclick="selectTab('term','sparse')" aria-selected="false"
-                class="px-2 py-0.5 rounded border border-transparent text-zinc-400 hover:text-white">sparse</button>
-              <button type="button" data-tab-btn="term" data-tab-key="diff" onclick="selectTab('term','diff')" aria-selected="false"
-                class="px-2 py-0.5 rounded border border-transparent text-zinc-400 hover:text-white">diff</button>
-              <button type="button" data-tab-btn="term" data-tab-key="crypto" onclick="selectTab('term','crypto')" aria-selected="false"
-                class="px-2 py-0.5 rounded border border-transparent text-zinc-400 hover:text-white">encrypt</button>
+              <button type="button" data-tab-btn="term" data-tab-key="byobs" data-tab-style="dark" onclick="selectTab('term','byobs')" aria-selected="true"
+                class="px-2.5 py-1 rounded-md bg-[#FFD166] text-[#14213D] font-bold">big + tiny</button>
+              <button type="button" data-tab-btn="term" data-tab-key="speed" data-tab-style="dark" onclick="selectTab('term','speed')" aria-selected="false"
+                class="px-2.5 py-1 rounded-md text-slate-300 hover:text-white">0.13s status</button>
+              <button type="button" data-tab-btn="term" data-tab-key="diff" data-tab-style="dark" onclick="selectTab('term','diff')" aria-selected="false"
+                class="px-2.5 py-1 rounded-md text-slate-300 hover:text-white">smart diff</button>
+              <button type="button" data-tab-btn="term" data-tab-key="crypto" data-tab-style="dark" onclick="selectTab('term','crypto')" aria-selected="false"
+                class="px-2.5 py-1 rounded-md text-slate-300 hover:text-white">encrypt</button>
             </div>
           </div>
 
-          <!-- Panel 1: speed -->
-          <pre data-tab-panel="term" data-tab-key="speed" class="p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-teal-400">➜</span> <span class="text-white">time furl status</span>
+          <pre data-tab-panel="term" data-tab-key="byobs" class="p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl init r2://my-bucket/llama-lab --encrypt</span>
+initialized furl repository (xchacha20poly1305 + age)
+
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl ls</span>
+<span class="text-[#2EC4B6]">[local ]</span>  <span class="text-slate-400">  412.4 KB</span>  <span class="text-[#BAE6FD] font-semibold">src/</span> <span class="text-slate-400">(48 files)</span>
+<span class="text-[#FFD166]">[mixed ]</span>  <span class="text-slate-400">   18.4 GB</span>  <span class="text-[#BAE6FD] font-semibold">datasets/</span> <span class="text-slate-400">(12 files)</span>
+<span class="text-[#FF6B4A]">[remote]</span>  <span class="text-slate-400">  142.0 GB</span>  <span class="text-[#BAE6FD] font-semibold">weights/</span> <span class="text-slate-400">(18 files)</span>
+<span class="text-[#2EC4B6]">[local ]</span>  <span class="text-slate-400">    1.2 KB</span>  README.md
+
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl fetch weights/ckpt-04.safetensors</span>
+<span class="text-slate-400"># downloads just one checkpoint; everything else stays in R2</span></code></pre>
+
+          <pre data-tab-panel="term" data-tab-key="speed" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">time furl status</span>
 on <span class="text-white font-semibold">main</span>
-  <span class="text-amber-300">modified</span>  AGENTS.md
-<span class="text-zinc-500">furl status  0.34s user 0.56s system 693% cpu <span class="text-teal-300 font-semibold">0.130 total</span> (32,381 files)</span>
+  <span class="text-[#FFD166]">modified</span>  AGENTS.md
+<span class="text-slate-400">furl status  0.34s user 0.56s system 693% cpu <span class="text-[#2EC4B6] font-bold">0.130 total</span></span>
+<span class="text-slate-400"># 32,381 tracked files — matches git status!</span>
 
-<span class="text-teal-400">➜</span> <span class="text-white">furl ls</span>
-<span class="text-emerald-400">[local ]</span>  <span class="text-zinc-500"> 30.7 MB</span>  <span class="text-sky-400 font-semibold">apps/</span> <span class="text-zinc-500">(4285 files)</span>
-<span class="text-emerald-400">[local ]</span>  <span class="text-zinc-500"> 34.7 MB</span>  <span class="text-sky-400 font-semibold">reef/</span> <span class="text-zinc-500">(1844 files)</span>
-<span class="text-emerald-400">[local ]</span>  <span class="text-zinc-500">198.2 MB</span>  <span class="text-sky-400 font-semibold">services/</span> <span class="text-zinc-500">(19120 files)</span>
-<span class="text-cyan-400">[remote]</span>  <span class="text-zinc-500"> 42.8 GB</span>  <span class="text-sky-400 font-semibold">weights/</span> <span class="text-zinc-500">(18 files)</span>
-<span class="text-emerald-400">[local ]</span>  <span class="text-zinc-500"> 35.0 KB</span>  AGENTS.md</code></pre>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd -n exp-lr</span>
+<span class="text-slate-400"># CoW reflink branch folder in 40ms, 0 extra bytes on disk</span>
 
-          <!-- Panel 2: sparse -->
-          <pre data-tab-panel="term" data-tab-key="sparse" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-teal-400">➜</span> <span class="text-white">furl clone r2://ml-bucket/llama-ft ./llama-ft</span>
-cloned r2://ml-bucket/llama-ft (branch main, view <span class="text-teal-300">default</span>) <span class="text-zinc-500"># 308ms, skipped 42 GB weights</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl restore AGENTS.md</span>
+restored 1 path(s)</code></pre>
 
-<span class="text-teal-400">➜</span> <span class="text-white">furl fetch weights/ckpt-04.safetensors</span>
-fetched 1 path(s)
+          <pre data-tab-panel="term" data-tab-key="diff" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl diff</span>
+<span class="text-[#FFD166]">M</span> <span class="text-white font-semibold">data/eval.parquet</span> <span class="text-slate-400">[parquet]</span> — 120,000 → 145,000 rows
+  <span class="text-[#2EC4B6]">+ embedding_norm = FLOAT32 (optional)</span>
+  <span class="text-[#FFD166]">~</span> label: <span class="text-[#FF6B4A]">INT32</span> → <span class="text-[#2EC4B6]">INT64</span>
 
-<span class="text-teal-400">➜</span> <span class="text-white">furl cd -n exp-cosine</span>
-<span class="text-zinc-500"># APFS/Btrfs CoW reflink checkout in 40ms, 0 extra bytes</span>
+<span class="text-[#FFD166]">M</span> <span class="text-white font-semibold">figures/loss.png</span> <span class="text-slate-400">[image]</span> — 1600×900, 4.8% pixels changed
 
-<span class="text-teal-400">➜</span> <span class="text-white">furl rm weights/ckpt-01.safetensors</span>
-removed 1 path(s) <span class="text-zinc-500"># deleted remote file with zero downloads</span></code></pre>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl diff --web</span>
+<span class="text-slate-400"># pops open side-by-side images, tables, notebooks &amp; code</span></code></pre>
 
-          <!-- Panel 3: semantic diff -->
-          <pre data-tab-panel="term" data-tab-key="diff" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-teal-400">➜</span> <span class="text-white">furl diff</span>
-<span class="text-amber-300">M</span> <span class="text-white font-semibold">data/eval.parquet</span> <span class="text-zinc-500">[parquet]</span> — 120,000 → 145,000 rows (+1 column)
-  <span class="text-emerald-400">+ embedding_norm = FLOAT32 (optional)</span>
-  <span class="text-amber-300">~</span> label: <span class="text-rose-400">INT32</span> → <span class="text-emerald-400">INT64</span>
+          <pre data-tab-panel="term" data-tab-key="crypto" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl key add ~/.ssh/alice_ed25519.pub --label alice</span>
+added recipient alice (ssh-ed25519) in 48ms
 
-<span class="text-amber-300">M</span> <span class="text-white font-semibold">weights/model.safetensors</span> <span class="text-zinc-500">[safetensors]</span> — 7.24B params, 32 tensors changed
-  <span class="text-amber-300">~</span> layers.31.down_proj: BF16 [4096, 14336] (<span class="text-teal-300">ΔL2 = 0.0142</span>)
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl commit -S "verified checkpoint"</span>
+[main] a91f4c02
 
-<span class="text-teal-400">➜</span> <span class="text-white">furl diff --web</span>
-furl diff viewer: <span class="text-teal-300 underline">http://127.0.0.1:60103</span></code></pre>
-
-          <!-- Panel 4: encrypt -->
-          <pre data-tab-panel="term" data-tab-key="crypto" class="hidden p-5 font-mono text-[12.5px] leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-teal-400">➜</span> <span class="text-white">furl init r2://team-vault/weights --encrypt --sign</span>
-encryption: <span class="text-teal-300">enabled (xchacha20poly1305 + age)</span>
-signing:    <span class="text-teal-300">required (sshsig via ssh-agent)</span>
-
-<span class="text-teal-400">➜</span> <span class="text-white">furl key add ~/.ssh/bob_ed25519.pub --label bob</span>
-added recipient bob (ssh-ed25519) in 48ms
-
-<span class="text-teal-400">➜</span> <span class="text-white">furl log --show-signature -n 2</span>
-<span class="text-amber-300">a91f4c02</span>  <span class="text-zinc-500">2026-12-10 15:24</span>  eval checkpoint <span class="text-emerald-400">[✓ signed]</span>
-           <span class="text-zinc-500">author: Taylor Sather &lt;taylor@furl.sh&gt;</span></code></pre>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl verify HEAD</span>
+snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
+  status: <span class="text-[#2EC4B6] font-bold">GOOD (trusted)</span></code></pre>
         </div>
       </div>
     </div>
   </div>
 </section>
 
-<!-- BENCHMARKS STRIP -->
-<section class="border-b border-white/[0.07] bg-[#0A0D12]">
-  <div class="mx-auto max-w-6xl px-5 sm:px-8 py-10">
+<!-- FUN MEASURED NUMBERS RIBBON -->
+<section class="border-b-2 border-[#14213D] bg-[#FFD166]">
+  <div class="mx-auto max-w-6xl px-5 sm:px-8 py-8">
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-6">
       <div>
-        <div class="font-mono text-2xl sm:text-3xl font-bold text-white">0.13s</div>
-        <div class="mt-1 text-xs text-zinc-400">status on 32k-file monorepo</div>
+        <div class="font-display text-3xl sm:text-4xl font-extrabold text-[#14213D]">0.13s</div>
+        <div class="mt-0.5 text-xs font-bold text-[#14213D]/75">status on 32k-file repo</div>
       </div>
       <div>
-        <div class="font-mono text-2xl sm:text-3xl font-bold text-teal-300">1.0 GB/s</div>
-        <div class="mt-1 text-xs text-zinc-400">FastCDC + BLAKE3 chunking</div>
+        <div class="font-display text-3xl sm:text-4xl font-extrabold text-[#14213D]">99.78%</div>
+        <div class="mt-0.5 text-xs font-bold text-[#14213D]/75">dedup on 512 MiB append</div>
       </div>
       <div>
-        <div class="font-mono text-2xl sm:text-3xl font-bold text-white">99.78%</div>
-        <div class="mt-1 text-xs text-zinc-400">dedup on 512 MiB append</div>
+        <div class="font-display text-3xl sm:text-4xl font-extrabold text-[#14213D]">1.0 GB/s</div>
+        <div class="mt-0.5 text-xs font-bold text-[#14213D]/75">FastCDC + BLAKE3 slicing</div>
       </div>
       <div>
-        <div class="font-mono text-2xl sm:text-3xl font-bold text-white">1.2 ms</div>
-        <div class="mt-1 text-xs text-zinc-400">200k-entry manifest diff (2 GETs)</div>
+        <div class="font-display text-3xl sm:text-4xl font-extrabold text-[#14213D]">1.2 ms</div>
+        <div class="mt-0.5 text-xs font-bold text-[#14213D]/75">200k-file diff (2 GETs!)</div>
       </div>
       <div class="col-span-2 sm:col-span-1">
-        <div class="font-mono text-2xl sm:text-3xl font-bold text-amber-300">0</div>
-        <div class="mt-1 text-xs text-zinc-400">remote servers or DBs to run</div>
+        <div class="font-display text-3xl sm:text-4xl font-extrabold text-[#FF6B4A]">0</div>
+        <div class="mt-0.5 text-xs font-bold text-[#14213D]/75">servers to host or pay for</div>
       </div>
     </div>
   </div>
 </section>
 
-<!-- FOUR PILLARS -->
-<section class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
-  <div class="max-w-2xl">
-    <p class="font-mono text-xs uppercase tracking-wider text-teal-400">Architecture</p>
-    <h2 class="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-white">Built from object-storage primitives up.</h2>
-    <p class="mt-3 text-sm sm:text-base text-zinc-400">Every design choice removes a layer of operational machinery while making huge binary repos and parallel agent workflows effortless.</p>
+<!-- THE BYOBS STORY: WHY ANY FILE SIZE WORKS NATIVELY -->
+<section id="how-it-works" class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
+  <div class="max-w-3xl">
+    <span class="inline-block rounded-full bg-[#BAE6FD] border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
+      HOW BYOBS ACTUALLY WORKS
+    </span>
+    <h2 class="mt-4 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#14213D]">
+      Why Git chokes on big files — and how object-storage primitives fix it cleanly.
+    </h2>
+    <p class="mt-3 text-base text-[#14213D]/80 leading-relaxed">
+      Git was built in 2005 for local disks and whole-file compression. Put a 4 GB dataset or model weight in Git and everything melts, so teams bolt on Git LFS servers, DVC pipelines, and fragile bucket scripts. <strong class="text-[#14213D]">furl</strong> flips the stack: your bucket <em>is</em> the repository.
+    </p>
   </div>
 
-  <div class="mt-10 grid md:grid-cols-2 gap-5">
-    <div class="rounded-xl border border-white/[0.08] bg-[#0D1117]/80 p-6">
-      <div class="font-mono text-xs text-teal-300">01 / STORAGE</div>
-      <h3 class="mt-2 text-lg font-semibold text-white">Immutable packs &amp; atomic CAS refs</h3>
-      <p class="mt-2 text-sm text-zinc-400 leading-relaxed">
-        FastCDC splits files into content-defined chunks hashed with BLAKE3, packed into 8 MiB zstd packs with range-coalesced <code class="text-zinc-200">.idx</code> indexes. Branch refs update atomically via S3/R2 <code class="text-zinc-200">If-Match</code> or GCS <code class="text-zinc-200">ifGenerationMatch</code> — no coordinator server needed.
+  <!-- Visual 4-Step Pipeline Diagram -->
+  <div class="mt-10 rounded-2xl bg-white card-pop p-6 sm:p-8">
+    <div class="grid md:grid-cols-4 gap-5 items-stretch">
+      <!-- Step 1 -->
+      <div class="relative rounded-xl bg-[#FBF7EF] border-2 border-[#14213D] p-5 flex flex-col justify-between">
+        <div>
+          <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#FFD166] border-2 border-[#14213D] font-mono text-xs font-extrabold">1</div>
+          <h3 class="mt-3 font-display text-lg font-extrabold text-[#14213D]">Content-Defined Slicing</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-[#14213D]/80 leading-relaxed">
+            <strong>FastCDC</strong> cuts every file — whether 50 bytes or 500 GB — into ~256 KiB content-defined chunks hashed with <strong>BLAKE3</strong>. Insert bytes in the middle? Only the touched slices change.
+          </p>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dashed border-[#14213D]/25 font-mono text-[11px] font-semibold text-[#FF6B4A]">
+          512 MiB + 1 MiB → 1.13 MiB upload
+        </div>
+      </div>
+
+      <!-- Step 2 -->
+      <div class="relative rounded-xl bg-[#FBF7EF] border-2 border-[#14213D] p-5 flex flex-col justify-between">
+        <div>
+          <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#2EC4B6] border-2 border-[#14213D] font-mono text-xs font-extrabold">2</div>
+          <h3 class="mt-3 font-display text-lg font-extrabold text-[#14213D]">Immutable 8 MiB Packs</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-[#14213D]/80 leading-relaxed">
+            Small files aren't 100k tiny PUTs and huge files aren't monolithic blobs. Chunks auto-compress with <strong>zstd</strong> (skipping already-compressed bytes) into 8 MiB <code class="font-mono">.pack</code> objects with byte-range <code class="font-mono">.idx</code> maps.
+          </p>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dashed border-[#14213D]/25 font-mono text-[11px] font-semibold text-[#14213D]">
+          100k files → 1 pack + 1 index
+        </div>
+      </div>
+
+      <!-- Step 3 -->
+      <div class="relative rounded-xl bg-[#FBF7EF] border-2 border-[#14213D] p-5 flex flex-col justify-between">
+        <div>
+          <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#BAE6FD] border-2 border-[#14213D] font-mono text-xs font-extrabold">3</div>
+          <h3 class="mt-3 font-display text-lg font-extrabold text-[#14213D]">2-Level Prolly Manifests</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-[#14213D]/80 leading-relaxed">
+            Small repos store one tiny manifest. Huge repos automatically split into content-addressed leaf pages — so diffing two 200k-file commits skips 99.9% of the tree in <strong>2 GETs</strong>.
+          </p>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dashed border-[#14213D]/25 font-mono text-[11px] font-semibold text-[#14213D]">
+          O(changed pages), not O(repo)
+        </div>
+      </div>
+
+      <!-- Step 4 -->
+      <div class="relative rounded-xl bg-[#14213D] text-[#FBF7EF] border-2 border-[#14213D] p-5 flex flex-col justify-between">
+        <div>
+          <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#FF6B4A] border-2 border-[#FBF7EF]/30 font-mono text-xs font-extrabold text-white">4</div>
+          <h3 class="mt-3 font-display text-lg font-extrabold text-white">Atomic Bucket Refs</h3>
+          <p class="mt-1.5 text-xs sm:text-sm text-slate-300 leading-relaxed">
+            Every cloud bucket now supports atomic conditional writes (<code class="text-[#FFD166]">If-Match</code> on S3/R2, <code class="text-[#FFD166]">ifGenerationMatch</code> on GCS). Branches advance race-free with <strong>zero servers</strong> and zero lock files.
+          </p>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dashed border-white/20 font-mono text-[11px] font-semibold text-[#2EC4B6]">
+          r2:// · s3:// · gs:// · file://
+        </div>
+      </div>
+    </div>
+
+    <!-- Bucket layout mini-bar -->
+    <div class="mt-6 rounded-xl bg-[#F4ECDC] border-2 border-[#14213D] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 font-mono text-xs">
+      <span class="font-bold text-[#14213D]">Inside your bucket:</span>
+      <div class="flex flex-wrap gap-2 text-[#14213D]">
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">packs/*.pack</span>
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">indexes/*.idx</span>
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">manifests/*.zst</span>
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">snapshots/*.json</span>
+        <span class="rounded-md bg-[#FFD166] border border-[#14213D] px-2 py-0.5 font-bold">refs/heads/* (CAS)</span>
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">keys/*.age</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3 Superpowers Unlocked by BYOBS -->
+  <div class="mt-8 grid md:grid-cols-3 gap-5">
+    <div class="rounded-2xl bg-[#FFFDF9] card-pop card-pop-hover p-6">
+      <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#2EC4B6]/25 border-2 border-[#14213D] text-lg">🪶</div>
+      <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Sparse by default, zero panic</h3>
+      <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
+        Drop a <code class="font-mono bg-[#F4ECDC] px-1 rounded">.furl/views/default.view</code> in your repo so laptops clone code in 300ms while 100 GB of weights stay <code class="font-mono">[remote]</code>. Unmaterialized files are carried forward untouched — never treated as accidental deletes!
       </p>
     </div>
 
-    <div class="rounded-xl border border-white/[0.08] bg-[#0D1117]/80 p-6">
-      <div class="font-mono text-xs text-teal-300">02 / WORKSPACES</div>
-      <h3 class="mt-2 text-lg font-semibold text-white">Sparse views &amp; CoW parallel branches</h3>
-      <p class="mt-2 text-sm text-zinc-400 leading-relaxed">
-        Versioned <code class="text-zinc-200">.furl/views/default.view</code> keeps multi-GB weights remote until you <code class="text-zinc-200">furl fetch</code> them. <code class="text-zinc-200">furl cd -n exp</code> forks an isolated APFS/Btrfs CoW directory in 40ms with zero duplicate disk usage.
+    <div class="rounded-2xl bg-[#FFFDF9] card-pop card-pop-hover p-6">
+      <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#FFD166]/60 border-2 border-[#14213D] text-lg">🌿</div>
+      <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Instant CoW branches, zero conflict markers</h3>
+      <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
+        <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl cd -n exp</code> forks a real folder in 40ms using APFS/Btrfs reflinks (1 branch = 1 dir). And <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl merge</code> never corrupts your code or binaries with <code class="font-mono">&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers.
       </p>
     </div>
 
-    <div class="rounded-xl border border-white/[0.08] bg-[#0D1117]/80 p-6">
-      <div class="font-mono text-xs text-teal-300">03 / SECURITY</div>
-      <h3 class="mt-2 text-lg font-semibold text-white">Zero-knowledge encryption &amp; SSH signing</h3>
-      <p class="mt-2 text-sm text-zinc-400 leading-relaxed">
-        <code class="text-zinc-200">furl init --encrypt</code> seals every chunk, manifest, snapshot, and push event with XChaCha20-Poly1305 + AAD while preserving intra-repo dedup via keyed BLAKE3. Wrap keys with <code class="text-zinc-200">age</code> or existing SSH keys, and sign commits via <code class="text-zinc-200">ssh-agent</code>.
-      </p>
-    </div>
-
-    <div class="rounded-xl border border-white/[0.08] bg-[#0D1117]/80 p-6">
-      <div class="font-mono text-xs text-teal-300">04 / SEMANTIC DIFFS</div>
-      <h3 class="mt-2 text-lg font-semibold text-white">Diff tensors, tables, notebooks &amp; pixels</h3>
-      <p class="mt-2 text-sm text-zinc-400 leading-relaxed">
-        Stop reading "Binary files differ". Built-in adapters understand Parquet schemas, Jupyter cells, SQLite tables, CSVs, and images — and any executable speaking a 15-line JSON schema plugs in cleanly across terminal and <code class="text-zinc-200">--web</code> views.
+    <div class="rounded-2xl bg-[#FFFDF9] card-pop card-pop-hover p-6">
+      <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#FF6B4A]/20 border-2 border-[#14213D] text-lg">🔐</div>
+      <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Zero-knowledge buckets + SSH signing</h3>
+      <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
+        Pass <code class="font-mono bg-[#F4ECDC] px-1 rounded">--encrypt</code> and your bucket never sees plaintext bytes or filenames — encrypted with XChaCha20-Poly1305 while <em>keeping</em> dedup! Share keys with <code class="font-mono">age</code> or SSH, and sign commits via <code class="font-mono">ssh-agent</code>.
       </p>
     </div>
   </div>
 </section>
 
-<!-- 60-SECOND PROVIDER SETUP -->
-<section class="border-y border-white/[0.07] bg-[#0A0D12]">
+<!-- BATTERIES-INCLUDED SEMANTIC DIFFS -->
+<section id="diffs" class="border-y-2 border-[#14213D] bg-[#F4ECDC]">
   <div class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
-    <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-      <div>
-        <p class="font-mono text-xs uppercase tracking-wider text-teal-400">Bring Your Own Bucket</p>
-        <h2 class="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-white">60-second setup on any cloud</h2>
-      </div>
-      <div class="flex flex-wrap gap-1.5 font-mono text-xs">
-        <button type="button" data-tab-btn="prov" data-tab-key="r2" onclick="selectTab('prov','r2')" aria-selected="true"
-          class="px-3 py-1.5 rounded-md border border-teal-400/40 bg-teal-400/15 text-teal-300">Cloudflare R2</button>
-        <button type="button" data-tab-btn="prov" data-tab-key="s3" onclick="selectTab('prov','s3')" aria-selected="false"
-          class="px-3 py-1.5 rounded-md border border-transparent text-zinc-400 hover:text-white">AWS S3</button>
-        <button type="button" data-tab-btn="prov" data-tab-key="gcs" onclick="selectTab('prov','gcs')" aria-selected="false"
-          class="px-3 py-1.5 rounded-md border border-transparent text-zinc-400 hover:text-white">Google Cloud Storage</button>
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <div class="max-w-2xl">
+        <span class="inline-block rounded-full bg-[#FF6B4A] text-white border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-bold">
+          BATTERIES INCLUDED
+        </span>
+        <h2 class="mt-3 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#14213D]">
+          Never read "Binary files differ" again.
+        </h2>
+        <p class="mt-2 text-base text-[#14213D]/80">
+          Rich semantic diff views ship right inside <code class="font-mono font-semibold">furl</code> — no plugins to hunt down or install. Inspect datasets, notebooks, images, databases, and code right in your terminal or pop open <code class="font-mono font-semibold">furl diff --web</code>.
+        </p>
       </div>
     </div>
 
-    <div class="mt-6 rounded-xl border border-white/10 bg-[#0D1117] overflow-hidden">
-      <pre data-tab-panel="prov" data-tab-key="r2" class="p-5 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-zinc-500"># Zero egress fees + native r2:// scheme (never clobbers AWS_* env vars)</span>
+    <div class="mt-10 grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+      <div class="rounded-2xl bg-white card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">Parquet &amp; CSV</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-[#BAE6FD] border border-[#14213D] px-2 py-0.5">.parquet .csv</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Schema changes, row-count deltas, column types, and bounded row diffs without loading gigabytes into RAM.</p>
+        </div>
+        <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> eval.parquet — 120k → 145k rows
+  <span class="text-[#2EC4B6]">+ embedding_norm = FLOAT32</span></code></pre>
+      </div>
+
+      <div class="rounded-2xl bg-white card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">Jupyter Notebooks</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-[#FFD166] border border-[#14213D] px-2 py-0.5">.ipynb</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Cell-by-cell code and markdown diffs with noisy execution counts and kernel metadata stripped automatically.</p>
+        </div>
+        <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> train.ipynb — 1 cell changed
+  <span class="text-[#FF6B4A]">- lr = 1e-3</span>
+  <span class="text-[#2EC4B6]">+ lr = 3e-4</span></code></pre>
+      </div>
+
+      <div class="rounded-2xl bg-white card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">Images &amp; Figures</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-[#FF6B4A]/20 border border-[#14213D] px-2 py-0.5">.png .jpg .gif</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Exact dimension shifts, changed-pixel % and mean delta in terminal — plus side-by-side &amp; diff heatmaps in <code class="font-mono">--web</code>.</p>
+        </div>
+        <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> loss_curve.png — 1600×900
+  4.8% pixels changed (MAD 1.9%)</code></pre>
+      </div>
+
+      <div class="rounded-2xl bg-white card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">SQLite Databases</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-[#2EC4B6]/25 border border-[#14213D] px-2 py-0.5">.sqlite .db</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Pure-Go read-only DDL comparison and exact per-table row count diffs across snapshots.</p>
+        </div>
+        <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> evals.sqlite — 2 tables changed
+  <span class="text-[#2EC4B6]">+ checkpoints: 14 rows</span></code></pre>
+      </div>
+
+      <div class="rounded-2xl bg-white card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">Code &amp; Config</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-[#F4ECDC] border border-[#14213D] px-2 py-0.5">.go .py .ts .md</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Crisp unified diffs with TTY ANSI color, hierarchical <code class="font-mono">.gitignore</code> + <code class="font-mono">.furlignore</code>, and Git identity fallback.</p>
+        </div>
+        <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> AGENTS.md [text] — +2 -0 lines
+  <span class="text-[#2EC4B6]">+ Bring your own blob storage</span></code></pre>
+      </div>
+
+      <div class="rounded-2xl bg-[#FFD166]/45 card-pop p-5 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">And growing fast</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-white border border-[#14213D] px-2 py-0.5">built-in</span>
+          </div>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/85 leading-relaxed">
+            Safetensors, ONNX, PDFs, audio spectrograms, GeoJSON, and dozens more rich viewers are being baked straight into <code class="font-mono font-bold">furl</code> so every format looks great out of the box.
+          </p>
+        </div>
+        <a href="https://github.com/lobsterco/furl/issues" target="_blank" rel="noopener" class="mt-4 inline-flex items-center gap-1 font-mono text-xs font-bold text-[#14213D] underline decoration-2 underline-offset-4 hover:text-[#FF6B4A]">
+          Request a format on GitHub →
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 60-SECOND PROVIDER RECIPES -->
+<section class="mx-auto max-w-6xl px-5 sm:px-8 pt-20">
+  <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div>
+      <span class="inline-block rounded-full bg-[#2EC4B6]/25 border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
+        PICK YOUR BUCKET
+      </span>
+      <h2 class="mt-3 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#14213D]">
+        Up and pushing in 60 seconds
+      </h2>
+    </div>
+    <div class="flex flex-wrap gap-2 font-mono text-xs font-bold">
+      <button type="button" data-tab-btn="prov" data-tab-key="r2" onclick="selectTab('prov','r2')" aria-selected="true"
+        class="px-3.5 py-1.5 rounded-lg border-2 border-[#14213D] bg-[#FFD166] shadow-[2px_2px_0px_#14213D] text-[#14213D]">Cloudflare R2</button>
+      <button type="button" data-tab-btn="prov" data-tab-key="s3" onclick="selectTab('prov','s3')" aria-selected="false"
+        class="px-3.5 py-1.5 rounded-lg border-2 border-[#14213D]/25 bg-white/70 text-[#14213D]">AWS S3</button>
+      <button type="button" data-tab-btn="prov" data-tab-key="gcs" onclick="selectTab('prov','gcs')" aria-selected="false"
+        class="px-3.5 py-1.5 rounded-lg border-2 border-[#14213D]/25 bg-white/70 text-[#14213D]">Google Cloud Storage</button>
+    </div>
+  </div>
+
+  <div class="mt-6 rounded-2xl bg-[#14213D] border-2 border-[#14213D] shadow-[6px_6px_0px_#FFD166] overflow-hidden">
+    <pre data-tab-panel="prov" data-tab-key="r2" class="p-6 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-slate-400"># Zero egress fees + native r2:// scheme (never clobbers AWS_* env vars!)</span>
 export R2_ACCOUNT_ID="&lt;account-id&gt;"
 export R2_ACCESS_KEY_ID="&lt;scoped-token-id&gt;"
 export R2_SECRET_ACCESS_KEY="&lt;scoped-token-secret&gt;"
@@ -226,38 +429,19 @@ furl init r2://my-bucket/project --encrypt
 furl commit -S "initial snapshot"
 furl push</code></pre>
 
-      <pre data-tab-panel="prov" data-tab-key="s3" class="hidden p-5 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-zinc-500"># Uses standard AWS SDK v2 credential chain (profiles, SSO, IAM roles, AWS_*)</span>
+    <pre data-tab-panel="prov" data-tab-key="s3" class="hidden p-6 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-slate-400"># Uses standard AWS SDK v2 credential chain (profiles, SSO, IAM roles, AWS_*)</span>
 export AWS_REGION="us-east-1"
 
 furl init s3://my-bucket/project --encrypt
 furl commit "initial snapshot"
 furl push</code></pre>
 
-      <pre data-tab-panel="prov" data-tab-key="gcs" class="hidden p-5 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-zinc-300"><code><span class="text-zinc-500"># Native GCS API with ifGenerationMatch preconditions (Application Default Credentials)</span>
+    <pre data-tab-panel="prov" data-tab-key="gcs" class="hidden p-6 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-slate-400"># Native GCS API with ifGenerationMatch preconditions (Application Default Credentials)</span>
 gcloud auth application-default login
 
 furl init gs://my-gcs-bucket/project
 furl commit "initial snapshot"
 furl push</code></pre>
-    </div>
-  </div>
-</section>
-
-<!-- FEATURED PLUGINS -->
-<section class="mx-auto max-w-6xl px-5 sm:px-8 pt-20">
-  <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-    <div>
-      <p class="font-mono text-xs uppercase tracking-wider text-teal-400">Plugin Registry</p>
-      <h2 class="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-white">Semantic diff adapters</h2>
-      <p class="mt-2 text-sm text-zinc-400">Built-in adapters ship in the binary; community adapters plug in via <code class="text-zinc-200">PATH</code> or <code class="text-zinc-200">.furl/diff.toml</code>.</p>
-    </div>
-    <a href="/plugins" class="shrink-0 inline-flex items-center gap-1.5 font-mono text-xs text-teal-300 hover:text-teal-200">
-      View all {{.TotalCount}} plugins →
-    </a>
-  </div>
-
-  <div class="mt-8 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-    {{template "plugin_grid.html" (dict "Plugins" .Featured)}}
   </div>
 </section>
 {{end}}
