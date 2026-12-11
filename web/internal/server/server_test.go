@@ -1,7 +1,9 @@
 package server_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"image/png"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -83,12 +85,52 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	// 5. Static assets load cleanly.
-	for _, path := range []string{"/static/app.css", "/static/htmx.min.js"} {
+	// 5. Static assets & favicons load cleanly (GET + HEAD + transparent PNG check).
+	for _, path := range []string{
+		"/static/app.css",
+		"/static/htmx.min.js",
+		"/static/favicon.svg",
+		"/static/favicon-32x32.png",
+		"/static/favicon-16x16.png",
+		"/favicon.ico",
+		"/apple-touch-icon.png",
+	} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Fatalf("GET %s = %d (len=%d)", path, rec.Code, rec.Body.Len())
+		}
+		if strings.HasPrefix(path, "/static/favicon-") && strings.HasSuffix(path, ".png") {
+			img, err := png.Decode(bytes.NewReader(rec.Body.Bytes()))
+			if err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			if _, _, _, a := img.At(0, 0).RGBA(); a != 0 {
+				t.Fatalf("%s corner pixel alpha = %d, want 0 (transparent)", path, a)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/favicon.ico", "image/x-icon"},
+		{"/apple-touch-icon.png", "image/png"},
+	} {
+		headRec := httptest.NewRecorder()
+		srv.ServeHTTP(headRec, httptest.NewRequest("HEAD", tc.path, nil))
+		if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d bodyLen=%d", tc.path, headRec.Code, headRec.Body.Len())
+		}
+		if headRec.Header().Get("Content-Type") != tc.ct || headRec.Header().Get("Content-Length") == "" || headRec.Header().Get("Cache-Control") == "" || headRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("HEAD %s headers = %v", tc.path, headRec.Header())
+		}
+	}
+	homeRec := httptest.NewRecorder()
+	srv.ServeHTTP(homeRec, httptest.NewRequest("GET", "/", nil))
+	for _, want := range []string{`href="/favicon.ico"`, `href="/static/favicon.svg"`, `href="/apple-touch-icon.png"`} {
+		if !strings.Contains(homeRec.Body.String(), want) {
+			t.Fatalf("GET / missing favicon tag %s", want)
 		}
 	}
 }

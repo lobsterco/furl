@@ -78,12 +78,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(s.staticFS)))
+	s.mux.HandleFunc("GET /favicon.ico", s.serveStaticFile("favicon.ico", "image/x-icon"))
+	s.mux.HandleFunc("GET /apple-touch-icon.png", s.serveStaticFile("apple-touch-icon.png", "image/png"))
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /docs", s.handleDocsIndex)
 	s.mux.HandleFunc("GET /docs/{slug}", s.handleDocsPage)
 	s.mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	s.mux.HandleFunc("GET /health", s.handleHealthz)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+}
+
+func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := fs.ReadFile(s.staticFS, name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	}
 }
 
 func (s *Server) renderPage(w http.ResponseWriter, name string, data any) {
@@ -104,7 +119,7 @@ func (s *Server) renderPage(w http.ResponseWriter, name string, data any) {
 
 func (s *Server) handleHome(w http.ResponseWriter, _ *http.Request) {
 	s.renderPage(w, "home.html", map[string]any{
-		"Title":       "furl: BYOBS Version Control",
+		"Title":       "furl",
 		"Description": "Bring your own blob storage (S3, Cloudflare R2, or GCS). Any file size works natively with FastCDC packs, sparse views, age/SSH encryption, and batteries-included semantic diffs.",
 		"ActiveNav":   "home",
 		"Version":     s.version,
@@ -128,7 +143,7 @@ func (s *Server) handleDocsPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) renderDocsPage(w http.ResponseWriter, all []docs.Page, current docs.Page) {
 	s.renderPage(w, "docs.html", map[string]any{
-		"Title":       current.Title + " · furl docs",
+		"Title":       current.Title + " · furl",
 		"Description": current.Lead,
 		"ActiveNav":   "docs",
 		"Pages":       all,
