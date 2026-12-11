@@ -82,17 +82,22 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	shutDone := make(chan struct{})
 	go func() {
+		defer close(shutDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
 	}()
 
 	log.Printf("furl.sh listening on %s (backend=%s)", server.DisplayURL(*addr), st.Backend())
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("listen: %v", err)
 	}
+	<-shutDone
 }
 
 func defaultListenAddr() string {

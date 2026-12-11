@@ -51,7 +51,11 @@ func runPluginStoreContract(t *testing.T, st PluginStore) {
 
 	// Create a new plugin, verify duplicate rejection, and clean up so repeated runs stay green.
 	_ = st.Delete(ctx, "hdf5")
-	t.Cleanup(func() { _ = st.Delete(context.Background(), "hdf5") })
+	t.Cleanup(func() {
+		if err := st.Delete(context.Background(), "hdf5"); err != nil {
+			t.Errorf("cleanup delete hdf5: %v", err)
+		}
+	})
 
 	created, err := st.Create(ctx, Plugin{
 		Name:       "furl-diff-hdf5",
@@ -88,7 +92,7 @@ func runPluginStoreContract(t *testing.T, st PluginStore) {
 
 func TestMemoryStoreContract(t *testing.T) {
 	st := NewMemoryStore()
-	defer st.Close()
+	t.Cleanup(st.Close)
 	runPluginStoreContract(t, st)
 }
 
@@ -101,6 +105,6 @@ func TestPostgresStoreContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPostgresStore: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(st.Close)
 	runPluginStoreContract(t, st)
 }
