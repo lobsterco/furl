@@ -9,8 +9,10 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -21,6 +23,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/parquet-go/parquet-go"
 	_ "modernc.org/sqlite"
@@ -116,9 +119,6 @@ func writeV1(dir string) error {
 	if err := writeParquetV1(filepath.Join(dir, "data/eval.parquet")); err != nil {
 		return err
 	}
-	if err := writeFile(dir, "notebooks/experiment.ipynb", []byte(`{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Loss Ablation\n"]},{"cell_type":"code","execution_count":1,"metadata":{},"outputs":[],"source":["lr = 1e-3\n","epochs = 10\n"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}`)); err != nil {
-		return err
-	}
 	if err := writeSQLite(filepath.Join(dir, "state/runs.sqlite"), false); err != nil {
 		return err
 	}
@@ -129,6 +129,9 @@ func writeV1(dir string) error {
 		return err
 	}
 	if err := writeWAV(filepath.Join(dir, "audio/chime.wav"), 440.0, 0.8); err != nil {
+		return err
+	}
+	if err := writeRichNotebook(filepath.Join(dir, "notebooks/experiment.ipynb"), filepath.Join(dir, "figures/loss_curve.png"), filepath.Join(dir, "audio/chime.wav"), false); err != nil {
 		return err
 	}
 	if err := writeSafetensors(filepath.Join(dir, "weights/model.safetensors"), false); err != nil {
@@ -144,10 +147,7 @@ func writeV1(dir string) error {
 	}); err != nil {
 		return err
 	}
-	if err := writeMinimalPDF(filepath.Join(dir, "paper/report.pdf"), "Furl Architecture Draft", "Taylor Sather", []string{
-		"Furl v0.1 Technical Note",
-		"Status latency on 32k files: 1.86s - serial walk",
-	}); err != nil {
+	if err := writeRichPDF(filepath.Join(dir, "paper/report.pdf"), false); err != nil {
 		return err
 	}
 	return nil
@@ -172,9 +172,6 @@ func writeV2(dir string) error {
 	if err := writeParquetV2(filepath.Join(dir, "data/eval.parquet")); err != nil {
 		return err
 	}
-	if err := writeFile(dir, "notebooks/experiment.ipynb", []byte(`{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Loss Ablation (Cosine LR)\n"]},{"cell_type":"code","execution_count":19,"metadata":{},"outputs":[],"source":["lr = 3e-4\n","epochs = 25\n","warmup = 5\n"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}`)); err != nil {
-		return err
-	}
 	if err := writeSQLite(filepath.Join(dir, "state/runs.sqlite"), true); err != nil {
 		return err
 	}
@@ -185,6 +182,9 @@ func writeV2(dir string) error {
 		return err
 	}
 	if err := writeWAV(filepath.Join(dir, "audio/chime.wav"), 587.33, 1.15); err != nil {
+		return err
+	}
+	if err := writeRichNotebook(filepath.Join(dir, "notebooks/experiment.ipynb"), filepath.Join(dir, "figures/loss_curve.png"), filepath.Join(dir, "audio/chime.wav"), true); err != nil {
 		return err
 	}
 	if err := writeSafetensors(filepath.Join(dir, "weights/model.safetensors"), true); err != nil {
@@ -200,11 +200,7 @@ func writeV2(dir string) error {
 	}); err != nil {
 		return err
 	}
-	if err := writeMinimalPDF(filepath.Join(dir, "paper/report.pdf"), "Furl Architecture v1.0", "Taylor Sather", []string{
-		"Furl v0.1 Technical Note",
-		"Status latency on 32k files: 0.13s - parallel multi-core walk",
-		"FastCDC dedup ratio on 512 MiB append: 99.78 percent",
-	}); err != nil {
+	if err := writeRichPDF(filepath.Join(dir, "paper/report.pdf"), true); err != nil {
 		return err
 	}
 	return nil
@@ -490,18 +486,200 @@ func writeZip(path string, entries map[string]string) error {
 	return zw.Close()
 }
 
-func writeMinimalPDF(path, title, author string, lines []string) error {
+func writeRichNotebook(path, pngPath, wavPath string, v2 bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	var stream bytes.Buffer
-	stream.WriteString("BT /F1 12 Tf 50 720 Td\n")
-	for _, l := range lines {
-		fmt.Fprintf(&stream, "(%s) Tj 0 -18 Td\n", l)
+	pngBytes, err := os.ReadFile(pngPath)
+	if err != nil {
+		return err
 	}
-	stream.WriteString("ET\n")
+	wavBytes, err := os.ReadFile(wavPath)
+	if err != nil {
+		return err
+	}
+	pngB64 := base64.StdEncoding.EncodeToString(pngBytes)
+	wavB64 := base64.StdEncoding.EncodeToString(wavBytes)
 
-	pdf := fmt.Sprintf("%%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n5 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n6 0 obj\n<< /Title (%s) /Author (%s) /Producer (furl-showcase) >>\nendobj\n%%%%EOF\n",
-		stream.Len(), stream.String(), title, author)
-	return os.WriteFile(path, []byte(pdf), 0o644)
+	mdSrc := []string{"# Speech + Vision Ablation\n", "Comparing baseline BF16 run against cosine-warmup schedule.\n"}
+	codeSrc := []string{"lr = 1e-3\n", "epochs = 10\n", "dtype = 'bf16'\n"}
+	streamOut := []string{"epoch 1  loss=1.420  val=1.510\n", "epoch 10 loss=0.640  val=0.710\n"}
+	metricsJSON := map[string]any{"val_loss": 0.71, "wer": 0.084, "params_m": 192.9, "dtype": "bf16"}
+	execCount := 1
+
+	if v2 {
+		mdSrc = []string{"# Speech + Vision Ablation (FP8 Cosine)\n", "Switched to FP8 down_proj with 5-epoch warmup and cosine decay.\n"}
+		codeSrc = []string{"lr = 3e-4\n", "epochs = 25\n", "warmup = 5\n", "dtype = 'fp8'\n"}
+		streamOut = []string{"epoch 1  loss=1.420  val=1.510\n", "epoch 10 loss=0.512  val=0.580\n", "epoch 25 loss=0.391  val=0.442\n"}
+		metricsJSON = map[string]any{"val_loss": 0.442, "wer": 0.051, "params_m": 206.6, "dtype": "fp8", "cosine_decay": true}
+		execCount = 27
+	}
+
+	nb := map[string]any{
+		"nbformat":       4,
+		"nbformat_minor": 5,
+		"metadata":       map[string]any{"kernelspec": map[string]any{"display_name": "Python 3", "name": "python3"}},
+		"cells": []any{
+			map[string]any{"cell_type": "markdown", "metadata": map[string]any{}, "source": mdSrc},
+			map[string]any{
+				"cell_type":       "code",
+				"execution_count": execCount,
+				"metadata":        map[string]any{},
+				"source":          codeSrc,
+				"outputs": []any{
+					map[string]any{"output_type": "stream", "name": "stdout", "text": streamOut},
+				},
+			},
+			map[string]any{
+				"cell_type":       "code",
+				"execution_count": execCount + 1,
+				"metadata":        map[string]any{},
+				"source":          []string{"plot_loss_curve(history)\n"},
+				"outputs": []any{
+					map[string]any{
+						"output_type": "display_data",
+						"data": map[string]any{
+							"image/png":  pngB64,
+							"text/plain": []string{"<Figure size 480x260>"},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"cell_type":       "code",
+				"execution_count": execCount + 2,
+				"metadata":        map[string]any{},
+				"source":          []string{"IPython.display.Audio(synth_sample, rate=16000)\n"},
+				"outputs": []any{
+					map[string]any{
+						"output_type": "display_data",
+						"data": map[string]any{
+							"text/html":  fmt.Sprintf(`<audio controls src="data:audio/wav;base64,%s"></audio>`, wavB64),
+							"text/plain": []string{"<IPython.lib.display.Audio object>"},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"cell_type":       "code",
+				"execution_count": execCount + 3,
+				"metadata":        map[string]any{},
+				"source":          []string{"IPython.display.JSON(eval_summary)\n"},
+				"outputs": []any{
+					map[string]any{
+						"output_type": "display_data",
+						"data": map[string]any{
+							"application/json": metricsJSON,
+						},
+					},
+				},
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(nb, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(raw, '\n'), 0o644)
+}
+
+func writeRichPDF(path string, v2 bool) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	title := "Furl BYOBS Architecture Draft"
+	producer := "furl-docs-v0.1"
+	pages := [][]string{
+		{
+			"1. Abstract",
+			"furl is a zero-server version control engine backed directly by object storage.",
+			"Any file size from 50 bytes to 500 GB works natively without Git LFS.",
+		},
+		{
+			"2. Storage Primitives",
+			"FastCDC content-defined slicing with BLAKE3-256 digests and 8 MiB zstd packs.",
+			"Two-level Prolly manifests keep 200k-file diffs down to 2 GETs.",
+		},
+		{
+			"3. Benchmarks - Baseline",
+			"Status on 32k files: 1.86s single-threaded walk",
+			"512 MiB append dedup: 99.78 percent",
+		},
+	}
+	imgCount := 1
+	if v2 {
+		title = "Furl BYOBS Architecture v1.0"
+		producer = "furl-docs-v1.0"
+		pages = [][]string{
+			{
+				"1. Abstract",
+				"furl is a zero-server version control engine backed directly by S3, R2, and GCS.",
+				"Any file size from 50 bytes to 500 GB works natively without Git LFS.",
+			},
+			{
+				"2. Storage Primitives",
+				"FastCDC content-defined slicing with BLAKE3-256 digests and 8 MiB zstd packs.",
+				"Two-level Prolly manifests keep 200k-file diffs down to 2 GETs in 1.2ms.",
+				"Atomic branch updates use If-Match on S3/R2 and ifGenerationMatch on GCS.",
+			},
+			{
+				"3. Benchmarks - Parallel Scan",
+				"Status on 32k files: 0.13s parallel multi-core walk - 14x faster",
+				"512 MiB append dedup: 99.78 percent",
+			},
+			{
+				"4. Zero-Knowledge Encryption and Signing",
+				"Envelope encryption with XChaCha20-Poly1305 and age/SSH key wrapping.",
+				"OpenSSH SSHSIG commit signing via ssh-agent and tracked allowed_signers.",
+			},
+		}
+		imgCount = 2
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	objNum := 1
+	// Obj 1 = Catalog, Obj 2 = Pages, Obj 3 = Font
+	kidRefs := make([]string, len(pages))
+	nextObj := 4
+	for i := range pages {
+		kidRefs[i] = fmt.Sprintf("%d 0 R", nextObj+i*2)
+	}
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n", objNum)
+	objNum++
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Pages /Kids [%s] /Count %d >>\nendobj\n", objNum, strings.Join(kidRefs, " "), len(pages))
+	objNum++
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n", objNum)
+	objNum++
+
+	for _, pageLines := range pages {
+		pageObj := objNum
+		streamObj := objNum + 1
+		objNum += 2
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>\nendobj\n", pageObj, streamObj)
+
+		var rawStream bytes.Buffer
+		rawStream.WriteString("BT /F1 12 Tf 50 740 Td\n")
+		for _, l := range pageLines {
+			fmt.Fprintf(&rawStream, "(%s) Tj 0 -18 Td\n", l)
+		}
+		rawStream.WriteString("ET\n")
+
+		// Compress page text stream with FlateDecode (zlib) like real PDFs!
+		var comp bytes.Buffer
+		zw := zlib.NewWriter(&comp)
+		_, _ = zw.Write(rawStream.Bytes())
+		_ = zw.Close()
+
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Filter /FlateDecode /Length %d >>\nstream\n", streamObj, comp.Len())
+		buf.Write(comp.Bytes())
+		buf.WriteString("\nendstream\nendobj\n")
+	}
+
+	for i := 0; i < imgCount; i++ {
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /Length 4 >>\nstream\n0000\nendstream\nendobj\n", objNum)
+		objNum++
+	}
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Title (%s) /Author (Taylor Sather) /Producer (%s) >>\nendobj\n%%%%EOF\n", objNum, title, producer)
+	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
