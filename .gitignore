@@ -1,5 +1,7 @@
 # build & test output
 /furl
+/web/furl-web
+/web/node_modules/
 /dist/
 *.test
 *.prof
