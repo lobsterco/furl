@@ -1,0 +1,215 @@
+package diff
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSafetensorsAdapter(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string, hdr map[string]any) string {
+		p := filepath.Join(dir, name)
+		b, _ := json.Marshal(hdr)
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.LittleEndian, uint64(len(b)))
+		buf.Write(b)
+		buf.Write(make([]byte, 64))
+		_ = os.WriteFile(p, buf.Bytes(), 0o644)
+		return p
+	}
+	oldP := mk("a.safetensors", map[string]any{
+		"__metadata__": map[string]string{"stage": "v1"},
+		"w1":           map[string]any{"dtype": "BF16", "shape": []int64{1024, 1024}, "data_offsets": []int64{0, 32}},
+	})
+	newP := mk("b.safetensors", map[string]any{
+		"__metadata__": map[string]string{"stage": "v2"},
+		"w1":           map[string]any{"dtype": "F8_E4M3", "shape": []int64{1024, 2048}, "data_offsets": []int64{0, 32}},
+		"bias":         map[string]any{"dtype": "BF16", "shape": []int64{2048}, "data_offsets": []int64{32, 64}},
+	})
+	fd, err := SafetensorsAdapter(context.Background(), oldP, newP, "weights/m.safetensors", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Adapter != "safetensors" || !strings.Contains(fd.Summary, "+1 -0 ~1") {
+		t.Fatalf("unexpected safetensors diff: %+v", fd)
+	}
+	if len(fd.Sections) != 2 {
+		t.Fatalf("want Metadata + Tensors sections, got %d", len(fd.Sections))
+	}
+}
+
+func TestJSONAdapterSemanticAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.json")
+	b := filepath.Join(dir, "b.json")
+	_ = os.WriteFile(a, []byte(`{"b": 2, "a": {"lr": 0.001, "x": 1}}`), 0o644)
+	_ = os.WriteFile(b, []byte(`{"a": {"x": 1, "lr": 0.0003}, "b": 2, "c": true}`), 0o644)
+
+	fd, err := JSONAdapter(context.Background(), a, b, "cfg.json", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Adapter != "json" || !strings.Contains(fd.Summary, "+1 -0 ~1") {
+		t.Fatalf("unexpected json diff: %+v", fd)
+	}
+
+	// Malformed JSON falls back cleanly to TextAdapter.
+	bad := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(bad, []byte("{not json\n"), 0o644)
+	fb, err := JSONAdapter(context.Background(), a, bad, "cfg.json", t.TempDir())
+	if err != nil || fb.Adapter != "text" {
+		t.Fatalf("malformed json fallback = %+v err=%v", fb, err)
+	}
+}
+
+func TestSVGAndAudioAdaptersAndWebAssets(t *testing.T) {
+	dir := t.TempDir()
+	scratch := t.TempDir()
+
+	svgA := filepath.Join(dir, "a.svg")
+	svgB := filepath.Join(dir, "b.svg")
+	_ = os.WriteFile(svgA, []byte(`<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>`), 0o644)
+	_ = os.WriteFile(svgB, []byte(`<svg viewBox="0 0 10 10"><rect width="10" height="10"/><circle cx="5" cy="5" r="2"/></svg>`), 0o644)
+	svgFD, err := SVGAdapter(context.Background(), svgA, svgB, "icon.svg", scratch)
+	if err != nil || svgFD.Adapter != "svg" || len(svgFD.Sections) < 2 {
+		t.Fatalf("svg diff = %+v err=%v", svgFD, err)
+	}
+
+	mkWAV := func(name string, freq float64) string {
+		p := filepath.Join(dir, name)
+		const sr = 8000
+		const n = 800
+		var buf bytes.Buffer
+		buf.WriteString("RIFF")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(36+n*2))
+		buf.WriteString("WAVEfmt ")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(sr))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(sr*2))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+		buf.WriteString("data")
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(n*2))
+		for i := 0; i < n; i++ {
+			s := math.Sin(2 * math.Pi * freq * float64(i) / float64(sr))
+			_ = binary.Write(&buf, binary.LittleEndian, int16(s*20000))
+		}
+		_ = os.WriteFile(p, buf.Bytes(), 0o644)
+		return p
+	}
+	wavA := mkWAV("a.wav", 440)
+	wavB := mkWAV("b.wav", 660)
+	audFD, err := AudioAdapter(context.Background(), wavA, wavB, "tone.wav", scratch)
+	if err != nil || audFD.Adapter != "audio" {
+		t.Fatalf("audio diff = %+v err=%v", audFD, err)
+	}
+	hasWave := false
+	for _, s := range audFD.Sections {
+		if s.Kind == KindAudio && s.DiffFile != "" {
+			if _, statErr := os.Stat(s.DiffFile); statErr == nil {
+				hasWave = true
+			}
+		}
+	}
+	if !hasWave {
+		t.Fatalf("expected generated WAV waveform PNG in %+v", audFD.Sections)
+	}
+
+	// Verify WebHandler rewrites both SVG (with sandbox CSP) and Audio assets cleanly!
+	h, err := WebHandler(Report{Version: 1, From: "v1", To: "v2", Files: []FileDiff{*svgFD, *audFD}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/assets/img-1", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("SVG asset response = %d csp=%q", rec.Code, rec.Header().Get("Content-Security-Policy"))
+	}
+}
+
+func TestArchivePDFAndNPYAdapters(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// 1. Archive (.zip + .tar.gz)
+	mkZip := func(name string, m map[string]string) string {
+		p := filepath.Join(dir, name)
+		f, _ := os.Create(p)
+		zw := zip.NewWriter(f)
+		for k, v := range m {
+			w, _ := zw.Create(k)
+			_, _ = w.Write([]byte(v))
+		}
+		_ = zw.Close()
+		_ = f.Close()
+		return p
+	}
+	z1 := mkZip("a.zip", map[string]string{"a.txt": "v1", "old.txt": "bye"})
+	z2 := mkZip("b.zip", map[string]string{"a.txt": "v2-longer", "new.txt": "hi"})
+	zFD, err := ArchiveAdapter(ctx, z1, z2, "pkg.zip", t.TempDir())
+	if err != nil || zFD.Adapter != "archive" || !strings.Contains(zFD.Summary, "+1 -1 ~1") {
+		t.Fatalf("zip archive diff = %+v err=%v", zFD, err)
+	}
+
+	mkTGZ := func(name string, content string) string {
+		p := filepath.Join(dir, name)
+		f, _ := os.Create(p)
+		gw := gzip.NewWriter(f)
+		tw := tar.NewWriter(gw)
+		_ = tw.WriteHeader(&tar.Header{Name: "app.txt", Mode: 0o644, Size: int64(len(content))})
+		_, _ = tw.Write([]byte(content))
+		_ = tw.Close()
+		_ = gw.Close()
+		_ = f.Close()
+		return p
+	}
+	t1 := mkTGZ("a.tar.gz", "hello")
+	t2 := mkTGZ("b.tar.gz", "hello world")
+	tFD, err := ArchiveAdapter(ctx, t1, t2, "rel.tar.gz", t.TempDir())
+	if err != nil || tFD.Adapter != "archive" || !strings.Contains(tFD.Summary, "~1") {
+		t.Fatalf("tar.gz archive diff = %+v err=%v", tFD, err)
+	}
+
+	// 2. PDF
+	pdfA := filepath.Join(dir, "a.pdf")
+	pdfB := filepath.Join(dir, "b.pdf")
+	_ = os.WriteFile(pdfA, []byte("%PDF-1.7\n<< /Type /Page /Title (Draft) >>\nstream\n(Hello v1) Tj\nendstream\n%%EOF\n"), 0o644)
+	_ = os.WriteFile(pdfB, []byte("%PDF-1.7\n<< /Type /Page /Title (Final) >>\n<< /Type /Page >>\nstream\n(Hello v2) Tj\nendstream\n%%EOF\n"), 0o644)
+	pFD, err := PDFAdapter(ctx, pdfA, pdfB, "doc.pdf", t.TempDir())
+	if err != nil || pFD.Adapter != "pdf" || !strings.Contains(pFD.Summary, "1 → 2 page(s)") {
+		t.Fatalf("pdf diff = %+v err=%v", pFD, err)
+	}
+
+	// 3. NPY
+	mkNPY := func(name, descr, shape string) string {
+		p := filepath.Join(dir, name)
+		d := "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + shape + ", }\n"
+		var buf bytes.Buffer
+		buf.Write([]byte("\x93NUMPY\x01\x00"))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(len(d)))
+		buf.WriteString(d)
+		buf.Write(make([]byte, 16))
+		_ = os.WriteFile(p, buf.Bytes(), 0o644)
+		return p
+	}
+	n1 := mkNPY("a.npy", "<f4", "(64, 128)")
+	n2 := mkNPY("b.npy", "<f2", "(128, 256)")
+	nFD, err := NPYAdapter(ctx, n1, n2, "arr.npy", t.TempDir())
+	if err != nil || nFD.Adapter != "npy" || !strings.Contains(nFD.Summary, "<f4 [64, 128] → <f2 [128, 256]") {
+		t.Fatalf("npy diff = %+v err=%v", nFD, err)
+	}
+}

@@ -79,6 +79,8 @@ func RenderTerminal(w io.Writer, report Report) {
 				renderTable(w, s)
 			case KindImage:
 				renderImage(w, s)
+			case KindAudio:
+				renderAudio(w, s)
 			case KindMarkdown:
 				for _, line := range strings.Split(s.Body, "\n") {
 					fmt.Fprintf(w, "    %s\n", line)
@@ -177,6 +179,16 @@ func renderImage(w io.Writer, s Section) {
 	fmt.Fprintf(w, "    image%s — run with --web to inspect\n", detail)
 	if s.DiffFile != "" {
 		fmt.Fprintf(w, "    diff: %s\n", s.DiffFile)
+	}
+}
+
+func renderAudio(w io.Writer, s Section) {
+	if s.Title != "" {
+		fmt.Fprintf(w, "  %s\n", s.Title)
+	}
+	fmt.Fprintln(w, "    audio — run with --web to listen and inspect waveforms")
+	if s.DiffFile != "" {
+		fmt.Fprintf(w, "    waveform: %s\n", s.DiffFile)
 	}
 }
 

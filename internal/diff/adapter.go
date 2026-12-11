@@ -17,23 +17,34 @@ type AdapterFunc func(ctx context.Context, oldPath, newPath, path, scratch strin
 
 func builtinAdapters() map[string]AdapterFunc {
 	return map[string]AdapterFunc{
-		"text":    TextAdapter,
-		"binary":  BinaryAdapter,
-		"csv":     CSVAdapter,
-		"ipynb":   IPYNBAdapter,
-		"parquet": ParquetAdapter,
-		"sqlite":  SQLiteAdapter,
-		"image":   ImageAdapter,
+		"text":        TextAdapter,
+		"binary":      BinaryAdapter,
+		"csv":         CSVAdapter,
+		"ipynb":       IPYNBAdapter,
+		"parquet":     ParquetAdapter,
+		"sqlite":      SQLiteAdapter,
+		"image":       ImageAdapter,
+		"safetensors": SafetensorsAdapter,
+		"json":        JSONAdapter,
+		"svg":         SVGAdapter,
+		"audio":       AudioAdapter,
+		"archive":     ArchiveAdapter,
+		"pdf":         PDFAdapter,
+		"npy":         NPYAdapter,
 	}
 }
 
 // Extract maps a path to a built-in adapter name.
 func Extract(path string) string {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".tar.gz") {
+		return "archive"
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".ipynb":
 		return "ipynb"
-	case ".parquet":
+	case ".parquet", ".pq":
 		return "parquet"
 	case ".sqlite", ".sqlite3", ".db":
 		return "sqlite"
@@ -41,6 +52,20 @@ func Extract(path string) string {
 		return "csv"
 	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
 		return "image"
+	case ".svg":
+		return "svg"
+	case ".safetensors":
+		return "safetensors"
+	case ".json":
+		return "json"
+	case ".wav", ".flac", ".mp3", ".ogg", ".m4a":
+		return "audio"
+	case ".zip", ".whl", ".jar", ".tar", ".tgz":
+		return "archive"
+	case ".pdf":
+		return "pdf"
+	case ".npy", ".npz":
+		return "npy"
 	}
 	return "text"
 }
