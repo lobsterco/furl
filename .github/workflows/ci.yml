@@ -36,3 +36,40 @@ jobs:
 
       - name: Run test suite (-race)
         run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: furl
+          POSTGRES_PASSWORD: furl_ci_password
+          POSTGRES_DB: furl_web_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: web/go.mod
+          cache: true
+          cache-dependency-path: web/go.sum
+
+      - name: Build & vet furl-web
+        run: |
+          CGO_ENABLED=0 go build ./cmd/furl-web
+          CGO_ENABLED=0 go vet ./...
+
+      - name: Run web & PostgreSQL tests (-race)
+        env:
+          FURL_WEB_TEST_DATABASE_URL: postgres://furl:furl_ci_password@127.0.0.1:5432/furl_web_test?sslmode=disable
+        run: CGO_ENABLED=1 go test -race -count=1 -v ./...

@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: furl
+      POSTGRES_PASSWORD: furl_dev_password
+      POSTGRES_DB: furl_web
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U furl -d furl_web"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    volumes:
+      - furl_web_pgdata:/var/lib/postgresql/data
+
+volumes:
+  furl_web_pgdata:

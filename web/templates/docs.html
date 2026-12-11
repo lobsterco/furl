@@ -1,0 +1,38 @@
+{{define "content"}}
+<section class="mx-auto max-w-6xl px-5 sm:px-8 py-12">
+  <div class="grid lg:grid-cols-12 gap-10 items-start">
+    <aside class="lg:col-span-3 lg:sticky lg:top-20 space-y-1">
+      <div class="px-3 pb-2 font-mono text-[11px] uppercase tracking-wider text-zinc-500">Documentation</div>
+      {{range .Pages}}
+      <a href="/docs/{{.Slug}}"
+         class="block rounded-lg px-3 py-2 text-sm transition-colors {{if eq .Slug $.Page.Slug}}bg-teal-400/12 text-teal-300 font-medium border border-teal-400/25{{else}}text-zinc-400 hover:text-white hover:bg-white/[0.04] border border-transparent{{end}}">
+        {{.Title}}
+      </a>
+      {{end}}
+    </aside>
+
+    <article class="lg:col-span-9 space-y-10 max-w-3xl">
+      <div class="border-b border-white/[0.07] pb-6">
+        <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-white">{{.Page.Title}}</h1>
+        <p class="mt-2.5 text-base text-zinc-400 leading-relaxed">{{.Page.Lead}}</p>
+      </div>
+
+      {{range .Page.Sections}}
+      <div class="space-y-3">
+        <h2 class="text-xl font-semibold text-white">{{.Heading}}</h2>
+        <p class="text-sm leading-relaxed text-zinc-300/90">{{.Body}}</p>
+        {{if .Code}}
+        <div class="relative rounded-xl border border-white/10 bg-[#0B0F14] overflow-hidden">
+          <div class="flex items-center justify-between border-b border-white/[0.06] bg-[#0F141B] px-4 py-1.5 font-mono text-[11px] text-zinc-500">
+            <span>{{.Lang}}</span>
+            <button type="button" onclick="copyText(this.closest('.relative').querySelector('code').textContent, this)" class="text-zinc-400 hover:text-teal-300">Copy</button>
+          </div>
+          <pre class="p-4 font-mono text-xs leading-relaxed text-zinc-200 overflow-x-auto"><code>{{.Code}}</code></pre>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+    </article>
+  </div>
+</section>
+{{end}}

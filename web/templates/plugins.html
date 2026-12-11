@@ -1,0 +1,139 @@
+{{define "content"}}
+<section class="border-b border-white/[0.07] bg-[#0A0D12]">
+  <div class="mx-auto max-w-6xl px-5 sm:px-8 py-12">
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-6">
+      <div>
+        <div class="inline-flex items-center gap-2 font-mono text-xs text-teal-400">
+          <span>Plugin Discovery</span>
+          <span class="text-zinc-600">·</span>
+          <span class="text-zinc-400">{{.BuiltinCount}} built-in, {{.CommCount}} ecosystem</span>
+        </div>
+        <h1 class="mt-2 text-3xl sm:text-4xl font-bold tracking-tight text-white">Semantic diff plugins</h1>
+        <p class="mt-2 text-sm sm:text-base text-zinc-400 max-w-2xl">
+          Search by file extension, domain, or adapter name. Every plugin speaks the same JSON <code class="text-zinc-200">v1</code> protocol and renders in terminal, <code class="text-zinc-200">--json</code>, and <code class="text-zinc-200">--web</code>.
+        </p>
+      </div>
+      <div class="flex items-center gap-3">
+        <a href="/docs/plugins" class="rounded-lg border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] px-3.5 py-2 text-xs font-medium text-zinc-200 transition-colors">
+          Authoring guide
+        </a>
+        <button type="button" onclick="document.getElementById('publish-panel').classList.toggle('hidden')"
+          class="rounded-lg bg-teal-400 hover:bg-teal-300 text-[#061210] px-4 py-2 text-xs font-semibold transition-colors">
+          + Publish plugin
+        </button>
+      </div>
+    </div>
+
+    <!-- Collapsible Publish Plugin Drawer (HTMX POST) -->
+    <div id="publish-panel" class="hidden mt-8 rounded-xl border border-teal-400/25 bg-[#0D1117] p-6">
+      <div class="flex items-center justify-between mb-4">
+        <div>
+          <h2 class="text-base font-semibold text-white">Register a semantic diff plugin</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Add your <code class="text-zinc-200">furl-diff-*</code> executable to the live registry and <code class="text-zinc-200">/plugins.json</code>.</p>
+        </div>
+        <button type="button" onclick="document.getElementById('publish-panel').classList.add('hidden')" class="text-xs text-zinc-500 hover:text-zinc-200 font-mono">Close ✕</button>
+      </div>
+
+      <form hx-post="/plugins/submit" hx-target="#submit-feedback" hx-swap="innerHTML" class="grid sm:grid-cols-2 gap-4 text-sm">
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">Plugin name *</label>
+          <input name="name" required placeholder="furl-diff-h5" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">Author / org *</label>
+          <input name="author" required placeholder="your-github-handle" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">Extensions (comma-separated) *</label>
+          <input name="extensions" required placeholder=".h5, .hdf5" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">Category</label>
+          <select name="category" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white focus:border-teal-400 focus:outline-none">
+            <option value="ml">ML &amp; Weights</option>
+            <option value="data">Data &amp; Tables</option>
+            <option value="media">Media &amp; Vision</option>
+            <option value="documents">Documents</option>
+            <option value="code">Code</option>
+          </select>
+        </div>
+        <div class="sm:col-span-2">
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">One-line summary *</label>
+          <input name="summary" required placeholder="Group hierarchy, dataset shapes, and dtype diffs for HDF5 archives." class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">GitHub repository URL</label>
+          <input name="repo_url" placeholder="https://github.com/you/furl-diff-h5" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block font-mono text-[11px] text-zinc-400 mb-1">Install command (optional)</label>
+          <input name="install_cmd" placeholder="go install github.com/you/furl-diff-h5@latest" class="w-full rounded-lg border border-white/10 bg-[#080A0D] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-teal-400 focus:outline-none" />
+        </div>
+        <div class="sm:col-span-2 flex items-center justify-between gap-4 pt-1">
+          <div id="submit-feedback" class="flex-1"></div>
+          <button type="submit" class="shrink-0 rounded-lg bg-teal-400 hover:bg-teal-300 text-[#061210] px-4 py-2 text-xs font-semibold transition-colors">
+            Submit plugin
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</section>
+
+<!-- LIVE HTMX FILTER BAR + GRID -->
+<section class="mx-auto max-w-6xl px-5 sm:px-8 py-10">
+  <form id="plugin-filters"
+        hx-get="/plugins/partial"
+        hx-target="#plugin-grid"
+        hx-trigger="input changed delay:150ms from:#q-input, change from:select, pluginCreated from:body"
+        hx-push-url="false"
+        class="flex flex-col md:flex-row gap-3">
+    <div class="relative flex-1">
+      <input id="q-input" name="q" type="search" value="{{.Filter.Query}}"
+             placeholder="Search plugins, extensions (.parquet, .safetensors), or tags..."
+             class="w-full rounded-lg border border-white/10 bg-[#0D1117] pl-9 pr-4 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-teal-400 focus:outline-none" />
+      <svg class="pointer-events-none absolute left-3 top-3 h-4 w-4 text-zinc-500" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M8.5 3.5a5 5 0 100 10 5 5 0 000-10zM2 8.5a6.5 6.5 0 1111.58 4.02l3.95 3.95a.75.75 0 11-1.06 1.06l-3.95-3.95A6.5 6.5 0 012 8.5z" clip-rule="evenodd"/></svg>
+    </div>
+
+    <div class="flex flex-wrap sm:flex-nowrap gap-2.5">
+      <select name="origin" class="rounded-lg border border-white/10 bg-[#0D1117] px-3 py-2.5 text-xs font-mono text-zinc-200 focus:border-teal-400 focus:outline-none">
+        <option value="" {{if eq .Filter.Origin ""}}selected{{end}}>All origins</option>
+        <option value="builtin" {{if eq .Filter.Origin "builtin"}}selected{{end}}>Built-in</option>
+        <option value="community" {{if eq .Filter.Origin "community"}}selected{{end}}>Ecosystem</option>
+      </select>
+
+      <select name="category" class="rounded-lg border border-white/10 bg-[#0D1117] px-3 py-2.5 text-xs font-mono text-zinc-200 focus:border-teal-400 focus:outline-none">
+        <option value="" {{if eq .Filter.Category ""}}selected{{end}}>All categories</option>
+        <option value="ml" {{if eq .Filter.Category "ml"}}selected{{end}}>ML &amp; Weights</option>
+        <option value="data" {{if eq .Filter.Category "data"}}selected{{end}}>Data &amp; Tables</option>
+        <option value="media" {{if eq .Filter.Category "media"}}selected{{end}}>Media &amp; Vision</option>
+        <option value="documents" {{if eq .Filter.Category "documents"}}selected{{end}}>Documents</option>
+        <option value="code" {{if eq .Filter.Category "code"}}selected{{end}}>Code</option>
+      </select>
+
+      <select name="sort" class="rounded-lg border border-white/10 bg-[#0D1117] px-3 py-2.5 text-xs font-mono text-zinc-200 focus:border-teal-400 focus:outline-none">
+        <option value="featured" {{if or (eq .Filter.Sort "") (eq .Filter.Sort "featured")}}selected{{end}}>Sort: Featured</option>
+        <option value="downloads" {{if eq .Filter.Sort "downloads"}}selected{{end}}>Sort: Downloads</option>
+        <option value="newest" {{if eq .Filter.Sort "newest"}}selected{{end}}>Sort: Newest</option>
+      </select>
+    </div>
+  </form>
+
+  <!-- Quick extension pills -->
+  <div class="mt-4 flex flex-wrap items-center gap-1.5 text-xs font-mono">
+    <span class="text-zinc-500 mr-1">Extensions:</span>
+    {{range (list ".parquet" ".safetensors" ".ipynb" ".sqlite" ".png" ".pdf" ".onnx" ".wav")}}
+    <button type="button"
+            onclick="const inp=document.getElementById('q-input'); inp.value='{{.}}'; htmx.trigger(inp, 'input');"
+            class="rounded-md border border-white/[0.08] bg-white/[0.03] hover:border-teal-400/40 hover:text-teal-300 px-2 py-0.5 text-zinc-400 transition-colors">{{.}}</button>
+    {{end}}
+    <button type="button"
+            onclick="const inp=document.getElementById('q-input'); inp.value=''; htmx.trigger(inp, 'input');"
+            class="ml-1 text-zinc-500 hover:text-zinc-200 underline">clear</button>
+  </div>
+
+  <div id="plugin-grid" class="mt-8 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+    {{template "plugin_grid.html" .}}
+  </div>
+</section>
+{{end}}
