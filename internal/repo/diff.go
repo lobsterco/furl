@@ -263,7 +263,7 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	}
 	if usedHeaderPrefix && fd.Adapter == "binary" {
 		// Adapter rejected a truncated prefix file and fell back to BinaryAdapter:
-		// report true manifest byte sizes instead of the truncated prefix size.
+		// report true manifest byte sizes everywhere instead of the truncated prefix size.
 		var before, after int64
 		if change.Old != nil {
 			before = change.Old.Size
@@ -273,6 +273,13 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 		}
 		fd.Summary = fmt.Sprintf("binary %d → %d bytes", before, after)
 		fd.Stats = map[string]any{"bytes_before": before, "bytes_after": after}
+		fd.Sections = []diff.Section{{
+			Kind:  diff.KindKV,
+			Title: "Binary",
+			Items: []diff.KVItem{
+				{Op: "mod", Key: "bytes", OldValue: fmt.Sprint(before), Value: fmt.Sprint(after)},
+			},
+		}}
 		return fd, nil
 	}
 	if fd.Adapter == "" {
