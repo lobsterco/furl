@@ -1,0 +1,70 @@
+# Agent Instructions for `furl`
+
+Single-binary, zero-CGo Go version control and workspace snapshot engine backed directly by object storage (`s3://`, `r2://`, `gs://`, `file://`). Read [`DESIGN.md`](DESIGN.md) for the overall architecture and [`docs/`](docs/) for wire/storage contracts.
+
+## How to Work Through This Repo
+
+1. **Follow [`ROADMAP.md`](ROADMAP.md) sequentially.** Do not jump ahead to later steps before the current step's acceptance tests pass.
+2. **Read the linked spec doc in `docs/` before writing any package.** Treat the exact byte layouts, JSON field names, SQLite DDL, and error sentinels in `docs/` as binding contracts—do not invent alternative formats or field names.
+3. **Keep packages decoupled:**
+   - `internal/store` has zero imports from other `internal/` packages.
+   - `internal/chunk`, `internal/manifest`, `internal/view`, and `internal/workspace` do not import `internal/repo` or `cmd/furl`.
+   - `internal/diff` talks only to materialized file paths, `internal/manifest`, and a minimal chunk/file fetcher interface.
+
+## Go Toolchain & Dependency Rules
+
+- **Go version:** `1.27.3` (via `mise.toml`; run via `mise exec -- go ...`).
+- **Zero CGo:** Every build and test MUST succeed with `CGO_ENABLED=0`. Never add CGo dependencies (e.g., never use `mattn/go-sqlite3`).
+- **Approved external dependencies only:**
+  - `github.com/aws/aws-sdk-go-v2` (+ `config`, `service/s3`, `aws`) — **never AWS SDK v1**
+  - `github.com/klauspost/compress` (zstd)
+  - `github.com/zeebo/blake3`
+  - `github.com/jotfs/fastcdc-go` (or internal FastCDC implementation)
+  - `modernc.org/sqlite`
+  - `github.com/parquet-go/parquet-go`
+  - `golang.org/x/sys` (for APFS `Clonefile` / Linux `FICLONE` reflinks)
+  - `golang.org/x/sync` (`errgroup` for bounded concurrency)
+  - Small pure-Go TOML parser (e.g., `github.com/BurntSushi/toml`) when implementing Step 9 `.furl/diff.toml`
+- Do not pull in heavy CLI frameworks if stdlib `flag` + a clean subcommand router keeps `cmd/furl` small and dependency-light.
+
+## Invariants Never to Violate
+
+- **No mutable remote DB:** `.furl/state.db` is strictly local and rebuildable; never upload it to `Store`.
+- **SQLite concurrency:** Always open `state.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
+- **No mutable hardlinks:** Use OS CoW reflinks (`clonefile` / `FICLONE`) with buffered copy fallback—never `os.Link` for writable checkout files.
+- **Sparse-snapshot safety:** Files absent on disk outside a checkout's materialized view are carried forward untouched from the parent manifest—never treated as deletions.
+- **Zero secrets committed:** Never commit AWS credentials, bucket names with private data, or API keys.
+
+## Required Checks
+
+From the repository root:
+
+```sh
+CGO_ENABLED=0 mise exec -- go build ./cmd/furl
+CGO_ENABLED=0 mise exec -- go vet ./...
+CGO_ENABLED=0 mise exec -- go test -race -count=1 ./...
+gofmt -l .                                  # must print nothing
+```
+
+## Traps discovered while building this
+
+- **S3 answers `If-Match` on a missing key with 404, not 412.** RustFS and AWS both do. The S3 backend normalizes that to `ErrPreconditionFailed` so it matches the local backend; without it, two backends disagree about the same operation. `ErrNoBucket` is split out from `ErrNotFound` for the same reason — a 404 alone cannot tell you which one happened.
+- **GCS cannot be reached through its S3-interop API.** That endpoint does not honour `If-Match`/`If-None-Match` on `PUT`; GCS uses `ifGenerationMatch`. Forcing GCS through the S3 backend would silently break ref updates, so `gs://` is a native backend that maps create-once to `DoesNotExist`, CAS to `GenerationMatch`, and uses the object **generation** as the ETag. Never "simplify" it onto the S3 client.
+- **Put cleanup on test teardown, not inline.** `storetest.Cleanup` registers a `t.Cleanup`; calling it inline at the start of a test deletes nothing and leaks objects into a real bucket.
+- **A listening port is not readiness.** RustFS opens its port while still initialising and answers 503 for a short window. Tests poll a signed `ListBuckets`, not a TCP connect.
+- **`init` must be atomic.** A failure after `.furl/` is created (a missing bucket, an unreachable endpoint) used to leave a half-initialised repo that blocked every retry with "already a furl repository". `Init` now removes the directory it created on any error.
+- **furl never creates buckets.** A typo in a bucket name should fail loudly, not silently provision a bucket. Use `scripts/s3mkbucket` or the emulator script.
+- **Always re-verify `IsAncestor` on every `Push` CAS retry.** Re-reading the new remote ETag after `ErrPreconditionFailed` without re-checking ancestry lets a losing racer silently overwrite the winner's commit.
+- **`ViewSpec.Shrink` must preserve `Full=true` and record chronological `Rules`.** Clearing `Full` on `shed data/**` unmaterializes the rest of the repo; ordered `Rules` (`pattern` / `!pattern`) ensure `shed` followed by `unfurl` (and vice versa) follow last-action-wins.
+- **Unmaterialized incoming changes need `BringOverrides`.** When a sparse checkout runs `furl bring <ref> --incoming`, paths outside the active view are recorded in `checkout.json`'s `bring_overrides` so `furl snap` preserves the remote's update with zero downloads instead of reverting it to local `HEAD`.
+- **Materialization must handle file↔directory transitions and coalesce range reads.** Process deletions (and prune empty parents) before writes, clear colliding ancestors/dirs before creating files, and prefetch chunks via `chunk.Coalesce` + `errgroup` (skipping per-file `fsync` on working-tree files).
+- **Never prune `.furl` during directory walks.** `.furl/views/**` and `.furl/diff.toml` are tracked inside `.furl/` while runtime subdirectories (`cache`, `local-store`, `work`, `bring`) are pruned explicitly. `Ignore.MayPrune(".furl")` must always return `false`.
+- **Never mutate the local ref before checking ancestry in `Pull`.** Check `IsAncestor` first so a diverged `pull` leaves the local ref intact and directs the user to `furl bring remote/<branch>`.
+- **A stat cache is not a store.** `furl status` records chunk hashes without writing pack bytes. If `snap` trusts that cache blindly it produces a manifest pointing at chunks that do not exist. `snap` re-reads such files and `verifyStaged` refuses to write an incomplete snapshot. Keep both.
+- **`flag` stops at the first positional.** Every command uses `parseArgs` so `furl fork exp-1 --view dev` and `furl fork --view dev exp-1` behave the same. Do not reintroduce a bare `fs.Parse(args)` in a command that takes positionals.
+- **Never hardlink workspace files.** Reflinks (`clonefile`, `FICLONE`) are copy-on-write and safe to mutate; hardlinks share an inode and would let one fork corrupt another.
+- **Unmaterialized is not deleted.** Outside a checkout's view, a missing file is carried forward from the parent manifest. Only paths inside the view participate in delete detection.
+- **Refs are per tier.** Local refs live in `.furl/local-store`; remote refs live in the remote. `push` copies objects first, then CAS-updates the remote ref. Do not route refs through the read-through layer.
+- **Anchor enclosing Git ignores on `RepoRoot`, not `CheckoutDir`.** Forked checkouts live at `<repoRoot>/.furl/work/<branch>`; computing `relToGit` from `CheckoutDir` makes `.furl/` in `.git/info/exclude` ignore every file in the fork.
+- **Verify source stat + `FileHash` before CoW-reflinking on fork.** Blindly reflinking from the parent checkout leaks uncommitted dirty files into a fresh branch.
+- **Keep `repo.Open()` zero-network.** Sync only local indexes on open (`SyncLocalIndexes`) and lazily sync remote indexes on chunk miss so `status`/`ls`/`tree`/`log` stay fast and work offline.

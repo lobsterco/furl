@@ -1,0 +1,307 @@
+package chunk
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/klauspost/compress/zstd"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
+	"github.com/lobsterco/furl/internal/store"
+	"github.com/zeebo/blake3"
+)
+
+const (
+	packMagic        = "FURLPACK"
+	packTrailerMagic = "KCAPLRUF"
+	packHeaderLen    = 12
+	packTrailerLen   = 12
+
+	// TargetPackBytes is the point a pack is flushed; MaxPackBytes is the
+	// hard ceiling a single oversized chunk may push a pack to.
+	TargetPackBytes = 8 << 20
+	MaxPackBytes    = 16 << 20
+)
+
+// Compression identifiers stored per chunk.
+const (
+	CompressionNone = 0
+	CompressionZstd = 1
+)
+
+// ErrCorruptChunk means stored bytes did not match their declared hash/length.
+var ErrCorruptChunk = errors.New("chunk: corrupt chunk data")
+
+// PackEntry locates one chunk inside a pack.
+type PackEntry struct {
+	Hash        string `json:"hash"`
+	Offset      int64  `json:"offset"`
+	StoredLen   int64  `json:"stored_len"`
+	RawLen      int64  `json:"raw_len"`
+	Compression int    `json:"compression"`
+}
+
+// PackInfo describes a finished pack and the chunks it holds.
+type PackInfo struct {
+	PackHash string
+	PackSize int64
+	Entries  []PackEntry
+}
+
+type packFooter struct {
+	Version int         `json:"version"`
+	Entries []PackEntry `json:"entries"`
+}
+
+// PackWriter accumulates chunks and flushes them into immutable pack objects.
+type PackWriter struct {
+	st        store.Store
+	cipher    *furlcrypto.Cipher
+	enc       *zstd.Encoder
+	buf       bytes.Buffer
+	entries   []PackEntry
+	seen      map[string]struct{}
+	seenAll   map[string]struct{}
+	packs     []PackInfo
+	threshold int
+}
+
+// NewPackWriter creates an unencrypted pack writer targeting the default pack size.
+func NewPackWriter(st store.Store) (*PackWriter, error) {
+	return NewPackWriterWithCipher(st, nil)
+}
+
+// NewPackWriterWithCipher creates a pack writer that optionally seals chunks
+// and pack footers using cipher (nil = plaintext).
+func NewPackWriterWithCipher(st store.Store, cipher *furlcrypto.Cipher) (*PackWriter, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	w := &PackWriter{st: st, cipher: cipher, enc: enc, threshold: TargetPackBytes, seenAll: make(map[string]struct{})}
+	w.reset()
+	return w, nil
+}
+
+// Has reports whether the writer has staged this chunk, either in the pack it
+// is currently filling or in one it already flushed.
+func (w *PackWriter) Has(hash string) bool {
+	_, ok := w.seenAll[hash]
+	return ok
+}
+
+func (w *PackWriter) reset() {
+	w.buf.Reset()
+	w.buf.WriteString(packMagic)
+	_ = binary.Write(&w.buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&w.buf, binary.LittleEndian, uint16(0))
+	w.entries = nil
+	w.seen = make(map[string]struct{})
+}
+
+// Add appends one chunk, deduplicating against chunks already in the current
+// pack. Flushing is triggered automatically once the pack reaches its target.
+func (w *PackWriter) Add(hash [32]byte, raw []byte) error {
+	key := fmt.Sprintf("%x", hash[:])
+	if _, ok := w.seen[key]; ok {
+		return nil
+	}
+	stored, compression := raw, CompressionNone
+	if len(raw) > 0 {
+		compressed := w.enc.EncodeAll(raw, nil)
+		if len(compressed) < len(raw) {
+			stored, compression = compressed, CompressionZstd
+		}
+	}
+	if w.cipher != nil {
+		var err error
+		stored, err = w.cipher.Seal(furlcrypto.DomainChunk, "chunk:"+key, stored)
+		if err != nil {
+			return err
+		}
+	}
+	if w.buf.Len()+len(stored) > MaxPackBytes && len(w.entries) > 0 {
+		if err := w.Flush(context.Background()); err != nil {
+			return err
+		}
+	}
+	entry := PackEntry{
+		Hash:        key,
+		Offset:      int64(w.buf.Len()),
+		StoredLen:   int64(len(stored)),
+		RawLen:      int64(len(raw)),
+		Compression: compression,
+	}
+	w.buf.Write(stored)
+	w.entries = append(w.entries, entry)
+	w.seen[key] = struct{}{}
+	w.seenAll[key] = struct{}{}
+
+	if w.buf.Len() >= w.threshold {
+		return w.Flush(context.Background())
+	}
+	return nil
+}
+
+// Flush writes the current pack (if any) and starts a fresh one.
+func (w *PackWriter) Flush(ctx context.Context) error {
+	if len(w.entries) == 0 {
+		return nil
+	}
+	footer, err := json.Marshal(packFooter{Version: 1, Entries: w.entries})
+	if err != nil {
+		return err
+	}
+	compressedFooter := w.enc.EncodeAll(footer, nil)
+	if w.cipher != nil {
+		compressedFooter, err = w.cipher.Seal(furlcrypto.DomainChunk, "pack-footer", compressedFooter)
+		if err != nil {
+			return err
+		}
+	}
+	var tail [packTrailerLen]byte
+	binary.LittleEndian.PutUint32(tail[:4], uint32(len(compressedFooter)))
+	copy(tail[4:], packTrailerMagic)
+
+	body := make([]byte, 0, w.buf.Len()+len(compressedFooter)+packTrailerLen)
+	body = append(body, w.buf.Bytes()...)
+	body = append(body, compressedFooter...)
+	body = append(body, tail[:]...)
+
+	sum := blake3.Sum256(body)
+	packHash := fmt.Sprintf("%x", sum[:])
+	key := "packs/" + packHash + ".pack"
+	if _, err := w.st.PutIfAbsent(ctx, key, bytes.NewReader(body)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		return err
+	}
+	w.packs = append(w.packs, PackInfo{PackHash: packHash, PackSize: int64(len(body)), Entries: w.entries})
+	w.reset()
+	return nil
+}
+
+// Packs returns the packs written so far.
+func (w *PackWriter) Packs() []PackInfo { return w.packs }
+
+func decodeAll(dec *zstd.Decoder, data []byte) ([]byte, error) {
+	return dec.DecodeAll(data, nil)
+}
+
+// ReadPackFooter recovers a pack's entries from its trailing bytes, without
+// downloading the pack payload.
+func ReadPackFooter(ctx context.Context, st store.Store, packHash string, packSize int64) ([]PackEntry, error) {
+	return ReadPackFooterWithCipher(ctx, st, packHash, packSize, nil)
+}
+
+// ReadPackFooterWithCipher recovers and optionally decrypts a pack's footer.
+func ReadPackFooterWithCipher(ctx context.Context, st store.Store, packHash string, packSize int64, cipher *furlcrypto.Cipher) ([]PackEntry, error) {
+	if packSize < packHeaderLen+packTrailerLen {
+		return nil, fmt.Errorf("chunk: pack %s too small (%d bytes)", packHash, packSize)
+	}
+	key := "packs/" + packHash + ".pack"
+	tail, err := readAllRange(ctx, st, key, packSize-packTrailerLen, packTrailerLen)
+	if err != nil {
+		return nil, err
+	}
+	if string(tail[4:]) != packTrailerMagic {
+		return nil, fmt.Errorf("chunk: pack %s bad trailer magic", packHash)
+	}
+	footerLen := int64(binary.LittleEndian.Uint32(tail[:4]))
+	if footerLen <= 0 || footerLen > packSize-packHeaderLen-packTrailerLen {
+		return nil, fmt.Errorf("chunk: pack %s bad footer length %d", packHash, footerLen)
+	}
+	off := packSize - packTrailerLen - footerLen
+	raw, err := readAllRange(ctx, st, key, off, footerLen)
+	if err != nil {
+		return nil, err
+	}
+	raw, err = cipher.Open(furlcrypto.DomainChunk, "pack-footer", raw)
+	if err != nil {
+		return nil, fmt.Errorf("chunk: decrypt pack %s footer: %w", packHash, err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	plain, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	var f packFooter
+	if err := json.Unmarshal(plain, &f); err != nil {
+		return nil, err
+	}
+	return f.Entries, nil
+}
+
+func readAllRange(ctx context.Context, st store.Store, key string, off, n int64) ([]byte, error) {
+	rc, err := st.GetRange(ctx, key, off, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+// DecodeChunkBytes decompresses and verifies an unencrypted chunk's stored bytes.
+func DecodeChunkBytes(raw []byte, e PackEntry) ([]byte, error) {
+	return DecodeChunkBytesWithCipher(raw, e, nil)
+}
+
+// DecodeChunkBytesWithCipher optionally decrypts (verifying AAD "chunk:<hash>"),
+// decompresses, and verifies a chunk's length and (keyed) BLAKE3 digest.
+func DecodeChunkBytesWithCipher(raw []byte, e PackEntry, cipher *furlcrypto.Cipher) ([]byte, error) {
+	if e.StoredLen == 0 {
+		return []byte{}, nil
+	}
+	payload, err := cipher.Open(furlcrypto.DomainChunk, "chunk:"+e.Hash, raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptChunk, err)
+	}
+	var out []byte
+	switch e.Compression {
+	case CompressionNone:
+		out = payload
+	case CompressionZstd:
+		dec, derr := zstd.NewReader(nil)
+		if derr != nil {
+			return nil, derr
+		}
+		defer dec.Close()
+		out, err = dec.DecodeAll(payload, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorruptChunk, err)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown compression %d", ErrCorruptChunk, e.Compression)
+	}
+	if int64(len(out)) != e.RawLen {
+		return nil, fmt.Errorf("%w: length %d != %d", ErrCorruptChunk, len(out), e.RawLen)
+	}
+	sum := cipher.ChunkID(out)
+	if fmt.Sprintf("%x", sum[:]) != e.Hash {
+		return nil, fmt.Errorf("%w: hash mismatch", ErrCorruptChunk)
+	}
+	return out, nil
+}
+
+// ReadChunk fetches, decompresses and verifies a single unencrypted chunk.
+func ReadChunk(ctx context.Context, st store.Store, packHash string, e PackEntry) ([]byte, error) {
+	return ReadChunkWithCipher(ctx, st, packHash, e, nil)
+}
+
+// ReadChunkWithCipher fetches, optionally decrypts, decompresses, and verifies a chunk.
+func ReadChunkWithCipher(ctx context.Context, st store.Store, packHash string, e PackEntry, cipher *furlcrypto.Cipher) ([]byte, error) {
+	if e.StoredLen == 0 {
+		return []byte{}, nil
+	}
+	raw, err := readAllRange(ctx, st, "packs/"+packHash+".pack", e.Offset, e.StoredLen)
+	if err != nil {
+		return nil, err
+	}
+	return DecodeChunkBytesWithCipher(raw, e, cipher)
+}

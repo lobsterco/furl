@@ -1,0 +1,38 @@
+# furl — Implementation Roadmap
+
+Status of the spike. All nine steps are implemented and covered by tests; the S3 conformance suite is present but only runs when an endpoint is supplied.
+
+| Step | Scope | Status |
+|---|---|---|
+| 1 | Go module, `mise.toml`, CLI skeleton, `.gitignore` | ✅ |
+| 2 | `Store` interface + `localfs` CAS backend + contract tests | ✅ |
+| 3 | FastCDC, `.pack` format, `.idx` codec | ✅ |
+| 4 | 2-level Prolly manifest, snapshots, refs, `.furlignore` | ✅ |
+| 5 | Local SQLite state, LRU chunk cache, CoW reflinks | ✅ |
+| 6 | Named views and sparse-snapshot engine | ✅ |
+| 7 | Local orchestration + all local CLI commands | ✅ |
+| 8 | S3 backend, `clone` / `push` / `pull` | ✅ (S3 contract gated on `FURL_TEST_S3_URI`) |
+| 9 | Pluggable diff engine, built-in adapters, renderers | ✅ |
+
+## Step detail
+
+1. **Module** — `go.mod`, `mise.toml` (Go 1.27.3), `cmd/furl`, zero CGo.
+2. **Store** — `internal/store`: `Store`, sentinel errors, key/ref validation, atomic `localfs` writes with a global lock, `RunStoreContractTests` (including a 16-goroutine CAS race), and an S3 backend with `If-None-Match` / `If-Match` plus `ProbeConditionalWrites`.
+3. **Chunks** — `internal/chunk`: gear-hash FastCDC, BLAKE3, zstd-or-raw selection, `"FURLPACK"`/`"KCAPLRUF"` pack framing with a self-describing footer, corruption detection on read, and `.idx` encoding with range coalescing.
+4. **Manifest** — `internal/manifest`: canonical JSON, inline fast path (≤ 2048 entries), content-defined leaf splitting, leaf-skipping diff, prefix pruning, snapshot/ref/ancestry helpers, and ignore rules.
+5. **Workspace** — `internal/workspace`: primary vs forked `.furl/` layout, SQLite DDL with WAL and `busy_timeout`, stat cache, bounded LRU cache, and platform reflink implementations.
+6. **Views** — `internal/view` + `internal/glob`: `.view` parsing, `@include` with cycle detection, last-match-wins matching, and spec expansion/shrinking.
+7. **Local repo** — `internal/repo`: scan/status/snap, sparse carry-forward, collision guard, fork/switch/drop, unfurl/shed, log/tree.
+8. **Remote** — `internal/repo/sync.go`: clone, push (object copy + CAS ref), pull (fast-forward only).
+9. **Diff** — `internal/diff`: adapter resolution, plugin execution with binary fallback, `v1` schema, six built-in adapters, and terminal/JSON/web renderers.
+
+## Post-spike follow-ups
+
+- **Sparse carry-forward efficiency:** correctness is guaranteed by rebuilding the manifest from carried-forward entries; add Prolly leaf reuse so unmaterialized pages are carried by hash instead of re-encoded.
+- **Garbage collection:** implement `furl prune` with the 24-hour grace window described in `DESIGN.md`.
+- **Row-level SQLite sampling:** current diff compares schemas and row counts; add bounded keyed row deltas.
+- **Web viewer assets:** `--web` currently links generated diff images via `file://`; serve them from the local server instead.
+- **Plugin configuration:** surface per-adapter timeouts and a `furl-diff-*` allowlist in `.furl/diff.toml`.
+- **3-way text merge** and explicit conflict resolution.
+- **Optional restic-style repo encryption** slotted into `config.json`'s `"encryption"` field.
+- **S3 CI lane:** the suite already starts RustFS in Docker; add it to CI with the image pre-pulled.

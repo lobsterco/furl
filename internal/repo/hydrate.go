@@ -1,0 +1,443 @@
+package repo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/internal/workspace"
+)
+
+func jsonMarshal(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// Fetch materializes more of the current commit into the working tree. Target
+// is either a named view (when asView is true or a matching .view exists) or a
+// path/glob to include. Also cancels any pending remote-only deletion for
+// newly fetched paths.
+func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, error) {
+	oldMatcher, err := r.Matcher()
+	if err != nil {
+		return 0, err
+	}
+
+	spec := r.Info.View
+	if asView || viewExists(r.RepoRoot, target) {
+		spec.Views = appendUnique(spec.Views, target)
+	} else {
+		spec.ExpandInclude(target)
+	}
+
+	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return 0, err
+	}
+
+	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return 0, err
+	}
+
+	var toWrite []manifest.Entry
+	for _, e := range entries {
+		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
+			toWrite = append(toWrite, e)
+		}
+	}
+	if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, r.Dir); err != nil {
+		return 0, err
+	}
+
+	// Cancel any pending remote deletion for paths that are now materialized.
+	if len(r.Info.PendingOverrides) > 0 {
+		var kept []workspace.ManifestOverride
+		for _, ov := range r.Info.PendingOverrides {
+			if ov.Deleted && newMatcher.Match(ov.Path) {
+				continue
+			}
+			kept = append(kept, ov)
+		}
+		r.Info.PendingOverrides = kept
+	}
+
+	r.Info.View = spec
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return 0, err
+	}
+	if err := r.register(); err != nil {
+		return 0, err
+	}
+	return len(toWrite), nil
+}
+
+// Evict drops clean, materialized paths from local disk while keeping them in
+// the repository and in future commits.
+func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error) {
+	oldMatcher, err := r.Matcher()
+	if err != nil {
+		return 0, err
+	}
+	spec := r.Info.View
+	spec.Shrink(target)
+
+	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return 0, err
+	}
+
+	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return 0, err
+	}
+
+	var dirty []string
+	removed := 0
+	for _, e := range entries {
+		if !oldMatcher.Match(e.Path) || newMatcher.Match(e.Path) {
+			continue
+		}
+		abs := joinRepo(r.Dir, e.Path)
+		if _, statErr := os.Lstat(abs); statErr != nil {
+			continue
+		}
+		if !force {
+			disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+			if ferr != nil {
+				return 0, ferr
+			}
+			if disk.FileHash != e.FileHash {
+				dirty = append(dirty, e.Path)
+				continue
+			}
+		}
+		removeFileAndEmptyParents(r.Dir, abs)
+		_ = r.DB.DeleteStat(r.checkoutID(), e.Path)
+		removed++
+	}
+
+	if len(dirty) > 0 {
+		sort.Strings(dirty)
+		return 0, fmt.Errorf("repo: refusing to evict modified files: %v (pass --force to discard)", dirty)
+	}
+
+	r.Info.View = spec
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return 0, err
+	}
+	if err := r.register(); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+// Remove marks tracked files for deletion in the next commit. Materialized
+// [local] files are deleted from disk (refusing if modified unless force);
+// unmaterialized [remote] files are queued via PendingOverrides so an 8 GB
+// remote file can be deleted without downloading a byte.
+func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, error) {
+	matcher, err := r.Matcher()
+	if err != nil {
+		return 0, err
+	}
+	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return 0, err
+	}
+
+	var (
+		dirty   []string
+		removed int
+	)
+	for _, e := range entries {
+		if !pathMatchesArg(target, e.Path) {
+			continue
+		}
+		if matcher.Match(e.Path) {
+			abs := joinRepo(r.Dir, e.Path)
+			if _, statErr := os.Lstat(abs); statErr == nil {
+				if !force {
+					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+					if ferr != nil {
+						return 0, ferr
+					}
+					if disk.FileHash != e.FileHash {
+						dirty = append(dirty, e.Path)
+						continue
+					}
+				}
+				removeFileAndEmptyParents(r.Dir, abs)
+				_ = r.DB.DeleteStat(r.checkoutID(), e.Path)
+			}
+			removed++
+			continue
+		}
+		// Unmaterialized [remote] file: record manifest-level deletion with zero download.
+		r.setPendingOverride(workspace.ManifestOverride{Path: e.Path, Deleted: true})
+		removed++
+	}
+
+	if len(dirty) > 0 {
+		sort.Strings(dirty)
+		return 0, fmt.Errorf("repo: refusing to remove modified files: %v (pass --force to discard)", dirty)
+	}
+	if removed == 0 {
+		return 0, fmt.Errorf("repo: %q did not match any tracked file", target)
+	}
+
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return 0, err
+	}
+	if err := r.register(); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+// hydrateViewDefs writes tracked .furl/views/** files into RepoRoot so named
+// views (including default.view) can be evaluated before full materialization.
+func (r *Repo) hydrateViewDefs(ctx context.Context, entries []manifest.Entry) error {
+	var views []manifest.Entry
+	for _, e := range entries {
+		if strings.HasPrefix(e.Path, ".furl/views/") && !e.IsSymlink() {
+			views = append(views, e)
+		}
+	}
+	if len(views) == 0 {
+		return nil
+	}
+	return r.writeEntries(ctx, r.RepoRoot, nil, views, "")
+}
+
+// resolveCheckoutView picks the effective view when the user did not specify
+// --view, --only, or --full: prefer .furl/views/default.view when present,
+// otherwise fall back to fallback.
+func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec) view.ViewSpec {
+	if !spec.IsUnspecified() {
+		return spec
+	}
+	if view.HasDefaultView(r.RepoRoot) {
+		return view.ViewSpec{Views: []string{view.DefaultViewName}}
+	}
+	if !fallback.IsUnspecified() {
+		return fallback
+	}
+	return view.FullSpec()
+}
+
+// FetchFull expands the checkout to the full repository and materializes any
+// remaining files.
+func (r *Repo) FetchFull(ctx context.Context) (int, error) {
+	oldMatcher, err := r.Matcher()
+	if err != nil {
+		return 0, err
+	}
+	spec := view.FullSpec()
+	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return 0, err
+	}
+	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return 0, err
+	}
+	var toWrite []manifest.Entry
+	for _, e := range entries {
+		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
+			toWrite = append(toWrite, e)
+		}
+	}
+	if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, ""); err != nil {
+		return 0, err
+	}
+	r.Info.View = spec
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return 0, err
+	}
+	if err := r.register(); err != nil {
+		return 0, err
+	}
+	return len(toWrite), nil
+}
+
+// Restore resets working-tree files matching paths back to their committed
+// state in HEAD, or copies their exact contents from fromRef (another branch
+// or historical commit) without linking fromRef as a merge parent.
+//
+// When restoring from HEAD, sparse checkouts skip unmaterialized entries unless
+// a path explicitly names them; unchanged on-disk files are skipped cleanly.
+// Untracked files are never deleted.
+func (r *Repo) Restore(ctx context.Context, fromRef string, paths []string) (int, error) {
+	if len(paths) == 0 {
+		return 0, fmt.Errorf("repo: restore requires at least one path (pass . to restore the current directory)")
+	}
+	isHead := fromRef == "" || fromRef == "HEAD"
+	entries, err := r.Tree(ctx, fromRef, "")
+	if err != nil {
+		return 0, err
+	}
+	matcher, err := r.Matcher()
+	if err != nil {
+		return 0, err
+	}
+	cachedStats, err := r.DB.LoadStats(r.checkoutID())
+	if err != nil {
+		return 0, err
+	}
+
+	matchesAny := func(p string) (matched bool, explicit bool) {
+		for _, arg := range paths {
+			if arg == "" {
+				matched = true
+				continue
+			}
+			if arg == p {
+				return true, true
+			}
+			if pathMatchesArg(arg, p) {
+				matched = true
+			}
+		}
+		return matched, false
+	}
+
+	var toWrite []manifest.Entry
+	var expandPaths []string
+	anyMatched := false
+
+	for _, e := range entries {
+		matched, explicit := matchesAny(e.Path)
+		if !matched {
+			continue
+		}
+		inView := matcher.Match(e.Path)
+		if isHead && !inView && !explicit {
+			// Don't hydrate unmaterialized remote files on `furl restore .`
+			continue
+		}
+		anyMatched = true
+		if !inView {
+			expandPaths = append(expandPaths, e.Path)
+		}
+
+		// Skip files that already match the target entry on disk.
+		if inView && r.entryMatchesDisk(e, cachedStats) {
+			continue
+		}
+		toWrite = append(toWrite, e)
+	}
+
+	// Clear any matching pending manifest overrides (e.g. undoing `furl rm`).
+	clearedOverrides := 0
+	if len(r.Info.PendingOverrides) > 0 {
+		var kept []workspace.ManifestOverride
+		for _, ov := range r.Info.PendingOverrides {
+			if m, _ := matchesAny(ov.Path); m {
+				clearedOverrides++
+				anyMatched = true
+				continue
+			}
+			kept = append(kept, ov)
+		}
+		if clearedOverrides > 0 {
+			r.Info.PendingOverrides = kept
+		}
+	}
+
+	if !anyMatched {
+		if isHead {
+			return 0, fmt.Errorf("repo: no tracked paths match %s in HEAD", strings.Join(paths, ", "))
+		}
+		return 0, fmt.Errorf("repo: no tracked paths match %s in %s", strings.Join(paths, ", "), fromRef)
+	}
+
+	if len(toWrite) > 0 {
+		if err := r.writeEntries(ctx, r.Dir, nil, toWrite, ""); err != nil {
+			return 0, err
+		}
+	}
+
+	if len(expandPaths) > 0 || clearedOverrides > 0 {
+		for _, p := range expandPaths {
+			r.Info.View.ExpandInclude(p)
+		}
+		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+			return 0, err
+		}
+		if err := r.register(); err != nil {
+			return 0, err
+		}
+	}
+
+	return len(toWrite) + clearedOverrides, nil
+}
+
+func (r *Repo) entryMatchesDisk(e manifest.Entry, cachedStats map[string]workspace.StatRow) bool {
+	abs := joinRepo(r.Dir, e.Path)
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return false
+	}
+	if e.IsSymlink() {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		target, err := os.Readlink(abs)
+		return err == nil && target == e.LinkTarget
+	}
+	if !fi.Mode().IsRegular() || fi.Size() != e.Size {
+		return false
+	}
+	mode := uint32(0o644)
+	if fi.Mode()&0o111 != 0 {
+		mode = 0o755
+	}
+	if mode != e.Mode {
+		return false
+	}
+	if cached, ok := cachedStats[e.Path]; ok {
+		if cached.MtimeNS == fi.ModTime().UnixNano() && cached.Size == fi.Size() && cached.Inode == workspace.FileInode(fi) && cached.Mode == mode {
+			return cached.FileHash == e.FileHash
+		}
+	}
+	return false
+}
+
+func appendUnique(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+func viewExists(root, name string) bool {
+	_, err := os.Stat(view.ViewPath(root, name))
+	return err == nil
+}

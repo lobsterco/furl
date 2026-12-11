@@ -1,0 +1,1787 @@
+// Command furl is the single-binary entry point for the furl version control
+// and workspace snapshot engine.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	furlconfig "github.com/lobsterco/furl/internal/config"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
+	"github.com/lobsterco/furl/internal/diff"
+	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/internal/view"
+)
+
+var version = "0.1.0-dev"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "furl:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		usage()
+		return nil
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "version", "--version", "-v":
+		fmt.Println("furl", version)
+		return nil
+	case "help", "--help", "-h":
+		usage()
+		return nil
+	case "init":
+		return cmdInit(rest)
+	case "clone":
+		return cmdClone(rest)
+	case "push":
+		return cmdPush(rest)
+	case "pull":
+		return cmdPull(rest)
+	case "status":
+		return cmdStatus(rest)
+	case "commit":
+		return cmdCommit(rest)
+	case "diff":
+		return cmdDiff(rest)
+	case "log":
+		return cmdLog(rest)
+	case "merge":
+		return cmdMerge(rest)
+	case "ls":
+		return cmdLS(rest)
+	case "tree":
+		return cmdTree(rest)
+	case "fetch":
+		return cmdFetch(rest)
+	case "evict":
+		return cmdEvict(rest)
+	case "rm":
+		return cmdRM(rest)
+	case "restore":
+		return cmdRestore(rest)
+	case "check":
+		return cmdCheck(rest)
+	case "clean":
+		return cmdClean(rest)
+	case "key":
+		return cmdKey(rest)
+	case "verify":
+		return cmdVerify(rest)
+	case "config":
+		return cmdConfig(rest)
+	case "watch":
+		return cmdWatch(rest)
+	case "branch":
+		return cmdBranch(rest)
+	case "cd":
+		return cmdCD(rest)
+	case "shell-init":
+		return cmdShellInit(rest)
+	default:
+		usage()
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+func usage() {
+	fmt.Print(`furl — zero-server, S3/GCS-native version control
+
+usage: furl <command> [flags]
+
+Setup & Remote:
+  init [remote]                      initialize a repository (optionally bound to a remote)
+  clone <remote> [dir]               clone a remote repository (uses default.view if present)
+  push                               upload commits and fast-forward the remote branch
+  pull                               fast-forward the current branch from remote
+
+Current branch:
+  status                             working-tree changes, active view, pending merge links
+  commit <msg> [paths...]            record a commit (all changes, or only listed paths)
+  diff [a] [b] [paths...]            semantic diff (--stat, --json, --web)
+  log [-n N]                         commit history
+  merge <ref> [paths...]             3-way report & pull (--incoming, --all, --dry-run, --clear)
+  ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
+  tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
+  fetch <path|--view V|--full>       materialize remote files locally
+  evict <path>                       drop local copy from disk (keeps file in repo)
+  rm <path>                          delete a [local] or [remote] file in the next commit
+  restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
+
+Maintenance & Security:
+  check [--deep] [--remote]          verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
+  clean [--cache|--remote] [--dry-run] reclaim local cache or unreferenced objects older than 24h
+  key [gen|add|ls|rm]                manage age / SSH recipient keys for encrypted repos
+  verify [ref]                       verify SSH commit signature against allowed_signers
+  config [get|set|list] [--global]   view or update user/repo config (inherits Git identity)
+  watch [--since ID] [--once] [--json] poll watermarked push events from the remote
+
+Branches & Workspaces:
+  branch                             list branches, active directories, and dirty state
+  branch fork <name> [--here]        create a branch + CoW directory from HEAD
+  branch cd [name] [-n <new>]        jump to a branch dir (lazily checks out remote branches)
+  branch switch <ref>                switch current folder in-place (1 branch = at most 1 dir)
+  branch rm <name> [-D]              remove forked folder (-D also deletes branch ref)
+  cd [name] [-n <new>]               shorthand for 'furl branch cd' (via 'furl shell-init')
+  shell-init <zsh|bash|fish>         print shell wrapper enabling 'furl cd'
+
+Run "furl <command> --help" for command flags.
+`)
+}
+
+func open() (*repo.Repo, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return repo.Open(wd)
+}
+
+// resolveRepoPath resolves a user-supplied path or glob relative to the
+// current working directory into a checkout-relative slash path.
+func resolveRepoPath(r *repo.Repo, arg string) (string, error) {
+	arg = strings.Trim(arg, " \t\r\n\v\f")
+	if arg == "" {
+		return "", nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	// Resolve symlinks on both checkout dir and wd (macOS /var -> /private/var).
+	checkoutAbs := r.Dir
+	if resolved, e := filepath.EvalSymlinks(checkoutAbs); e == nil {
+		checkoutAbs = resolved
+	}
+	wdAbs := wd
+	if resolved, e := filepath.EvalSymlinks(wdAbs); e == nil {
+		wdAbs = resolved
+	}
+	relWD, err := filepath.Rel(checkoutAbs, wdAbs)
+	if err != nil || strings.HasPrefix(relWD, "..") {
+		relWD = "."
+	}
+	relWD = filepath.ToSlash(relWD)
+
+	if strings.ContainsAny(arg, "*?[") {
+		clean := strings.TrimPrefix(filepath.ToSlash(arg), "./")
+		if relWD != "." && !strings.HasPrefix(clean, "/") {
+			return relWD + "/" + clean, nil
+		}
+		return strings.TrimPrefix(clean, "/"), nil
+	}
+
+	var target string
+	if filepath.IsAbs(arg) {
+		target = arg
+	} else {
+		target = filepath.Join(wdAbs, arg)
+	}
+	rel, err := filepath.Rel(checkoutAbs, target)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", fmt.Errorf("path %q is outside repository root %s", arg, r.Dir)
+	}
+	if rel == "." {
+		return "", nil
+	}
+	return strings.TrimSuffix(rel, "/"), nil
+}
+
+func resolveRepoPaths(r *repo.Repo, args []string) ([]string, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var out []string
+	for _, a := range args {
+		rp, err := resolveRepoPath(r, a)
+		if err != nil {
+			return nil, err
+		}
+		if rp == "" {
+			// "." at repo root means the entire repository (unfiltered).
+			return nil, nil
+		}
+		out = append(out, rp)
+	}
+	return out, nil
+}
+
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	return fs
+}
+
+// parseArgs accepts flags and positionals in any order. The stdlib flag
+// package stops at the first non-flag argument, which would make
+// `furl branch fork exp-1 --view dev` silently drop the view.
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	rest := args
+	for {
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		remaining := fs.Args()
+		if len(remaining) == 0 {
+			return pos, nil
+		}
+		pos = append(pos, remaining[0])
+		rest = remaining[1:]
+	}
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		part = strings.Trim(part, " \t\r\n\v\f")
+		if part != "" {
+			*s = append(*s, part)
+		}
+	}
+	return nil
+}
+
+func specFromFlags(views, only []string, full bool) view.ViewSpec {
+	if full {
+		return view.FullSpec()
+	}
+	if len(views) == 0 && len(only) == 0 {
+		return view.ViewSpec{}
+	}
+	return view.ViewSpec{Views: views, Include: only}
+}
+
+func cmdInit(args []string) error {
+	fs := newFlagSet("init")
+	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
+	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	encrypt := fs.Bool("encrypt", false, "enable at-rest envelope encryption (age / SSH keys)")
+	noGitignore := fs.Bool("no-gitignore", false, "do not honor .gitignore files alongside .furlignore")
+	sign := fs.Bool("sign", false, "require SSH-signed commits in this repository")
+	var recipients stringList
+	fs.Var(&recipients, "recipient", "age1... or ssh-ed25519/ssh-rsa public key or .pub file (repeatable)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	dir := "."
+	remote := ""
+	if len(pos) > 0 {
+		remote = pos[0]
+		if len(pos) > 1 {
+			dir = pos[1]
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	prev, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if err := os.Chdir(dir); err != nil {
+		return err
+	}
+	defer func() { _ = os.Chdir(prev) }()
+
+	r, err := repo.InitWithOptions(".", repo.InitOptions{
+		RemoteURI:   remote,
+		Endpoint:    *endpoint,
+		PathStyle:   *pathStyle,
+		Encrypt:     *encrypt || len(recipients) > 0,
+		Recipients:  recipients,
+		NoGitignore: *noGitignore,
+		Sign:        *sign,
+	})
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	abs, _ := filepath.Abs(".")
+	fmt.Printf("initialized furl repository at %s\n", abs)
+	if r.Cipher != nil {
+		fmt.Println("encryption: enabled (xchacha20poly1305 + age)")
+	}
+	if r.Cfg.RequireSigned {
+		fmt.Println("signing: required (sshsig)")
+	}
+	if remote != "" {
+		fmt.Printf("remote: %s\n", remote)
+	}
+	return nil
+}
+
+func cmdClone(args []string) error {
+	fs := newFlagSet("clone")
+	branch := fs.String("branch", "main", "branch to check out")
+	var views, only stringList
+	fs.Var(&views, "view", "named view to materialize (repeatable)")
+	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
+	full := fs.Bool("full", false, "materialize the entire repository, ignoring default.view")
+	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
+	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	noProbe := fs.Bool("no-probe", false, "skip the conditional-write probe")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("clone needs a remote URI")
+	}
+	remote := pos[0]
+	dir := "."
+	if len(pos) > 1 {
+		dir = pos[1]
+	}
+	ctx := context.Background()
+	r, err := repo.Clone(ctx, remote, dir, *branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	abs, _ := filepath.Abs(dir)
+	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, *branch, r.Info.View.Describe())
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := newFlagSet("status")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	paths, err := resolveRepoPaths(r, pos)
+	if err != nil {
+		return err
+	}
+	res, err := r.StatusPaths(context.Background(), paths)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	pal := stdoutPalette()
+	header := fmt.Sprintf("on %s", pal.bold(res.Branch))
+	if res.Detached {
+		header = fmt.Sprintf("detached at %s", pal.yellow(short(res.Head)))
+	}
+	if res.View != "" && res.View != "full" {
+		header += pal.dim(fmt.Sprintf(" (view: %s)", res.View))
+	}
+	if len(res.Changes) == 0 && len(res.Merging) == 0 {
+		fmt.Printf("%s; %s\n", header, pal.green("clean"))
+		return nil
+	}
+	fmt.Println(header)
+	if len(res.Merging) > 0 {
+		var parts []string
+		for _, m := range res.Merging {
+			parts = append(parts, fmt.Sprintf("%s (%s)", m.Ref, short(m.Snapshot)))
+		}
+		fmt.Printf("%s %s\n", pal.cyan("merging:"), strings.Join(parts, ", "))
+	}
+	for _, c := range res.Changes {
+		label := fmt.Sprintf("%-9s", c.Status)
+		switch c.Status {
+		case repo.StatusAdded:
+			label = pal.green(label)
+		case repo.StatusModified:
+			label = pal.yellow(label)
+		case repo.StatusDeleted, repo.StatusCollision:
+			label = pal.red(label)
+		}
+		fmt.Printf("  %s %s\n", label, c.Path)
+	}
+	return nil
+}
+
+func cmdCommit(args []string) error {
+	fs := newFlagSet("commit")
+	message := fs.String("m", "", "commit message (optional alias for first positional arg)")
+	var meta stringList
+	fs.Var(&meta, "k", "metadata key=value (repeatable)")
+	overwrite := fs.Bool("overwrite-unmaterialized", false, "allow writing paths that exist remotely outside the view")
+	signFlag := fs.Bool("S", false, "sign this commit with your SSH key")
+	signLong := fs.Bool("sign", false, "sign this commit with your SSH key")
+	noSign := fs.Bool("no-sign", false, "do not sign this commit (overrides commit.sign config)")
+	signingKey := fs.String("signing-key", "", "SSH signing key path or public key override")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	msg := *message
+	var rawPaths []string
+	if msg != "" {
+		rawPaths = pos
+	} else if len(pos) > 0 {
+		msg = pos[0]
+		rawPaths = pos[1:]
+	}
+	if strings.Trim(msg, " \t\r\n\v\f") == "" {
+		return fmt.Errorf("commit requires a message: furl commit \"<message>\" [paths...]")
+	}
+	metaMap := map[string]string{}
+	for _, kv := range meta {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return fmt.Errorf("invalid metadata %q (want key=value)", kv)
+		}
+		metaMap[k] = v
+	}
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	paths, err := resolveRepoPaths(r, rawPaths)
+	if err != nil {
+		return err
+	}
+
+	var signOpt *bool
+	if *signFlag || *signLong {
+		t := true
+		signOpt = &t
+	} else if *noSign {
+		f := false
+		signOpt = &f
+	}
+
+	hash, err := r.CommitWithOptions(context.Background(), repo.CommitOptions{
+		Message:                 msg,
+		Meta:                    metaMap,
+		OverwriteUnmaterialized: *overwrite,
+		Paths:                   paths,
+		Sign:                    signOpt,
+		SigningKey:              *signingKey,
+	})
+	if err != nil {
+		if err == repo.ErrNothingToDo {
+			fmt.Println("nothing to commit")
+			return nil
+		}
+		return err
+	}
+	label := r.Info.Branch
+	if label == "" {
+		label = "detached"
+	}
+	fmt.Printf("[%s] %s\n", label, short(hash))
+	return nil
+}
+
+func cmdLog(args []string) error {
+	fs := newFlagSet("log")
+	limit := fs.Int("n", 20, "number of entries")
+	showSig := fs.Bool("show-signature", false, "verify and display SSH commit signatures")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	entries, err := r.LogWithOptions(context.Background(), *limit, *showSig)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(entries)
+	}
+	pal := stdoutPalette()
+	for _, e := range entries {
+		badge := ""
+		if *showSig && e.Verify != nil {
+			switch {
+			case !e.Verify.Signed:
+				badge = " " + pal.dim("[unsigned]")
+			case e.Verify.Valid && e.Verify.Trusted:
+				badge = " " + pal.green("[✓ signed]")
+			case e.Verify.Valid:
+				badge = " " + pal.yellow("[~ signed, untrusted]")
+			default:
+				badge = " " + pal.red("[✗ INVALID SIG]")
+			}
+		} else if e.Signed {
+			badge = " " + pal.green("[signed]")
+		}
+		fmt.Printf("%s  %s  %s%s\n", pal.yellow(short(e.Hash)), pal.dim(e.CreatedAt.Format("2006-01-02 15:04")), e.Message, badge)
+		if e.Author != "" {
+			fmt.Printf("           %s\n", pal.dim("author: "+e.Author))
+		}
+		if *showSig && e.Verify != nil && e.Verify.Signed {
+			fmt.Printf("           %s\n", pal.dim(fmt.Sprintf("sig: %s (%s)", e.Verify.Reason, e.Verify.KeyFingerprint)))
+		}
+		if len(e.Meta) > 0 {
+			keys := make([]string, 0, len(e.Meta))
+			for k := range e.Meta {
+				keys = append(keys, k)
+			}
+			sortStrings(keys)
+			var parts []string
+			for _, k := range keys {
+				parts = append(parts, k+"="+e.Meta[k])
+			}
+			fmt.Printf("           %s\n", strings.Join(parts, " "))
+		}
+	}
+	return nil
+}
+
+func cmdBranch(args []string) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, rest := args[0], args[1:]
+		switch sub {
+		case "ls", "list":
+			return cmdBranchList(rest)
+		case "fork", "new":
+			return cmdBranchFork(rest)
+		case "cd":
+			return cmdCD(rest)
+		case "switch":
+			return cmdBranchSwitch(rest)
+		case "rm", "drop":
+			return cmdBranchRM(rest)
+		case "help", "--help", "-h":
+			branchUsage()
+			return nil
+		default:
+			branchUsage()
+			return fmt.Errorf("unknown branch subcommand %q", sub)
+		}
+	}
+	return cmdBranchList(args)
+}
+
+func branchUsage() {
+	fmt.Print(`usage: furl branch [subcommand] [flags]
+
+  branch                          list branches, active directories, and dirty state
+  branch fork <name> [--here]     create a branch + CoW directory from HEAD
+  branch cd [name] [-n <new>]     resolve/jump to a branch dir (alias: furl cd)
+  branch switch <ref>             switch current folder in-place (1 branch = at most 1 dir)
+  branch rm <name> [-D]           remove forked folder (-D also deletes branch ref)
+`)
+}
+
+func cmdBranchList(args []string) error {
+	fs := newFlagSet("branch")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	branches, err := r.Branches(context.Background())
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(branches)
+	}
+	for _, b := range branches {
+		marker := " "
+		if b.Current {
+			marker = "*"
+		}
+		state := ""
+		if b.Dirty {
+			state = " (dirty)"
+		}
+		fmt.Printf("%s %-24s %s%s\n", marker, b.Name, short(b.Snapshot), state)
+		for _, d := range b.Dirs {
+			fmt.Printf("      %s\n", d)
+		}
+	}
+	return nil
+}
+
+func cmdBranchFork(args []string) error {
+	fs := newFlagSet("branch fork")
+	from := fs.String("from", "", "optional source ref (default HEAD)")
+	dir := fs.String("dir", "", "directory for the new checkout")
+	here := fs.Bool("here", false, "switch this checkout instead of creating a directory")
+	var views, only stringList
+	fs.Var(&views, "view", "named view to materialize (repeatable)")
+	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
+	full := fs.Bool("full", false, "materialize the entire repository, ignoring default.view")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("branch fork needs a branch name")
+	}
+	name := pos[0]
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	path, err := r.Fork(context.Background(), name, *from, *dir, *here, specFromFlags(views, only, *full))
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
+	return nil
+}
+
+func cmdBranchSwitch(args []string) error {
+	fs := newFlagSet("branch switch")
+	var views, only stringList
+	fs.Var(&views, "view", "named view to materialize (repeatable)")
+	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
+	full := fs.Bool("full", false, "materialize the entire repository")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("branch switch needs a ref")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.Switch(context.Background(), pos[0], specFromFlags(views, only, *full)); err != nil {
+		return err
+	}
+	if r.Info.Branch == "" {
+		fmt.Printf("detached at %s\n", short(r.Info.Head))
+		return nil
+	}
+	fmt.Printf("switched to %s\n", pos[0])
+	return nil
+}
+
+func cmdBranchRM(args []string) error {
+	fs := newFlagSet("branch rm")
+	deleteBranch := fs.Bool("delete-branch", false, "also delete the local branch ref")
+	deleteShort := fs.Bool("D", false, "shorthand for --delete-branch")
+	force := fs.Bool("force", false, "discard uncommitted changes")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("branch rm needs a branch name")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	removed, err := r.Drop(context.Background(), pos[0], *deleteBranch || *deleteShort, *force)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("removed %s\n", removed)
+	return nil
+}
+
+func cmdCD(args []string) error {
+	fs := newFlagSet("cd")
+	createNew := fs.Bool("n", false, "fork a new branch from HEAD and jump into it")
+	var views, only stringList
+	fs.Var(&views, "view", "named view when checking out a branch for the first time")
+	fs.Var(&only, "only", "path globs when checking out a branch for the first time")
+	full := fs.Bool("full", false, "materialize the entire repository when checking out a new branch")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	branch := ""
+	if len(pos) > 0 {
+		branch = pos[0]
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	spec := specFromFlags(views, only, *full)
+	var dir string
+	if *createNew {
+		if branch == "" {
+			return fmt.Errorf("cd -n needs a new branch name")
+		}
+		dir, err = r.Fork(context.Background(), branch, "", "", false, spec)
+	} else {
+		dir, err = r.EnsureCheckout(context.Background(), branch, spec)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(dir)
+	return nil
+}
+
+func cmdShellInit(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("shell-init requires a shell name: zsh, bash, or fish")
+	}
+	switch args[0] {
+	case "zsh", "bash":
+		fmt.Print(`furl() {
+  if [ "$1" = "cd" ]; then
+    shift
+    local target
+    target="$(command furl cd "$@")" || return $?
+    [ -n "$target" ] && builtin cd "$target"
+  elif [ "$1" = "branch" ] && [ "$2" = "cd" ]; then
+    shift 2
+    local target
+    target="$(command furl branch cd "$@")" || return $?
+    [ -n "$target" ] && builtin cd "$target"
+  else
+    command furl "$@"
+  fi
+}
+`)
+		return nil
+	case "fish":
+		fmt.Print(`function furl --wraps furl
+  if test (count $argv) -ge 1; and test "$argv[1]" = "cd"
+    set -l target (command furl cd $argv[2..]); or return $status
+    if test -n "$target"
+      builtin cd "$target"
+    end
+  else if test (count $argv) -ge 2; and test "$argv[1]" = "branch"; and test "$argv[2]" = "cd"
+    set -l target (command furl branch cd $argv[3..]); or return $status
+    if test -n "$target"
+      builtin cd "$target"
+    end
+  else
+    command furl $argv
+  end
+end
+`)
+		return nil
+	default:
+		return fmt.Errorf("unsupported shell %q (supported: zsh, bash, fish)", args[0])
+	}
+}
+
+func cmdMerge(args []string) error {
+	fs := newFlagSet("merge")
+	incoming := fs.Bool("incoming", false, "copy all non-conflicting incoming files into the working tree")
+	all := fs.Bool("all", false, "set the working tree to the target ref's exact state")
+	dryRun := fs.Bool("dry-run", false, "report only without writing files or linking the ref")
+	clear := fs.Bool("clear", false, "unlink one (or all) pending merge links before committing")
+	toBranch := fs.String("to", "", "optional target branch checkout to run merge inside")
+	asJSON := fs.Bool("json", false, "emit structured JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ctx := context.Background()
+	targetRepo := r
+	if *toBranch != "" {
+		dir, err := r.EnsureCheckout(ctx, *toBranch, view.ViewSpec{})
+		if err != nil {
+			return err
+		}
+		opened, err := repo.Open(dir)
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		targetRepo = opened
+	}
+
+	if *clear {
+		ref := ""
+		if len(pos) > 0 {
+			ref = pos[0]
+		}
+		n, err := targetRepo.ClearMerge(ref)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("cleared %d merge link(s)\n", n)
+		return nil
+	}
+
+	if len(pos) < 1 {
+		return fmt.Errorf("merge needs a ref (or --clear)")
+	}
+	mergePaths := pos[1:]
+	if *toBranch == "" && len(mergePaths) > 0 {
+		mergePaths, err = resolveRepoPaths(targetRepo, mergePaths)
+		if err != nil {
+			return err
+		}
+	}
+	report, err := targetRepo.Merge(ctx, repo.MergeOptions{
+		Ref:      pos[0],
+		Incoming: *incoming,
+		All:      *all,
+		Paths:    mergePaths,
+		DryRun:   *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	fmt.Printf("merge %s (%s) into %s (%s)\n", report.Ref, short(report.Theirs), targetRepo.Info.Branch, short(report.Ours))
+	if report.Base != "" {
+		fmt.Printf("base: %s\n", short(report.Base))
+	}
+	if len(report.Incoming) == 0 && len(report.Conflicts) == 0 {
+		fmt.Println("already incorporated; nothing incoming")
+		return nil
+	}
+	if len(report.Incoming) > 0 {
+		fmt.Printf("incoming (%d):\n", len(report.Incoming))
+		for _, item := range report.Incoming {
+			tag := ""
+			if item.Applied {
+				tag = " [applied]"
+			}
+			fmt.Printf("  %-9s %s%s\n", item.Status, item.Path, tag)
+		}
+	}
+	if len(report.Conflicts) > 0 {
+		fmt.Printf("conflicts (%d):\n", len(report.Conflicts))
+		for _, c := range report.Conflicts {
+			tag := ""
+			if c.Applied {
+				tag = " [applied]"
+			}
+			fmt.Printf("  %-9s %s (ours: %s, theirs: %s)%s\n", "conflict", c.Path, c.OursStatus, c.TheirsStatus, tag)
+			if c.BaseFile != "" {
+				fmt.Printf("      base:   %s\n", c.BaseFile)
+			}
+			if c.TheirsFile != "" {
+				fmt.Printf("      theirs: %s\n", c.TheirsFile)
+			}
+		}
+	}
+	if report.Linked {
+		fmt.Printf("linked %s for next commit (clear with 'furl merge --clear %s')\n", report.Ref, report.Ref)
+	}
+	return nil
+}
+
+func cmdPush(args []string) error {
+	if err := newFlagSet("push").Parse(args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.Push(context.Background()); err != nil {
+		return err
+	}
+	fmt.Printf("pushed %s\n", r.Info.Branch)
+	return nil
+}
+
+func cmdPull(args []string) error {
+	if err := newFlagSet("pull").Parse(args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	msg, err := r.Pull(context.Background())
+	if err != nil {
+		return err
+	}
+	fmt.Println(msg)
+	return nil
+}
+
+func cmdLS(args []string) error {
+	fs := newFlagSet("ls")
+	ref := fs.String("ref", "", "ref to inspect (default HEAD)")
+	recursive := fs.Bool("recursive", false, "list all files recursively")
+	recShort := fs.Bool("R", false, "shorthand for --recursive")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	target := "."
+	if len(pos) > 0 {
+		target = pos[0]
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	prefix, err := resolveRepoPath(r, target)
+	if err != nil {
+		return err
+	}
+	pal := stdoutPalette()
+	formatTag := func(status string) string {
+		raw := fmt.Sprintf("[%-6s]", status)
+		switch status {
+		case "local":
+			return pal.green(raw)
+		case "mixed":
+			return pal.yellow(raw)
+		default:
+			return pal.cyan(raw)
+		}
+	}
+	if *recursive || *recShort {
+		files, err := r.ListFiles(context.Background(), *ref, prefix)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(os.Stdout).Encode(files)
+		}
+		for _, f := range files {
+			tag := "remote"
+			if f.Local {
+				tag = "local"
+			}
+			fmt.Printf("%s %s  %s\n", formatTag(tag), pal.dim(fmt.Sprintf("%9s", humanBytes(f.Size))), f.Path)
+		}
+		return nil
+	}
+	entries, err := r.ListDir(context.Background(), *ref, prefix)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(entries)
+	}
+	for _, e := range entries {
+		sizeStr := pal.dim(fmt.Sprintf("%9s", humanBytes(e.Size)))
+		if e.Kind == "dir" {
+			unit := "files"
+			if e.Files == 1 {
+				unit = "file"
+			}
+			fmt.Printf("%s %s  %s %s\n", formatTag(e.Status), sizeStr, pal.boldBlue(e.Name), pal.dim(fmt.Sprintf("(%d %s)", e.Files, unit)))
+		} else {
+			fmt.Printf("%s %s  %s\n", formatTag(e.Status), sizeStr, e.Name)
+		}
+	}
+	return nil
+}
+
+func cmdTree(args []string) error {
+	fs := newFlagSet("tree")
+	ref := fs.String("ref", "", "ref to inspect (default HEAD)")
+	depth := fs.Int("depth", 0, "maximum directory depth (0 = unlimited)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	target := "."
+	if len(pos) > 0 {
+		target = pos[0]
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	prefix, err := resolveRepoPath(r, target)
+	if err != nil {
+		return err
+	}
+	files, err := r.ListFiles(context.Background(), *ref, prefix)
+	if err != nil {
+		return err
+	}
+	label := "."
+	if prefix != "" {
+		label = strings.TrimSuffix(prefix, "/")
+	}
+	renderTree(os.Stdout, label, files, *depth)
+	return nil
+}
+
+func cmdFetch(args []string) error {
+	fs := newFlagSet("fetch")
+	viewName := fs.String("view", "", "named view to materialize")
+	full := fs.Bool("full", false, "materialize the entire repository")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if !*full && *viewName == "" && len(pos) < 1 {
+		return fmt.Errorf("fetch needs a path/glob, --view <name>, or --full")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ctx := context.Background()
+	total := 0
+	switch {
+	case *full:
+		total, err = r.FetchFull(ctx)
+	case *viewName != "":
+		total, err = r.Fetch(ctx, *viewName, true)
+	default:
+		for _, p := range pos {
+			rp, rerr := resolveRepoPath(r, p)
+			if rerr != nil {
+				return rerr
+			}
+			if rp == "" {
+				n, ferr := r.FetchFull(ctx)
+				if ferr != nil {
+					return ferr
+				}
+				total += n
+				continue
+			}
+			n, ferr := r.Fetch(ctx, rp, false)
+			if ferr != nil {
+				return ferr
+			}
+			total += n
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Printf("fetched %d path(s)\n", total)
+	return nil
+}
+
+func cmdEvict(args []string) error {
+	fs := newFlagSet("evict")
+	force := fs.Bool("force", false, "discard modified files")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("evict needs a path or glob")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	total := 0
+	for _, p := range pos {
+		rp, rerr := resolveRepoPath(r, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rp == "" {
+			rp = "**"
+		}
+		n, eerr := r.Evict(context.Background(), rp, *force)
+		if eerr != nil {
+			return eerr
+		}
+		total += n
+	}
+	fmt.Printf("evicted %d path(s)\n", total)
+	return nil
+}
+
+func cmdRM(args []string) error {
+	fs := newFlagSet("rm")
+	force := fs.Bool("force", false, "discard modified local files")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("rm needs a path or glob")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	total := 0
+	for _, p := range pos {
+		rp, rerr := resolveRepoPath(r, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rp == "" {
+			return fmt.Errorf("rm refuses to delete the entire repository root; pass an explicit path")
+		}
+		n, rerr := r.Remove(context.Background(), rp, *force)
+		if rerr != nil {
+			return rerr
+		}
+		total += n
+	}
+	fmt.Printf("removed %d path(s) (run 'furl commit' to record)\n", total)
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs := newFlagSet("restore")
+	from := fs.String("from", "", "source branch or snapshot hash (default HEAD)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("restore needs at least one path (e.g. `furl restore AGENTS.md` or `furl restore .`)")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	resolved := make([]string, 0, len(pos))
+	for _, p := range pos {
+		rp, rerr := resolveRepoPath(r, p)
+		if rerr != nil {
+			return rerr
+		}
+		resolved = append(resolved, rp)
+	}
+	n, err := r.Restore(context.Background(), *from, resolved)
+	if err != nil {
+		return err
+	}
+	if *from != "" {
+		fmt.Printf("restored %d path(s) from %s\n", n, *from)
+	} else {
+		fmt.Printf("restored %d path(s)\n", n)
+	}
+	return nil
+}
+
+func cmdCheck(args []string) error {
+	fs := newFlagSet("check")
+	remote := fs.Bool("remote", false, "verify remote bucket instead of local repository")
+	deep := fs.Bool("deep", false, "decompress and verify BLAKE3 digests of every reachable chunk")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	rep, err := r.Check(context.Background(), repo.CheckOptions{
+		Remote: *remote,
+		Deep:   *deep,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	} else {
+		mode := "shallow"
+		if rep.Deep {
+			mode = "deep"
+		}
+		status := "ok"
+		if !rep.OK {
+			status = fmt.Sprintf("FAILED (%d error(s))", len(rep.Errors))
+		}
+		fmt.Printf("check %s (%s): %s — %d branch(es), %d commit(s), %d manifest(s), %d chunk(s)\n",
+			rep.Target, mode, status, rep.Branches, rep.Snapshots, rep.Manifests, rep.Chunks)
+		for _, e := range rep.Errors {
+			fmt.Fprintf(os.Stderr, "  error: %s\n", e)
+		}
+	}
+	if !rep.OK {
+		return fmt.Errorf("check found %d integrity error(s)", len(rep.Errors))
+	}
+	return nil
+}
+
+func cmdClean(args []string) error {
+	fs := newFlagSet("clean")
+	remote := fs.Bool("remote", false, "clean unreachable objects in the remote bucket")
+	cache := fs.Bool("cache", false, "clear the local read-through chunk cache (.furl/cache/)")
+	olderThan := fs.Duration("older-than", repo.DefaultCleanGrace, "safety grace window; objects newer than this are kept")
+	dryRun := fs.Bool("dry-run", false, "preview what would be removed without deleting anything")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	if *olderThan < 0 {
+		return fmt.Errorf("clean: --older-than must be >= 0")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	rep, err := r.Clean(context.Background(), repo.CleanOptions{
+		Remote:    *remote,
+		Cache:     *cache,
+		OlderThan: *olderThan,
+		DryRun:    *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	verb := "deleted"
+	if rep.DryRun {
+		verb = "would delete"
+	}
+	fmt.Printf("clean %s: %s %d object(s) (%s)", rep.Target, verb, rep.DeletedObjects, humanBytes(rep.FreedBytes))
+	if rep.SkippedGrace > 0 {
+		fmt.Printf(", skipped %d within grace window (%s)", rep.SkippedGrace, rep.OlderThan)
+	}
+	fmt.Println()
+	return nil
+}
+
+func cmdDiff(args []string) error {
+	fs := newFlagSet("diff")
+	stat := fs.Bool("stat", false, "summary only (no blob downloads)")
+	asJSON := fs.Bool("json", false, "emit structured JSON")
+	web := fs.Bool("web", false, "serve a local visual viewer")
+	noOpen := fs.Bool("no-open", false, "do not automatically open the browser with --web")
+	port := fs.Int("port", 0, "viewer port (0 picks a free port)")
+	rest, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	var from, to string
+	if len(rest) > 0 {
+		from = rest[0]
+		rest = rest[1:]
+	}
+	if len(rest) > 0 {
+		to = rest[0]
+		rest = rest[1:]
+	}
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	// Support `furl diff .` or `furl diff src/foo.go` directly against HEAD
+	// when the sole positional arg is not a ref.
+	if from != "" && to == "" && len(rest) == 0 {
+		if from == "." || from == "./" {
+			rest = []string{from}
+			from = ""
+		} else if _, rerr := r.ResolveRef(context.Background(), from); rerr != nil {
+			if _, statErr := os.Stat(from); statErr == nil {
+				rest = []string{from}
+				from = ""
+			}
+		}
+	}
+	diffPaths, err := resolveRepoPaths(r, rest)
+	if err != nil {
+		return err
+	}
+
+	var scratch string
+	if *web {
+		scratch, err = os.MkdirTemp("", "furl-diff-web-*")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = os.RemoveAll(scratch) }()
+	}
+
+	report, err := r.Diff(context.Background(), repo.DiffOptions{
+		From:       from,
+		To:         to,
+		Paths:      diffPaths,
+		Stat:       *stat,
+		ScratchDir: scratch,
+	})
+	if err != nil {
+		return err
+	}
+	switch {
+	case *asJSON:
+		return diff.RenderJSON(os.Stdout, *report)
+	case *web:
+		return diff.ServeWebWithOptions(*report, *port, !*noOpen)
+	default:
+		diff.RenderTerminal(os.Stdout, *report)
+		return nil
+	}
+}
+
+func cmdKey(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return cmdKeyList(args)
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "ls", "list":
+		return cmdKeyList(rest)
+	case "gen", "generate":
+		return cmdKeyGen(rest)
+	case "add":
+		return cmdKeyAdd(rest)
+	case "rm", "remove":
+		return cmdKeyRM(rest)
+	case "help", "--help", "-h":
+		fmt.Print(`usage: furl key <subcommand> [flags]
+
+  key ls                              list authorized age / SSH recipient keys
+  key gen [--out <path>]              generate a new X25519 age key file (default ~/.config/furl/keys.txt)
+  key add <pub|file> [--label <name>] wrap the repo master key to another age or SSH public key
+  key rm <id|label> [--force]         remove a recipient key file from the repo
+`)
+		return nil
+	default:
+		return fmt.Errorf("unknown key subcommand %q (expected ls, gen, add, rm)", sub)
+	}
+}
+
+func cmdVerify(args []string) error {
+	fs := newFlagSet("verify")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	ref := "HEAD"
+	if len(pos) > 0 {
+		ref = pos[0]
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	rep, err := r.Verify(context.Background(), ref)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	} else {
+		pal := stdoutPalette()
+		fmt.Printf("snapshot %s (%s)\n", pal.yellow(short(rep.Snapshot)), rep.Message)
+		if rep.Author != "" {
+			fmt.Printf("  author:  %s\n", rep.Author)
+		}
+		switch {
+		case !rep.Signed:
+			fmt.Printf("  status:  %s\n", pal.dim("unsigned"))
+		case rep.Valid && rep.Trusted:
+			fmt.Printf("  status:  %s\n  key:     %s\n", pal.green("GOOD (trusted)"), rep.KeyFingerprint)
+		case rep.Valid:
+			fmt.Printf("  status:  %s\n  key:     %s\n", pal.yellow(fmt.Sprintf("VALID (untrusted: %s)", rep.Reason)), rep.KeyFingerprint)
+		default:
+			fmt.Printf("  status:  %s\n", pal.red(fmt.Sprintf("INVALID (%s)", rep.Reason)))
+		}
+	}
+	if !rep.Signed {
+		return fmt.Errorf("snapshot %s is not signed", short(rep.Snapshot))
+	}
+	if !rep.Valid {
+		return fmt.Errorf("snapshot %s has an invalid signature: %s", short(rep.Snapshot), rep.Reason)
+	}
+	return nil
+}
+
+func cmdConfig(args []string) error {
+	fs := newFlagSet("config")
+	global := fs.Bool("global", false, "read or write ~/.config/furl/config.toml")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+
+	wd, _ := os.Getwd()
+	repoRoot := ""
+	if r, oerr := repo.Open(wd); oerr == nil {
+		repoRoot = r.RepoRoot
+		_ = r.Close()
+	}
+
+	sub := "list"
+	var rest []string
+	if len(pos) > 0 {
+		switch pos[0] {
+		case "list", "ls", "get", "set", "path":
+			sub = pos[0]
+			rest = pos[1:]
+		case "help", "--help", "-h":
+			fmt.Print(`usage: furl config [get|set|list|path] [--global] [key] [value]
+
+Keys:
+  user.name                 author display name (falls back to Git user.name)
+  user.email                author email (falls back to Git user.email)
+  user.signing_key          SSH signing key path or public key (falls back to Git user.signingkey)
+  commit.sign               sign commits automatically (true/false)
+  sign.allowed_signers      path to OpenSSH allowed_signers file
+  core.respect_gitignore    honor .gitignore alongside .furlignore (true/false, default true)
+  core.excludes_file        global ignore file (falls back to Git core.excludesFile)
+`)
+			return nil
+		default:
+			if len(pos) == 1 {
+				sub = "get"
+				rest = pos
+			} else if len(pos) == 2 {
+				sub = "set"
+				rest = pos
+			} else {
+				return fmt.Errorf("unexpected config arguments: %v", pos)
+			}
+		}
+	}
+
+	switch sub {
+	case "path":
+		if *global || repoRoot == "" {
+			fmt.Println(furlconfig.GlobalConfigPath())
+		} else {
+			fmt.Println(furlconfig.LocalConfigPath(repoRoot))
+		}
+		return nil
+	case "list", "ls":
+		if *global {
+			m, err := furlconfig.ReadFile(furlconfig.GlobalConfigPath())
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(m)
+			}
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sortStrings(keys)
+			for _, k := range keys {
+				fmt.Printf("%s = %s\n", k, m[k])
+			}
+			return nil
+		}
+		res := furlconfig.Resolve(wd, repoRoot)
+		if *asJSON {
+			m := map[string]string{}
+			for _, kv := range res.List() {
+				m[kv[0]] = kv[1]
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(m)
+		}
+		for _, kv := range res.List() {
+			if kv[1] != "" {
+				fmt.Printf("%s = %s\n", kv[0], kv[1])
+			}
+		}
+		return nil
+	case "get":
+		if len(rest) < 1 {
+			return fmt.Errorf("config get requires a key")
+		}
+		res := furlconfig.Resolve(wd, repoRoot)
+		v, err := res.Get(rest[0])
+		if err != nil {
+			return err
+		}
+		fmt.Println(v)
+		return nil
+	case "set":
+		if len(rest) < 2 {
+			return fmt.Errorf("config set requires <key> <value>")
+		}
+		target := ""
+		if *global {
+			target = furlconfig.GlobalConfigPath()
+		} else {
+			if repoRoot == "" {
+				return fmt.Errorf("not inside a furl repository (pass --global to update %s)", furlconfig.GlobalConfigPath())
+			}
+			target = furlconfig.LocalConfigPath(repoRoot)
+		}
+		if err := furlconfig.Set(target, rest[0], rest[1]); err != nil {
+			return err
+		}
+		fmt.Printf("set %s in %s\n", rest[0], target)
+		return nil
+	default:
+		return fmt.Errorf("unknown config subcommand %q", sub)
+	}
+}
+
+func cmdKeyGen(args []string) error {
+	fs := newFlagSet("key gen")
+	out := fs.String("out", "", "output path (default ~/.config/furl/keys.txt)")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	path := *out
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		path = filepath.Join(home, ".config", "furl", "keys.txt")
+	}
+	pub, err := furlcrypto.GenerateAgeKeyFile(path)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("generated age key at %s\npublic key: %s\n", path, pub)
+	return nil
+}
+
+func cmdKeyList(args []string) error {
+	fs := newFlagSet("key ls")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	keys, err := r.KeyList(context.Background())
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(keys)
+	}
+	if len(keys) == 0 {
+		fmt.Println("repository is not encrypted (no keys)")
+		return nil
+	}
+	for _, k := range keys {
+		label := k.Label
+		if label == "" {
+			label = "-"
+		}
+		fmt.Printf("%s  %-16s  %s\n", k.ID, label, k.Recipient)
+	}
+	return nil
+}
+
+func cmdKeyAdd(args []string) error {
+	fs := newFlagSet("key add")
+	label := fs.String("label", "", "human-readable label for this key")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("key add needs a public key (age1..., ssh-ed25519..., or .pub file path)")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	kf, err := r.KeyAdd(context.Background(), pos[0], *label)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("added key %s (%s)\n", kf.ID, kf.Recipient)
+	return nil
+}
+
+func cmdKeyRM(args []string) error {
+	fs := newFlagSet("key rm")
+	force := fs.Bool("force", false, "allow removing the last remaining key")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("key rm needs a key ID or label")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	removed, err := r.KeyRemove(context.Background(), pos[0], *force)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("removed key %s (%s)\n", removed.ID, removed.Recipient)
+	fmt.Fprintln(os.Stderr, "note: removing a key blocks future access via the bucket; anyone who previously unlocked the master key can still decrypt already-copied ciphertext.")
+	return nil
+}
+
+func cmdWatch(args []string) error {
+	fs := newFlagSet("watch")
+	since := fs.String("since", "", "starting event ID watermark")
+	cursorFile := fs.String("cursor", "", "file to persist watermark (defaults to local state.db)")
+	interval := fs.Duration("interval", 5*time.Second, "poll interval")
+	skew := fs.Duration("skew", 30*time.Second, "clock-skew lookback window")
+	once := fs.Bool("once", false, "poll once, update watermark, and exit")
+	asJSON := fs.Bool("json", false, "emit NDJSON (one JSON event per line)")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	opts := repo.WatchOptions{
+		Since:      *since,
+		CursorFile: *cursorFile,
+		SkewWindow: *skew,
+	}
+
+	emit := func(events []repo.Event) error {
+		for _, ev := range events {
+			if *asJSON {
+				b, err := json.Marshal(ev)
+				if err != nil {
+					return err
+				}
+				fmt.Println(string(b))
+			} else {
+				fmt.Printf("%s  [%s] %s -> %s  %s (%s)\n",
+					ev.Timestamp.Format("2006-01-02 15:04:05Z"),
+					ev.Branch, short(ev.Before), short(ev.After), ev.Message, ev.Author)
+			}
+		}
+		return nil
+	}
+
+	events, _, err := r.PollEvents(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if err := emit(events); err != nil {
+		return err
+	}
+	if *once {
+		return nil
+	}
+	if *interval <= 0 {
+		*interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			opts.Since = ""
+			events, _, err := r.PollEvents(ctx, opts)
+			if err != nil {
+				return err
+			}
+			if err := emit(events); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func short(hash string) string {
+	if len(hash) <= 12 {
+		return hash
+	}
+	return hash[:12]
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}

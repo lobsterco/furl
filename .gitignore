@@ -1,0 +1,19 @@
+# build & test output
+/furl
+/dist/
+*.test
+*.prof
+
+# local repo state
+.furl/state.db
+.furl/state.db-shm
+.furl/state.db-wal
+.furl/cache/
+.furl/local-store/
+.furl/work/
+.furl/merge/
+.furl/local.toml
+.furl/ignore
+
+# os noise
+.DS_Store

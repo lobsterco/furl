@@ -1,0 +1,453 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/internal/workspace"
+)
+
+// BranchInfo describes one branch and where it is checked out locally.
+type BranchInfo struct {
+	Name     string   `json:"name"`
+	Snapshot string   `json:"snapshot"`
+	Dirs     []string `json:"dirs,omitempty"`
+	Dirty    bool     `json:"dirty,omitempty"`
+	Current  bool     `json:"current,omitempty"`
+}
+
+// Branches lists local and remote branches with their local checkouts. A
+// branch may be checked out in more than one directory (the primary root and
+// one or more forks), so every directory is reported.
+func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
+	refs, err := manifest.ListBranches(ctx, r.Local)
+	if err != nil {
+		return nil, err
+	}
+	if r.Remote != nil {
+		remoteRefs, err := manifest.ListBranches(ctx, r.Remote)
+		if err == nil {
+			for name, ref := range remoteRefs {
+				if _, ok := refs[name]; !ok {
+					refs[name] = ref
+				}
+			}
+		}
+	}
+
+	rows, err := r.DB.ListCheckouts()
+	if err != nil {
+		return nil, err
+	}
+	byBranch := map[string][]workspace.CheckoutRow{}
+	for _, row := range rows {
+		byBranch[row.Branch] = append(byBranch[row.Branch], row)
+	}
+
+	var out []BranchInfo
+	for name, ref := range refs {
+		info := BranchInfo{Name: name, Snapshot: ref.Snapshot}
+		for _, row := range byBranch[name] {
+			info.Dirs = append(info.Dirs, row.DirPath)
+			if samePath(row.DirPath, r.Dir) {
+				info.Current = true
+			}
+			fi, statErr := os.Stat(row.DirPath)
+			if statErr != nil || !fi.IsDir() {
+				continue
+			}
+			if co, loadErr := workspace.LoadCheckoutFile(row.DirPath); loadErr == nil {
+				sub, openErr := openRepo(co.RepoRoot, row.DirPath, *co)
+				if openErr != nil {
+					return nil, openErr
+				}
+				dirty, dirtyErr := sub.isDirty(ctx)
+				_ = sub.Close()
+				if dirtyErr != nil {
+					return nil, dirtyErr
+				}
+				if dirty {
+					info.Dirty = true
+				}
+			}
+		}
+		sort.Strings(info.Dirs)
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// resolveSnapshot turns a branch name, snapshot hash, or HEAD into a snapshot hash.
+func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) {
+	switch strings.Trim(ref, " \t\r\n\v\f") {
+	case "", "HEAD":
+		return r.Info.Head, nil
+	}
+	if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, ref, r.Cipher); err == nil {
+		return ref, nil
+	}
+	if obj, _, err := manifest.ReadRef(ctx, r.Local, ref); err == nil {
+		return obj.Snapshot, nil
+	}
+	if r.Remote != nil {
+		if obj, _, err := manifest.ReadRef(ctx, r.Remote, ref); err == nil {
+			return obj.Snapshot, nil
+		}
+	}
+	return "", fmt.Errorf("repo: unknown ref %q", ref)
+}
+
+func sanitizeDirName(name string) string {
+	return strings.NewReplacer("/", "-", "\\", "-").Replace(name)
+}
+
+// Fork creates a branch and, unless here is set, materializes it in its own
+// directory, returning that directory.
+func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec view.ViewSpec) (string, error) {
+	if err := store.ValidateRefName(name); err != nil {
+		return "", fmt.Errorf("repo: invalid branch name %q", name)
+	}
+	target, err := r.resolveSnapshot(ctx, from)
+	if err != nil {
+		return "", err
+	}
+
+	m, _, err := r.manifestAndHash(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return "", err
+	}
+	if err := r.hydrateViewDefs(ctx, entries); err != nil {
+		return "", err
+	}
+	spec = r.resolveCheckoutView(spec, r.Info.View)
+
+	if here {
+		if err := r.setLocalRef(ctx, name, target); err != nil {
+			return "", err
+		}
+		if err := r.applySnapshot(ctx, target, spec, r.Dir); err != nil {
+			return "", err
+		}
+		r.Info.Branch = name
+		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+			return "", err
+		}
+		if err := r.register(); err != nil {
+			return "", err
+		}
+		return r.Dir, nil
+	}
+
+	if dir == "" {
+		dir = filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(name))
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Stat(workspace.CheckoutPath(abs)); statErr == nil {
+		return "", fmt.Errorf("repo: %s already has a checkout", abs)
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", err
+	}
+
+	info := workspace.CheckoutInfo{
+		CheckoutID: workspace.NewID("chk"),
+		RepoRoot:   r.RepoRoot,
+		Branch:     name,
+		Head:       target,
+		View:       spec,
+	}
+	if err := workspace.SaveCheckout(abs, info); err != nil {
+		return "", err
+	}
+	if err := r.setLocalRef(ctx, name, target); err != nil {
+		return "", err
+	}
+
+	matcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return "", err
+	}
+	if err := r.writeEntries(ctx, abs, matcher, entries, r.Dir); err != nil {
+		return "", err
+	}
+
+	vj, _ := jsonMarshal(spec)
+	if err := r.DB.UpsertCheckout(workspace.CheckoutRow{
+		CheckoutID: info.CheckoutID,
+		DirPath:    abs,
+		Branch:     name,
+		Head:       target,
+		ViewJSON:   vj,
+	}); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+// Switch moves the current checkout onto another branch or snapshot.
+//
+// Enforces 1 branch = at most 1 active checkout directory: if target is a
+// branch already open in another folder, Switch refuses and points to `furl cd`.
+// Switching to a raw snapshot hash puts the checkout in detached state.
+func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) error {
+	dirty, err := r.isDirty(ctx)
+	if err != nil {
+		return err
+	}
+	if dirty {
+		return fmt.Errorf("repo: working tree has uncommitted changes; commit or discard them first")
+	}
+
+	isBranch := false
+	if _, _, err := manifest.ReadRef(ctx, r.Local, target); err == nil {
+		isBranch = true
+	} else if r.Remote != nil {
+		if ref, _, rerr := manifest.ReadRef(ctx, r.Remote, target); rerr == nil {
+			if err := r.SyncIndexes(ctx); err != nil {
+				return err
+			}
+			if err := r.setLocalRef(ctx, target, ref.Snapshot); err != nil {
+				return err
+			}
+			isBranch = true
+		}
+	}
+
+	if isBranch {
+		rows, err := r.DB.ListCheckouts()
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Branch != target || samePath(row.DirPath, r.Dir) {
+				continue
+			}
+			if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr == nil {
+				return fmt.Errorf("repo: branch %q is already open at %s; run `furl cd %s` (or `furl branch rm %s` first)", target, row.DirPath, target, target)
+			}
+		}
+	}
+
+	snap, err := r.resolveSnapshot(ctx, target)
+	if err != nil {
+		return err
+	}
+	if spec.IsUnspecified() {
+		spec = r.Info.View
+	}
+	if err := r.applySnapshot(ctx, snap, spec, r.Dir); err != nil {
+		return err
+	}
+	if isBranch {
+		r.Info.Branch = target
+	} else {
+		r.Info.Branch = ""
+	}
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return err
+	}
+	return r.register()
+}
+
+// EnsureCheckout returns the local directory for branch, creating and
+// materializing a checkout under .furl/work/<branch> if none exists yet (and
+// fetching from the remote when the branch only exists remotely). An empty
+// branch returns the primary repository root.
+func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.ViewSpec) (string, error) {
+	branch = strings.Trim(branch, " \t\r\n\v\f")
+	if branch == "" {
+		return r.RepoRoot, nil
+	}
+	if err := store.ValidateRefName(branch); err != nil {
+		return "", fmt.Errorf("repo: invalid branch name %q", branch)
+	}
+
+	rows, err := r.DB.ListCheckouts()
+	if err != nil {
+		return "", err
+	}
+	var fallbackDir string
+	for _, row := range rows {
+		if row.Branch != branch {
+			continue
+		}
+		if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr != nil {
+			continue
+		}
+		if samePath(row.DirPath, r.RepoRoot) {
+			return row.DirPath, nil
+		}
+		if fallbackDir == "" {
+			fallbackDir = row.DirPath
+		}
+	}
+	if fallbackDir != "" {
+		return fallbackDir, nil
+	}
+
+	// Not checked out locally yet: resolve local ref first, then remote.
+	var snapHash string
+	if ref, _, err := manifest.ReadRef(ctx, r.Local, branch); err == nil {
+		snapHash = ref.Snapshot
+	} else if r.Remote != nil {
+		ref, _, rerr := manifest.ReadRef(ctx, r.Remote, branch)
+		if rerr != nil {
+			if errors.Is(rerr, store.ErrNotFound) {
+				return "", fmt.Errorf("repo: branch %q not found locally or on remote (use `furl branch fork %s` to create it)", branch, branch)
+			}
+			return "", rerr
+		}
+		if err := r.SyncIndexes(ctx); err != nil {
+			return "", err
+		}
+		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+			return "", err
+		}
+		snapHash = ref.Snapshot
+	} else {
+		return "", fmt.Errorf("repo: branch %q not found (use `furl branch fork %s` to create it)", branch, branch)
+	}
+
+	m, _, err := r.manifestAndHash(ctx, snapHash)
+	if err != nil {
+		return "", err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return "", err
+	}
+	if err := r.hydrateViewDefs(ctx, entries); err != nil {
+		return "", err
+	}
+	spec = r.resolveCheckoutView(spec, view.FullSpec())
+
+	abs := filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(branch))
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", err
+	}
+	info := workspace.CheckoutInfo{
+		CheckoutID: workspace.NewID("chk"),
+		RepoRoot:   r.RepoRoot,
+		Branch:     branch,
+		Head:       snapHash,
+		View:       spec,
+	}
+	if err := workspace.SaveCheckout(abs, info); err != nil {
+		return "", err
+	}
+	matcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return "", err
+	}
+	if err := r.writeEntries(ctx, abs, matcher, entries, r.Dir); err != nil {
+		return "", err
+	}
+	vj, _ := jsonMarshal(spec)
+	if err := r.DB.UpsertCheckout(workspace.CheckoutRow{
+		CheckoutID: info.CheckoutID,
+		DirPath:    abs,
+		Branch:     branch,
+		Head:       snapHash,
+		ViewJSON:   vj,
+	}); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+// Drop removes a forked checkout directory (never the primary root) and, when
+// deleteBranch is set, deletes the local branch ref even if no folder exists.
+func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool) (string, error) {
+	rows, err := r.DB.ListCheckouts()
+	if err != nil {
+		return "", err
+	}
+	var (
+		forkRow *workspace.CheckoutRow
+		homeOn  bool
+	)
+	for i := range rows {
+		if rows[i].Branch != branch {
+			continue
+		}
+		if samePath(rows[i].DirPath, r.RepoRoot) {
+			homeOn = true
+			continue
+		}
+		forkRow = &rows[i]
+		break
+	}
+	if forkRow == nil {
+		if !deleteBranch {
+			return "", fmt.Errorf("repo: branch %q has no forked checkout to remove (pass -D to delete the branch ref)", branch)
+		}
+		if homeOn && !force {
+			return "", fmt.Errorf("repo: branch %q is currently open in the home folder; switch away first (or pass --force)", branch)
+		}
+		if _, _, err := manifest.ReadRef(ctx, r.Local, branch); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return "", fmt.Errorf("repo: branch %q not found", branch)
+			}
+			return "", err
+		}
+		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return "", err
+		}
+		return "branch " + branch, nil
+	}
+	if !force && samePath(forkRow.DirPath, r.Dir) {
+		return "", fmt.Errorf("repo: refusing to remove the current checkout")
+	}
+	if !force {
+		if co, loadErr := workspace.LoadCheckoutFile(forkRow.DirPath); loadErr == nil {
+			sub, openErr := openRepo(co.RepoRoot, forkRow.DirPath, *co)
+			if openErr == nil {
+				dirty, dirtyErr := sub.isDirty(ctx)
+				_ = sub.Close()
+				if dirtyErr != nil {
+					return "", dirtyErr
+				}
+				if dirty {
+					return "", fmt.Errorf("repo: %s has uncommitted changes; use --force to discard", forkRow.DirPath)
+				}
+			}
+		}
+	}
+	if err := os.RemoveAll(forkRow.DirPath); err != nil {
+		return "", err
+	}
+	if err := r.DB.DeleteCheckout(forkRow.CheckoutID); err != nil {
+		return "", err
+	}
+	if deleteBranch {
+		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return "", err
+		}
+	}
+	return forkRow.DirPath, nil
+}
+
+func samePath(a, b string) bool {
+	aa, errA := filepath.Abs(a)
+	bb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return aa == bb
+}

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Pull RustFS emulator image
+        run: docker pull rustfs/rustfs:1.0.3
+
+      - name: Check formatting
+        run: |
+          dirty="$(gofmt -l .)"
+          if [ -n "$dirty" ]; then
+            echo "Unformatted Go files:"
+            echo "$dirty"
+            exit 1
+          fi
+
+      - name: Build & vet
+        run: |
+          go build ./cmd/furl
+          go vet ./...
+
+      - name: Run test suite (-race)
+        run: CGO_ENABLED=1 go test -race -count=1 ./...

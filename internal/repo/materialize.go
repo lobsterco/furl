@@ -1,0 +1,420 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lobsterco/furl/internal/chunk"
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/internal/workspace"
+	"golang.org/x/sync/errgroup"
+)
+
+// prepareTargetPath clears file<->directory collisions along the path from
+// root to abs before writing a regular file or symlink at abs.
+func prepareTargetPath(root, abs string) error {
+	if root != "" {
+		rel, err := filepath.Rel(root, filepath.Dir(abs))
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			cur := root
+			for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+				cur = filepath.Join(cur, seg)
+				fi, statErr := os.Lstat(cur)
+				if statErr == nil && !fi.IsDir() {
+					if err := os.Remove(cur); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
+		if err := os.RemoveAll(abs); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(filepath.Dir(abs), 0o755)
+}
+
+// removeFileAndEmptyParents removes abs and prunes any empty parent
+// directories up to (but never including) root.
+func removeFileAndEmptyParents(root, abs string) {
+	_ = os.Remove(abs)
+	cur := filepath.Dir(abs)
+	for cur != root && len(cur) > len(root) {
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
+// prefetchChunks resolves and downloads all chunks needed for a batch of
+// entries using coalesced pack range reads across a bounded worker pool.
+// Returns a map of chunk hash -> verified uncompressed bytes (capped to avoid
+// unbounded RAM on multi-GB checkouts; any uncached tail falls back to
+// streaming fetchChunk).
+func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (map[string][]byte, error) {
+	const maxPrefetchBytes = 128 << 20
+	locs := make(map[string]chunk.Location)
+	var plannedBytes int64
+	for _, e := range entries {
+		if e.IsSymlink() {
+			continue
+		}
+		for _, h := range e.Chunks {
+			if _, ok := locs[h]; ok {
+				continue
+			}
+			if _, ok := r.Cache.Get(h); ok {
+				continue
+			}
+			loc, ok, err := r.DB.ChunkLocation(h)
+			if err != nil {
+				return nil, err
+			}
+			if !ok && r.Remote != nil && !r.remoteSynced {
+				if syncErr := r.SyncIndexes(ctx); syncErr == nil {
+					loc, ok, err = r.DB.ChunkLocation(h)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			if !ok {
+				continue
+			}
+			if plannedBytes+loc.RawLen > maxPrefetchBytes {
+				break
+			}
+			locs[h] = loc
+			plannedBytes += loc.RawLen
+		}
+	}
+	if len(locs) == 0 {
+		return nil, nil
+	}
+
+	ranges := chunk.Coalesce(locs)
+	conc := r.Cfg.Concurrency
+	if conc <= 0 {
+		conc = workspace.DefaultConcurrency
+	}
+
+	out := make(map[string][]byte, len(locs))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(conc)
+
+	for _, rg := range ranges {
+		rg := rg
+		g.Go(func() error {
+			rc, err := r.Content.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
+			if err != nil {
+				return err
+			}
+			buf, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil {
+				return readErr
+			}
+			local := make(map[string][]byte, len(rg.Hashes))
+			for _, h := range rg.Hashes {
+				loc := locs[h]
+				relOff := loc.Offset - rg.Offset
+				if relOff < 0 || relOff+loc.StoredLen > int64(len(buf)) {
+					return fmt.Errorf("repo: coalesced range out of bounds for chunk %s", h)
+				}
+				plain, err := chunk.DecodeChunkBytesWithCipher(buf[relOff:relOff+loc.StoredLen], chunk.PackEntry{
+					Hash:        h,
+					Offset:      loc.Offset,
+					StoredLen:   loc.StoredLen,
+					RawLen:      loc.RawLen,
+					Compression: loc.Compression,
+				}, r.Cipher)
+				if err != nil {
+					return err
+				}
+				local[h] = plain
+			}
+			mu.Lock()
+			for k, v := range local {
+				out[k] = v
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// writeEntries materializes every entry matching the matcher into dir.
+// When srcDir is set and already holds a regular file at the same path, the
+// file is cloned with a copy-on-write reflink instead of being re-downloaded.
+func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string) error {
+	var srcStats map[string]workspace.StatRow
+	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
+		srcStats, _ = r.DB.LoadStats(r.checkoutID())
+	}
+
+	canReflink := func(srcAbs string, e manifest.Entry) bool {
+		if srcDir == "" || srcDir == dir {
+			return false
+		}
+		fi, err := os.Lstat(srcAbs)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() != e.Size {
+			return false
+		}
+		// Only reflink when the source file on disk is proven to match the
+		// committed manifest entry — never leak uncommitted dirty edits from
+		// the parent checkout into a freshly forked branch.
+		if st, ok := srcStats[e.Path]; ok {
+			return st.MtimeNS == fi.ModTime().UnixNano() && st.Size == fi.Size() && st.FileHash == e.FileHash
+		}
+		return false
+	}
+
+	var toFetch []manifest.Entry
+	var matched []manifest.Entry
+	for _, e := range entries {
+		if matcher != nil && !matcher.Match(e.Path) {
+			continue
+		}
+		matched = append(matched, e)
+		if !e.IsSymlink() && !canReflink(joinRepo(srcDir, e.Path), e) {
+			toFetch = append(toFetch, e)
+		}
+	}
+
+	var prefetched map[string][]byte
+	if len(toFetch) > 1 {
+		var err error
+		prefetched, err = r.prefetchChunks(ctx, toFetch)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, e := range matched {
+		abs := joinRepo(dir, e.Path)
+		if err := prepareTargetPath(dir, abs); err != nil {
+			return err
+		}
+		if e.IsSymlink() {
+			_ = os.Remove(abs)
+			if err := os.Symlink(e.LinkTarget, abs); err != nil {
+				return err
+			}
+			continue
+		}
+		if srcAbs := joinRepo(srcDir, e.Path); canReflink(srcAbs, e) {
+			if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
+				continue
+			}
+		}
+		if err := r.writeBlobWithMem(ctx, abs, e, prefetched); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) error {
+	return r.writeBlobWithMem(ctx, abs, e, nil)
+}
+
+func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte) error {
+	if err := prepareTargetPath("", abs); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(abs), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+
+	for _, hash := range e.Chunks {
+		data, ok := mem[hash]
+		if !ok {
+			data, err = r.fetchChunk(ctx, hash)
+			if err != nil {
+				_ = tmp.Close()
+				return fmt.Errorf("repo: materialize %s: %w", e.Path, err)
+			}
+		}
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	mode := os.FileMode(e.Mode)
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := os.Chmod(name, mode); err != nil {
+		return err
+	}
+	return os.Rename(name, abs)
+}
+
+// applySnapshot moves the current checkout to target, writing only the files
+// that actually differ and pruning paths that left the scope.
+func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.ViewSpec, srcDir string) error {
+	oldManifest, oldHash, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return err
+	}
+	newManifest, newHash, err := r.manifestAndHash(ctx, targetSnap)
+	if err != nil {
+		return err
+	}
+
+	oldMatcher, err := matcherFor(r.RepoRoot, r.Info.View)
+	if err != nil {
+		return err
+	}
+	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return err
+	}
+
+	changes, err := manifest.DiffManifestsSealed(ctx, r.Content, oldManifest, newManifest, oldHash, newHash, r.Cipher)
+	if err != nil {
+		return err
+	}
+
+	// Process deletions first (and prune empty parent dirs) so file<->directory
+	// replacements never collide when writes run next.
+	for _, c := range changes {
+		if c.Kind == manifest.ChangeDeleted {
+			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, c.Path))
+		}
+	}
+
+	var keep []manifest.Entry
+	for _, c := range changes {
+		switch c.Kind {
+		case manifest.ChangeAdded, manifest.ChangeModified:
+			if err := r.writeEntries(ctx, r.Dir, newMatcher, []manifest.Entry{*c.New}, srcDir); err != nil {
+				return err
+			}
+		}
+		if c.New != nil {
+			keep = append(keep, *c.New)
+		}
+	}
+
+	// Prune anything that was materialized before but is outside the new tree
+	// or scope.
+	keepSet := make(map[string]struct{}, len(keep))
+	newEntries, err := manifest.EntriesSealed(ctx, r.Content, newManifest, r.Cipher)
+	if err != nil {
+		return err
+	}
+	for _, e := range newEntries {
+		if newMatcher.Match(e.Path) {
+			keepSet[e.Path] = struct{}{}
+		}
+	}
+	oldEntries, err := manifest.EntriesSealed(ctx, r.Content, oldManifest, r.Cipher)
+	if err != nil {
+		return err
+	}
+	for _, e := range oldEntries {
+		if _, ok := keepSet[e.Path]; ok {
+			continue
+		}
+		if oldMatcher.Match(e.Path) {
+			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, e.Path))
+		}
+	}
+
+	r.Info.Head = targetSnap
+	r.Info.View = spec
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return err
+	}
+	return r.register()
+}
+
+func (r *Repo) manifestAndHash(ctx context.Context, snapHash string) (*manifest.Manifest, string, error) {
+	if snapHash == "" {
+		m, err := manifest.BuildWithCipher(nil, r.Cipher)
+		if err != nil {
+			return nil, "", err
+		}
+		hash, err := manifest.PersistAllSealed(ctx, r.Content, m, r.Cipher)
+		return &m.Root, hash, err
+	}
+	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
+	if err != nil {
+		return nil, "", err
+	}
+	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	if err != nil {
+		return nil, "", err
+	}
+	return m, snap.Manifest, nil
+}
+
+// isDirty reports whether the working tree differs from head.
+func (r *Repo) isDirty(ctx context.Context) (bool, error) {
+	res, err := r.Status(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(res.Changes) > 0, nil
+}
+
+// setLocalRef writes the local branch ref to snap, creating it if needed.
+func (r *Repo) setLocalRef(ctx context.Context, branch, snap string) error {
+	ref := manifest.Ref{Snapshot: snap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	if _, etag, err := manifest.ReadRef(ctx, r.Local, branch); err == nil {
+		_, err = manifest.WriteRef(ctx, r.Local, branch, ref, etag)
+		return err
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	_, err := manifest.WriteRef(ctx, r.Local, branch, ref, "")
+	if errors.Is(err, store.ErrAlreadyExists) {
+		_, etag, readErr := manifest.ReadRef(ctx, r.Local, branch)
+		if readErr != nil {
+			return readErr
+		}
+		_, err = manifest.WriteRef(ctx, r.Local, branch, ref, etag)
+	}
+	return err
+}
+
+// copyChunksForEntries makes sure every chunk of entries is available locally.
+func (r *Repo) ensureChunks(ctx context.Context, entries []manifest.Entry) error {
+	for _, e := range entries {
+		for _, hash := range e.Chunks {
+			if _, ok := r.Cache.Get(hash); ok {
+				continue
+			}
+			if _, err := r.fetchChunk(ctx, hash); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+var _ io.Reader

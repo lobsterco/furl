@@ -1,0 +1,376 @@
+package manifest
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	"github.com/lobsterco/furl/internal/store"
+)
+
+func mkEntries(n int) []Entry {
+	out := make([]Entry, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, Entry{
+			Path:     fmt.Sprintf("src/pkg%03d/file%05d.go", i%97, i),
+			Kind:     "file",
+			Mode:     0o644,
+			Size:     int64(100 + i),
+			FileHash: fmt.Sprintf("%064x", i+1),
+		})
+	}
+	return out
+}
+
+type countingStore struct {
+	store.Store
+	gets map[string]int
+}
+
+func (c *countingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if c.gets == nil {
+		c.gets = map[string]int{}
+	}
+	c.gets[key]++
+	return c.Store.Get(ctx, key)
+}
+
+func (c *countingStore) reset() { c.gets = map[string]int{} }
+
+func (c *countingStore) total() int {
+	n := 0
+	for _, v := range c.gets {
+		n += v
+	}
+	return n
+}
+
+func TestBuildInlineFastPath(t *testing.T) {
+	b, err := Build(mkEntries(500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Leaves) != 0 {
+		t.Fatalf("want 0 leaf objects for a 500-file repo, got %d", len(b.Leaves))
+	}
+	if len(b.Root.Entries) != 500 {
+		t.Fatalf("want inlined entries, got %d", len(b.Root.Entries))
+	}
+	if b.Root.TotalFiles != 500 {
+		t.Fatalf("total files = %d", b.Root.TotalFiles)
+	}
+}
+
+func TestBuildProllyStability(t *testing.T) {
+	entries := mkEntries(10000)
+	first, err := Build(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Leaves) < 3 {
+		t.Fatalf("expected a multi-leaf tree, got %d leaves", len(first.Leaves))
+	}
+
+	// Insert one new file near the front.
+	updated := append([]Entry{{Path: "src/aaa_new_file.go", Kind: "file", Mode: 0o644, Size: 12, FileHash: "beef"}}, entries...)
+	second, err := Build(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unchanged := 0
+	firstHashes := map[string]struct{}{}
+	for _, l := range first.Leaves {
+		firstHashes[l.Hash] = struct{}{}
+	}
+	for _, l := range second.Leaves {
+		if _, ok := firstHashes[l.Hash]; ok {
+			unchanged++
+		}
+	}
+	changed := len(second.Leaves) - unchanged
+	if changed > 2 {
+		t.Fatalf("inserting one file changed %d leaves (want <= 2)", changed)
+	}
+	if unchanged < len(first.Leaves)-1 {
+		t.Fatalf("only %d of %d leaves stayed stable", unchanged, len(first.Leaves))
+	}
+}
+
+func TestDiffSkipsIdenticalLeaves(t *testing.T) {
+	ctx := context.Background()
+	lf, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := &countingStore{Store: lf}
+
+	entries := mkEntries(10000)
+	a, err := Build(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aHash, err := PersistAll(ctx, cs, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify exactly one file's content hash.
+	mod := make([]Entry, len(entries))
+	copy(mod, entries)
+	mod[5000].FileHash = "deadbeef"
+	b, err := Build(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHash, err := PersistAll(ctx, cs, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cs.reset()
+	rootA, err := Load(ctx, cs, aHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := Load(ctx, cs, bHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := DiffManifests(ctx, cs, rootA, rootB, aHash, bHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 1 || changes[0].Kind != ChangeModified {
+		t.Fatalf("want exactly 1 modified change, got %+v", changes)
+	}
+	if cs.total() > 4 {
+		t.Fatalf("diff fetched %d leaves; identical leaves must be skipped (%v)", cs.total(), cs.gets)
+	}
+}
+
+func TestDiffReportsAddDeleteModify(t *testing.T) {
+	ctx := context.Background()
+	lf, _ := store.NewLocalFS(t.TempDir())
+
+	before := []Entry{
+		{Path: "a.txt", Kind: "file", Mode: 0o644, Size: 1, FileHash: "aa"},
+		{Path: "b.txt", Kind: "file", Mode: 0o644, Size: 2, FileHash: "bb"},
+		{Path: "c.txt", Kind: "file", Mode: 0o644, Size: 3, FileHash: "cc"},
+	}
+	after := []Entry{
+		{Path: "a.txt", Kind: "file", Mode: 0o644, Size: 1, FileHash: "aa"},
+		{Path: "b.txt", Kind: "file", Mode: 0o644, Size: 9, FileHash: "b2"},
+		{Path: "d.txt", Kind: "file", Mode: 0o644, Size: 4, FileHash: "dd"},
+	}
+	ba, _ := Build(before)
+	bb, _ := Build(after)
+	ha, _ := PersistAll(ctx, lf, ba)
+	hb, _ := PersistAll(ctx, lf, bb)
+	ra, _ := Load(ctx, lf, ha)
+	rb, _ := Load(ctx, lf, hb)
+
+	changes, err := DiffManifests(ctx, lf, ra, rb, ha, hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]ChangeKind{}
+	for _, c := range changes {
+		got[c.Path] = c.Kind
+	}
+	want := map[string]ChangeKind{"b.txt": ChangeModified, "c.txt": ChangeDeleted, "d.txt": ChangeAdded}
+	if len(got) != len(want) {
+		t.Fatalf("changes = %v, want %v", got, want)
+	}
+	for p, k := range want {
+		if got[p] != k {
+			t.Fatalf("path %s = %q, want %q", p, got[p], k)
+		}
+	}
+}
+
+func TestWalkPrefixPrunes(t *testing.T) {
+	ctx := context.Background()
+	lf, _ := store.NewLocalFS(t.TempDir())
+	b, err := Build(mkEntries(6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := PersistAll(ctx, lf, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, _ := Load(ctx, lf, hash)
+	got, err := WalkPrefix(ctx, lf, root, "src/pkg001/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 {
+		t.Fatal("expected entries under src/pkg001/")
+	}
+	for _, e := range got {
+		if len(e.Path) < len("src/pkg001/") || e.Path[:len("src/pkg001/")] != "src/pkg001/" {
+			t.Fatalf("prefix prune leaked path %q", e.Path)
+		}
+	}
+}
+
+func TestBuildCanonical(t *testing.T) {
+	entries := mkEntries(300)
+	shuffled := make([]Entry, len(entries))
+	copy(shuffled, entries)
+	for i := len(shuffled) - 1; i > 0; i-- {
+		j := (i * 7) % (i + 1)
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	}
+	a, _ := Build(entries)
+	b, _ := Build(shuffled)
+	if a.RootHash != b.RootHash {
+		t.Fatalf("canonical hash mismatch: %s vs %s", a.RootHash, b.RootHash)
+	}
+	out, _ := Encode(a.Root)
+	if !bytes.Contains(out, []byte(`"path":"src/pkg000/file00000.go"`)) {
+		t.Fatalf("unexpected encoding: %s", out[:200])
+	}
+}
+
+func TestBuildRejectsDuplicates(t *testing.T) {
+	_, err := Build([]Entry{
+		{Path: "a", Kind: "file", Mode: 0o644, FileHash: "aa"},
+		{Path: "a", Kind: "file", Mode: 0o644, FileHash: "bb"},
+	})
+	if err == nil {
+		t.Fatal("expected duplicate-path error")
+	}
+}
+
+func TestIgnoreRules(t *testing.T) {
+	ig, err := ParseIgnore(`
+# comment
+*.log
+!keep.log
+tmp/
+src/**/*.tmp
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]bool{
+		"app.log":            true,
+		"keep.log":           false,
+		"tmp/a.txt":          true,
+		"src/deep/x.tmp":     true,
+		"src/x.go":           false,
+		".furl/state.db":     true,
+		".furl/views/a.view": false,
+		".furl/diff.toml":    false,
+		".git/config":        true,
+	}
+	keys := make([]string, 0, len(cases))
+	for k := range cases {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, p := range keys {
+		if got := ig.Match(p); got != cases[p] {
+			t.Fatalf("Match(%q) = %v, want %v", p, got, cases[p])
+		}
+	}
+
+	// Regression: .furl must never be pruned during directory walks or
+	// .furl/views/*.view and .furl/diff.toml are silently dropped from snapshots.
+	noNeg, err := ParseIgnore("*.log\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noNeg.MayPrune(".furl") {
+		t.Fatal("MayPrune(.furl) must be false so .furl/views/** can be walked")
+	}
+	if !noNeg.MayPrune(".furl/cache") {
+		t.Fatal("MayPrune(.furl/cache) must remain true")
+	}
+}
+
+func TestIgnoreTreeGitignoreFurlignoreAndPruning(t *testing.T) {
+	gitRoot := t.TempDir()
+	checkout := filepath.Join(gitRoot, "subproj")
+	for _, d := range []string{
+		filepath.Join(gitRoot, ".git", "info"),
+		filepath.Join(checkout, "services", "api"),
+		filepath.Join(checkout, "weights"),
+		filepath.Join(checkout, "reef", "target"),
+		filepath.Join(checkout, ".claude", "worktrees"),
+		filepath.Join(checkout, ".furl"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Enclosing git repo ignores node_modules/, target/, .env*, !.env.example, and rooted /build/.
+	_ = os.WriteFile(filepath.Join(gitRoot, ".gitignore"), []byte("node_modules/\ntarget/\n.env\n.env.*\n!.env.example\n/build/\n"), 0o644)
+	// Checkout .gitignore ignores weights/ and .claude/worktrees/.
+	_ = os.WriteFile(filepath.Join(checkout, ".gitignore"), []byte("weights/\n.claude/worktrees/\n"), 0o644)
+	// Checkout .furlignore punches through weights/keep.pt while leaving weights/tmp.pt ignored!
+	_ = os.WriteFile(filepath.Join(checkout, ".furlignore"), []byte("!weights/keep.pt\n"), 0o644)
+	// Nested .gitignore inside services/api ignores generated/ and *.gen.go (scoped strictly there).
+	_ = os.WriteFile(filepath.Join(checkout, "services", "api", ".gitignore"), []byte("generated/\n*.gen.go\n"), 0o644)
+
+	ig, err := LoadIgnoreTree(IgnoreOptions{
+		CheckoutDir:      checkout,
+		RepoRoot:         checkout,
+		RespectGitignore: true,
+		GitRoot:          gitRoot,
+		GitCommonDir:     filepath.Join(gitRoot, ".git"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unanchored target/ and node_modules/ match at any depth and STILL prune despite !.env.example!
+	if !ig.Match("reef/target/debug/app") {
+		t.Fatal("expected reef/target/debug/app to be ignored via enclosing .gitignore")
+	}
+	if !ig.MayPrune("reef/target") {
+		t.Fatal("expected MayPrune(reef/target) = true despite unrelated !.env.example")
+	}
+	if !ig.MayPrune(".claude/worktrees") {
+		t.Fatal("expected MayPrune(.claude/worktrees) = true")
+	}
+	// Rooted /build/ in enclosing gitRoot does NOT ignore subproj/build/!
+	if ig.Match("build/out.txt") {
+		t.Fatal("enclosing /build/ should not match subproj/build/out.txt")
+	}
+	// !.env.example still overrides .env.*
+	if !ig.Match(".env.local") || ig.Match(".env.example") {
+		t.Fatal(".env.* / !.env.example mismatch")
+	}
+	// .furlignore !weights/keep.pt keeps weights/ unpruned and tracks keep.pt while ignoring tmp.pt!
+	if ig.MayPrune("weights") {
+		t.Fatal("MayPrune(weights) must be false because .furlignore has !weights/keep.pt")
+	}
+	if ig.Match("weights/keep.pt") {
+		t.Fatal("weights/keep.pt must be un-ignored by .furlignore")
+	}
+	if !ig.Match("weights/tmp.pt") {
+		t.Fatal("weights/tmp.pt must remain ignored by .gitignore")
+	}
+	// Nested services/api/.gitignore applies under services/api, NOT outside it.
+	if !ig.Match("services/api/schema.gen.go") || !ig.Match("services/api/generated/x.go") {
+		t.Fatal("nested services/api/.gitignore should ignore schema.gen.go and generated/")
+	}
+	if ig.Match("other/schema.gen.go") {
+		t.Fatal("nested services/api/.gitignore must not leak to other/")
+	}
+	// .furl/allowed_signers is tracked.
+	if ig.Match(".furl/allowed_signers") {
+		t.Fatal(".furl/allowed_signers must be tracked")
+	}
+	if !ig.Match(".furl/local.toml") {
+		t.Fatal(".furl/local.toml must be ignored")
+	}
+}

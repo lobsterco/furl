@@ -1,0 +1,392 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+)
+
+var (
+	buildOnce sync.Once
+	builtBin  string
+	buildErr  error
+)
+
+func furlBinary(t *testing.T) string {
+	t.Helper()
+	buildOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "furl-blackbox-bin-*")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		bin := filepath.Join(dir, "furl")
+		cmd := exec.Command("go", "build", "-o", bin, ".")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			buildErr = fmt.Errorf("build furl binary: %v\n%s", err, string(out))
+			return
+		}
+		builtBin = bin
+	})
+	if buildErr != nil {
+		t.Fatalf("%v", buildErr)
+	}
+	return builtBin
+}
+
+func runFurl(t *testing.T, bin, dir string, extraEnv []string, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), extraEnv...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func mustFurl(t *testing.T, bin, dir string, extraEnv []string, args ...string) string {
+	t.Helper()
+	out, errOut, err := runFurl(t, bin, dir, extraEnv, args...)
+	if err != nil {
+		t.Fatalf("furl %v in %s failed: %v\nstdout: %s\nstderr: %s", args, dir, err, out, errOut)
+	}
+	return out
+}
+
+// TestBlackBoxCLIWorkflowAndPlugin executes the compiled `furl` binary as a
+// real subprocess across init, positional commit, branch fork, merge (json,
+// incoming, conflict synthesis), ls/tree, diff --json, and an external plugin.
+func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "src/train.py", "lr = 1e-3\n")
+	writeDemoFile(t, dir, "data/metrics.csv", "epoch,loss\n1,0.5\n")
+	writeDemoFile(t, dir, "notes.custom", "v1\n")
+	mustFurl(t, bin, dir, nil, "commit", "base", "-k", "run=0")
+
+	// Verify `furl ls` is directory-scoped by default and `-R` lists recursively.
+	lsOut := mustFurl(t, bin, dir, nil, "ls")
+	if !strings.Contains(lsOut, "[local ") || !strings.Contains(lsOut, "src/") || !strings.Contains(lsOut, "notes.custom") || strings.Contains(lsOut, "src/train.py") {
+		t.Fatalf("unexpected directory-scoped ls output:\n%s", lsOut)
+	}
+	lsRec := mustFurl(t, bin, dir, nil, "ls", "-R")
+	if !strings.Contains(lsRec, "src/train.py") || !strings.Contains(lsRec, "data/metrics.csv") {
+		t.Fatalf("unexpected recursive ls -R output:\n%s", lsRec)
+	}
+	treeOut := mustFurl(t, bin, dir, nil, "tree")
+	if !strings.Contains(treeOut, "src/") || !strings.Contains(treeOut, "[local]") {
+		t.Fatalf("unexpected tree output:\n%s", treeOut)
+	}
+
+	// Fork exp-1 via real subprocess and capture printed directory on stdout.
+	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp-1")
+	expDir := strings.Trim(expOut, " \t\r\n\v\f")
+	writeDemoFile(t, expDir, "src/train.py", "lr = 3e-4\n")
+	writeDemoFile(t, expDir, "src/helper.py", "def ok(): return True\n")
+	mustFurl(t, bin, expDir, nil, "commit", "exp changes")
+
+	// Diverge main on src/train.py.
+	writeDemoFile(t, dir, "src/train.py", "lr = 5e-4\n")
+	mustFurl(t, bin, dir, nil, "commit", "main changes")
+
+	// Merge --json into main; verify structured JSON on stdout (no stderr noise).
+	mergeJSON := mustFurl(t, bin, dir, nil, "merge", "exp-1", "--incoming", "--json")
+	var merged struct {
+		Base     string `json:"base"`
+		Linked   bool   `json:"linked"`
+		Incoming []struct {
+			Path string `json:"path"`
+		} `json:"incoming"`
+		Conflicts []struct {
+			Path       string `json:"path"`
+			BaseFile   string `json:"base_file"`
+			TheirsFile string `json:"theirs_file"`
+		} `json:"conflicts"`
+	}
+	if err := json.Unmarshal([]byte(mergeJSON), &merged); err != nil {
+		t.Fatalf("merge --json invalid: %v\n%s", err, mergeJSON)
+	}
+	if !merged.Linked || merged.Base == "" || len(merged.Incoming) != 1 || len(merged.Conflicts) != 1 {
+		t.Fatalf("unexpected merge report: %+v", merged)
+	}
+	if _, err := os.Stat(merged.Conflicts[0].TheirsFile); err != nil {
+		t.Fatalf("conflict theirs copy missing: %v", err)
+	}
+
+	// Synthesize a new file and commit; verify 2 parents in `furl log --json`.
+	writeDemoFile(t, dir, "src/train.py", "lr = 4e-4\n")
+	mustFurl(t, bin, dir, nil, "commit", "synthesized")
+
+	logJSON := mustFurl(t, bin, dir, nil, "log", "--json")
+	var logEntries []struct {
+		Parents []string `json:"parents"`
+		Message string   `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(logJSON), &logEntries); err != nil {
+		t.Fatalf("log --json invalid: %v", err)
+	}
+	if len(logEntries) == 0 || len(logEntries[0].Parents) != 2 {
+		t.Fatalf("expected 2 parents on synthesized commit, got %+v", logEntries[0])
+	}
+
+	// External diff plugin discovered via PATH.
+	pluginDir := t.TempDir()
+	pluginPath := filepath.Join(pluginDir, "furl-diff-custom")
+	pluginScript := "#!/bin/sh\necho '{\"version\":1,\"adapter\":\"custom-cli\",\"path\":\"notes.custom\",\"status\":\"modified\",\"summary\":\"external plugin ok\"}'\n"
+	if err := os.WriteFile(pluginPath, []byte(pluginScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeDemoFile(t, dir, "notes.custom", "v2\n")
+	diffOut := mustFurl(t, bin, dir, []string{"PATH=" + pluginDir + string(os.PathListSeparator) + os.Getenv("PATH")}, "diff", "--json")
+	var report struct {
+		From  string `json:"from"`
+		To    string `json:"to"`
+		Files []struct {
+			Adapter string `json:"adapter"`
+			Summary string `json:"summary"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(diffOut), &report); err != nil {
+		t.Fatalf("diff --json invalid: %v\n%s", err, diffOut)
+	}
+	if report.From != "HEAD" || report.To != "working-tree" {
+		t.Fatalf("unexpected diff labels: %q -> %q", report.From, report.To)
+	}
+	if len(report.Files) != 1 || report.Files[0].Summary != "external plugin ok" {
+		t.Fatalf("external plugin was not invoked: %+v", report.Files)
+	}
+}
+
+// TestBlackBoxShellInitZshAndBash verifies that the shell wrapper emitted by
+// `furl shell-init` actually changes the parent shell's working directory for
+// `furl cd -n`, `furl branch cd`, and `furl cd`.
+func TestBlackBoxShellInitZshAndBash(t *testing.T) {
+	bin := furlBinary(t)
+	binDir := filepath.Dir(bin)
+	dir := t.TempDir()
+
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "a.txt", "hello\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	wantRoot, _ := filepath.EvalSymlinks(dir)
+
+	for _, shell := range []string{"zsh", "bash"} {
+		shellPath, err := exec.LookPath(shell)
+		if err != nil {
+			continue
+		}
+		t.Run(shell, func(t *testing.T) {
+			branch := "exp-" + shell
+			script := fmt.Sprintf(`eval "$(furl shell-init %s)" && furl cd -n %s && pwd && furl cd && pwd && furl branch cd %s && pwd`, shell, branch, branch)
+			cmd := exec.Command(shellPath, "-c", script)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s shell-init failed: %v\n%s", shell, err, string(out))
+			}
+			lines := strings.Split(strings.Trim(string(out), " \t\r\n\v\f"), "\n")
+			if len(lines) != 3 {
+				t.Fatalf("expected 3 pwd lines, got %q", string(out))
+			}
+			wantBranch, _ := filepath.EvalSymlinks(filepath.Join(dir, ".furl", "work", branch))
+			got1, _ := filepath.EvalSymlinks(lines[0])
+			got2, _ := filepath.EvalSymlinks(lines[1])
+			got3, _ := filepath.EvalSymlinks(lines[2])
+			if got1 != wantBranch || got2 != wantRoot || got3 != wantBranch {
+				t.Fatalf("%s cd dirs = (%q, %q, %q), want (%q, %q, %q)", shell, got1, got2, got3, wantBranch, wantRoot, wantBranch)
+			}
+		})
+	}
+}
+
+// TestBlackBoxMultiProcessConcurrency exercises real cross-process concurrency:
+//  1. Six separate `furl` OS processes concurrently committing across 6 forks
+//     sharing one SQLite state.db (WAL + busy_timeout).
+//  2. Four separate `furl` OS processes racing `furl push` to `main` on one
+//     shared remote simultaneously — asserting exactly 1 winner and 3 clean
+//     rejections.
+func TestBlackBoxMultiProcessConcurrency(t *testing.T) {
+	bin := furlBinary(t)
+	remote := "file://" + filepath.Join(t.TempDir(), "remote")
+
+	primaryDir := t.TempDir()
+	mustFurl(t, bin, primaryDir, nil, "init", remote)
+	writeDemoFile(t, primaryDir, "base.txt", "seed\n")
+	mustFurl(t, bin, primaryDir, nil, "commit", "seed")
+	mustFurl(t, bin, primaryDir, nil, "push")
+
+	const numForks = 6
+	forkDirs := make([]string, numForks)
+	for i := 0; i < numForks; i++ {
+		name := fmt.Sprintf("worker-%d", i)
+		forkDirs[i] = strings.Trim(mustFurl(t, bin, primaryDir, nil, "branch", "fork", name), " \t\r\n\v\f")
+		writeDemoFile(t, forkDirs[i], fmt.Sprintf("w%d.txt", i), fmt.Sprintf("payload-%d\n", i))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, numForks*2)
+	for i := 0; i < numForks; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, errOut, err := runFurl(t, bin, forkDirs[i], nil, "status"); err != nil {
+				errs <- fmt.Errorf("worker-%d status: %v (%s)", i, err, errOut)
+				return
+			}
+			if _, errOut, err := runFurl(t, bin, forkDirs[i], nil, "commit", fmt.Sprintf("worker %d commit", i)); err != nil {
+				errs <- fmt.Errorf("worker-%d commit: %v (%s)", i, err, errOut)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("multi-process state.db race failed: %v", err)
+	}
+
+	const numRacers = 4
+	cloneDirs := make([]string, numRacers)
+	for i := 0; i < numRacers; i++ {
+		cdir := t.TempDir()
+		mustFurl(t, bin, cdir, nil, "clone", remote, ".")
+		writeDemoFile(t, cdir, fmt.Sprintf("racer_%d.txt", i), fmt.Sprintf("racer %d\n", i))
+		mustFurl(t, bin, cdir, nil, "commit", fmt.Sprintf("racer %d", i))
+		cloneDirs[i] = cdir
+	}
+
+	var (
+		pushWG sync.WaitGroup
+		mu     sync.Mutex
+		wins   int
+		losses int
+		other  []string
+	)
+	for i := 0; i < numRacers; i++ {
+		i := i
+		pushWG.Add(1)
+		go func() {
+			defer pushWG.Done()
+			_, errOut, err := runFurl(t, bin, cloneDirs[i], nil, "push")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				wins++
+			case strings.Contains(errOut, "pull") || strings.Contains(errOut, "changing"):
+				losses++
+			default:
+				other = append(other, fmt.Sprintf("racer %d: %v (%s)", i, err, errOut))
+			}
+		}()
+	}
+	pushWG.Wait()
+	if len(other) > 0 {
+		t.Fatalf("unexpected push errors: %v", other)
+	}
+	if wins != 1 || losses != numRacers-1 {
+		t.Fatalf("push race want 1 winner and %d clean rejections, got %d/%d", numRacers-1, wins, losses)
+	}
+}
+
+func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
+	bin := furlBinary(t)
+	home := t.TempDir()
+	env := []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"SSH_AUTH_SOCK=",
+		"FURL_AUTHOR=",
+		"FURL_AUTHOR_NAME=",
+		"FURL_AUTHOR_EMAIL=",
+		"FURL_COMMIT_SIGN=",
+		"FURL_SIGNING_KEY=",
+	}
+
+	// Generate an SSH Ed25519 keypair for signing.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := strings.Trim(string(ssh.MarshalAuthorizedKey(sshPub)), " \t\r\n")
+	keyDir := t.TempDir()
+	privPath := filepath.Join(keyDir, "id_ed25519")
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "cli-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	mustFurl(t, bin, root, env, "init")
+	mustFurl(t, bin, root, env, "config", "--global", "set", "user.name", "Taylor Dev")
+	mustFurl(t, bin, root, env, "config", "set", "user.email", "taylor@furl.sh")
+	mustFurl(t, bin, root, env, "config", "set", "user.signing_key", privPath)
+
+	gotEmail := strings.Trim(mustFurl(t, bin, root, env, "config", "get", "user.email"), " \t\r\n")
+	if gotEmail != "taylor@furl.sh" {
+		t.Fatalf("config get user.email = %q", gotEmail)
+	}
+
+	// Create files in two subdirs + .furl/allowed_signers.
+	writeDemoFile(t, root, ".furl/allowed_signers", "taylor@furl.sh "+pubLine+"\n")
+	writeDemoFile(t, root, "services/fleet/app.go", "package fleet\n")
+	writeDemoFile(t, root, "apps/web/index.ts", "export const x = 1\n")
+
+	// Run from inside services/fleet: `furl status .` must show ONLY services/fleet/app.go!
+	fleetDir := filepath.Join(root, "services", "fleet")
+	stFleet := mustFurl(t, bin, fleetDir, env, "status", ".")
+	if !strings.Contains(stFleet, "services/fleet/app.go") || strings.Contains(stFleet, "apps/web/index.ts") {
+		t.Fatalf("subdir `furl status .` output = %q", stFleet)
+	}
+
+	// Commit ONLY services/fleet from inside services/fleet, signed with -S!
+	mustFurl(t, bin, fleetDir, env, "commit", "-S", "fleet signed commit", ".")
+
+	// apps/web/index.ts must still be uncommitted!
+	stRoot := mustFurl(t, bin, root, env, "status")
+	if !strings.Contains(stRoot, "apps/web/index.ts") || strings.Contains(stRoot, "services/fleet/app.go") {
+		t.Fatalf("after subdir commit, root status = %q", stRoot)
+	}
+
+	// `furl ls` from inside services/fleet defaults to cwd and lists immediate children.
+	lsFleet := mustFurl(t, bin, fleetDir, env, "ls")
+	if !strings.Contains(lsFleet, "app.go") || strings.Contains(lsFleet, "index.ts") {
+		t.Fatalf("subdir `furl ls` = %q", lsFleet)
+	}
+
+	// Commit .furl/allowed_signers so verify trusts our key cleanly, and test verify + log --show-signature.
+	mustFurl(t, bin, root, env, "commit", "-S", "add allowed signers", ".furl/allowed_signers")
+	verifyOut := mustFurl(t, bin, fleetDir, env, "verify", "HEAD")
+	if !strings.Contains(verifyOut, "GOOD (trusted)") || !strings.Contains(verifyOut, "Taylor Dev <taylor@furl.sh>") {
+		t.Fatalf("verify output = %q", verifyOut)
+	}
+	logOut := mustFurl(t, bin, fleetDir, env, "log", "--show-signature", "-n", "3")
+	if !strings.Contains(logOut, "[✓ signed]") || !strings.Contains(logOut, "Taylor Dev <taylor@furl.sh>") {
+		t.Fatalf("log --show-signature output = %q", logOut)
+	}
+}

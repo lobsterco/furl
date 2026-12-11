@@ -1,0 +1,292 @@
+package diff
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func write(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestTextAdapter(t *testing.T) {
+	dir := t.TempDir()
+	old := write(t, dir, "old", "alpha\nbeta\ngamma\n")
+	nw := write(t, dir, "new", "alpha\nBETA\ngamma\ndelta\n")
+
+	fd, err := TextAdapter(context.Background(), old, nw, "f.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Status != StatusModified {
+		t.Fatalf("status = %q", fd.Status)
+	}
+	if len(fd.Sections) != 1 || fd.Sections[0].Kind != KindText {
+		t.Fatalf("unexpected sections: %+v", fd.Sections)
+	}
+	var joined []string
+	for _, h := range fd.Sections[0].Hunks {
+		joined = append(joined, h.Lines...)
+	}
+	text := strings.Join(joined, "\n")
+	if !strings.Contains(text, "-beta") || !strings.Contains(text, "+BETA") || !strings.Contains(text, "+delta") {
+		t.Fatalf("hunks missing expected lines:\n%s", text)
+	}
+}
+
+func TestTextAddedAndDeleted(t *testing.T) {
+	dir := t.TempDir()
+	nw := write(t, dir, "new", "one\ntwo\n")
+
+	added, err := TextAdapter(context.Background(), "", nw, "f.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added.Status != StatusAdded {
+		t.Fatalf("added status = %q", added.Status)
+	}
+	deleted, err := TextAdapter(context.Background(), nw, "", "f.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted.Status != StatusDeleted {
+		t.Fatalf("deleted status = %q", deleted.Status)
+	}
+}
+
+func TestIPYNBNoiseSuppression(t *testing.T) {
+	dir := t.TempDir()
+	nb := func(exec int, src string) string {
+		payload := map[string]any{
+			"cells": []map[string]any{{
+				"cell_type":       "code",
+				"execution_count": exec,
+				"metadata":        map[string]any{},
+				"source":          []string{src},
+				"outputs":         []any{},
+			}},
+			"metadata": map[string]any{},
+		}
+		raw, _ := json.Marshal(payload)
+		return string(raw)
+	}
+
+	old := write(t, dir, "a.ipynb", nb(1, "print(1)\n"))
+	same := write(t, dir, "b.ipynb", nb(99, "print(1)\n"))
+	changed := write(t, dir, "c.ipynb", nb(3, "print(2)\n"))
+
+	fd, err := IPYNBAdapter(context.Background(), old, same, "a.ipynb", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fd.Sections) != 0 {
+		t.Fatalf("execution-count-only change must not produce sections: %+v", fd.Sections)
+	}
+
+	fd, err = IPYNBAdapter(context.Background(), old, changed, "a.ipynb", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fd.Sections) == 0 {
+		t.Fatal("a code change must produce a section")
+	}
+}
+
+func TestCSVAdapter(t *testing.T) {
+	dir := t.TempDir()
+	old := write(t, dir, "a.csv", "id,name,score\n1,ann,10\n2,bob,20\n")
+	nw := write(t, dir, "b.csv", "id,name,score,split\n1,ann,11,train\n2,bob,20,train\n3,cal,30,train\n")
+
+	fd, err := CSVAdapter(context.Background(), old, nw, "data.csv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Stats["rows_before"].(int) != 2 || fd.Stats["rows_after"].(int) != 3 {
+		t.Fatalf("stats = %+v", fd.Stats)
+	}
+	var sawSchema, sawTable bool
+	for _, s := range fd.Sections {
+		switch s.Kind {
+		case KindKV:
+			sawSchema = true
+		case KindTable:
+			sawTable = true
+		}
+	}
+	if !sawSchema || !sawTable {
+		t.Fatalf("expected schema and table sections: %+v", fd.Sections)
+	}
+}
+
+func TestSQLiteAdapter(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string, addColumn bool, rows int) string {
+		p := filepath.Join(dir, name)
+		db, err := sql.Open("sqlite", "file:"+p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		ddl := `CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)`
+		if addColumn {
+			ddl = `CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL)`
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < rows; i++ {
+			if _, err := db.Exec(`INSERT INTO t (id, name) VALUES (?, ?)`, i, fmt.Sprintf("n%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	old := mk("old.db", false, 2)
+	nw := mk("new.db", true, 5)
+
+	fd, err := SQLiteAdapter(context.Background(), old, nw, "x.db", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Stats["rows_before"].(int64) != 2 || fd.Stats["rows_after"].(int64) != 5 {
+		t.Fatalf("stats = %+v", fd.Stats)
+	}
+	var sawSchema, sawCounts bool
+	for _, s := range fd.Sections {
+		if s.Kind == KindKV && s.Title == "Schema changes" {
+			sawSchema = true
+		}
+		if s.Kind == KindTable && s.Title == "Row count changes" {
+			sawCounts = true
+		}
+	}
+	if !sawSchema || !sawCounts {
+		t.Fatalf("expected schema and row-count sections: %+v", fd.Sections)
+	}
+}
+
+func TestImageAdapter(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string, changed int) string {
+		img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+		for y := 0; y < 64; y++ {
+			for x := 0; x < 64; x++ {
+				img.Set(x, y, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+			}
+		}
+		for i := 0; i < changed; i++ {
+			img.Set(i, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		}
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	old := mk("a.png", 0)
+	nw := mk("b.png", 10)
+
+	fd, err := ImageAdapter(context.Background(), old, nw, "plot.png", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fd.Sections) != 1 || fd.Sections[0].Kind != KindImage {
+		t.Fatalf("unexpected sections: %+v", fd.Sections)
+	}
+	if fd.Sections[0].DiffPct == nil {
+		t.Fatal("expected a pixel-diff percentage")
+	}
+	want := 10.0 / 4096.0 * 100
+	if diff := *fd.Sections[0].DiffPct - want; diff > 1e-6 || diff < -1e-6 {
+		t.Fatalf("diff pct = %v, want %v", *fd.Sections[0].DiffPct, want)
+	}
+	if fd.Sections[0].DiffFile == "" {
+		t.Fatal("expected a generated diff image")
+	}
+	if _, err := os.Stat(fd.Sections[0].DiffFile); err != nil {
+		t.Fatalf("diff image missing: %v", err)
+	}
+}
+
+func TestPluginDiscoveryAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(binDir, "furl-diff-custom")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\necho '{\"version\":1,\"adapter\":\"custom\",\"path\":\"x\",\"status\":\"modified\",\"summary\":\"plugin ok\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(binDir, "furl-diff-broken")
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\necho boom >&2\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	target := write(t, dir, "file.custom", "hello")
+
+	name, fn, plugin, builtin := Resolve(target, Config{})
+	if builtin || plugin == "" {
+		t.Fatalf("expected external plugin, got name=%q builtin=%v", name, builtin)
+	}
+	_ = fn
+
+	fd, err := RunPlugin(context.Background(), plugin, "", target, "file.custom", dir, 0)
+	if err != nil {
+		t.Fatalf("plugin run: %v", err)
+	}
+	if fd.Summary != "plugin ok" {
+		t.Fatalf("summary = %q", fd.Summary)
+	}
+
+	brokenTarget := write(t, dir, "file.broken", "data")
+	_, _, brokenPlugin, _ := Resolve(brokenTarget, Config{})
+	if brokenPlugin == "" {
+		t.Fatal("expected broken plugin to be discovered")
+	}
+	if _, err := RunPlugin(context.Background(), brokenPlugin, "", brokenTarget, "file.broken", dir, 0); err == nil {
+		t.Fatal("expected plugin failure")
+	}
+}
+
+func TestRenderJSONRoundTrip(t *testing.T) {
+	report := Report{Version: 1, From: "HEAD", To: "working-tree", Files: []FileDiff{
+		*NewFileDiff("text", "a.txt", StatusModified, "+1 −1 lines"),
+	}}
+	var buf strings.Builder
+	if err := RenderJSON(&buf, report); err != nil {
+		t.Fatal(err)
+	}
+	var decoded Report
+	if err := json.Unmarshal([]byte(buf.String()), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Version != 1 || len(decoded.Files) != 1 || decoded.Files[0].Path != "a.txt" {
+		t.Fatalf("round trip lost data: %+v", decoded)
+	}
+}

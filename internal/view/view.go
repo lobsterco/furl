@@ -1,0 +1,250 @@
+// Package view parses versioned sparse-checkout include files and decides
+// which paths a checkout materializes.
+package view
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/lobsterco/furl/internal/glob"
+)
+
+// Sentinel errors.
+var (
+	ErrViewNotFound = errors.New("view: not found")
+	ErrViewCycle    = errors.New("view: include cycle")
+)
+
+// ViewSpec is a checkout's materialized scope, persisted in checkout.json.
+type ViewSpec struct {
+	Full    bool     `json:"full"`
+	Views   []string `json:"views,omitempty"`
+	Include []string `json:"include,omitempty"`
+	Exclude []string `json:"exclude,omitempty"`
+	// Rules holds ordered include ("pattern") and exclude ("!pattern") overrides
+	// recorded by progressive `unfurl` and `shed` calls so last-action-wins.
+	Rules []string `json:"rules,omitempty"`
+}
+
+// DefaultViewName is the conventional view file (.furl/views/default.view).
+// When present, clone, fork, and cd use it automatically unless overridden.
+const DefaultViewName = "default"
+
+// FullSpec is the default: the entire repository is materialized.
+func FullSpec() ViewSpec { return ViewSpec{Full: true} }
+
+// IsUnspecified reports whether no view flags were provided (so callers may
+// apply .furl/views/default.view when present).
+func (s ViewSpec) IsUnspecified() bool {
+	return !s.Full && len(s.Views) == 0 && len(s.Include) == 0 && len(s.Exclude) == 0 && len(s.Rules) == 0
+}
+
+// Describe formats the scope as a short human-readable label for status output.
+func (s ViewSpec) Describe() string {
+	if s.Full && len(s.Exclude) == 0 && len(s.Rules) == 0 {
+		return "full"
+	}
+	var parts []string
+	if s.Full {
+		parts = append(parts, "full")
+	}
+	parts = append(parts, s.Views...)
+	if len(s.Include) > 0 {
+		parts = append(parts, fmt.Sprintf("+%d include", len(s.Include)))
+	}
+	if len(s.Exclude) > 0 {
+		parts = append(parts, fmt.Sprintf("-%d exclude", len(s.Exclude)))
+	}
+	if len(s.Rules) > 0 {
+		parts = append(parts, fmt.Sprintf("%d rule(s)", len(s.Rules)))
+	}
+	if len(parts) == 0 {
+		return "empty"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// HasDefaultView reports whether .furl/views/default.view exists under root.
+func HasDefaultView(root string) bool {
+	_, err := os.Stat(ViewPath(root, DefaultViewName))
+	return err == nil
+}
+
+type rule struct {
+	re      *regexp.Regexp
+	include bool
+}
+
+// Matcher evaluates a ViewSpec against repo-relative paths.
+type Matcher struct {
+	full  bool
+	rules []rule
+}
+
+// ViewsDir is the tracked view directory inside a repository.
+func ViewsDir(root string) string { return filepath.Join(root, ".furl", "views") }
+
+// ViewPath resolves a named view file.
+func ViewPath(root, name string) string {
+	return filepath.Join(ViewsDir(root), name+".view")
+}
+
+func compileRules(root, name string, seen map[string]bool) ([]rule, error) {
+	if seen[name] {
+		return nil, fmt.Errorf("%w: %s", ErrViewCycle, name)
+	}
+	seen[name] = true
+	defer delete(seen, name)
+
+	data, err := os.ReadFile(ViewPath(root, name))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", ErrViewNotFound, name)
+		}
+		return nil, err
+	}
+
+	var out []rule
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.Trim(strings.TrimSuffix(raw, "\r"), " \t\r\n\v\f")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "@include") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				return nil, fmt.Errorf("view: %s: malformed @include %q", name, line)
+			}
+			sub, err := compileRules(root, fields[1], seen)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, sub...)
+			continue
+		}
+		include := true
+		if strings.HasPrefix(line, "!") {
+			include = false
+			line = strings.TrimPrefix(line, "!")
+		}
+		re, err := glob.Compile(line)
+		if err != nil {
+			return nil, fmt.Errorf("view: %s: %w", name, err)
+		}
+		out = append(out, rule{re: re, include: include})
+	}
+	return out, nil
+}
+
+// NewMatcher compiles the spec, expanding named views in order.
+func NewMatcher(root string, spec ViewSpec) (*Matcher, error) {
+	m := &Matcher{full: spec.Full}
+	for _, name := range spec.Views {
+		rules, err := compileRules(root, name, map[string]bool{})
+		if err != nil {
+			return nil, err
+		}
+		m.rules = append(m.rules, rules...)
+	}
+	for _, p := range spec.Include {
+		re, err := glob.Compile(p)
+		if err != nil {
+			return nil, err
+		}
+		m.rules = append(m.rules, rule{re: re, include: true})
+	}
+	for _, p := range spec.Exclude {
+		re, err := glob.Compile(p)
+		if err != nil {
+			return nil, err
+		}
+		m.rules = append(m.rules, rule{re: re, include: false})
+	}
+	for _, raw := range spec.Rules {
+		include := true
+		pat := raw
+		if strings.HasPrefix(pat, "!") {
+			include = false
+			pat = strings.TrimPrefix(pat, "!")
+		}
+		re, err := glob.Compile(pat)
+		if err != nil {
+			return nil, err
+		}
+		m.rules = append(m.rules, rule{re: re, include: include})
+	}
+	return m, nil
+}
+
+// Match reports whether path is materialized. The last matching rule wins.
+func (m *Matcher) Match(path string) bool {
+	if m == nil {
+		return true
+	}
+	if m.full && len(m.rules) == 0 {
+		return true
+	}
+	included := m.full
+	for _, r := range m.rules {
+		if r.re.MatchString(path) {
+			included = r.include
+		}
+	}
+	return included
+}
+
+// IsFull reports whether the scope covers the whole repository.
+func (m *Matcher) IsFull() bool { return m == nil || (m.full && len(m.rules) == 0) }
+
+// ListViews returns the named views defined in the repository.
+func ListViews(root string) ([]string, error) {
+	entries, err := os.ReadDir(ViewsDir(root))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".view") {
+			continue
+		}
+		names = append(names, strings.TrimSuffix(e.Name(), ".view"))
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// ExpandInclude adds path to the spec's ordered rules and drops any exact
+// exclusion that would otherwise suppress it.
+func (s *ViewSpec) ExpandInclude(path string) {
+	for i, e := range s.Exclude {
+		if e == path {
+			s.Exclude = append(s.Exclude[:i], s.Exclude[i+1:]...)
+			break
+		}
+	}
+	if s.Full && len(s.Exclude) == 0 && len(s.Rules) == 0 {
+		return
+	}
+	s.Rules = append(s.Rules, path)
+}
+
+// Shrink adds an exclusion rule for path while preserving the rest of the
+// checkout's baseline (including Full=true, so `shed data/**` on a full
+// checkout excludes only `data/**` instead of unmaterializing the whole repo).
+func (s *ViewSpec) Shrink(path string) {
+	for i, e := range s.Include {
+		if e == path {
+			s.Include = append(s.Include[:i], s.Include[i+1:]...)
+			break
+		}
+	}
+	s.Rules = append(s.Rules, "!"+path)
+}

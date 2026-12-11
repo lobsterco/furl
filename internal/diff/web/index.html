@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>furl diff</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 24px; background: #0d1117; color: #c9d1d9; }
+  h1 { font-size: 16px; margin: 0 0 16px; color: #8b949e; font-weight: 500; }
+  .file { border: 1px solid #30363d; border-radius: 8px; margin-bottom: 16px; overflow: hidden; }
+  .head { padding: 10px 14px; background: #161b22; display: flex; gap: 10px; align-items: baseline; }
+  .path { font-weight: 600; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #1f6feb33; color: #79c0ff; }
+  .summary { color: #8b949e; margin-left: auto; }
+  .section { padding: 8px 14px; border-top: 1px solid #21262d; }
+  .section h3 { margin: 0 0 6px; font-size: 12px; color: #8b949e; font-weight: 500; }
+  pre { margin: 0; white-space: pre-wrap; }
+  .add { color: #3fb950; }
+  .del { color: #f85149; }
+  .ctx { color: #8b949e; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 3px 10px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 500; }
+  img { max-width: 100%; border-radius: 4px; border: 1px solid #30363d; }
+  .muted { color: #8b949e; }
+</style>
+</head>
+<body>
+<h1>furl diff</h1>
+<div id="root"></div>
+<script>
+const report = {{.}};
+const root = document.getElementById('root');
+if (!report.files || report.files.length === 0) {
+  root.innerHTML = '<p class="muted">no differences</p>';
+}
+for (const f of report.files || []) {
+  const el = document.createElement('div');
+  el.className = 'file';
+  const sym = f.status === 'added' ? 'A' : f.status === 'deleted' ? 'D' : 'M';
+  el.innerHTML = `<div class="head"><span class="badge">${sym}</span><span class="path"></span><span class="badge">${f.adapter}</span><span class="summary"></span></div>`;
+  el.querySelector('.path').textContent = f.path;
+  el.querySelector('.summary').textContent = f.summary || '';
+  for (const s of f.sections || []) {
+    const sec = document.createElement('div');
+    sec.className = 'section';
+    if (s.title) {
+      const h = document.createElement('h3');
+      h.textContent = s.title;
+      sec.appendChild(h);
+    }
+    if (s.kind === 'text') {
+      const pre = document.createElement('pre');
+      for (const h of s.hunks || []) {
+        const at = document.createElement('span');
+        at.className = 'ctx';
+        at.textContent = `@@ -${h.old_start},${h.old_lines} +${h.new_start},${h.new_lines} @@\n`;
+        pre.appendChild(at);
+        for (const line of h.lines || []) {
+          const span = document.createElement('span');
+          span.className = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : 'ctx';
+          span.textContent = line + '\n';
+          pre.appendChild(span);
+        }
+      }
+      sec.appendChild(pre);
+    } else if (s.kind === 'kv') {
+      const pre = document.createElement('pre');
+      for (const it of s.items || []) {
+        const span = document.createElement('span');
+        if (it.op === 'add') { span.className = 'add'; span.textContent = `+ ${it.key} = ${it.value}\n`; }
+        else if (it.op === 'del') { span.className = 'del'; span.textContent = `- ${it.key} (${it.old_value})\n`; }
+        else { span.className = 'ctx'; span.textContent = `~ ${it.key}: ${it.old_value} → ${it.value}\n`; }
+        pre.appendChild(span);
+      }
+      sec.appendChild(pre);
+    } else if (s.kind === 'table') {
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const hr = document.createElement('tr');
+      for (const c of s.columns || []) { const th = document.createElement('th'); th.textContent = c; hr.appendChild(th); }
+      thead.appendChild(hr); table.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      for (const row of s.rows || []) {
+        const tr = document.createElement('tr');
+        for (const cell of row) { const td = document.createElement('td'); td.textContent = cell; tr.appendChild(td); }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      sec.appendChild(table);
+      if (s.truncated) { const p = document.createElement('p'); p.className = 'muted'; p.textContent = '(truncated)'; sec.appendChild(p); }
+    } else if (s.kind === 'image') {
+      const wrap = document.createElement('div');
+      if (s.diff_pct !== undefined) {
+        const p = document.createElement('p'); p.className = 'muted';
+        p.textContent = `${s.diff_pct.toFixed(4)}% of pixels changed`;
+        wrap.appendChild(p);
+      }
+      const grid = document.createElement('div');
+      grid.style.display = 'flex'; grid.style.gap = '12px'; grid.style.flexWrap = 'wrap';
+      for (const [label, src] of [['Before', s.old_file], ['After', s.new_file], ['Diff', s.diff_file]]) {
+        if (!src) continue;
+        const fig = document.createElement('figure');
+        fig.style.margin = '0';
+        const cap = document.createElement('figcaption');
+        cap.className = 'muted'; cap.textContent = label;
+        const img = document.createElement('img');
+        img.alt = `${s.title || f.path} (${label})`;
+        img.src = src;
+        fig.appendChild(cap); fig.appendChild(img);
+        grid.appendChild(fig);
+      }
+      wrap.appendChild(grid);
+      sec.appendChild(wrap);
+    } else if (s.kind === 'markdown') {
+      const pre = document.createElement('pre');
+      pre.textContent = s.body || '';
+      sec.appendChild(pre);
+    }
+    el.appendChild(sec);
+  }
+  root.appendChild(el);
+}
+</script>
+</body>
+</html>

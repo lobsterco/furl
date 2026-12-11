@@ -1,0 +1,151 @@
+// Package store defines the minimal object-storage contract that every
+// higher layer of furl (chunks, manifests, snapshots, refs) talks to.
+//
+// Two backends implement it: LocalFS (a plain directory) and S3.
+package store
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"time"
+)
+
+// Sentinel errors. Backends must map their native failures onto these so
+// callers can branch on storage semantics rather than on provider details.
+var (
+	// ErrNotFound means the requested key does not exist.
+	ErrNotFound = errors.New("store: object not found")
+	// ErrAlreadyExists means PutIfAbsent lost the race (or the key was present).
+	ErrAlreadyExists = errors.New("store: object already exists")
+	// ErrPreconditionFailed means CompareAndSwap observed a different ETag.
+	ErrPreconditionFailed = errors.New("store: etag mismatch")
+	// ErrInvalidKey means the key or ref name violates the namespace rules.
+	ErrInvalidKey = errors.New("store: invalid key")
+	// ErrNoBucket means the configured bucket does not exist. The S3 wire
+	// answer is 404 NoSuchBucket, which is otherwise indistinguishable from a
+	// missing key, so it gets its own sentinel and a readable message.
+	ErrNoBucket = errors.New("store: bucket does not exist")
+	// ErrPermissionDenied means the credentials cannot access the bucket or
+	// object (HTTP 403 / AccessDenied). Bucket-scoped R2/IAM tokens also return
+	// 403 when pointed at a non-existent bucket outside their scope.
+	ErrPermissionDenied = errors.New("store: access denied")
+)
+
+// ObjectInfo describes one stored object.
+type ObjectInfo struct {
+	Key          string
+	Size         int64
+	ETag         string
+	LastModified time.Time
+}
+
+// Store is the whole remote contract.
+//
+// ETags are opaque, non-empty, and normalized: never wrapped in quotes, even
+// for S3 where the wire value is quoted.
+type Store interface {
+	// Get returns the object body and its ETag.
+	Get(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
+
+	// GetRange returns bytes [offset, offset+length) of an existing object.
+	GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
+
+	// PutIfAbsent creates key only if it is absent.
+	PutIfAbsent(ctx context.Context, key string, r io.Reader) (etag string, err error)
+
+	// CompareAndSwap replaces key only when its current ETag equals
+	// expectedETag. An empty expectedETag behaves like PutIfAbsent.
+	//
+	// A missing key is reported as ErrPreconditionFailed, not ErrNotFound:
+	// S3's wire answer for If-Match against an absent key is 404, but every
+	// caller only needs to know the swap did not happen, and both backends
+	// must report the same sentinel.
+	CompareAndSwap(ctx context.Context, key string, expectedETag string, r io.Reader) (newETag string, err error)
+
+	// List returns objects whose key begins with prefix, sorted by Key.
+	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+
+	// ListAfter returns objects whose key begins with prefix and is strictly
+	// lexicographically greater than startAfter, sorted by Key. Uses native
+	// cursor listing on S3 (StartAfter) and GCS (StartOffset).
+	ListAfter(ctx context.Context, prefix, startAfter string) ([]ObjectInfo, error)
+
+	// Delete removes key. Deleting a missing key succeeds.
+	Delete(ctx context.Context, key string) error
+}
+
+// ConditionalProber is implemented by backends whose concurrency guarantee
+// depends on conditional writes. Clone calls it once and fails fast when the
+// bucket does not actually enforce preconditions.
+type ConditionalProber interface {
+	ProbeConditionalWrites(ctx context.Context) error
+}
+
+// ValidateKey enforces the shared key namespace: POSIX-style relative paths,
+// no empty or dot segments, no backslashes, no control characters.
+func ValidateKey(key string) error {
+	if key == "" {
+		return ErrInvalidKey
+	}
+	if strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
+		return ErrInvalidKey
+	}
+	if strings.ContainsRune(key, '\\') {
+		return ErrInvalidKey
+	}
+	for _, r := range key {
+		if r < 0x20 || r == 0x7f {
+			return ErrInvalidKey
+		}
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return ErrInvalidKey
+		}
+	}
+	return nil
+}
+
+// ValidateKeyPrefix allows the empty string and a trailing slash, and applies
+// the same segment rules as ValidateKey to everything before it.
+func ValidateKeyPrefix(prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	if strings.HasPrefix(prefix, "/") || strings.ContainsRune(prefix, '\\') {
+		return ErrInvalidKey
+	}
+	for _, r := range prefix {
+		if r < 0x20 || r == 0x7f {
+			return ErrInvalidKey
+		}
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(prefix, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return ErrInvalidKey
+		}
+	}
+	return nil
+}
+
+// ValidateRefName enforces branch and tag naming: one or more non-empty
+// segments separated by '/', none of which is '.' or '..', with no
+// whitespace, control characters, or leading/trailing slash.
+func ValidateRefName(name string) error {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return ErrInvalidKey
+	}
+	for _, r := range name {
+		if r <= ' ' || r == 0x7f {
+			return ErrInvalidKey
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return ErrInvalidKey
+		}
+	}
+	return nil
+}

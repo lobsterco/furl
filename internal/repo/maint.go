@@ -1,0 +1,486 @@
+package repo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lobsterco/furl/internal/chunk"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/internal/workspace"
+)
+
+// DefaultCleanGrace is the minimum age an unreachable object must reach before
+// `furl clean` deletes it, preventing races with concurrent in-flight pushes.
+const DefaultCleanGrace = 24 * time.Hour
+
+// CheckOptions configures `furl check`.
+type CheckOptions struct {
+	Remote bool // verify the remote bucket instead of local/layered storage
+	Deep   bool // re-decompress and verify BLAKE3 digests of every reachable chunk
+}
+
+// CheckReport summarizes repository integrity verification.
+type CheckReport struct {
+	Target    string   `json:"target"`
+	Deep      bool     `json:"deep"`
+	OK        bool     `json:"ok"`
+	Branches  int      `json:"branches"`
+	Snapshots int      `json:"snapshots"`
+	Manifests int      `json:"manifests"`
+	Chunks    int      `json:"chunks"`
+	Errors    []string `json:"errors,omitempty"`
+}
+
+// CleanOptions configures `furl clean`.
+type CleanOptions struct {
+	Remote    bool          // garbage-collect unreferenced objects in the remote bucket
+	Cache     bool          // clear the local read-through chunk cache (.furl/cache/)
+	OlderThan time.Duration // grace window; negative uses DefaultCleanGrace (24h), 0 disables grace
+	DryRun    bool          // report what would be deleted without removing anything
+}
+
+// CleanReport summarizes what `furl clean` removed (or would remove in dry-run).
+type CleanReport struct {
+	Target         string   `json:"target"`
+	DryRun         bool     `json:"dry_run"`
+	OlderThan      string   `json:"older_than,omitempty"`
+	DeletedObjects int      `json:"deleted_objects"`
+	FreedBytes     int64    `json:"freed_bytes"`
+	SkippedGrace   int      `json:"skipped_grace,omitempty"`
+	DeletedKeys    []string `json:"deleted_keys,omitempty"`
+}
+
+type indexedChunk struct {
+	packHash string
+	entry    chunk.PackEntry
+}
+
+func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto.Cipher) (map[string]indexedChunk, map[string]*chunk.Index, []string) {
+	chunks := map[string]indexedChunk{}
+	indexes := map[string]*chunk.Index{}
+	var errs []string
+
+	infos, err := st.List(ctx, "indexes/")
+	if err != nil {
+		return chunks, indexes, []string{fmt.Sprintf("list indexes: %v", err)}
+	}
+	for _, info := range infos {
+		rc, _, err := st.Get(ctx, info.Key)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("read %s: %v", info.Key, err))
+			continue
+		}
+		data, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if readErr != nil {
+			errs = append(errs, fmt.Sprintf("read %s: %v", info.Key, readErr))
+			continue
+		}
+		idx, err := chunk.ParseIndexWithCipher(data, cipher)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("parse %s: %v", info.Key, err))
+			continue
+		}
+		indexes[info.Key] = idx
+		for _, p := range idx.Packs {
+			for _, c := range p.Chunks {
+				if _, exists := chunks[c.Hash]; !exists {
+					chunks[c.Hash] = indexedChunk{packHash: p.PackHash, entry: c}
+				}
+			}
+		}
+	}
+	return chunks, indexes, errs
+}
+
+func listAllRefs(ctx context.Context, st store.Store) (map[string]manifest.Ref, error) {
+	out := map[string]manifest.Ref{}
+	for _, prefix := range []string{"refs/branches/", "refs/tags/"} {
+		infos, err := st.List(ctx, prefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, info := range infos {
+			rc, _, err := st.Get(ctx, info.Key)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", info.Key, err)
+			}
+			var ref manifest.Ref
+			decErr := json.NewDecoder(rc).Decode(&ref)
+			_ = rc.Close()
+			if decErr != nil {
+				return nil, fmt.Errorf("decode %s: %w", info.Key, decErr)
+			}
+			out[info.Key] = ref
+		}
+	}
+	return out, nil
+}
+
+// Check verifies reachability and integrity of every branch, snapshot,
+// manifest, and chunk directly against object storage (without trusting
+// state.db). With Deep set, every reachable chunk is decompressed and checked
+// against its BLAKE3 digest.
+func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, error) {
+	var (
+		refStore store.Store
+		objStore store.Store
+		target   string
+	)
+	if opts.Remote {
+		if r.Remote == nil {
+			return nil, fmt.Errorf("repo: no remote configured")
+		}
+		refStore = r.Remote
+		objStore = r.Remote
+		target = "remote"
+	} else {
+		refStore = r.Local
+		objStore = r.Content
+		target = "local"
+	}
+
+	report := &CheckReport{Target: target, Deep: opts.Deep}
+
+	refs, err := listAllRefs(ctx, refStore)
+	if err != nil {
+		return nil, err
+	}
+	report.Branches = len(refs)
+
+	chunkIdx, _, idxErrs := loadStoreChunkIndex(ctx, objStore, r.Cipher)
+	report.Errors = append(report.Errors, idxErrs...)
+
+	seenSnaps := map[string]struct{}{}
+	seenManifests := map[string]struct{}{}
+	seenChunks := map[string]struct{}{}
+
+	var queue []string
+	for _, ref := range refs {
+		if ref.Snapshot != "" {
+			queue = append(queue, ref.Snapshot)
+		}
+	}
+	if !opts.Remote && r.Info.Head != "" {
+		queue = append(queue, r.Info.Head)
+	}
+
+	for len(queue) > 0 {
+		snapHash := queue[0]
+		queue = queue[1:]
+		if _, ok := seenSnaps[snapHash]; ok {
+			continue
+		}
+		seenSnaps[snapHash] = struct{}{}
+
+		snap, err := manifest.ReadSnapshotSealed(ctx, objStore, snapHash, r.Cipher)
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: %v", snapHash, err))
+			continue
+		}
+		if snap.Signature != nil {
+			if vr := snap.Verify(nil); !vr.Valid {
+				report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: invalid signature: %s", snapHash, vr.Reason))
+			}
+		} else if r.Cfg.RequireSigned && len(snap.Parents) > 0 {
+			report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: unsigned snapshot (repository requires signed commits)", snapHash))
+		}
+		for _, p := range snap.Parents {
+			if p != "" {
+				queue = append(queue, p)
+			}
+		}
+
+		if _, ok := seenManifests[snap.Manifest]; ok {
+			continue
+		}
+		seenManifests[snap.Manifest] = struct{}{}
+
+		root, err := manifest.LoadSealed(ctx, objStore, snap.Manifest, r.Cipher)
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("manifest %s (snapshot %s): %v", snap.Manifest, snapHash, err))
+			continue
+		}
+
+		var entries []manifest.Entry
+		if len(root.Pages) == 0 {
+			entries = root.Entries
+		} else {
+			for _, page := range root.Pages {
+				if _, ok := seenManifests[page.Hash]; !ok {
+					seenManifests[page.Hash] = struct{}{}
+				}
+				leaf, lerr := manifest.LoadSealed(ctx, objStore, page.Hash, r.Cipher)
+				if lerr != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("manifest leaf %s: %v", page.Hash, lerr))
+					continue
+				}
+				entries = append(entries, leaf.Entries...)
+			}
+		}
+
+		for _, e := range entries {
+			for _, ch := range e.Chunks {
+				if _, ok := seenChunks[ch]; ok {
+					continue
+				}
+				seenChunks[ch] = struct{}{}
+				loc, ok := chunkIdx[ch]
+				if !ok {
+					report.Errors = append(report.Errors, fmt.Sprintf("missing chunk %s (file %s)", ch, e.Path))
+					continue
+				}
+				if opts.Deep {
+					if _, err := chunk.ReadChunkWithCipher(ctx, objStore, loc.packHash, loc.entry, r.Cipher); err != nil {
+						report.Errors = append(report.Errors, fmt.Sprintf("corrupt chunk %s in pack %s (file %s): %v", ch, loc.packHash, e.Path, err))
+					}
+				}
+			}
+		}
+	}
+
+	report.Snapshots = len(seenSnaps)
+	report.Manifests = len(seenManifests)
+	report.Chunks = len(seenChunks)
+	report.OK = len(report.Errors) == 0
+	return report, nil
+}
+
+// Clean reclaims either the local read-through chunk cache (--cache) or
+// unreferenced snapshots, manifests, packs, and indexes older than the grace
+// window (local-store by default, or --remote for S3/GCS).
+//
+// Fail-closed: if any reachable ref, snapshot, manifest, or index cannot be
+// read while marking live objects, Clean aborts without deleting anything.
+func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, error) {
+	if opts.Cache {
+		return r.cleanCache(opts.DryRun)
+	}
+
+	grace := opts.OlderThan
+	if grace < 0 {
+		grace = DefaultCleanGrace
+	}
+
+	var (
+		st     store.Store
+		target string
+	)
+	if opts.Remote {
+		if r.Remote == nil {
+			return nil, fmt.Errorf("repo: no remote configured")
+		}
+		st = r.Remote
+		target = "remote"
+	} else {
+		st = r.Local
+		target = "local"
+	}
+
+	refs, err := listAllRefs(ctx, st)
+	if err != nil {
+		return nil, fmt.Errorf("clean: aborting before delete (could not list refs): %w", err)
+	}
+
+	// Mark every reachable snapshot, manifest (root + leaf), and chunk hash.
+	liveSnaps := map[string]struct{}{}
+	liveManifests := map[string]struct{}{}
+	liveChunks := map[string]struct{}{}
+
+	var queue []string
+	for _, ref := range refs {
+		if ref.Snapshot != "" {
+			queue = append(queue, ref.Snapshot)
+		}
+	}
+	if !opts.Remote {
+		// Also protect heads of every registered local checkout (including detached HEADs).
+		if rows, err := r.DB.ListCheckouts(); err == nil {
+			for _, row := range rows {
+				if row.Head != "" {
+					queue = append(queue, row.Head)
+				}
+			}
+		}
+		if r.Info.Head != "" {
+			queue = append(queue, r.Info.Head)
+		}
+	}
+
+	for len(queue) > 0 {
+		snapHash := queue[0]
+		queue = queue[1:]
+		if _, ok := liveSnaps[snapHash]; ok {
+			continue
+		}
+		liveSnaps[snapHash] = struct{}{}
+
+		snap, err := manifest.ReadSnapshotSealed(ctx, st, snapHash, r.Cipher)
+		if err != nil {
+			return nil, fmt.Errorf("clean: aborting before delete (unreadable snapshot %s): %w", snapHash, err)
+		}
+		for _, p := range snap.Parents {
+			if p != "" {
+				queue = append(queue, p)
+			}
+		}
+
+		if _, ok := liveManifests[snap.Manifest]; ok {
+			continue
+		}
+		liveManifests[snap.Manifest] = struct{}{}
+
+		root, err := manifest.LoadSealed(ctx, st, snap.Manifest, r.Cipher)
+		if err != nil {
+			return nil, fmt.Errorf("clean: aborting before delete (unreadable manifest %s): %w", snap.Manifest, err)
+		}
+		var entries []manifest.Entry
+		if len(root.Pages) == 0 {
+			entries = root.Entries
+		} else {
+			for _, page := range root.Pages {
+				liveManifests[page.Hash] = struct{}{}
+				leaf, lerr := manifest.LoadSealed(ctx, st, page.Hash, r.Cipher)
+				if lerr != nil {
+					return nil, fmt.Errorf("clean: aborting before delete (unreadable leaf %s): %w", page.Hash, lerr)
+				}
+				entries = append(entries, leaf.Entries...)
+			}
+		}
+		for _, e := range entries {
+			for _, ch := range e.Chunks {
+				liveChunks[ch] = struct{}{}
+			}
+		}
+	}
+
+	// Mark live packs and live indexes from all index objects.
+	_, indexes, idxErrs := loadStoreChunkIndex(ctx, st, r.Cipher)
+	if len(idxErrs) > 0 {
+		return nil, fmt.Errorf("clean: aborting before delete (index error): %s", idxErrs[0])
+	}
+	livePacks := map[string]struct{}{}
+	liveIndexes := map[string]struct{}{}
+	for idxKey, idx := range indexes {
+		idxLive := false
+		for _, p := range idx.Packs {
+			packLive := false
+			for _, c := range p.Chunks {
+				if _, ok := liveChunks[c.Hash]; ok {
+					packLive = true
+					break
+				}
+			}
+			if packLive {
+				livePacks[p.PackHash] = struct{}{}
+				idxLive = true
+			}
+		}
+		if idxLive {
+			liveIndexes[idxKey] = struct{}{}
+		}
+	}
+
+	isLive := func(key string) bool {
+		switch {
+		case strings.HasPrefix(key, "snapshots/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "snapshots/"), ".json")
+			_, ok := liveSnaps[h]
+			return ok
+		case strings.HasPrefix(key, "manifests/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".zst")
+			_, ok := liveManifests[h]
+			return ok
+		case strings.HasPrefix(key, "packs/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "packs/"), ".pack")
+			_, ok := livePacks[h]
+			return ok
+		case strings.HasPrefix(key, "indexes/"):
+			_, ok := liveIndexes[key]
+			return ok
+		default:
+			return true
+		}
+	}
+
+	now := time.Now()
+	rep := &CleanReport{
+		Target:    target,
+		DryRun:    opts.DryRun,
+		OlderThan: grace.String(),
+	}
+
+	for _, prefix := range []string{"snapshots/", "manifests/", "packs/", "indexes/"} {
+		objs, err := st.List(ctx, prefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range objs {
+			if isLive(obj.Key) {
+				continue
+			}
+			if grace > 0 && !obj.LastModified.IsZero() && now.Sub(obj.LastModified) < grace {
+				rep.SkippedGrace++
+				continue
+			}
+			if !opts.DryRun {
+				if err := st.Delete(ctx, obj.Key); err != nil {
+					return nil, fmt.Errorf("clean: delete %s: %w", obj.Key, err)
+				}
+				if !opts.Remote {
+					if strings.HasPrefix(obj.Key, "packs/") {
+						h := strings.TrimSuffix(strings.TrimPrefix(obj.Key, "packs/"), ".pack")
+						_ = r.DB.DeletePackIndex(h)
+					} else if strings.HasPrefix(obj.Key, "indexes/") {
+						_ = r.DB.DeleteIngestedIndex(obj.Key)
+					}
+				}
+			}
+			rep.DeletedObjects++
+			rep.FreedBytes += obj.Size
+			rep.DeletedKeys = append(rep.DeletedKeys, obj.Key)
+		}
+	}
+	sort.Strings(rep.DeletedKeys)
+	return rep, nil
+}
+
+func (r *Repo) cleanCache(dryRun bool) (*CleanReport, error) {
+	cacheDir := workspace.CacheDir(r.RepoRoot)
+	rep := &CleanReport{Target: "cache", DryRun: dryRun}
+	err := filepath.Walk(cacheDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rep.DeletedObjects++
+		rep.FreedBytes += info.Size()
+		if !dryRun {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !dryRun {
+		if err := r.DB.ClearChunkCache(); err != nil {
+			return nil, err
+		}
+	}
+	return rep, nil
+}

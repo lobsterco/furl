@@ -1,0 +1,111 @@
+# furl — Architecture & Design Overview
+
+**`furl`** is a single-binary, zero-server, content-addressed version control and workspace snapshot engine written in Go (zero CGo). It runs directly on S3-compatible object storage (or a local directory), handles massive binary artifacts and small source files natively, unifies branches with parallel workspaces, supports first-class sparse views, and provides a pluggable semantic diff engine.
+
+---
+
+## 1. Motivation & Core Principles
+
+Traditional Git works well for small text trees behind a stateful server, and breaks down on mixed workspaces containing code, notebooks, multi-GB Parquet/CSV datasets, SQLite/DuckDB databases, model weights, and generated plots. Existing workarounds bolt separate tools onto Git (LFS, DVC) or require running dedicated database-backed servers (lakeFS, Oxen server).
+
+`furl` targets **ML/data scientists** and **AI agent harnesses** first:
+
+1. **Zero servers, zero remote databases.** A remote repository is just an S3 prefix (or local directory). Concurrency safety comes from immutable content-addressed objects plus S3 conditional writes (`If-None-Match` / `If-Match`).
+2. **Massive blobs and tiny files are both first-class.** FastCDC content-defined chunking deduplicates large files; 8 MiB immutable pack blobs avoid small-file S3 PUT/GET explosion.
+3. **No staging area.** `furl snap` captures the working tree directly.
+4. **Unified branches and parallel workspaces.** `furl fork` materializes parallel branches in sibling directories using OS copy-on-write reflinks and a shared local chunk cache—no separate `worktree` ceremony.
+5. **First-class sparse views.** Versioned `.furl/views/*.view` include files let laptops, CI jobs, GPU boxes, and agents hydrate only the slices they need (`unfurl` / `shed`) without ever accidentally deleting unmaterialized files.
+6. **One pluggable diff contract.** Built-in Go adapters and external `furl-diff-*` executables emit one structured `v1` JSON schema that drives terminal output, `--json` (for agents), and an embedded `--web` visual viewer.
+
+---
+
+## 2. Subsystem Specifications
+
+Each subsystem has a focused specification document that serves as the single source of truth for wire formats, schemas, invariants, and acceptance tests:
+
+| Doc | Package | Scope |
+|---|---|---|
+| [`docs/01-store.md`](docs/01-store.md) | `internal/store` | Key namespace, `Store` interface, error sentinels, ETag normalization, `localfs` atomic CAS, `s3` conditional writes |
+| [`docs/02-chunks-and-packs.md`](docs/02-chunks-and-packs.md) | `internal/chunk` | FastCDC params, BLAKE3, zstd/raw selection, exact `.pack` binary format + footer, `.idx` codec, coalesced parallel range reads |
+| [`docs/03-manifest-and-snapshots.md`](docs/03-manifest-and-snapshots.md) | `internal/manifest` | Canonical JSON encoding, path/mode/symlink/`.furlignore` rules, 2-level Prolly tree split & fast diff, `Snapshot` & `Ref` schemas |
+| [`docs/04-workspace-and-state.md`](docs/04-workspace-and-state.md) | `internal/workspace` | Primary `.furl/` vs forked `checkout.json`, strictly local SQLite DDL (WAL + `busy_timeout`), stat cache, LRU cache, CoW reflinks |
+| [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) | `internal/view` | `.furl/views/*.view` grammar, `@include` composition, glob matcher, `unfurl`/`shed`, sparse-snapshot carry-forward & collision guard |
+| [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) | `internal/diff` | Adapter resolution, external `furl-diff-*` CLI contract, `v1` JSON schema, 5 section kinds, built-in Go adapters, term/`--json`/`--web` renderers |
+
+For step-by-step implementation order and agent rules, see [`ROADMAP.md`](ROADMAP.md) and [`AGENTS.md`](AGENTS.md).
+
+---
+
+## 3. High-Level Data Flow
+
+```text
+Working Dir(s) ──(stat_cache + FastCDC + zstd)──► .pack + .idx ──(PutIfAbsent)──► S3 / LocalFS
+     ▲                                                                                 │
+     │ CoW reflinks + shared LRU cache                          Prolly manifest + Ref CAS
+     └────────────────────(coalesced GetRange)─────────────────────────────────────────┘
+```
+
+### CLI Surface
+
+```text
+furl init [remote] [--encrypt] [--recipient <age|ssh|.pub>]
+furl clone <remote> [dir] [--view <name>] [--only <glob,...>] [--full]
+furl push
+furl pull
+
+furl status [--json]
+furl commit <msg> [paths...] [-k key=val ...]
+furl diff [a] [b] [paths...] [--stat] [--json] [--web]
+furl log [-n 20] [--json]
+furl merge <ref> [paths...] [--incoming] [--all] [--dry-run] [--to <branch>] [--json]
+furl merge --clear [ref]
+
+furl ls [prefix] [--ref <ref>] [--json]
+furl tree [prefix] [--ref <ref>] [--depth N]
+furl fetch <path|glob> [--view <name>] [--full]
+furl evict <path|glob> [--force]
+furl rm <path|glob> [--force]
+
+furl check [--deep] [--remote] [--json]
+furl clean [--cache | --remote] [--older-than 24h] [--dry-run] [--json]
+furl key [gen | add <pub|file> | ls | rm <id|label>]
+furl watch [--since <id>] [--cursor <file>] [--interval 5s] [--once] [--json]
+
+furl branch [--json]
+furl branch fork <name> [--from <ref>] [--dir <path> | --here] [--view <name>] [--only <glob,...>] [--full]
+furl branch cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
+furl branch switch <ref> [--view <name>] [--only <glob,...>] [--full]
+furl branch rm <name> [-D | --delete-branch] [--force]
+furl cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
+furl shell-init <zsh|bash|fish>
+```
+
+---
+
+## 4. Explicit Non-Goals for v0
+
+- **3-way binary merging:** v0 supports fast-forward pulls, clean non-overlapping file merges, and explicit `ours`/`theirs` resolution.
+- **FUSE / virtual filesystem mounts:** Named views + `unfurl`/`shed` + fast parallel range downloads cover 90% of use cases without OS-specific kernel/macFUSE friction.
+- **Bundled secret management / IAM:** Secrets have opposite lifecycles from immutable history (rotation/revocation vs. reproducibility) and compose better as a separate layer (e.g., SOPS/age). Optional restic-style repo-wide chunk encryption is reserved via `"encryption": null` in `config.json`.
+- **Distributed lockless GC:** Deferred post-v0 using a 24-hour grace-window `prune` rule.
+
+---
+
+## 5. Implementation Notes (current prototype)
+
+These are the deliberate choices the first implementation made where the spec left room. Each is a candidate for the post-spike follow-ups in `ROADMAP.md`.
+
+- **Views are read from the shared repo root.** `.furl/views/<name>.view` and `.furl/diff.toml` live in the primary checkout and every fork resolves them there, so a team shares one definition. Forked checkouts therefore contain only `.furl/checkout.json`.
+- **Tracked-but-ignored config.** `.furl/views/**` and `.furl/diff.toml` are tracked; every other path under `.furl/` (state database, cache, local object store, work directory, repo/checkout metadata) is always ignored.
+- **Sparse snapshots rebuild rather than reuse leaves.** Carry-forward is correct because unmaterialized entries are re-encoded into the new manifest; leaf-hash reuse is an optimization still to do.
+- **Staging is verified, not assumed.** `status` fills the stat cache without writing packs, so `snap` re-reads a file whose chunks are not yet resolvable and `verifyStaged` refuses to write a snapshot referencing an unstored chunk.
+- **One store, two tiers.** All writes land in `.furl/local-store`; reads fall through to the remote; `push` copies immutable objects then CAS-updates the remote ref. Refs are kept per tier explicitly, never through the read-through layer.
+- **Flags and positionals are order-independent** in every command (`furl fork exp-1 --view dev` and `furl fork --view dev exp-1` both work), because the stdlib `flag` package stops at the first positional.
+- **`furl diff` positional form is `[from] [to] [paths…]`.** With no arguments it compares `HEAD` to the working tree.
+- **Diff images are served over `/assets/<id>` in `--web`** (never blocked `file://` URLs), and the scratch directory stays alive until the viewer exits.
+- **The file digest is a Merkle root over chunk digests**, not a second hash of the file bytes: chunk digests already cover every byte, and a second BLAKE3 pass measured at ~2 GiB/s was pure overhead.
+- **Remotes are scheme-dispatched.** `s3://` covers AWS, R2, MinIO, and RustFS; `gs://` is a separate native backend because the GCS S3-interop API has no conditional PUT. Both are validated by the same store contract, which runs against every provider through one environment variable (`FURL_TEST_STORE_URI`).
+- **No stateful merge mode.** `furl merge <ref>` computes the LCA (`base`), reports incoming files and conflicts (materializing clean `base`/`theirs` copies under `.furl/merge/`), optionally copies `--incoming`, specific paths, or `--all`, and records `<ref>` in `checkout.json` (`merging[]`) unless `--dry-run`. The next `furl commit "<msg>"` codifies all pending links into `Snapshot.Parents` and clears `.furl/merge/`.
+- **1 branch = at most 1 checkout directory.** `furl branch switch` refuses to open a branch that is already checked out in another folder (pointing to `furl cd`), and switching to a raw snapshot hash enters detached state (`push` refused until `furl branch fork <name> --here`).
+- **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch fork`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--full` is passed.
+- **Shell-integrated `furl cd`.** `furl cd [branch]` (alias for `furl branch cd`) resolves or lazily materializes the branch checkout (fetching from remote if needed, or creating a new branch with `-n`) and prints its path; `eval "$(furl shell-init zsh)"` wraps both `furl cd` and `furl branch cd` so they change the parent shell's working directory directly.
