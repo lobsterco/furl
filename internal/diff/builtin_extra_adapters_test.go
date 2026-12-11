@@ -385,4 +385,65 @@ func TestIPYNBRecursiveEmbeddedOutputs(t *testing.T) {
 	if !gotImg || !gotAud || !gotKV {
 		t.Fatalf("expected recursive image+audio+json sections in ipynb diff (img=%v aud=%v kv=%v): %+v", gotImg, gotAud, gotKV, fd.Sections)
 	}
+
+	// Regression 1: scratch == "" still diffs embedded JSON/media without leaking deleted temp paths.
+	fdNoScratch, err := IPYNBAdapter(context.Background(), oldNB, newNB, "exp.ipynb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundKVNoScratch := false
+	for _, s := range fdNoScratch.Sections {
+		if s.Kind == KindKV && len(s.Items) == 1 && s.Items[0].Key == "score" {
+			foundKVNoScratch = true
+		}
+		if (s.Kind == KindImage || s.Kind == KindAudio) && (s.OldFile != "" || s.NewFile != "" || s.DiffFile != "") {
+			t.Fatalf("scratch==\"\" must not leak ephemeral temp paths: %+v", s)
+		}
+	}
+	if !foundKVNoScratch {
+		t.Fatalf("scratch==\"\" missed embedded JSON diff: %+v", fdNoScratch.Sections)
+	}
+
+	// Regression 2: same-basename notebooks in different subdirs get distinct diff PNG paths without '#'.
+	fd1, err := IPYNBAdapter(context.Background(), oldNB, newNB, "dir1/exp.ipynb", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd2, err := IPYNBAdapter(context.Background(), oldNB, newNB, "dir2/exp.ipynb", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diff1, diff2 string
+	for _, s := range fd1.Sections {
+		if s.Kind == KindImage {
+			diff1 = s.DiffFile
+		}
+	}
+	for _, s := range fd2.Sections {
+		if s.Kind == KindImage {
+			diff2 = s.DiffFile
+		}
+	}
+	if diff1 == "" || diff2 == "" || diff1 == diff2 || strings.Contains(diff1, "#") || strings.Contains(diff2, "#") {
+		t.Fatalf("same-basename notebook diff files collided or contained '#': %q vs %q", diff1, diff2)
+	}
+
+	// Regression 3: data:audio/mp3;base64,... inside text/html is normalized and emitted.
+	mp3Old := filepath.Join(dir, "mp3_old.ipynb")
+	mp3New := filepath.Join(dir, "mp3_new.ipynb")
+	_ = os.WriteFile(mp3Old, []byte(`{"cells":[{"cell_type":"code","source":["a"],"outputs":[{"output_type":"display_data","data":{"text/html":"<audio src=\"data:audio/mp3;base64,SUQzAw==\"></audio>"}}]}]}`), 0o644)
+	_ = os.WriteFile(mp3New, []byte(`{"cells":[{"cell_type":"code","source":["a"],"outputs":[{"output_type":"display_data","data":{"text/html":"<audio src=\"data:audio/mp3;base64,SUQzBA==\"></audio>"}}]}]}`), 0o644)
+	fdMP3, err := IPYNBAdapter(context.Background(), mp3Old, mp3New, "mp3.ipynb", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasMP3Audio := false
+	for _, s := range fdMP3.Sections {
+		if s.Kind == KindAudio {
+			hasMP3Audio = true
+		}
+	}
+	if !hasMP3Audio {
+		t.Fatalf("expected data:audio/mp3 to emit KindAudio section, got %+v", fdMP3.Sections)
+	}
 }

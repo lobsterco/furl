@@ -83,6 +83,9 @@ var htmlDataAudioRE = regexp.MustCompile(`data:audio/(wav|mpeg|mp3|flac);base64,
 func extractCellAssets(c notebookCell) map[string]embeddedAsset {
 	out := map[string]embeddedAsset{}
 	decodeB64 := func(s string) ([]byte, bool) {
+		if len(s) == 0 || len(s) > maxNotebookEmbedBytes*2 {
+			return nil, false
+		}
 		clean := strings.Map(func(r rune) rune {
 			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
 				return -1
@@ -122,11 +125,20 @@ func extractCellAssets(c notebookCell) map[string]embeddedAsset {
 				out["image/svg+xml"] = embeddedAsset{kind: "svg", raw: []byte(s)}
 			}
 		}
-		for mime, ext := range map[string]string{"audio/wav": "wav", "audio/mpeg": "mp3", "audio/flac": "flac"} {
-			if raw, ok := o.Data[mime]; ok {
+		for _, item := range []struct {
+			rawMime string
+			key     string
+			ext     string
+		}{
+			{"audio/wav", "audio/wav", "wav"},
+			{"audio/mpeg", "audio/mpeg", "mp3"},
+			{"audio/mp3", "audio/mpeg", "mp3"},
+			{"audio/flac", "audio/flac", "flac"},
+		} {
+			if raw, ok := o.Data[item.rawMime]; ok {
 				if s, err := notebookStringField(raw); err == nil {
 					if b, ok := decodeB64(s); ok {
-						out[mime] = embeddedAsset{kind: ext, raw: b}
+						out[item.key] = embeddedAsset{kind: item.ext, raw: b}
 					}
 				}
 			}
@@ -136,12 +148,12 @@ func extractCellAssets(c notebookCell) map[string]embeddedAsset {
 			if htmlStr, err := notebookStringField(raw); err == nil && len(htmlStr) <= maxNotebookEmbedBytes*2 {
 				if m := htmlDataAudioRE.FindStringSubmatch(htmlStr); len(m) == 3 {
 					sub := m[1]
-					ext := sub
-					if sub == "mpeg" {
-						ext = "mp3"
+					key, ext := "audio/"+sub, sub
+					if sub == "mpeg" || sub == "mp3" {
+						key, ext = "audio/mpeg", "mp3"
 					}
 					if b, ok := decodeB64(m[2]); ok {
-						out["audio/"+sub] = embeddedAsset{kind: ext, raw: b}
+						out[key] = embeddedAsset{kind: ext, raw: b}
 					}
 				}
 			}
@@ -187,6 +199,15 @@ func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 
 	changedCells := 0
 	embeddedCount := 0
+	ephemeralScratch := false
+	workScratch := scratch
+	if workScratch == "" {
+		if tmpDir, terr := os.MkdirTemp("", "furl-ipynb-*"); terr == nil {
+			workScratch = tmpDir
+			ephemeralScratch = true
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+		}
+	}
 	n := len(oldNB.Cells)
 	if len(newNB.Cells) > n {
 		n = len(newNB.Cells)
@@ -281,16 +302,16 @@ func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 				ext = oa.kind
 			}
 			var oldAssetPath, newAssetPath string
-			if scratch != "" {
+			if workScratch != "" {
 				base := fmt.Sprintf("nb-%s-cell%d-%s", sanitizeAssetName(path), i+1, ext)
 				if okO {
-					p := filepath.Join(scratch, base+"-old."+ext)
+					p := filepath.Join(workScratch, base+"-old."+ext)
 					if err := os.WriteFile(p, oa.raw, 0o600); err == nil {
 						oldAssetPath = p
 					}
 				}
 				if okN {
-					p := filepath.Join(scratch, base+"-new."+ext)
+					p := filepath.Join(workScratch, base+"-new."+ext)
 					if err := os.WriteFile(p, na.raw, 0o600); err == nil {
 						newAssetPath = p
 					}
@@ -300,18 +321,22 @@ func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 				continue
 			}
 			embeddedCount++
-			subName := fmt.Sprintf("%s#cell-%d.%s", path, i+1, ext)
+			subName := fmt.Sprintf("nb-%s-cell%d.%s", sanitizeAssetName(path), i+1, ext)
+			subScratch := workScratch
+			if ephemeralScratch {
+				subScratch = ""
+			}
 			var subFD *FileDiff
 			var subErr error
 			switch ext {
 			case "png", "jpeg":
-				subFD, subErr = ImageAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+				subFD, subErr = ImageAdapter(ctx, oldAssetPath, newAssetPath, subName, subScratch)
 			case "svg":
-				subFD, subErr = SVGAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+				subFD, subErr = SVGAdapter(ctx, oldAssetPath, newAssetPath, subName, subScratch)
 			case "wav", "mp3", "flac":
-				subFD, subErr = AudioAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+				subFD, subErr = AudioAdapter(ctx, oldAssetPath, newAssetPath, subName, subScratch)
 			case "json":
-				subFD, subErr = JSONAdapter(ctx, oldAssetPath, newAssetPath, subName, scratch)
+				subFD, subErr = JSONAdapter(ctx, oldAssetPath, newAssetPath, subName, subScratch)
 			}
 			if subErr != nil || subFD == nil {
 				continue
@@ -320,6 +345,11 @@ func IPYNBAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 				// For SVG inside notebooks, skip redundant raw XML source if visual preview is present.
 				if ext == "svg" && sec.Kind == KindText {
 					continue
+				}
+				if ephemeralScratch && (sec.Kind == KindImage || sec.Kind == KindAudio) {
+					sec.OldFile = ""
+					sec.NewFile = ""
+					sec.DiffFile = ""
 				}
 				label := fmt.Sprintf("Cell %d output (%s)", i+1, mime)
 				if subFD.Summary != "" && (sec.Kind == KindImage || sec.Kind == KindAudio || sec.Kind == KindKV) {
