@@ -20,7 +20,7 @@
         </h1>
 
         <p class="text-base sm:text-lg text-[#14213D]/80 leading-relaxed max-w-xl font-medium">
-          <strong class="text-[#14213D]">BYOBS — Bring Your Own Blob Storage.</strong> One cheerful static Go binary gives you branches, commits, diffs, and merges straight on S3, Cloudflare R2, or GCS. Version a 200-byte config file right next to a 40 GB checkpoint — no Git LFS, no DVC glue, no server to babysit.
+          <strong class="text-[#14213D]">BYOBS: Bring Your Own Blob Storage.</strong> One cheerful static Go binary gives you branches, commits, diffs, and merges straight on S3, Cloudflare R2, or GCS. Version a 200-byte config file right next to a 40 GB checkpoint, with no Git LFS, no DVC glue, and no server to babysit.
         </p>
 
         <!-- Copyable Install Box -->
@@ -82,7 +82,7 @@
               </svg>
             </div>
             <div>
-              <div class="font-display text-sm font-extrabold text-[#14213D]">Commits, branches &amp; merges — living right in your bucket.</div>
+              <div class="font-display text-sm font-extrabold text-[#14213D]">Commits, branches &amp; merges, living right in your bucket.</div>
               <div class="text-xs font-medium text-[#14213D]/65">Click a tab to peek at real terminal runs →</div>
             </div>
           </div>
@@ -124,7 +124,7 @@ pushed main <span class="text-slate-400"># atomic If-Match ref update straight t
 on <span class="text-white font-semibold">main</span>
   <span class="text-[#FFD166]">modified</span>  AGENTS.md
 <span class="text-slate-400">furl status  0.34s user 0.56s system 693% cpu <span class="text-[#2EC4B6] font-bold">0.130 total</span></span>
-<span class="text-slate-400"># 32,381 tracked files — matches git status!</span>
+<span class="text-slate-400"># 32,381 tracked files, matches git status!</span>
 
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd -n exp-lr</span>
 <span class="text-slate-400"># CoW reflink branch folder in 40ms, 0 extra bytes on disk</span>
@@ -192,7 +192,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       HOW BYOBS ACTUALLY WORKS
     </span>
     <h2 class="mt-4 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#14213D]">
-      Why Git chokes on big files — and how object-storage primitives fix it cleanly.
+      Why Git chokes on big files, and how object-storage primitives fix it cleanly.
     </h2>
     <p class="mt-3 text-base text-[#14213D]/80 leading-relaxed">
       Git was built in 2005 for local disks and whole-file compression. Put a 4 GB dataset or model weight in Git and everything melts, so teams bolt on Git LFS servers, DVC pipelines, and fragile bucket scripts. <strong class="text-[#14213D]">furl</strong> flips the stack: your bucket <em>is</em> the repository.
@@ -208,7 +208,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
           <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#FFD166] border-2 border-[#14213D] font-mono text-xs font-extrabold">1</div>
           <h3 class="mt-3 font-display text-lg font-extrabold text-[#14213D]">Content-Defined Slicing</h3>
           <p class="mt-1.5 text-xs sm:text-sm text-[#14213D]/80 leading-relaxed">
-            <strong>FastCDC</strong> cuts every file — whether 50 bytes or 500 GB — into ~256 KiB content-defined chunks hashed with <strong>BLAKE3</strong>. Insert bytes in the middle? Only the touched slices change.
+            <strong>FastCDC</strong> cuts every file, whether 50 bytes or 500 GB, into ~256 KiB content-defined chunks hashed with <strong>BLAKE3</strong>. Insert bytes in the middle? Only the touched slices change.
           </p>
         </div>
         <div class="mt-4 pt-3 border-t border-dashed border-[#14213D]/25 font-mono text-[11px] font-semibold text-[#FF6B4A]">
@@ -236,7 +236,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
           <div class="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#BAE6FD] border-2 border-[#14213D] font-mono text-xs font-extrabold">3</div>
           <h3 class="mt-3 font-display text-lg font-extrabold text-[#14213D]">2-Level Prolly Manifests</h3>
           <p class="mt-1.5 text-xs sm:text-sm text-[#14213D]/80 leading-relaxed">
-            Small repos store one tiny manifest. Huge repos automatically split into content-addressed leaf pages — so diffing two 200k-file commits skips 99.9% of the tree in <strong>2 GETs</strong>.
+            Small repos store one tiny manifest. Huge repos automatically split into content-addressed leaf pages, so diffing two 200k-file commits skips 99.9% of the tree in <strong>2 GETs</strong>.
           </p>
         </div>
         <div class="mt-4 pt-3 border-t border-dashed border-[#14213D]/25 font-mono text-[11px] font-semibold text-[#14213D]">
@@ -279,7 +279,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#2EC4B6]/25 border-2 border-[#14213D] text-lg">🪶</div>
       <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Sparse by default, zero panic</h3>
       <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
-        Drop a <code class="font-mono bg-[#F4ECDC] px-1 rounded">.furl/views/default.view</code> in your repo so laptops clone code in 300ms while 100 GB of weights stay <code class="font-mono">[remote]</code>. Unmaterialized files are carried forward untouched — never treated as accidental deletes!
+        Drop a <code class="font-mono bg-[#F4ECDC] px-1 rounded">.furl/views/default.view</code> in your repo so laptops clone code in 300ms while 100 GB of weights stay <code class="font-mono">[remote]</code>. Unmaterialized files are carried forward untouched, never treated as accidental deletes!
       </p>
     </div>
 
@@ -295,7 +295,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#FF6B4A]/20 border-2 border-[#14213D] text-lg">🔐</div>
       <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Zero-knowledge buckets + SSH signing</h3>
       <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
-        Pass <code class="font-mono bg-[#F4ECDC] px-1 rounded">--encrypt</code> and your bucket never sees plaintext bytes or filenames — encrypted with XChaCha20-Poly1305 while <em>keeping</em> dedup! Share keys with <code class="font-mono">age</code> or SSH, and sign commits via <code class="font-mono">ssh-agent</code>.
+        Pass <code class="font-mono bg-[#F4ECDC] px-1 rounded">--encrypt</code> and your bucket never sees plaintext bytes or filenames, encrypted with XChaCha20-Poly1305 while <em>keeping</em> dedup! Share keys with <code class="font-mono">age</code> or SSH, and sign commits via <code class="font-mono">ssh-agent</code>.
       </p>
     </div>
   </div>
@@ -313,7 +313,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
           Never read "Binary files differ" again.
         </h2>
         <p class="mt-2 text-base text-[#14213D]/80">
-          Rich semantic diff views ship right inside <code class="font-mono font-semibold">furl</code> — no plugins to hunt down or install. Inspect datasets, notebooks, images, databases, and code right in your terminal or pop open <code class="font-mono font-semibold">furl diff --web</code>.
+          Rich semantic diff views ship right inside <code class="font-mono font-semibold">furl</code>, with no plugins to hunt down or install. Inspect datasets, notebooks, images, databases, and code right in your terminal or pop open <code class="font-mono font-semibold">furl diff --web</code>.
         </p>
       </div>
     </div>
@@ -350,7 +350,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
             <h3 class="font-display text-lg font-extrabold text-[#14213D]">Images &amp; Figures</h3>
             <span class="font-mono text-[11px] font-bold rounded-md bg-[#FF6B4A]/20 border border-[#14213D] px-2 py-0.5">.png .jpg .gif</span>
           </div>
-          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Exact dimension shifts, changed-pixel % and mean delta in terminal — plus side-by-side &amp; diff heatmaps in <code class="font-mono">--web</code>.</p>
+          <p class="mt-2 text-xs sm:text-sm text-[#14213D]/75">Exact dimension shifts, changed-pixel % and mean delta in terminal, plus side-by-side &amp; diff heatmaps in <code class="font-mono">--web</code>.</p>
         </div>
         <pre class="mt-4 rounded-xl bg-[#14213D] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto"><code><span class="text-[#FFD166]">M</span> loss_curve.png — 1600×900
   4.8% pixels changed (MAD 1.9%)</code></pre>

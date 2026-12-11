@@ -65,7 +65,7 @@ furl commit "merge exp-lr"`,
 		{
 			Slug:  "providers",
 			Title: "Cloud Storage Providers",
-			Lead:  "furl talks directly to your own bucket using conditional writes for atomic refs—zero servers required.",
+			Lead:  "furl talks directly to your own bucket using conditional writes for atomic refs, with zero servers required.",
 			Order: 2,
 			Sections: []Section{
 				{
