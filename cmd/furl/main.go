@@ -149,11 +149,11 @@ Maintenance & Security:
 
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
-  branch fork <name> [--here]        create a branch + CoW directory from HEAD
-  branch cd [name] [-n <new>]        jump to a branch dir (lazily checks out remote branches)
+  branch new <name> [--here]         create a branch + CoW directory from HEAD (alias: fork)
+  branch cd [name] [--new]           jump to a branch dir (lazily checks out remote branches)
   branch switch <ref>                switch current folder in-place (1 branch = at most 1 dir)
   branch rm <name> [-D]              remove forked folder (-D also deletes branch ref)
-  cd [name] [-n <new>]               shorthand for 'furl branch cd' (via 'furl shell-init')
+  cd [name] [--new]                  shorthand for 'furl branch cd' (via 'furl shell-init')
   shell-init <zsh|bash|fish>         print shell wrapper enabling 'furl cd'
 
 Run "furl <command> --help" for command flags.
@@ -300,9 +300,10 @@ func cmdInit(args []string) error {
 	fs := newFlagSet("init")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
-	encrypt := fs.Bool("encrypt", false, "enable at-rest envelope encryption (age / SSH keys)")
+	var encrypt, sign bool
+	boolFlag(fs, &encrypt, "e", "encrypt", false, "enable at-rest envelope encryption (age / SSH keys)")
 	noGitignore := fs.Bool("no-gitignore", false, "do not honor .gitignore files alongside .furlignore")
-	sign := fs.Bool("sign", false, "require SSH-signed commits in this repository")
+	boolFlag(fs, &sign, "S", "sign", false, "require SSH-signed commits in this repository")
 	var recipients stringList
 	fs.Var(&recipients, "recipient", "age1... or ssh-ed25519/ssh-rsa public key or .pub file (repeatable)")
 	pos, err := parseArgs(fs, args)
@@ -333,10 +334,10 @@ func cmdInit(args []string) error {
 		RemoteURI:   remote,
 		Endpoint:    *endpoint,
 		PathStyle:   *pathStyle,
-		Encrypt:     *encrypt || len(recipients) > 0,
+		Encrypt:     encrypt || len(recipients) > 0,
 		Recipients:  recipients,
 		NoGitignore: *noGitignore,
-		Sign:        *sign,
+		Sign:        sign,
 	})
 	if err != nil {
 		return err
@@ -358,7 +359,8 @@ func cmdInit(args []string) error {
 
 func cmdClone(args []string) error {
 	fs := newFlagSet("clone")
-	branch := fs.String("branch", "main", "branch to check out")
+	var branch string
+	stringFlag(fs, &branch, "b", "branch", "main", "branch to check out")
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
@@ -379,13 +381,13 @@ func cmdClone(args []string) error {
 		dir = pos[1]
 	}
 	ctx := context.Background()
-	r, err := repo.Clone(ctx, remote, dir, *branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
+	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 	abs, _ := filepath.Abs(dir)
-	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, *branch, r.Info.View.Describe())
+	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, branch, r.Info.View.Describe())
 	return nil
 }
 
@@ -452,19 +454,20 @@ func cmdStatus(args []string) error {
 
 func cmdCommit(args []string) error {
 	fs := newFlagSet("commit")
-	message := fs.String("m", "", "commit message (optional alias for first positional arg)")
+	var message string
+	stringFlag(fs, &message, "m", "message", "", "commit message (optional alias for first positional arg)")
 	var meta stringList
-	fs.Var(&meta, "k", "metadata key=value (repeatable)")
+	varFlag(fs, &meta, "k", "meta", "metadata key=value (repeatable)")
 	overwrite := fs.Bool("overwrite-unmaterialized", false, "allow writing paths that exist remotely outside the view")
-	signFlag := fs.Bool("S", false, "sign this commit with your SSH key")
-	signLong := fs.Bool("sign", false, "sign this commit with your SSH key")
+	var signFlag bool
+	boolFlag(fs, &signFlag, "S", "sign", false, "sign this commit with your SSH key")
 	noSign := fs.Bool("no-sign", false, "do not sign this commit (overrides commit.sign config)")
 	signingKey := fs.String("signing-key", "", "SSH signing key path or public key override")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
-	msg := *message
+	msg := message
 	var rawPaths []string
 	if msg != "" {
 		rawPaths = pos
@@ -496,7 +499,7 @@ func cmdCommit(args []string) error {
 	}
 
 	var signOpt *bool
-	if *signFlag || *signLong {
+	if signFlag {
 		t := true
 		signOpt = &t
 	} else if *noSign {
@@ -529,7 +532,8 @@ func cmdCommit(args []string) error {
 
 func cmdLog(args []string) error {
 	fs := newFlagSet("log")
-	limit := fs.Int("n", 20, "number of entries")
+	var limit int
+	intFlag(fs, &limit, "n", "limit", 20, "number of entries")
 	showSig := fs.Bool("show-signature", false, "verify and display SSH commit signatures")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
@@ -545,7 +549,7 @@ func cmdLog(args []string) error {
 	}
 	defer r.Close()
 
-	entries, err := r.LogWithOptions(context.Background(), *limit, *showSig)
+	entries, err := r.LogWithOptions(context.Background(), limit, *showSig)
 	if err != nil {
 		return err
 	}
@@ -724,9 +728,9 @@ func cmdBranchSwitch(args []string) error {
 
 func cmdBranchRM(args []string) error {
 	fs := newFlagSet("branch rm")
-	deleteBranch := fs.Bool("delete-branch", false, "also delete the local branch ref")
-	deleteShort := fs.Bool("D", false, "shorthand for --delete-branch")
-	force := fs.Bool("force", false, "discard uncommitted changes")
+	var deleteBranch, force bool
+	boolFlag(fs, &deleteBranch, "D", "delete-branch", false, "also delete the local branch ref")
+	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -739,7 +743,7 @@ func cmdBranchRM(args []string) error {
 		return err
 	}
 	defer r.Close()
-	removed, err := r.Drop(context.Background(), pos[0], *deleteBranch || *deleteShort, *force)
+	removed, err := r.Drop(context.Background(), pos[0], deleteBranch, force)
 	if err != nil {
 		return err
 	}
@@ -749,7 +753,8 @@ func cmdBranchRM(args []string) error {
 
 func cmdCD(args []string) error {
 	fs := newFlagSet("cd")
-	createNew := fs.Bool("n", false, "fork a new branch from HEAD and jump into it")
+	var createNew bool
+	boolFlag(fs, &createNew, "n", "new", false, "create a new branch from HEAD and jump into it")
 	var views, only stringList
 	fs.Var(&views, "view", "named view when checking out a branch for the first time")
 	fs.Var(&only, "only", "path globs when checking out a branch for the first time")
@@ -770,9 +775,9 @@ func cmdCD(args []string) error {
 
 	spec := specFromFlags(views, only, *full)
 	var dir string
-	if *createNew {
+	if createNew {
 		if branch == "" {
-			return fmt.Errorf("cd -n needs a new branch name")
+			return fmt.Errorf("cd --new needs a new branch name")
 		}
 		dir, err = r.Fork(context.Background(), branch, "", "", false, spec)
 	} else {
@@ -799,16 +804,26 @@ func cmdShellInit(args []string) error {
 		fmt.Print(`furl() {
   if [ "$1" = "cd" ]; then
     shift
+    if [ "$#" -eq 1 ] && [ "$1" = "help" ]; then
+      command furl cd "$@"
+      return $?
+    fi
+    local _arg
     for _arg in "$@"; do
-      case "$_arg" in -h|--help|help) command furl cd "$@"; return $? ;; esac
+      case "$_arg" in -h|--help) command furl cd "$@"; return $? ;; esac
     done
     local target
     target="$(command furl cd "$@")" || return $?
     [ -n "$target" ] && builtin cd "$target"
   elif [ "$1" = "branch" ] && [ "$2" = "cd" ]; then
     shift 2
+    if [ "$#" -eq 1 ] && [ "$1" = "help" ]; then
+      command furl branch cd "$@"
+      return $?
+    fi
+    local _arg
     for _arg in "$@"; do
-      case "$_arg" in -h|--help|help) command furl branch cd "$@"; return $? ;; esac
+      case "$_arg" in -h|--help) command furl branch cd "$@"; return $? ;; esac
     done
     local target
     target="$(command furl branch cd "$@")" || return $?
@@ -822,8 +837,12 @@ func cmdShellInit(args []string) error {
 	case "fish":
 		fmt.Print(`function furl --wraps furl
   if test (count $argv) -ge 1; and test "$argv[1]" = "cd"
+    if test (count $argv) -eq 2; and test "$argv[2]" = "help"
+      command furl $argv
+      return $status
+    end
     for _arg in $argv[2..]
-      if contains -- "$_arg" -h --help help
+      if contains -- "$_arg" -h --help
         command furl $argv
         return $status
       end
@@ -833,8 +852,12 @@ func cmdShellInit(args []string) error {
       builtin cd "$target"
     end
   else if test (count $argv) -ge 2; and test "$argv[1]" = "branch"; and test "$argv[2]" = "cd"
+    if test (count $argv) -eq 3; and test "$argv[3]" = "help"
+      command furl $argv
+      return $status
+    end
     for _arg in $argv[3..]
-      if contains -- "$_arg" -h --help help
+      if contains -- "$_arg" -h --help
         command furl $argv
         return $status
       end
@@ -1014,8 +1037,8 @@ func cmdPull(args []string) error {
 func cmdLS(args []string) error {
 	fs := newFlagSet("ls")
 	ref := fs.String("ref", "", "ref to inspect (default HEAD)")
-	recursive := fs.Bool("recursive", false, "list all files recursively")
-	recShort := fs.Bool("R", false, "shorthand for --recursive")
+	var recursive bool
+	boolFlag(fs, &recursive, "R", "recursive", false, "list all files recursively")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -1046,7 +1069,7 @@ func cmdLS(args []string) error {
 			return pal.cyan(raw)
 		}
 	}
-	if *recursive || *recShort {
+	if recursive {
 		files, err := r.ListFiles(context.Background(), *ref, prefix)
 		if err != nil {
 			return err
@@ -1172,7 +1195,8 @@ func cmdFetch(args []string) error {
 
 func cmdEvict(args []string) error {
 	fs := newFlagSet("evict")
-	force := fs.Bool("force", false, "discard modified files")
+	var force bool
+	boolFlag(fs, &force, "f", "force", false, "discard modified files")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1194,7 +1218,7 @@ func cmdEvict(args []string) error {
 		if rp == "" {
 			rp = "**"
 		}
-		n, eerr := r.Evict(context.Background(), rp, *force)
+		n, eerr := r.Evict(context.Background(), rp, force)
 		if eerr != nil {
 			return eerr
 		}
@@ -1206,7 +1230,8 @@ func cmdEvict(args []string) error {
 
 func cmdRM(args []string) error {
 	fs := newFlagSet("rm")
-	force := fs.Bool("force", false, "discard modified local files")
+	var force bool
+	boolFlag(fs, &force, "f", "force", false, "discard modified local files")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1228,7 +1253,7 @@ func cmdRM(args []string) error {
 		if rp == "" {
 			return fmt.Errorf("rm refuses to delete the entire repository root; pass an explicit path")
 		}
-		n, rerr := r.Remove(context.Background(), rp, *force)
+		n, rerr := r.Remove(context.Background(), rp, force)
 		if rerr != nil {
 			return rerr
 		}
@@ -1578,7 +1603,8 @@ func cmdVerify(args []string) error {
 
 func cmdConfig(args []string) error {
 	fs := newFlagSet("config")
-	global := fs.Bool("global", false, "read or write ~/.config/furl/config.toml")
+	var global bool
+	boolFlag(fs, &global, "g", "global", false, "read or write ~/.config/furl/config.toml")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -1614,14 +1640,14 @@ func cmdConfig(args []string) error {
 
 	switch sub {
 	case "path":
-		if *global || repoRoot == "" {
+		if global || repoRoot == "" {
 			fmt.Println(furlconfig.GlobalConfigPath())
 		} else {
 			fmt.Println(furlconfig.LocalConfigPath(repoRoot))
 		}
 		return nil
 	case "list", "ls":
-		if *global {
+		if global {
 			m, err := furlconfig.ReadFile(furlconfig.GlobalConfigPath())
 			if err != nil {
 				return err
@@ -1673,7 +1699,7 @@ func cmdConfig(args []string) error {
 			return fmt.Errorf("config set requires <key> <value>")
 		}
 		target := ""
-		if *global {
+		if global {
 			target = furlconfig.GlobalConfigPath()
 		} else {
 			if repoRoot == "" {
@@ -1693,11 +1719,12 @@ func cmdConfig(args []string) error {
 
 func cmdKeyGen(args []string) error {
 	fs := newFlagSet("key gen")
-	out := fs.String("out", "", "output path (default ~/.config/furl/keys.txt)")
+	var out string
+	stringFlag(fs, &out, "o", "out", "", "output path (default ~/.config/furl/keys.txt)")
 	if _, err := parseArgs(fs, args); err != nil {
 		return err
 	}
-	path := *out
+	path := out
 	if path == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -1749,7 +1776,8 @@ func cmdKeyList(args []string) error {
 
 func cmdKeyAdd(args []string) error {
 	fs := newFlagSet("key add")
-	label := fs.String("label", "", "human-readable label for this key")
+	var label string
+	stringFlag(fs, &label, "l", "label", "", "human-readable label for this key")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1762,7 +1790,7 @@ func cmdKeyAdd(args []string) error {
 		return err
 	}
 	defer r.Close()
-	kf, err := r.KeyAdd(context.Background(), pos[0], *label)
+	kf, err := r.KeyAdd(context.Background(), pos[0], label)
 	if err != nil {
 		return err
 	}
@@ -1772,7 +1800,8 @@ func cmdKeyAdd(args []string) error {
 
 func cmdKeyRM(args []string) error {
 	fs := newFlagSet("key rm")
-	force := fs.Bool("force", false, "allow removing the last remaining key")
+	var force bool
+	boolFlag(fs, &force, "f", "force", false, "allow removing the last remaining key")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1785,7 +1814,7 @@ func cmdKeyRM(args []string) error {
 		return err
 	}
 	defer r.Close()
-	removed, err := r.KeyRemove(context.Background(), pos[0], *force)
+	removed, err := r.KeyRemove(context.Background(), pos[0], force)
 	if err != nil {
 		return err
 	}

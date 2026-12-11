@@ -52,7 +52,8 @@ furl restore path/to/file                      # discard local edit (or --from <
 furl push && furl pull
 
 # Parallel branches (CoW reflinks; 1 branch = at most 1 checkout directory)
-furl cd -n exp-1                               # fork from HEAD & jump into it
+furl branch new exp-1                          # create a CoW branch directory from HEAD
+furl cd --new exp-2                            # create & jump into it (-n shorthand)
 furl merge main --incoming                     # 3-way merge without conflict markers
 furl commit "reconcile main"
 

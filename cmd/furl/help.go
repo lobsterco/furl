@@ -5,7 +5,47 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 )
+
+// Flag registration helpers bind an optional 1-letter short flag and a long
+// flag to the same backing variable so printFlagSetUsage can group them onto
+// a single `-n, --new` line.
+func boolFlag(fs *flag.FlagSet, p *bool, short, long string, def bool, usage string) {
+	if short != "" {
+		fs.BoolVar(p, short, def, usage)
+	}
+	if long != "" {
+		fs.BoolVar(p, long, def, usage)
+	}
+}
+
+func stringFlag(fs *flag.FlagSet, p *string, short, long, def, usage string) {
+	if short != "" {
+		fs.StringVar(p, short, def, usage)
+	}
+	if long != "" {
+		fs.StringVar(p, long, def, usage)
+	}
+}
+
+func intFlag(fs *flag.FlagSet, p *int, short, long string, def int, usage string) {
+	if short != "" {
+		fs.IntVar(p, short, def, usage)
+	}
+	if long != "" {
+		fs.IntVar(p, long, def, usage)
+	}
+}
+
+func varFlag(fs *flag.FlagSet, v flag.Value, short, long, usage string) {
+	if short != "" {
+		fs.Var(v, short, usage)
+	}
+	if long != "" {
+		fs.Var(v, long, usage)
+	}
+}
 
 type cmdHelpSpec struct {
 	Synopsis string
@@ -169,23 +209,23 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"branch": {
-		Synopsis: "furl branch [ls|fork|cd|switch|rm] [flags]",
+		Synopsis: "furl branch [ls|new|fork|cd|switch|rm] [flags]",
 		Summary:  "List branches and active checkout directories, or manage parallel CoW branch checkouts (1 branch = at most 1 directory).",
 		Examples: []string{
 			"furl branch                      # list branches & checkout dirs",
-			"furl branch fork exp-1           # create branch + CoW directory",
+			"furl branch new exp-1            # create branch + CoW directory (alias: fork)",
 			"furl branch cd exp-1             # print/jump to branch directory",
 			"furl branch switch main          # switch current folder in-place",
 			"furl branch rm exp-1 -D          # remove fork folder & delete branch ref",
 		},
 	},
 	"branch fork": {
-		Synopsis: "furl branch fork <name> [flags]",
+		Synopsis: "furl branch new <name> [flags]  (alias: furl branch fork)",
 		Summary:  "Create a new branch from HEAD (or --from <ref>) in a Copy-on-Write directory (or switch in-place with --here).",
 		Examples: []string{
-			"furl branch fork exp-1",
-			"furl branch fork exp-1 --from main --view code",
-			"furl branch fork exp-1 --here",
+			"furl branch new exp-1",
+			"furl branch new exp-1 --from main --view code",
+			"furl branch new exp-1 --here",
 		},
 	},
 	"branch switch": {
@@ -205,10 +245,10 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"cd": {
-		Synopsis: "furl cd [branch] [-n <new>] [flags]",
+		Synopsis: "furl cd [branch] [--new] [flags]",
 		Summary:  "Jump to a branch checkout directory (requires `eval \"$(furl shell-init zsh|bash|fish)\"`). Without arguments, jumps to the primary repo root.",
 		Examples: []string{
-			"furl cd -n exp-1                 # fork exp-1 and cd into it",
+			"furl cd --new exp-1              # fork exp-1 and cd into it (-n shorthand)",
 			"furl cd main                     # jump back to main",
 			"furl cd                          # jump to primary repo root",
 		},
@@ -303,14 +343,75 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 		fmt.Fprintf(w, "usage: furl %s [flags]\n", name)
 	}
 
-	hasFlags := false
-	fs.VisitAll(func(*flag.Flag) { hasFlags = true })
-	if hasFlags {
+	type flagGroup struct {
+		short    string
+		long     string
+		typeName string
+		usage    string
+		defVal   string
+		isBool   bool
+	}
+	byVal := map[flag.Value]*flagGroup{}
+	var groups []*flagGroup
+	fs.VisitAll(func(f *flag.Flag) {
+		g, ok := byVal[f.Value]
+		if !ok {
+			tn, unq := flag.UnquoteUsage(f)
+			g = &flagGroup{
+				typeName: tn,
+				usage:    unq,
+				defVal:   f.DefValue,
+				isBool:   tn == "",
+			}
+			byVal[f.Value] = g
+			groups = append(groups, g)
+		}
+		if len(f.Name) == 1 {
+			g.short = f.Name
+		} else {
+			g.long = f.Name
+		}
+	})
+	if len(groups) > 0 {
+		sort.Slice(groups, func(i, j int) bool {
+			ki := groups[i].long
+			if ki == "" {
+				ki = groups[i].short
+			}
+			kj := groups[j].long
+			if kj == "" {
+				kj = groups[j].short
+			}
+			return ki < kj
+		})
 		fmt.Fprintln(w, "\nFlags:")
-		prev := fs.Output()
-		fs.SetOutput(w)
-		fs.PrintDefaults()
-		fs.SetOutput(prev)
+		labels := make([]string, len(groups))
+		maxW := 0
+		for i, g := range groups {
+			var spec string
+			switch {
+			case g.short != "" && g.long != "":
+				spec = fmt.Sprintf("-%s, --%s", g.short, g.long)
+			case g.short != "":
+				spec = fmt.Sprintf("-%s", g.short)
+			default:
+				spec = fmt.Sprintf("    --%s", g.long)
+			}
+			if g.typeName != "" {
+				spec += " " + g.typeName
+			}
+			labels[i] = spec
+			if len(spec) > maxW {
+				maxW = len(spec)
+			}
+		}
+		for i, g := range groups {
+			line := fmt.Sprintf("  %-*s  %s", maxW, labels[i], g.usage)
+			if !g.isBool && g.defVal != "" && g.defVal != "0" && g.defVal != "false" {
+				line += fmt.Sprintf(" (default %s)", g.defVal)
+			}
+			fmt.Fprintln(w, line)
+		}
 	}
 }
 
