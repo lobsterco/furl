@@ -26,6 +26,14 @@ resource "google_artifact_registry_repository" "furl" {
   format        = "DOCKER"
 
   cleanup_policies {
+    id     = "delete-old-unkept"
+    action = "DELETE"
+    condition {
+      older_than = "2592000s" # 30 days
+    }
+  }
+
+  cleanup_policies {
     id     = "keep-recent-10"
     action = "KEEP"
     most_recent_versions {

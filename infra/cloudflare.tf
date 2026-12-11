@@ -14,7 +14,7 @@ locals {
     var.cloudflare_zone_id != "" ? var.cloudflare_zone_id : data.cloudflare_zone.furl[0].zone_id
   ) : ""
 
-  domain_mapping_records = var.manage_cloudflare_dns && var.enable_domain_mapping ? {
+  domain_mapping_records = var.manage_cloudflare_dns && var.enable_domain_mapping && var.enable_apex_dns_records ? {
     for idx, rec in google_cloud_run_domain_mapping.apex[0].status[0].resource_records :
     "${rec.type}-${idx}" => rec
   } : {}

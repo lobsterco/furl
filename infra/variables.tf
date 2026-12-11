@@ -41,7 +41,13 @@ variable "google_site_verification_txt" {
 }
 
 variable "enable_domain_mapping" {
-  description = "Create Cloud Run domain mapping + Cloudflare DNS records for furl.sh (enable after verifying domain ownership in Google Search Console)."
+  description = "Create Cloud Run domain mapping for furl.sh (enable after verifying domain ownership and adding furl-tf-apply as Verified Owner in Google Search Console)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_apex_dns_records" {
+  description = "Create Cloudflare A/AAAA DNS records from Cloud Run domain mapping status (enable after enable_domain_mapping has been applied so status.resource_records is known in state)."
   type        = bool
   default     = false
 }

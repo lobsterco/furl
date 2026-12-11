@@ -96,7 +96,7 @@ resource "google_project_iam_member" "tf_plan_iam_reviewer" {
 
 resource "google_storage_bucket_iam_member" "tf_plan_state_read" {
   bucket = "${var.project_id}-tfstate"
-  role   = "roles/storage.objectUser"
+  role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.tf_plan.email}"
 }
 
@@ -127,6 +127,12 @@ resource "google_project_iam_member" "tf_apply_roles" {
   project = var.project_id
   role    = each.value
   member  = "serviceAccount:${google_service_account.tf_apply.email}"
+}
+
+resource "google_service_account_iam_member" "tf_apply_act_as_runtime" {
+  service_account_id = google_service_account.web_runtime.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.tf_apply.email}"
 }
 
 resource "google_storage_bucket_iam_member" "tf_apply_state_admin" {

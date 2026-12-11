@@ -37,29 +37,38 @@ jobs:
       - name: Format & static validation
         run: |
           terraform fmt -check -recursive
-          terraform init -backend=false -input=false
+          terraform init -backend=false -input=false -lockfile=readonly
           terraform validate
-          rm -rf .terraform .terraform.lock.hcl
+          rm -rf .terraform
 
-      - name: Check bootstrap status
+      - name: Check remote plan/apply eligibility
         id: check
         run: |
           if [ -z "${{ vars.GCP_WIF_PROVIDER }}" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
             echo "::notice::Skipping remote plan/apply: set repo variable GCP_WIF_PROVIDER after running infra/README.md bootstrap."
+          elif [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping remote plan on external fork PR (fmt & validate passed)."
+          elif [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "mode=apply" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "mode=plan" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Authenticate to GCP (read-only plan SA on PRs)
-        if: steps.check.outputs.ready == 'true' && github.event_name == 'pull_request'
+      - name: Authenticate to GCP (read-only plan SA)
+        if: steps.check.outputs.mode == 'plan'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: furl-tf-plan@lobsterco-furl.iam.gserviceaccount.com
 
       - name: Authenticate to GCP (main-only apply SA)
-        if: steps.check.outputs.ready == 'true' && github.event_name != 'pull_request'
+        if: steps.check.outputs.mode == 'apply'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -69,16 +78,18 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: terraform init -input=false
+        run: terraform init -input=false -lockfile=readonly
 
-      - name: Terraform plan
-        if: steps.check.outputs.ready == 'true'
+      - name: Terraform plan (read-only, lockless)
+        if: steps.check.outputs.mode == 'plan'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: terraform plan -input=false -no-color -out=tfplan
+        run: terraform plan -lock=false -input=false -no-color
 
-      - name: Terraform apply (main only)
-        if: steps.check.outputs.ready == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Terraform plan & apply (main only)
+        if: steps.check.outputs.mode == 'apply'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: terraform apply -input=false -auto-approve tfplan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform apply -input=false -auto-approve tfplan

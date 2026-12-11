@@ -63,6 +63,8 @@ gh variable set GCP_WIF_PROVIDER --repo lobsterco/furl --body "$(cd infra && mis
 ### 4. Verify `furl.sh` and turn on custom domain mapping
 
 1. In [Google Search Console](https://search.google.com/search-console) (or `gcloud domains verify furl.sh`), copy the `google-site-verification=...` TXT token.
-2. Set `google_site_verification_txt` in `infra/terraform.tfvars` (or `variables.tf`), push to `main` so `terraform.yml` creates the TXT record in Cloudflare, and click **Verify** in Google Search Console.
-3. Flip `enable_domain_mapping = true` in `infra/` and push to `main` — Cloud Run maps `furl.sh` and Terraform writes the exact A/AAAA records into Cloudflare DNS.
-4. Once `https://furl.sh` serves a valid TLS cert (~5–15 min), flip `cloudflare_proxied = true` (and set Cloudflare SSL mode to **Full (Strict)**) for edge CDN + DDoS protection.
+2. Set `google_site_verification_txt` in `infra/variables.tf` (or `infra/terraform.tfvars`), push to `main` so `terraform.yml` creates the TXT record in Cloudflare, and click **Verify** in Google Search Console.
+3. In Google Search Console (**Settings → Users and permissions → Add user** or Webmaster Central), add `furl-tf-apply@lobsterco-furl.iam.gserviceaccount.com` as a **Verified Owner** of `furl.sh` (Google domain verification is per-principal, so the Terraform apply SA must be listed as an owner).
+4. Set `enable_domain_mapping = true` and push to `main` — Cloud Run creates the domain mapping and populates its target A/AAAA records in state.
+5. Set `enable_apex_dns_records = true` and push to `main` — Terraform reads the mapped A/AAAA records from state and writes them into Cloudflare DNS.
+6. Once `https://furl.sh` serves a valid TLS cert (~5–15 min), flip `cloudflare_proxied = true` (and set Cloudflare SSL mode to **Full (Strict)**) for edge CDN + DDoS protection.
