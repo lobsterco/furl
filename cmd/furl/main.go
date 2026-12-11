@@ -1385,6 +1385,7 @@ func cmdDiff(args []string) error {
 
 	fs := newFlagSet("diff")
 	stat := fs.Bool("stat", false, "summary only (no blob downloads)")
+	download := fs.Bool("download", false, "download large unmaterialized remote blobs (> 50 MiB) for full diff")
 	asJSON := fs.Bool("json", false, "emit structured JSON")
 	web := fs.Bool("web", false, "serve a local visual viewer")
 	noOpen := fs.Bool("no-open", false, "do not automatically open the browser with --web")
@@ -1474,11 +1475,12 @@ func cmdDiff(args []string) error {
 	}
 
 	report, err := r.Diff(context.Background(), repo.DiffOptions{
-		From:       from,
-		To:         to,
-		Paths:      diffPaths,
-		Stat:       *stat,
-		ScratchDir: scratch,
+		From:           from,
+		To:             to,
+		Paths:          diffPaths,
+		Stat:           *stat,
+		DownloadRemote: *download,
+		ScratchDir:     scratch,
 	})
 	if err != nil {
 		return err

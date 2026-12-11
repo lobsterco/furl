@@ -56,26 +56,18 @@ type MergeReport struct {
 // reconcile diverged remote branches cleanly.
 func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
-	if strings.HasPrefix(trimmed, "remote/") {
-		if r.Remote == nil {
-			return "", fmt.Errorf("repo: no remote configured")
-		}
-		branch := strings.TrimPrefix(trimmed, "remote/")
-		obj, _, err := manifest.ReadRef(ctx, r.Remote, branch)
-		if err != nil {
-			return "", fmt.Errorf("repo: read remote branch %q: %w", branch, err)
-		}
-		if err := r.SyncIndexes(ctx); err != nil {
-			return "", err
-		}
-		return obj.Snapshot, nil
-	}
 	snap, err := r.resolveSnapshot(ctx, trimmed)
 	if err != nil {
 		return "", err
 	}
 	if r.Remote != nil {
-		_ = r.SyncIndexes(ctx)
+		if strings.HasPrefix(trimmed, "remote/") {
+			if err := r.SyncIndexes(ctx); err != nil {
+				return "", err
+			}
+		} else {
+			_ = r.SyncIndexes(ctx)
+		}
 	}
 	return snap, nil
 }
