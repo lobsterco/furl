@@ -55,7 +55,7 @@ variable "enable_apex_dns_records" {
 variable "cloudflare_proxied" {
   description = "Enable Cloudflare orange-cloud proxy once Cloud Run has issued its managed TLS certificate."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "latest_furl_release" {

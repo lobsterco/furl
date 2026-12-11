@@ -42,3 +42,12 @@ resource "cloudflare_dns_record" "cloud_run_apex" {
   proxied  = var.cloudflare_proxied
   comment  = "Managed by furl/infra Terraform -> Cloud Run furl-web"
 }
+
+# Enforce Full (Strict) end-to-end HTTPS between Cloudflare edge and Cloud Run's
+# Google-managed TLS certificate when the orange-cloud proxy is enabled.
+resource "cloudflare_zone_setting" "ssl_strict" {
+  count      = var.manage_cloudflare_dns && var.cloudflare_proxied ? 1 : 0
+  zone_id    = local.cf_zone_id
+  setting_id = "ssl"
+  value      = "strict"
+}
