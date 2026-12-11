@@ -1401,17 +1401,34 @@ func cmdDiff(args []string) error {
 	defer r.Close()
 
 	ctx := context.Background()
-	isKnownPath := func(arg string) bool {
-		if arg == "." || arg == "./" {
+	isKnownPath := func(arg string, extraRef string) bool {
+		if arg == "." || arg == "./" || strings.ContainsAny(arg, "*?[") {
 			return true
 		}
-		if _, statErr := os.Stat(arg); statErr == nil {
+		if _, statErr := os.Lstat(arg); statErr == nil {
 			return true
 		}
-		if rp, rerr := resolveRepoPath(r, arg); rerr == nil && rp != "" {
-			if entries, terr := r.Tree(ctx, "HEAD", rp); terr == nil && len(entries) > 0 {
-				return true
+		rp, rerr := resolveRepoPath(r, arg)
+		if rerr != nil || rp == "" {
+			return false
+		}
+		checkRef := func(ref string) bool {
+			entries, terr := r.Tree(ctx, ref, rp)
+			if terr != nil {
+				return false
 			}
+			for _, e := range entries {
+				if e.Path == rp || strings.HasPrefix(e.Path, rp+"/") {
+					return true
+				}
+			}
+			return false
+		}
+		if checkRef("HEAD") {
+			return true
+		}
+		if extraRef != "" && checkRef(extraRef) {
+			return true
 		}
 		return false
 	}
@@ -1419,14 +1436,14 @@ func cmdDiff(args []string) error {
 	var from, to string
 	var rawPaths []string
 	if len(rest) > 0 {
-		if _, rerr := r.ResolveRef(ctx, rest[0]); rerr == nil {
+		if fromSnap, rerr := r.ResolveRef(ctx, rest[0]); rerr == nil {
 			from = rest[0]
 			rest = rest[1:]
 			if len(rest) > 0 {
 				if _, rerr2 := r.ResolveRef(ctx, rest[0]); rerr2 == nil {
 					to = rest[0]
 					rest = rest[1:]
-				} else if isKnownPath(rest[0]) {
+				} else if isKnownPath(rest[0], fromSnap) {
 					rawPaths = append(rawPaths, rest...)
 					rest = nil
 				} else {
@@ -1434,7 +1451,7 @@ func cmdDiff(args []string) error {
 				}
 			}
 			rawPaths = append(rawPaths, rest...)
-		} else if isKnownPath(rest[0]) {
+		} else if isKnownPath(rest[0], "") {
 			rawPaths = append(rawPaths, rest...)
 		} else {
 			return fmt.Errorf("diff: unknown ref or path %q", rest[0])
