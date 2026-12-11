@@ -158,29 +158,51 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	}
 
 	// Fast path 1: header-only semantic diff for multi-chunk .safetensors and
-	// .npy files when no custom/external adapter overrides them. Fetches only
-	// the leading header chunks instead of downloading multi-GB tensor weights.
+	// .npy files when no custom/external adapter overrides them and neither side
+	// is a symlink. Fetches only the leading header chunks instead of
+	// downloading multi-GB tensor weights.
 	headerKind := headerOnlyAdapterKind(change.Path, cfg)
-	if headerKind != "" && !downloadRemote {
+	usedHeaderPrefix := false
+	eitherSymlink := (change.Old != nil && change.Old.IsSymlink()) || (change.New != nil && change.New.IsSymlink())
+	if headerKind != "" && !downloadRemote && !eitherSymlink {
 		okHeader := true
+		var wroteOldPrefix string
 		if change.Old != nil && len(change.Old.Chunks) > 1 {
 			p := filepath.Join(scratch, "old", filepath.FromSlash(change.Path))
-			if err := r.writeHeaderPrefix(ctx, p, *change.Old, headerKind); err == nil {
+			ok, err := r.writeHeaderPrefix(ctx, p, *change.Old, headerKind)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				oldPath = p
+				wroteOldPrefix = p
+				usedHeaderPrefix = true
 			} else {
 				okHeader = false
 			}
 		}
 		if okHeader && change.New != nil && newPath == "" && len(change.New.Chunks) > 1 {
 			p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
-			if err := r.writeHeaderPrefix(ctx, p, *change.New, headerKind); err == nil {
+			ok, err := r.writeHeaderPrefix(ctx, p, *change.New, headerKind)
+			if err != nil {
+				if wroteOldPrefix != "" {
+					_ = os.Remove(wroteOldPrefix)
+				}
+				return nil, err
+			}
+			if ok {
 				newPath = p
+				usedHeaderPrefix = true
 			} else {
 				okHeader = false
 			}
 		}
 		if !okHeader {
+			if wroteOldPrefix != "" {
+				_ = os.Remove(wroteOldPrefix)
+			}
 			oldPath = ""
+			usedHeaderPrefix = false
 			if !toWorking {
 				newPath = ""
 			}
@@ -239,7 +261,23 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	if err != nil {
 		return nil, err
 	}
-	fd.Adapter = name
+	if usedHeaderPrefix && fd.Adapter == "binary" {
+		// Adapter rejected a truncated prefix file and fell back to BinaryAdapter:
+		// report true manifest byte sizes instead of the truncated prefix size.
+		var before, after int64
+		if change.Old != nil {
+			before = change.Old.Size
+		}
+		if change.New != nil {
+			after = change.New.Size
+		}
+		fd.Summary = fmt.Sprintf("binary %d → %d bytes", before, after)
+		fd.Stats = map[string]any{"bytes_before": before, "bytes_after": after}
+		return fd, nil
+	}
+	if fd.Adapter == "" {
+		fd.Adapter = name
+	}
 	return fd, nil
 }
 
@@ -270,31 +308,30 @@ func headerOnlyAdapterKind(path string, cfg diff.Config) string {
 
 // writeHeaderPrefix fetches only the leading chunks required to cover the file
 // header of a .safetensors or .npy blob (never downloading multi-GB weights).
-func (r *Repo) writeHeaderPrefix(ctx context.Context, abs string, e manifest.Entry, kind string) error {
+// Returns (false, nil) when the file is not eligible for a header-only prefix,
+// and (false, err) on real fetch/context/filesystem errors.
+func (r *Repo) writeHeaderPrefix(ctx context.Context, abs string, e manifest.Entry, kind string) (bool, error) {
 	if len(e.Chunks) == 0 || e.IsSymlink() {
-		return fmt.Errorf("no chunks for header prefix")
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
+		return false, nil
 	}
 	first, err := r.fetchChunk(ctx, e.Chunks[0])
 	if err != nil {
-		return err
+		return false, err
 	}
 	var need int64
 	switch kind {
 	case "safetensors":
 		if len(first) < 8 {
-			return fmt.Errorf("safetensors prefix too short")
+			return false, nil
 		}
 		hdrLen := binary.LittleEndian.Uint64(first[:8])
 		if hdrLen == 0 || hdrLen > uint64(maxHeaderPrefixBytes-8) {
-			return fmt.Errorf("safetensors header exceeds prefix cap")
+			return false, nil
 		}
 		need = 8 + int64(hdrLen)
 	case "npy":
 		if len(first) < 12 || string(first[:6]) != "\x93NUMPY" {
-			return fmt.Errorf("invalid npy magic")
+			return false, nil
 		}
 		major := first[6]
 		var hdrLen uint64
@@ -306,40 +343,54 @@ func (r *Repo) writeHeaderPrefix(ctx context.Context, abs string, e manifest.Ent
 			hdrLen = uint64(binary.LittleEndian.Uint32(first[8:12]))
 			baseOff = 12
 		}
-		if hdrLen == 0 || hdrLen > uint64(maxHeaderPrefixBytes-baseOff) {
-			return fmt.Errorf("npy header exceeds prefix cap")
+		// Match NPYAdapter's 1 MiB header cap cleanly.
+		if hdrLen == 0 || hdrLen > 1<<20 {
+			return false, nil
 		}
 		need = baseOff + int64(hdrLen)
 	default:
-		return fmt.Errorf("unsupported header-only kind %q", kind)
+		return false, nil
 	}
 
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return false, err
+	}
 	f, err := os.Create(abs)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer f.Close()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(abs)
+		}
+	}()
 
 	written, err := f.Write(first)
 	if err != nil {
-		return err
+		return false, err
 	}
 	total := int64(written)
 	for i := 1; i < len(e.Chunks) && total < need; i++ {
 		data, ferr := r.fetchChunk(ctx, e.Chunks[i])
 		if ferr != nil {
-			return ferr
+			return false, ferr
 		}
 		n, werr := f.Write(data)
 		if werr != nil {
-			return werr
+			return false, werr
 		}
 		total += int64(n)
 	}
 	if total < need {
-		return fmt.Errorf("header truncated (%d < %d)", total, need)
+		return false, nil
 	}
-	return nil
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	cleanup = false
+	return true, nil
 }
 
 // entryNeedsRemoteFetch reports whether materializing e would require fetching

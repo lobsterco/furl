@@ -326,4 +326,45 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 		t.Fatalf("header-only diff read %d pack bytes (expected >0 and << 12 MiB)", readBytes)
 	}
 	t.Logf("header-only diff of 12 MiB remote weights read only %.1f KiB across %d pack range reads!", float64(readBytes)/1024, counter.packReads.Load())
+
+	// 4. Corrupt multi-chunk .safetensors (plausible 8-byte header len, invalid JSON)
+	//    must fall back to binary reporting the TRUE manifest size (not truncated prefix size).
+	var corruptST bytes.Buffer
+	_ = binary.Write(&corruptST, binary.LittleEndian, uint64(64))
+	corruptST.Write(bytes.Repeat([]byte("!"), 64))
+	corruptST.Write(deterministicNoise(303, blobSize))
+	corruptSize := int64(corruptST.Len())
+	writeFile(t, aliceDir, "weights/corrupt.safetensors", corruptST.Bytes())
+	mustSnap(t, alice, "v3 corrupt st")
+	if err := alice.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repCorrupt, err := bob.Diff(ctx, DiffOptions{
+		From:           "HEAD",
+		To:             "remote/main",
+		Paths:          []string{"weights/corrupt.safetensors"},
+		MaxRemoteBytes: 512 << 10,
+	})
+	if err != nil {
+		t.Fatalf("corrupt safetensors diff: %v", err)
+	}
+	if len(repCorrupt.Files) != 1 || repCorrupt.Files[0].Adapter != "binary" {
+		t.Fatalf("expected binary fallback for corrupt safetensors, got %+v", repCorrupt.Files)
+	}
+	if gotAfter, _ := repCorrupt.Files[0].Stats["bytes_after"].(int64); gotAfter != corruptSize {
+		t.Fatalf("corrupt safetensors fallback reported bytes_after=%d, want true manifest size %d", gotAfter, corruptSize)
+	}
+
+	// 5. Context cancellation / fetch error during writeHeaderPrefix must propagate,
+	//    NOT be swallowed into a misleading `remote blob > ...` stat diff.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := bob.Diff(canceledCtx, DiffOptions{
+		From:           "HEAD",
+		To:             "remote/main",
+		Paths:          []string{"weights/model.safetensors"},
+		MaxRemoteBytes: 512 << 10,
+	}); err == nil {
+		t.Fatal("expected canceled context error to propagate from header-only diff")
+	}
 }
