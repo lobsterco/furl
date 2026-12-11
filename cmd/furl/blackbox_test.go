@@ -389,6 +389,16 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 	if !strings.Contains(logOut, "[✓ signed]") || !strings.Contains(logOut, "Taylor Dev <taylor@furl.sh>") {
 		t.Fatalf("log --show-signature output = %q", logOut)
 	}
+
+	// Regression: `furl diff <deleted-file>` must diff the deleted file against
+	// HEAD instead of failing with `unknown ref`.
+	if err := os.Remove(filepath.Join(root, "services/fleet/app.go")); err != nil {
+		t.Fatal(err)
+	}
+	delDiff := mustFurl(t, bin, root, env, "diff", "services/fleet/app.go")
+	if !strings.Contains(delDiff, "D services/fleet/app.go") || !strings.Contains(delDiff, "-package fleet") {
+		t.Fatalf("diff on deleted file = %q", delDiff)
+	}
 }
 
 func TestBlackBoxHelpConsistency(t *testing.T) {

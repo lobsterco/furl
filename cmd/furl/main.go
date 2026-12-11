@@ -1368,24 +1368,30 @@ func cmdClean(args []string) error {
 }
 
 func cmdDiff(args []string) error {
+	// Split optional `--` path separator before parsing flags/refs so
+	// `furl diff -- <paths...>` or `furl diff main -- <paths...>` works even
+	// when a file shares a name with a branch.
+	var flagArgs, explicitPaths []string
+	for i, a := range args {
+		if a == "--" {
+			flagArgs = args[:i]
+			explicitPaths = args[i+1:]
+			break
+		}
+	}
+	if explicitPaths == nil {
+		flagArgs = args
+	}
+
 	fs := newFlagSet("diff")
 	stat := fs.Bool("stat", false, "summary only (no blob downloads)")
 	asJSON := fs.Bool("json", false, "emit structured JSON")
 	web := fs.Bool("web", false, "serve a local visual viewer")
 	noOpen := fs.Bool("no-open", false, "do not automatically open the browser with --web")
 	port := fs.Int("port", 0, "viewer port (0 picks a free port)")
-	rest, err := parseArgs(fs, args)
+	rest, err := parseArgs(fs, flagArgs)
 	if err != nil {
 		return err
-	}
-	var from, to string
-	if len(rest) > 0 {
-		from = rest[0]
-		rest = rest[1:]
-	}
-	if len(rest) > 0 {
-		to = rest[0]
-		rest = rest[1:]
 	}
 
 	r, err := open()
@@ -1394,20 +1400,49 @@ func cmdDiff(args []string) error {
 	}
 	defer r.Close()
 
-	// Support `furl diff .` or `furl diff src/foo.go` directly against HEAD
-	// when the sole positional arg is not a ref.
-	if from != "" && to == "" && len(rest) == 0 {
-		if from == "." || from == "./" {
-			rest = []string{from}
-			from = ""
-		} else if _, rerr := r.ResolveRef(context.Background(), from); rerr != nil {
-			if _, statErr := os.Stat(from); statErr == nil {
-				rest = []string{from}
-				from = ""
+	ctx := context.Background()
+	isKnownPath := func(arg string) bool {
+		if arg == "." || arg == "./" {
+			return true
+		}
+		if _, statErr := os.Stat(arg); statErr == nil {
+			return true
+		}
+		if rp, rerr := resolveRepoPath(r, arg); rerr == nil && rp != "" {
+			if entries, terr := r.Tree(ctx, "HEAD", rp); terr == nil && len(entries) > 0 {
+				return true
 			}
 		}
+		return false
 	}
-	diffPaths, err := resolveRepoPaths(r, rest)
+
+	var from, to string
+	var rawPaths []string
+	if len(rest) > 0 {
+		if _, rerr := r.ResolveRef(ctx, rest[0]); rerr == nil {
+			from = rest[0]
+			rest = rest[1:]
+			if len(rest) > 0 {
+				if _, rerr2 := r.ResolveRef(ctx, rest[0]); rerr2 == nil {
+					to = rest[0]
+					rest = rest[1:]
+				} else if isKnownPath(rest[0]) {
+					rawPaths = append(rawPaths, rest...)
+					rest = nil
+				} else {
+					return fmt.Errorf("diff: unknown ref or path %q", rest[0])
+				}
+			}
+			rawPaths = append(rawPaths, rest...)
+		} else if isKnownPath(rest[0]) {
+			rawPaths = append(rawPaths, rest...)
+		} else {
+			return fmt.Errorf("diff: unknown ref or path %q", rest[0])
+		}
+	}
+	rawPaths = append(rawPaths, explicitPaths...)
+
+	diffPaths, err := resolveRepoPaths(r, rawPaths)
 	if err != nil {
 		return err
 	}
