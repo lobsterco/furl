@@ -6,12 +6,33 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
 )
 
 const maxSafetensorsHeaderBytes = 64 << 20 // 64 MiB safety cap
+
+func mulInt64Saturating(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func addInt64Saturating(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
 
 type safetensorsHeader struct {
 	metadata map[string]string
@@ -33,7 +54,7 @@ func (m safetensorMeta) paramCount() int64 {
 		if d < 0 {
 			return 0
 		}
-		n *= d
+		n = mulInt64Saturating(n, d)
 	}
 	return n
 }
@@ -47,7 +68,7 @@ func (m safetensorMeta) shapeStr() string {
 }
 
 func (m safetensorMeta) byteLen() int64 {
-	if len(m.DataOffsets) == 2 && m.DataOffsets[1] >= m.DataOffsets[0] {
+	if len(m.DataOffsets) == 2 && m.DataOffsets[0] >= 0 && m.DataOffsets[1] >= m.DataOffsets[0] {
 		return m.DataOffsets[1] - m.DataOffsets[0]
 	}
 	return 0
@@ -60,11 +81,20 @@ func readSafetensorsHeader(path string) (*safetensorsHeader, error) {
 	}
 	defer f.Close()
 
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() < 8 {
+		return nil, fmt.Errorf("safetensors file too small (%d bytes)", fi.Size())
+	}
+
 	var hdrLen uint64
 	if err := binary.Read(f, binary.LittleEndian, &hdrLen); err != nil {
 		return nil, fmt.Errorf("read header length: %w", err)
 	}
-	if hdrLen == 0 || hdrLen > maxSafetensorsHeaderBytes {
+	maxAvail := uint64(fi.Size() - 8)
+	if hdrLen == 0 || hdrLen > maxSafetensorsHeaderBytes || hdrLen > maxAvail {
 		return nil, fmt.Errorf("invalid safetensors header length %d", hdrLen)
 	}
 	buf := make([]byte, hdrLen)
@@ -99,7 +129,7 @@ func totalParams(h *safetensorsHeader) int64 {
 	}
 	var sum int64
 	for _, t := range h.tensors {
-		sum += t.paramCount()
+		sum = addInt64Saturating(sum, t.paramCount())
 	}
 	return sum
 }

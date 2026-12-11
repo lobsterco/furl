@@ -26,33 +26,43 @@ var (
 	npyShapeRE = regexp.MustCompile(`'shape'\s*:\s*\(([^)]*)\)`)
 )
 
-func parseNPYReader(r io.Reader) (*npyHeader, error) {
+const (
+	maxNPZEntries         = 2000
+	maxNPZHeaderBytes     = 1 << 20  // 1 MiB per .npy header
+	maxNPZTotalHeaderRead = 32 << 20 // 32 MiB cumulative .npy header budget per .npz
+)
+
+func parseNPYReader(r io.Reader) (*npyHeader, int64, error) {
 	var magic [8]byte
 	if _, err := io.ReadFull(r, magic[:]); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !bytes.Equal(magic[:6], []byte("\x93NUMPY")) {
-		return nil, fmt.Errorf("not a numpy .npy file")
+		return nil, 8, fmt.Errorf("not a numpy .npy file")
 	}
 	major := magic[6]
 	var hdrLen uint32
 	if major == 1 {
 		var l uint16
 		if err := binary.Read(r, binary.LittleEndian, &l); err != nil {
-			return nil, err
+			return nil, 8, err
 		}
 		hdrLen = uint32(l)
 	} else {
 		if err := binary.Read(r, binary.LittleEndian, &hdrLen); err != nil {
-			return nil, err
+			return nil, 8, err
 		}
 	}
-	if hdrLen == 0 || hdrLen > 1<<20 {
-		return nil, fmt.Errorf("invalid npy header length %d", hdrLen)
+	if hdrLen == 0 || hdrLen > maxNPZHeaderBytes {
+		return nil, 10, fmt.Errorf("invalid npy header length %d", hdrLen)
 	}
-	buf := make([]byte, hdrLen)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
+	// Stream up to hdrLen bytes without pre-allocating untrusted hdrLen up front.
+	buf, err := io.ReadAll(io.LimitReader(r, int64(hdrLen)))
+	if err != nil {
+		return nil, 10 + int64(len(buf)), err
+	}
+	if uint32(len(buf)) < hdrLen {
+		return nil, 10 + int64(len(buf)), io.ErrUnexpectedEOF
 	}
 	text := string(buf)
 	h := &npyHeader{shape: "()", elements: 1}
@@ -74,13 +84,13 @@ func parseNPYReader(r io.Reader) (*npyHeader, error) {
 			dims = append(dims, d)
 			var v int64
 			if _, err := fmt.Sscanf(d, "%d", &v); err == nil && v >= 0 {
-				prod *= v
+				prod = mulInt64Saturating(prod, v)
 			}
 		}
 		h.shape = "[" + strings.Join(dims, ", ") + "]"
 		h.elements = prod
 	}
-	return h, nil
+	return h, 10 + int64(len(buf)), nil
 }
 
 func readNPYFile(path string) (*npyHeader, error) {
@@ -89,7 +99,8 @@ func readNPYFile(path string) (*npyHeader, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return parseNPYReader(f)
+	h, _, err := parseNPYReader(f)
+	return h, err
 }
 
 func readNPZHeaders(path string) (map[string]*npyHeader, error) {
@@ -98,17 +109,25 @@ func readNPZHeaders(path string) (map[string]*npyHeader, error) {
 		return nil, err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxNPZEntries {
+		return nil, fmt.Errorf("npz exceeds %d entry cap", maxNPZEntries)
+	}
 	out := map[string]*npyHeader{}
+	var totalRead int64
 	for _, f := range zr.File {
 		if !strings.HasSuffix(strings.ToLower(f.Name), ".npy") {
 			continue
+		}
+		if totalRead >= maxNPZTotalHeaderRead {
+			return nil, fmt.Errorf("npz headers exceed %d MiB safety cap", maxNPZTotalHeaderRead>>20)
 		}
 		rc, err := f.Open()
 		if err != nil {
 			continue
 		}
-		h, err := parseNPYReader(rc)
+		h, nRead, err := parseNPYReader(rc)
 		_ = rc.Close()
+		totalRead += nRead
 		if err == nil {
 			out[strings.TrimSuffix(f.Name, ".npy")] = h
 		}
@@ -208,18 +227,21 @@ func diffNPZ(ctx context.Context, oldPath, newPath, path, scratch, status string
 	}
 	sort.Strings(names)
 
+	const maxRows = 200
 	var rows [][]string
 	added, removed, changed := 0, 0, 0
+	truncated := false
 	for _, k := range names {
 		oh, okO := oldM[k]
 		nh, okN := newM[k]
+		var row []string
 		switch {
 		case !okO:
 			added++
-			rows = append(rows, []string{"+", k, nh.dtype, nh.shape, formatParams(nh.elements)})
+			row = []string{"+", k, nh.dtype, nh.shape, formatParams(nh.elements)}
 		case !okN:
 			removed++
-			rows = append(rows, []string{"-", k, oh.dtype, oh.shape, formatParams(oh.elements)})
+			row = []string{"-", k, oh.dtype, oh.shape, formatParams(oh.elements)}
 		case oh.dtype != nh.dtype || oh.shape != nh.shape:
 			changed++
 			dt := nh.dtype
@@ -230,17 +252,25 @@ func diffNPZ(ctx context.Context, oldPath, newPath, path, scratch, status string
 			if oh.shape != nh.shape {
 				sh = oh.shape + " → " + nh.shape
 			}
-			rows = append(rows, []string{"~", k, dt, sh, formatParams(oh.elements) + " → " + formatParams(nh.elements)})
+			row = []string{"~", k, dt, sh, formatParams(oh.elements) + " → " + formatParams(nh.elements)}
+		}
+		if row != nil {
+			if len(rows) < maxRows {
+				rows = append(rows, row)
+			} else {
+				truncated = true
+			}
 		}
 	}
 	summary := fmt.Sprintf("NPZ %d → %d arrays (+%d -%d ~%d)", len(oldM), len(newM), added, removed, changed)
 	fd := NewFileDiff("npy", path, status, summary)
 	if len(rows) > 0 {
 		fd.AddSection(Section{
-			Kind:    KindTable,
-			Title:   "NumPy Arrays",
-			Columns: []string{"Op", "Array", "DType", "Shape", "Elements"},
-			Rows:    rows,
+			Kind:      KindTable,
+			Title:     "NumPy Arrays",
+			Columns:   []string{"Op", "Array", "DType", "Shape", "Elements"},
+			Rows:      rows,
+			Truncated: truncated,
 		})
 	}
 	return fd, nil

@@ -100,9 +100,10 @@ func WebHandler(report Report) (http.Handler, error) {
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if strings.EqualFold(filepath.Ext(path), ".svg") {
 			w.Header().Set("Content-Type", "image/svg+xml")
-			w.Header().Set("Content-Security-Policy", "sandbox")
 		}
 		http.ServeFile(w, r, path)
 	})

@@ -14,6 +14,12 @@ import (
 	"strings"
 )
 
+const (
+	maxWAVChunks          = 4096
+	maxWAVChannelsForWave = 64
+	maxWAVReadBufBytes    = 256 << 10 // 256 KiB per-bucket read buffer cap
+)
+
 type audioMeta struct {
 	format     string
 	sampleRate int
@@ -24,24 +30,27 @@ type audioMeta struct {
 	samples    []float64 // mono normalized [-1, 1] envelope for WAV waveform rendering
 }
 
-func inspectAudio(path string) audioMeta {
+func inspectAudio(diskPath, hintPath string) audioMeta {
 	var m audioMeta
-	if path == "" {
+	if diskPath == "" {
 		return m
 	}
-	fi, err := os.Stat(path)
+	fi, err := os.Stat(diskPath)
 	if err != nil {
 		return m
 	}
 	m.bytes = fi.Size()
-	ext := strings.ToLower(filepath.Ext(path))
+	ext := strings.ToLower(filepath.Ext(hintPath))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(diskPath))
+	}
 	m.format = strings.TrimPrefix(ext, ".")
 
 	switch ext {
 	case ".wav":
-		parseWAV(path, &m)
+		parseWAV(diskPath, &m)
 	case ".flac":
-		parseFLAC(path, &m)
+		parseFLAC(diskPath, &m)
 	}
 	return m
 }
@@ -62,7 +71,7 @@ func parseWAV(path string, m *audioMeta) {
 	}
 	var dataOffset, dataSize int64
 	var audioFmt uint16
-	for {
+	for chunks := 0; chunks < maxWAVChunks; chunks++ {
 		var hdr [8]byte
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
 			break
@@ -70,6 +79,9 @@ func parseWAV(path string, m *audioMeta) {
 		chunkID := string(hdr[0:4])
 		sz := int64(binary.LittleEndian.Uint32(hdr[4:8]))
 		pos, _ := f.Seek(0, io.SeekCurrent)
+		if pos > m.bytes {
+			break
+		}
 		switch chunkID {
 		case "fmt ":
 			if sz >= 16 {
@@ -84,22 +96,27 @@ func parseWAV(path string, m *audioMeta) {
 		case "data":
 			dataOffset = pos
 			dataSize = sz
+			if avail := m.bytes - dataOffset; dataSize > avail {
+				dataSize = avail
+			}
 		}
 		next := pos + sz
 		if sz%2 == 1 {
 			next++
+		}
+		if next <= pos || next > m.bytes {
+			break
 		}
 		if _, err := f.Seek(next, io.SeekStart); err != nil {
 			break
 		}
 	}
 	if m.sampleRate > 0 && m.channels > 0 && m.bitDepth > 0 && dataSize > 0 {
-		bytesPerFrame := int64(m.channels * (m.bitDepth / 8))
+		bytesPerFrame := int64(m.channels) * int64(m.bitDepth/8)
 		if bytesPerFrame > 0 {
 			frames := dataSize / bytesPerFrame
 			m.durationS = float64(frames) / float64(m.sampleRate)
-			// Extract a compact 400-bucket peak envelope for PCM 16-bit/8-bit WAVs.
-			if audioFmt == 1 && (m.bitDepth == 16 || m.bitDepth == 8) && dataSize <= 64<<20 {
+			if audioFmt == 1 && m.channels <= maxWAVChannelsForWave && (m.bitDepth == 16 || m.bitDepth == 8) && dataSize <= 64<<20 {
 				m.samples = extractWAVEnvelope(f, dataOffset, frames, m.channels, m.bitDepth, 400)
 			}
 		}
@@ -107,31 +124,38 @@ func parseWAV(path string, m *audioMeta) {
 }
 
 func extractWAVEnvelope(f *os.File, offset, frames int64, channels, bitDepth, buckets int) []float64 {
-	if frames <= 0 || buckets <= 0 {
-		return nil
-	}
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+	if frames <= 0 || buckets <= 0 || channels <= 0 || channels > maxWAVChannelsForWave {
 		return nil
 	}
 	bytesPerSample := bitDepth / 8
 	frameBytes := channels * bytesPerSample
+	if frameBytes <= 0 || frameBytes > maxWAVReadBufBytes {
+		return nil
+	}
 	framesPerBucket := frames / int64(buckets)
 	if framesPerBucket < 1 {
 		framesPerBucket = 1
-		buckets = int(frames)
-	}
-	env := make([]float64, buckets)
-	// Read in bounded chunks per bucket (sampling at most 2048 frames per bucket for speed).
-	const maxSampleFrames = 2048
-	buf := make([]byte, maxSampleFrames*frameBytes)
-	for b := 0; b < buckets; b++ {
-		toRead := framesPerBucket
-		if toRead > maxSampleFrames {
-			toRead = maxSampleFrames
+		if frames < int64(buckets) {
+			buckets = int(frames)
 		}
-		nBytes := int(toRead) * frameBytes
+	}
+	maxFramesByMem := int64(maxWAVReadBufBytes / frameBytes)
+	toReadCap := framesPerBucket
+	if toReadCap > 2048 {
+		toReadCap = 2048
+	}
+	if toReadCap > maxFramesByMem {
+		toReadCap = maxFramesByMem
+	}
+	if toReadCap < 1 {
+		toReadCap = 1
+	}
+
+	env := make([]float64, buckets)
+	buf := make([]byte, int(toReadCap)*frameBytes)
+	for b := 0; b < buckets; b++ {
 		startPos := offset + int64(b)*framesPerBucket*int64(frameBytes)
-		n, err := f.ReadAt(buf[:nBytes], startPos)
+		n, err := f.ReadAt(buf, startPos)
 		if err != nil && n < frameBytes {
 			break
 		}
@@ -166,7 +190,6 @@ func parseFLAC(path string, m *audioMeta) {
 	if string(hdr[0:4]) != "fLaC" {
 		return
 	}
-	// STREAMINFO block starts at byte 8 (bytes 4..7 are metadata block header).
 	si := hdr[8:42]
 	sr := (int(si[10]) << 12) | (int(si[11]) << 4) | (int(si[12]) >> 4)
 	ch := ((int(si[12]) >> 1) & 0x7) + 1
@@ -186,11 +209,11 @@ func renderWaveformPNG(oldEnv, newEnv []float64, scratch, relPath string) string
 	}
 	const w, h = 800, 200
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	bg := color.RGBA{R: 20, G: 33, B: 61, A: 255}         // deep ink navy
-	midLine := color.RGBA{R: 255, G: 255, B: 255, A: 40}  // center axis
-	oldCol := color.RGBA{R: 255, G: 107, B: 74, A: 170}   // coral (before)
-	newCol := color.RGBA{R: 46, G: 196, B: 182, A: 210}   // mint (after)
-	bothCol := color.RGBA{R: 255, G: 209, B: 102, A: 220} // buttercup overlap
+	bg := color.RGBA{R: 20, G: 33, B: 61, A: 255}
+	midLine := color.RGBA{R: 255, G: 255, B: 255, A: 40}
+	oldCol := color.RGBA{R: 255, G: 107, B: 74, A: 170}
+	newCol := color.RGBA{R: 46, G: 196, B: 182, A: 210}
+	bothCol := color.RGBA{R: 255, G: 209, B: 102, A: 220}
 
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -267,8 +290,8 @@ func sanitizeAssetName(p string) string {
 // dual-waveform overlay for PCM WAV files.
 func AudioAdapter(_ context.Context, oldPath, newPath, path, scratch string) (*FileDiff, error) {
 	status := fileStatus(oldPath, newPath)
-	oldM := inspectAudio(oldPath)
-	newM := inspectAudio(newPath)
+	oldM := inspectAudio(oldPath, path)
+	newM := inspectAudio(newPath, path)
 
 	var items []KVItem
 	addKV := func(k, ov, nv string) {
@@ -314,20 +337,45 @@ func AudioAdapter(_ context.Context, oldPath, newPath, path, scratch string) (*F
 		}
 		return fmt.Sprintf("%d-bit", b)
 	}
+	fmtOptSize := func(present bool, n int64) string {
+		if !present {
+			return ""
+		}
+		return fmtBytesZero(n)
+	}
 
 	addKV("sample_rate", fmtRate(oldM.sampleRate), fmtRate(newM.sampleRate))
 	addKV("channels", fmtCh(oldM.channels), fmtCh(newM.channels))
 	addKV("bit_depth", fmtBits(oldM.bitDepth), fmtBits(newM.bitDepth))
 	addKV("duration", fmtDur(oldM.durationS), fmtDur(newM.durationS))
-	addKV("size", fmtBytesInt(oldM.bytes), fmtBytesInt(newM.bytes))
+	addKV("size", fmtOptSize(oldPath != "", oldM.bytes), fmtOptSize(newPath != "", newM.bytes))
 
-	summary := fmt.Sprintf("%s audio (%s → %s)", strings.ToUpper(newM.format), fmtBytesInt(oldM.bytes), fmtBytesInt(newM.bytes))
-	if oldM.durationS > 0 && newM.durationS > 0 {
-		summary = fmt.Sprintf("%s %dHz, %.2fs → %.2fs", strings.ToUpper(newM.format), newM.sampleRate, oldM.durationS, newM.durationS)
-	} else if oldPath == "" && newM.durationS > 0 {
-		summary = fmt.Sprintf("%s %dHz %s added (%.2fs)", strings.ToUpper(newM.format), newM.sampleRate, fmtCh(newM.channels), newM.durationS)
-	} else if newPath == "" && oldM.durationS > 0 {
-		summary = fmt.Sprintf("%s removed (%.2fs)", strings.ToUpper(oldM.format), oldM.durationS)
+	fmtTag := strings.ToUpper(newM.format)
+	if fmtTag == "" {
+		fmtTag = strings.ToUpper(oldM.format)
+	}
+	if fmtTag == "" {
+		fmtTag = "AUDIO"
+	}
+
+	var summary string
+	switch {
+	case oldPath == "":
+		if newM.durationS > 0 {
+			summary = fmt.Sprintf("%s %dHz %s added (%.2fs)", fmtTag, newM.sampleRate, fmtCh(newM.channels), newM.durationS)
+		} else {
+			summary = fmt.Sprintf("%s audio added (%s)", fmtTag, fmtBytesZero(newM.bytes))
+		}
+	case newPath == "":
+		if oldM.durationS > 0 {
+			summary = fmt.Sprintf("%s audio removed (%.2fs)", fmtTag, oldM.durationS)
+		} else {
+			summary = fmt.Sprintf("%s audio removed (%s)", fmtTag, fmtBytesZero(oldM.bytes))
+		}
+	case oldM.durationS > 0 && newM.durationS > 0:
+		summary = fmt.Sprintf("%s %dHz, %.2fs → %.2fs", fmtTag, newM.sampleRate, oldM.durationS, newM.durationS)
+	default:
+		summary = fmt.Sprintf("%s audio (%s → %s)", fmtTag, fmtBytesZero(oldM.bytes), fmtBytesZero(newM.bytes))
 	}
 
 	fd := NewFileDiff("audio", path, status, summary)
@@ -348,6 +396,13 @@ func AudioAdapter(_ context.Context, oldPath, newPath, path, scratch string) (*F
 func fmtBytesInt(n int64) string {
 	if n <= 0 {
 		return ""
+	}
+	return fmtBytesZero(n)
+}
+
+func fmtBytesZero(n int64) string {
+	if n < 0 {
+		n = 0
 	}
 	switch {
 	case n >= 1<<20:

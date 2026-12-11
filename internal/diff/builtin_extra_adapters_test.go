@@ -213,3 +213,75 @@ func TestArchivePDFAndNPYAdapters(t *testing.T) {
 		t.Fatalf("npy diff = %+v err=%v", nFD, err)
 	}
 }
+
+func TestAdaptersAddedDeletedAndAdversarialInputs(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// 1. Crafted 44-byte WAV claiming 65535 channels + 0xFFFFFFFF dataSize must not OOM or panic.
+	badWAV := filepath.Join(dir, "evil.wav")
+	var wb bytes.Buffer
+	wb.WriteString("RIFF")
+	_ = binary.Write(&wb, binary.LittleEndian, uint32(36))
+	wb.WriteString("WAVEfmt ")
+	_ = binary.Write(&wb, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&wb, binary.LittleEndian, uint16(1))     // PCM
+	_ = binary.Write(&wb, binary.LittleEndian, uint16(65535)) // absurd channel count
+	_ = binary.Write(&wb, binary.LittleEndian, uint32(44100))
+	_ = binary.Write(&wb, binary.LittleEndian, uint32(44100))
+	_ = binary.Write(&wb, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&wb, binary.LittleEndian, uint16(16))
+	wb.WriteString("data")
+	_ = binary.Write(&wb, binary.LittleEndian, uint32(0xffffffff))
+	_ = os.WriteFile(badWAV, wb.Bytes(), 0o644)
+
+	audDel, err := AudioAdapter(ctx, badWAV, "", "clip.mp3", t.TempDir())
+	if err != nil || !strings.Contains(audDel.Summary, "MP3 audio removed") {
+		t.Fatalf("deleted mp3 summary = %+v err=%v", audDel, err)
+	}
+	audAdd, err := AudioAdapter(ctx, "", badWAV, "clip.wav", t.TempDir())
+	if err != nil || !strings.Contains(audAdd.Summary, "WAV") {
+		t.Fatalf("added crafted wav = %+v err=%v", audAdd, err)
+	}
+
+	// 2. 8-byte crafted safetensors declaring 64 MiB header must fail fast without allocating 64 MiB.
+	badST := filepath.Join(dir, "tiny.safetensors")
+	var sb bytes.Buffer
+	_ = binary.Write(&sb, binary.LittleEndian, uint64(64<<20))
+	_ = os.WriteFile(badST, sb.Bytes(), 0o644)
+	stFD, err := SafetensorsAdapter(ctx, "", badST, "tiny.safetensors", t.TempDir())
+	if err != nil || stFD.Adapter != "binary" {
+		t.Fatalf("crafted safetensors should fall back to binary: %+v err=%v", stFD, err)
+	}
+
+	// 3. 0-byte archive entry renders "0 B", never blank.
+	emptyZip := filepath.Join(dir, "empty.zip")
+	f, _ := os.Create(emptyZip)
+	zw := zip.NewWriter(f)
+	_, _ = zw.Create("zero.txt")
+	_ = zw.Close()
+	_ = f.Close()
+	zAdd, err := ArchiveAdapter(ctx, "", emptyZip, "empty.zip", t.TempDir())
+	if err != nil || len(zAdd.Sections) != 1 || zAdd.Sections[0].Rows[0][2] != "0 B" {
+		t.Fatalf("0-byte zip entry = %+v err=%v", zAdd, err)
+	}
+
+	// 4. Added PDF must not emit a spurious empty '-' line.
+	onePDF := filepath.Join(dir, "one.pdf")
+	_ = os.WriteFile(onePDF, []byte("%PDF-1.7\n<< /Type /Page >>\nstream\n(Only line) Tj\nendstream\n%%EOF\n"), 0o644)
+	pdfAdd, err := PDFAdapter(ctx, "", onePDF, "one.pdf", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range pdfAdd.Sections {
+		if s.Kind == KindText {
+			for _, h := range s.Hunks {
+				for _, l := range h.Lines {
+					if strings.HasPrefix(l, "-") {
+						t.Fatalf("added PDF emitted spurious deletion line: %q", l)
+					}
+				}
+			}
+		}
+	}
+}

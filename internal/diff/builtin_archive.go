@@ -13,23 +13,31 @@ import (
 	"strings"
 )
 
+const (
+	maxArchiveEntries       = 50000
+	maxTarDecompressedBytes = 128 << 20 // 128 MiB decompression bomb cap
+)
+
 type archiveEntry struct {
 	size   int64
 	crc32  uint32
 	hasCRC bool
 }
 
-func readArchiveManifest(path string) (map[string]archiveEntry, error) {
-	lower := strings.ToLower(path)
+func readArchiveManifest(diskPath, hintPath string) (map[string]archiveEntry, error) {
+	probe := strings.ToLower(hintPath)
+	if probe == "" {
+		probe = strings.ToLower(diskPath)
+	}
 	switch {
-	case strings.HasSuffix(lower, ".zip") || strings.HasSuffix(lower, ".whl") || strings.HasSuffix(lower, ".jar"):
-		return readZipManifest(path)
-	case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
-		return readTarManifest(path, true)
-	case strings.HasSuffix(lower, ".tar"):
-		return readTarManifest(path, false)
+	case strings.HasSuffix(probe, ".zip") || strings.HasSuffix(probe, ".whl") || strings.HasSuffix(probe, ".jar"):
+		return readZipManifest(diskPath)
+	case strings.HasSuffix(probe, ".tar.gz") || strings.HasSuffix(probe, ".tgz"):
+		return readTarManifest(diskPath, true)
+	case strings.HasSuffix(probe, ".tar"):
+		return readTarManifest(diskPath, false)
 	default:
-		return nil, fmt.Errorf("unsupported archive format %s", filepath.Ext(path))
+		return nil, fmt.Errorf("unsupported archive format %s", filepath.Ext(probe))
 	}
 }
 
@@ -39,6 +47,9 @@ func readZipManifest(path string) (map[string]archiveEntry, error) {
 		return nil, err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxArchiveEntries {
+		return nil, fmt.Errorf("zip exceeds %d entry cap", maxArchiveEntries)
+	}
 	out := make(map[string]archiveEntry, len(zr.File))
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -65,7 +76,8 @@ func readTarManifest(path string, gz bool) (map[string]archiveEntry, error) {
 		defer gr.Close()
 		r = gr
 	}
-	tr := tar.NewReader(r)
+	lr := &io.LimitedReader{R: r, N: maxTarDecompressedBytes + 1}
+	tr := tar.NewReader(lr)
 	out := map[string]archiveEntry{}
 	for {
 		hdr, err := tr.Next()
@@ -75,8 +87,14 @@ func readTarManifest(path string, gz bool) (map[string]archiveEntry, error) {
 		if err != nil {
 			return nil, err
 		}
+		if lr.N <= 0 {
+			return nil, fmt.Errorf("tar stream exceeds %d MiB safety cap", maxTarDecompressedBytes>>20)
+		}
 		if hdr.Typeflag == tar.TypeDir {
 			continue
+		}
+		if len(out) >= maxArchiveEntries {
+			return nil, fmt.Errorf("tar exceeds %d entry cap", maxArchiveEntries)
 		}
 		out[hdr.Name] = archiveEntry{size: hdr.Size}
 	}
@@ -91,13 +109,13 @@ func ArchiveAdapter(ctx context.Context, oldPath, newPath, path, scratch string)
 	newEntries := map[string]archiveEntry{}
 	var err error
 	if oldPath != "" {
-		oldEntries, err = readArchiveManifest(oldPath)
+		oldEntries, err = readArchiveManifest(oldPath, path)
 		if err != nil {
 			return BinaryAdapter(ctx, oldPath, newPath, path, scratch)
 		}
 	}
 	if newPath != "" {
-		newEntries, err = readArchiveManifest(newPath)
+		newEntries, err = readArchiveManifest(newPath, path)
 		if err != nil {
 			return BinaryAdapter(ctx, oldPath, newPath, path, scratch)
 		}
@@ -127,17 +145,17 @@ func ArchiveAdapter(ctx context.Context, oldPath, newPath, path, scratch string)
 		switch {
 		case !okO:
 			added++
-			row = []string{"+", name, fmtBytesInt(ne.size)}
+			row = []string{"+", name, fmtBytesZero(ne.size)}
 		case !okN:
 			removed++
-			row = []string{"-", name, fmtBytesInt(oe.size)}
+			row = []string{"-", name, fmtBytesZero(oe.size)}
 		case oe.size != ne.size || (oe.hasCRC && ne.hasCRC && oe.crc32 != ne.crc32):
 			changed++
-			sz := fmtBytesInt(ne.size)
+			sz := fmtBytesZero(ne.size)
 			if oe.size != ne.size {
-				sz = fmtBytesInt(oe.size) + " → " + fmtBytesInt(ne.size)
+				sz = fmtBytesZero(oe.size) + " → " + fmtBytesZero(ne.size)
 			} else {
-				sz = fmtBytesInt(ne.size) + " (CRC changed)"
+				sz = fmtBytesZero(ne.size) + " (CRC changed)"
 			}
 			row = []string{"~", name, sz}
 		}
