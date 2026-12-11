@@ -67,6 +67,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 	const maxPrefetchBytes = 128 << 20
 	locs := make(map[string]chunk.Location)
 	var plannedBytes int64
+	syncedOnce := false
 	for _, e := range entries {
 		if e.IsSymlink() {
 			continue
@@ -82,7 +83,8 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 			if err != nil {
 				return nil, err
 			}
-			if !ok && r.Remote != nil && !r.remoteSynced {
+			if !ok && r.Remote != nil && !syncedOnce {
+				syncedOnce = true
 				if syncErr := r.SyncIndexes(ctx); syncErr == nil {
 					loc, ok, err = r.DB.ChunkLocation(h)
 					if err != nil {

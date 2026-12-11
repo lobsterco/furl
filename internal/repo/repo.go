@@ -35,8 +35,6 @@ type Repo struct {
 	DB      *workspace.DB
 	Cache   *workspace.Cache
 	Cipher  *furlcrypto.Cipher // nil when unencrypted
-
-	remoteSynced bool
 }
 
 // InitOptions configures repository initialization.
@@ -478,11 +476,7 @@ func (r *Repo) SyncLocalIndexes(ctx context.Context) error {
 // SyncIndexes merges new remote/local pack indexes into the local database so
 // chunk lookups stay O(1).
 func (r *Repo) SyncIndexes(ctx context.Context) error {
-	if err := r.syncIndexesFrom(ctx, r.Content, "remote"); err != nil {
-		return err
-	}
-	r.remoteSynced = true
-	return nil
+	return r.syncIndexesFrom(ctx, r.Content, "remote")
 }
 
 func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source string) error {
@@ -546,7 +540,7 @@ func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ok && r.Remote != nil && !r.remoteSynced {
+	if !ok && r.Remote != nil {
 		if syncErr := r.SyncIndexes(ctx); syncErr == nil {
 			loc, ok, err = r.DB.ChunkLocation(hash)
 			if err != nil {
@@ -1129,22 +1123,11 @@ func (r *Repo) manifestForRef(ctx context.Context, ref string) (*manifest.Manife
 	if ref == "" || ref == "HEAD" {
 		return r.HeadManifest(ctx)
 	}
-	if snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, ref, r.Cipher); err == nil {
-		return manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
-	}
-	branchRef, _, err := manifest.ReadRef(ctx, r.Content, ref)
-	if err == nil {
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, branchRef.Snapshot, r.Cipher)
-		if err != nil {
-			return nil, err
-		}
-		return manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
-	}
-	branchRef, _, err = manifest.ReadRef(ctx, r.Local, ref)
+	snapHash, err := r.resolveSnapshot(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("repo: unknown ref %q", ref)
+		return nil, err
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, branchRef.Snapshot, r.Cipher)
+	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
 	if err != nil {
 		return nil, err
 	}

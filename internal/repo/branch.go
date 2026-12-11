@@ -86,20 +86,33 @@ func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
 	return out, nil
 }
 
-// resolveSnapshot turns a branch name, snapshot hash, or HEAD into a snapshot hash.
+// resolveSnapshot turns a branch name, `remote/<branch>`, snapshot hash, or
+// HEAD into a snapshot hash.
 func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) {
-	switch strings.Trim(ref, " \t\r\n\v\f") {
+	trimmed := strings.Trim(ref, " \t\r\n\v\f")
+	switch trimmed {
 	case "", "HEAD":
 		return r.Info.Head, nil
 	}
-	if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, ref, r.Cipher); err == nil {
-		return ref, nil
+	if strings.HasPrefix(trimmed, "remote/") {
+		if r.Remote == nil {
+			return "", fmt.Errorf("repo: no remote configured")
+		}
+		branch := strings.TrimPrefix(trimmed, "remote/")
+		obj, _, err := manifest.ReadRef(ctx, r.Remote, branch)
+		if err != nil {
+			return "", fmt.Errorf("repo: read remote branch %q: %w", branch, err)
+		}
+		return obj.Snapshot, nil
 	}
-	if obj, _, err := manifest.ReadRef(ctx, r.Local, ref); err == nil {
+	if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, trimmed, r.Cipher); err == nil {
+		return trimmed, nil
+	}
+	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
 		return obj.Snapshot, nil
 	}
 	if r.Remote != nil {
-		if obj, _, err := manifest.ReadRef(ctx, r.Remote, ref); err == nil {
+		if obj, _, err := manifest.ReadRef(ctx, r.Remote, trimmed); err == nil {
 			return obj.Snapshot, nil
 		}
 	}

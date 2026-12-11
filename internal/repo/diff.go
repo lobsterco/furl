@@ -2,8 +2,10 @@ package repo
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,16 +13,27 @@ import (
 
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/workspace"
+)
+
+const (
+	// DefaultMaxRemoteDiffBytes skips downloading unmaterialized remote blobs
+	// larger than 50 MiB during `furl diff` unless --download is passed or a
+	// header-only adapter (.safetensors / .npy) can diff without full download.
+	DefaultMaxRemoteDiffBytes int64 = 50 << 20
+	maxHeaderPrefixBytes      int64 = 16 << 20
 )
 
 // DiffOptions configures one diff invocation.
 type DiffOptions struct {
-	From       string
-	To         string
-	Paths      []string
-	Stat       bool
-	Timeout    time.Duration
-	ScratchDir string // optional caller-owned dir for generated diff assets (kept alive for --web)
+	From           string
+	To             string
+	Paths          []string
+	Stat           bool
+	DownloadRemote bool  // bypass DefaultMaxRemoteDiffBytes and download large remote blobs
+	MaxRemoteBytes int64 // override DefaultMaxRemoteDiffBytes (<= 0 uses default)
+	Timeout        time.Duration
+	ScratchDir     string // optional caller-owned dir for generated diff assets (kept alive for --web)
 }
 
 // loadDiffConfig reads the optional [adapters] table from .furl/diff.toml.
@@ -119,8 +132,12 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 	}
 
 	cfg := r.loadDiffConfig()
+	maxRemote := opts.MaxRemoteBytes
+	if maxRemote <= 0 {
+		maxRemote = DefaultMaxRemoteDiffBytes
+	}
 	for _, change := range changes {
-		fd, err := r.diffOne(ctx, change, toWorking, scratch, cfg)
+		fd, err := r.diffOne(ctx, change, toWorking, scratch, cfg, opts.DownloadRemote, maxRemote)
 		if err != nil {
 			return nil, err
 		}
@@ -130,30 +147,74 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 	return &report, nil
 }
 
-func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorking bool, scratch string, cfg diff.Config) (*diff.FileDiff, error) {
+func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorking bool, scratch string, cfg diff.Config, downloadRemote bool, maxRemote int64) (*diff.FileDiff, error) {
 	var oldPath, newPath string
 
-	if change.Old != nil {
+	if toWorking && change.New != nil {
+		candidate := joinRepo(r.Dir, change.Path)
+		if fi, statErr := os.Lstat(candidate); statErr == nil && fi.Mode().IsRegular() {
+			newPath = candidate
+		}
+	}
+
+	// Fast path 1: header-only semantic diff for multi-chunk .safetensors and
+	// .npy files when no custom/external adapter overrides them. Fetches only
+	// the leading header chunks instead of downloading multi-GB tensor weights.
+	headerKind := headerOnlyAdapterKind(change.Path, cfg)
+	if headerKind != "" && !downloadRemote {
+		okHeader := true
+		if change.Old != nil && len(change.Old.Chunks) > 1 {
+			p := filepath.Join(scratch, "old", filepath.FromSlash(change.Path))
+			if err := r.writeHeaderPrefix(ctx, p, *change.Old, headerKind); err == nil {
+				oldPath = p
+			} else {
+				okHeader = false
+			}
+		}
+		if okHeader && change.New != nil && newPath == "" && len(change.New.Chunks) > 1 {
+			p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
+			if err := r.writeHeaderPrefix(ctx, p, *change.New, headerKind); err == nil {
+				newPath = p
+			} else {
+				okHeader = false
+			}
+		}
+		if !okHeader {
+			oldPath = ""
+			if !toWorking {
+				newPath = ""
+			}
+		}
+	}
+
+	// Fast path 2: avoid surprise multi-GB downloads for unmaterialized remote
+	// blobs unless --download was explicitly passed.
+	if !downloadRemote && maxRemote > 0 {
+		var remoteBytes int64
+		if change.Old != nil && oldPath == "" && r.entryNeedsRemoteFetch(*change.Old) {
+			remoteBytes += change.Old.Size
+		}
+		if change.New != nil && newPath == "" && r.entryNeedsRemoteFetch(*change.New) {
+			remoteBytes += change.New.Size
+		}
+		if remoteBytes > maxRemote {
+			return remoteStatDiff(change, maxRemote), nil
+		}
+	}
+
+	if change.Old != nil && oldPath == "" {
 		p := filepath.Join(scratch, "old", filepath.FromSlash(change.Path))
 		if err := r.writeBlob(ctx, p, *change.Old); err != nil {
 			return nil, err
 		}
 		oldPath = p
 	}
-	if change.New != nil {
-		if toWorking {
-			candidate := joinRepo(r.Dir, change.Path)
-			if fi, statErr := os.Lstat(candidate); statErr == nil && fi.Mode().IsRegular() {
-				newPath = candidate
-			}
+	if change.New != nil && newPath == "" {
+		p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
+		if err := r.writeBlob(ctx, p, *change.New); err != nil {
+			return nil, err
 		}
-		if newPath == "" {
-			p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
-			if err := r.writeBlob(ctx, p, *change.New); err != nil {
-				return nil, err
-			}
-			newPath = p
-		}
+		newPath = p
 	}
 
 	status := string(change.Kind)
@@ -180,6 +241,166 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	}
 	fd.Adapter = name
 	return fd, nil
+}
+
+// headerOnlyAdapterKind returns "safetensors" or "npy" when path uses one of
+// furl's built-in header-only adapters (and no custom plugin overrides it).
+func headerOnlyAdapterKind(path string, cfg diff.Config) string {
+	lower := strings.ToLower(path)
+	var kind string
+	switch {
+	case strings.HasSuffix(lower, ".safetensors"):
+		kind = "safetensors"
+	case strings.HasSuffix(lower, ".npy"):
+		kind = "npy"
+	default:
+		return ""
+	}
+	base := filepath.Base(path)
+	for pattern := range cfg.Commands {
+		if ok, _ := filepath.Match(pattern, base); ok {
+			return ""
+		}
+	}
+	if _, err := exec.LookPath("furl-diff-" + kind); err == nil {
+		return ""
+	}
+	return kind
+}
+
+// writeHeaderPrefix fetches only the leading chunks required to cover the file
+// header of a .safetensors or .npy blob (never downloading multi-GB weights).
+func (r *Repo) writeHeaderPrefix(ctx context.Context, abs string, e manifest.Entry, kind string) error {
+	if len(e.Chunks) == 0 || e.IsSymlink() {
+		return fmt.Errorf("no chunks for header prefix")
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	first, err := r.fetchChunk(ctx, e.Chunks[0])
+	if err != nil {
+		return err
+	}
+	var need int64
+	switch kind {
+	case "safetensors":
+		if len(first) < 8 {
+			return fmt.Errorf("safetensors prefix too short")
+		}
+		hdrLen := binary.LittleEndian.Uint64(first[:8])
+		if hdrLen == 0 || hdrLen > uint64(maxHeaderPrefixBytes-8) {
+			return fmt.Errorf("safetensors header exceeds prefix cap")
+		}
+		need = 8 + int64(hdrLen)
+	case "npy":
+		if len(first) < 12 || string(first[:6]) != "\x93NUMPY" {
+			return fmt.Errorf("invalid npy magic")
+		}
+		major := first[6]
+		var hdrLen uint64
+		var baseOff int64
+		if major == 1 {
+			hdrLen = uint64(binary.LittleEndian.Uint16(first[8:10]))
+			baseOff = 10
+		} else {
+			hdrLen = uint64(binary.LittleEndian.Uint32(first[8:12]))
+			baseOff = 12
+		}
+		if hdrLen == 0 || hdrLen > uint64(maxHeaderPrefixBytes-baseOff) {
+			return fmt.Errorf("npy header exceeds prefix cap")
+		}
+		need = baseOff + int64(hdrLen)
+	default:
+		return fmt.Errorf("unsupported header-only kind %q", kind)
+	}
+
+	f, err := os.Create(abs)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	written, err := f.Write(first)
+	if err != nil {
+		return err
+	}
+	total := int64(written)
+	for i := 1; i < len(e.Chunks) && total < need; i++ {
+		data, ferr := r.fetchChunk(ctx, e.Chunks[i])
+		if ferr != nil {
+			return ferr
+		}
+		n, werr := f.Write(data)
+		if werr != nil {
+			return werr
+		}
+		total += int64(n)
+	}
+	if total < need {
+		return fmt.Errorf("header truncated (%d < %d)", total, need)
+	}
+	return nil
+}
+
+// entryNeedsRemoteFetch reports whether materializing e would require fetching
+// chunks from r.Remote (fast O(1) check against local-store packs & chunk cache).
+func (r *Repo) entryNeedsRemoteFetch(e manifest.Entry) bool {
+	if r.Remote == nil || e.IsSymlink() || len(e.Chunks) == 0 {
+		return false
+	}
+	seenPacks := map[string]bool{}
+	localPacksDir := filepath.Join(workspace.LocalStoreDir(r.RepoRoot), "packs")
+	for _, h := range e.Chunks {
+		if _, err := os.Stat(r.Cache.Path(h)); err == nil {
+			continue
+		}
+		loc, ok, err := r.DB.ChunkLocation(h)
+		if err != nil || !ok {
+			return true
+		}
+		isLocal, checked := seenPacks[loc.PackHash]
+		if !checked {
+			_, statErr := os.Stat(filepath.Join(localPacksDir, loc.PackHash+".pack"))
+			isLocal = statErr == nil
+			seenPacks[loc.PackHash] = isLocal
+		}
+		if !isLocal {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteStatDiff(c manifest.FileChange, maxRemote int64) *diff.FileDiff {
+	var before, after int64
+	if c.Old != nil {
+		before = c.Old.Size
+	}
+	if c.New != nil {
+		after = c.New.Size
+	}
+	summary := fmt.Sprintf("%s → %s (remote blob > %s; pass --download to fetch full diff)",
+		formatDiffBytes(before), formatDiffBytes(after), formatDiffBytes(maxRemote))
+	fd := diff.NewFileDiff("stat", c.Path, string(c.Kind), summary)
+	fd.Stats = map[string]any{
+		"bytes_before":            before,
+		"bytes_after":             after,
+		"skipped_remote_download": true,
+	}
+	return fd
+}
+
+func formatDiffBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 // pickPath chooses the path whose extension selects the adapter.
