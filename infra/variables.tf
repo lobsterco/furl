@@ -49,7 +49,7 @@ variable "enable_domain_mapping" {
 variable "enable_apex_dns_records" {
   description = "Create Cloudflare A/AAAA DNS records from Cloud Run domain mapping status (enable after enable_domain_mapping has been applied so status.resource_records is known in state)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "cloudflare_proxied" {
