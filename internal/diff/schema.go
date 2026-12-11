@@ -3,12 +3,13 @@
 // every renderer.
 package diff
 
-// Section kinds. Every renderer understands exactly these five primitives.
+// Section kinds. Every renderer understands these six primitives.
 const (
 	KindText     = "text"
 	KindKV       = "kv"
 	KindTable    = "table"
 	KindImage    = "image"
+	KindAudio    = "audio"
 	KindMarkdown = "markdown"
 )
 

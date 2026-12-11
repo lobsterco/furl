@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -71,7 +72,7 @@ func WebHandler(report Report) (http.Handler, error) {
 			fc.Sections = make([]Section, len(f.Sections))
 			for j, s := range f.Sections {
 				sc := s
-				if sc.Kind == KindImage {
+				if sc.Kind == KindImage || sc.Kind == KindAudio {
 					sc.OldFile = register(sc.OldFile)
 					sc.NewFile = register(sc.NewFile)
 					sc.DiffFile = register(sc.DiffFile)
@@ -98,6 +99,10 @@ func WebHandler(report Report) (http.Handler, error) {
 		if !ok {
 			http.NotFound(w, r)
 			return
+		}
+		if strings.EqualFold(filepath.Ext(path), ".svg") {
+			w.Header().Set("Content-Type", "image/svg+xml")
+			w.Header().Set("Content-Security-Policy", "sandbox")
 		}
 		http.ServeFile(w, r, path)
 	})
