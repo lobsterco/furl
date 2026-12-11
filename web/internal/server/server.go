@@ -164,12 +164,35 @@ esac
 
 mkdir -p "$INSTALL_DIR"
 ASSET="furl_${VERSION#v}_${OS}_${ARCH}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+URL="${BASE_URL}/${ASSET}"
+SUMS_URL="${BASE_URL}/checksums.txt"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-if curl -fsSL "$URL" -o "$TMP/$ASSET"; then
+verify_sha256() {
+  expected="$(awk -v f="$ASSET" '$2 == f { print $1 }' "$TMP/checksums.txt")"
+  if [ -z "$expected" ]; then
+    echo "furl: checksum for ${ASSET} not found in checksums.txt" >&2
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$TMP/$ASSET" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$TMP/$ASSET" | awk '{ print $1 }')"
+  else
+    echo "furl: neither sha256sum nor shasum found to verify release checksum" >&2
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "furl: SHA-256 mismatch for ${ASSET} (expected ${expected}, got ${actual})" >&2
+    return 1
+  fi
+}
+
+if curl -fsSL "$URL" -o "$TMP/$ASSET" && curl -fsSL "$SUMS_URL" -o "$TMP/checksums.txt"; then
+  verify_sha256
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   install -m 0755 "$TMP/furl" "$INSTALL_DIR/furl"
   echo "Installed furl ${VERSION} to ${INSTALL_DIR}/furl"

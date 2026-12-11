@@ -59,10 +59,11 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	// 3. /install.sh validates OS & honors pinned version cleanly.
+	// 3. /install.sh validates OS, verifies SHA-256 checksums, & honors pinned version cleanly.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/install.sh", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "linux|darwin") || !strings.Contains(rec.Body.String(), `PINNED_VERSION="${FURL_VERSION:-}"`) {
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "linux|darwin") || !strings.Contains(body, "verify_sha256") || !strings.Contains(body, "checksums.txt") || !strings.Contains(body, `PINNED_VERSION="${FURL_VERSION:-}"`) {
 		t.Fatalf("GET /install.sh unexpected output: code=%d", rec.Code)
 	}
 

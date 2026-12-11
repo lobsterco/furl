@@ -1,0 +1,55 @@
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify unit tests before publishing
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          FURL_SKIP_S3_EMULATOR=1 CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Build static cross-platform tarballs + checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          VER="${TAG#v}"
+          for target in "darwin arm64" "darwin amd64" "linux arm64" "linux amd64"; do
+            set -- $target
+            OS="$1"
+            ARCH="$2"
+            STAGE="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
+              -trimpath \
+              -ldflags "-s -w -X main.version=${TAG}" \
+              -o "${STAGE}/furl" ./cmd/furl
+            tar -C "$STAGE" -czf "dist/furl_${VER}_${OS}_${ARCH}.tar.gz" furl
+            rm -rf "$STAGE"
+          done
+          (cd dist && sha256sum furl_*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/furl_*.tar.gz dist/checksums.txt \
+            --title "furl ${TAG}" \
+            --generate-notes

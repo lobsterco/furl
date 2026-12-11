@@ -1,0 +1,84 @@
+name: Terraform (infra)
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: terraform-infra
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+defaults:
+  run:
+    working-directory: infra
+
+jobs:
+  validate-and-apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.5"
+
+      - name: Format & static validation
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+          rm -rf .terraform .terraform.lock.hcl
+
+      - name: Check bootstrap status
+        id: check
+        run: |
+          if [ -z "${{ vars.GCP_WIF_PROVIDER }}" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping remote plan/apply: set repo variable GCP_WIF_PROVIDER after running infra/README.md bootstrap."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to GCP (read-only plan SA on PRs)
+        if: steps.check.outputs.ready == 'true' && github.event_name == 'pull_request'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: furl-tf-plan@lobsterco-furl.iam.gserviceaccount.com
+
+      - name: Authenticate to GCP (main-only apply SA)
+        if: steps.check.outputs.ready == 'true' && github.event_name != 'pull_request'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: furl-tf-apply@lobsterco-furl.iam.gserviceaccount.com
+
+      - name: Terraform init (remote GCS backend)
+        if: steps.check.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: terraform init -input=false
+
+      - name: Terraform plan
+        if: steps.check.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      - name: Terraform apply (main only)
+        if: steps.check.outputs.ready == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: terraform apply -input=false -auto-approve tfplan

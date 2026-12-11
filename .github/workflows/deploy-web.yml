@@ -1,0 +1,84 @@
+name: Deploy furl.sh
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/deploy-web.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: lobsterco-furl
+  GCP_REGION: us-central1
+  AR_REPO: us-central1-docker.pkg.dev/lobsterco-furl/furl
+  SERVICE_NAME: furl-web
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check bootstrap status
+        id: check
+        run: |
+          if [ -z "${{ vars.GCP_WIF_PROVIDER }}" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping deploy: set repo variable GCP_WIF_PROVIDER after running infra/README.md bootstrap."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ready == 'true'
+
+      - id: auth
+        if: steps.check.outputs.ready == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: furl-deployer@lobsterco-furl.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+        if: steps.check.outputs.ready == 'true'
+
+      - name: Configure Docker auth for Artifact Registry
+        if: steps.check.outputs.ready == 'true'
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push immutable furl-web image
+        id: build
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          IMAGE="${AR_REPO}/${SERVICE_NAME}:${GITHUB_SHA}"
+          LATEST="${AR_REPO}/${SERVICE_NAME}:latest"
+          docker build --platform linux/amd64 -t "$IMAGE" -t "$LATEST" ./web
+          docker push "$IMAGE"
+          docker push "$LATEST"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")"
+          echo "image_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy revision to Cloud Run
+        id: deploy
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          gcloud run deploy "$SERVICE_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --region="$GCP_REGION" \
+            --image="${{ steps.build.outputs.image_digest }}" \
+            --quiet
+          URL="$(gcloud run services describe "$SERVICE_NAME" --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')"
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-check /healthz
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          curl -fsSL "${{ steps.deploy.outputs.url }}/healthz"
+          echo ""
