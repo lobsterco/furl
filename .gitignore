@@ -19,3 +19,10 @@
 
 # os noise
 .DS_Store
+
+# terraform local state & provider cache
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+crash.log
