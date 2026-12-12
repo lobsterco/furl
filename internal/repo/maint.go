@@ -24,8 +24,9 @@ const DefaultCleanGrace = 24 * time.Hour
 
 // CheckOptions configures `furl check`.
 type CheckOptions struct {
-	Remote bool // verify the remote bucket instead of local/layered storage
-	Deep   bool // re-decompress and verify BLAKE3 digests of every reachable chunk
+	Remote     bool   // verify the remote bucket instead of local/layered storage
+	RemoteName string // optional named remote (implies Remote=true)
+	Deep       bool   // re-decompress and verify BLAKE3 digests of every reachable chunk
 }
 
 // CheckReport summarizes repository integrity verification.
@@ -42,10 +43,11 @@ type CheckReport struct {
 
 // CleanOptions configures `furl clean`.
 type CleanOptions struct {
-	Remote    bool          // garbage-collect unreferenced objects in the remote bucket
-	Cache     bool          // clear the local read-through chunk cache (.furl/cache/)
-	OlderThan time.Duration // grace window; negative uses DefaultCleanGrace (24h), 0 disables grace
-	DryRun    bool          // report what would be deleted without removing anything
+	Remote     bool          // garbage-collect unreferenced objects in the remote bucket
+	RemoteName string        // optional named remote (implies Remote=true)
+	Cache      bool          // clear the local read-through chunk cache (.furl/cache/)
+	OlderThan  time.Duration // grace window; negative uses DefaultCleanGrace (24h), 0 disables grace
+	DryRun     bool          // report what would be deleted without removing anything
 }
 
 // CleanReport summarizes what `furl clean` removed (or would remove in dry-run).
@@ -136,13 +138,19 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 		objStore store.Store
 		target   string
 	)
-	if opts.Remote {
-		if r.Remote == nil {
-			return nil, fmt.Errorf("repo: no remote configured")
+	isRemote := opts.Remote || opts.RemoteName != ""
+	if isRemote {
+		st, canonical, err := r.openRemoteByName(ctx, opts.RemoteName)
+		if err != nil {
+			return nil, err
 		}
-		refStore = r.Remote
-		objStore = r.Remote
-		target = "remote"
+		refStore = st
+		objStore = st
+		if opts.RemoteName != "" {
+			target = "remote:" + canonical
+		} else {
+			target = "remote"
+		}
 	} else {
 		refStore = r.Local
 		objStore = r.Content
@@ -170,7 +178,7 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 			queue = append(queue, ref.Snapshot)
 		}
 	}
-	if !opts.Remote && r.Info.Head != "" {
+	if !isRemote && r.Info.Head != "" {
 		queue = append(queue, r.Info.Head)
 	}
 
@@ -263,6 +271,9 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 // read while marking live objects, Clean aborts without deleting anything.
 func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, error) {
 	if opts.Cache {
+		if opts.Remote || opts.RemoteName != "" {
+			return nil, fmt.Errorf("clean: cannot combine --cache with --remote or a remote name")
+		}
 		return r.cleanCache(opts.DryRun)
 	}
 
@@ -275,12 +286,18 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		st     store.Store
 		target string
 	)
-	if opts.Remote {
-		if r.Remote == nil {
-			return nil, fmt.Errorf("repo: no remote configured")
+	isRemote := opts.Remote || opts.RemoteName != ""
+	if isRemote {
+		remoteSt, canonical, err := r.openRemoteByName(ctx, opts.RemoteName)
+		if err != nil {
+			return nil, err
 		}
-		st = r.Remote
-		target = "remote"
+		st = remoteSt
+		if opts.RemoteName != "" {
+			target = "remote:" + canonical
+		} else {
+			target = "remote"
+		}
 	} else {
 		st = r.Local
 		target = "local"
@@ -302,7 +319,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			queue = append(queue, ref.Snapshot)
 		}
 	}
-	if !opts.Remote {
+	if !isRemote {
 		// Also protect heads of every registered local checkout (including detached HEADs).
 		if rows, err := r.DB.ListCheckouts(); err == nil {
 			for _, row := range rows {
@@ -436,7 +453,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 				if err := st.Delete(ctx, obj.Key); err != nil {
 					return nil, fmt.Errorf("clean: delete %s: %w", obj.Key, err)
 				}
-				if !opts.Remote {
+				if !isRemote {
 					if strings.HasPrefix(obj.Key, "packs/") {
 						h := strings.TrimSuffix(strings.TrimPrefix(obj.Key, "packs/"), ".pack")
 						_ = r.DB.DeletePackIndex(h)

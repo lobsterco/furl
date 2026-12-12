@@ -51,6 +51,7 @@ type WatchCursor struct {
 
 // WatchOptions configures `PollEvents`.
 type WatchOptions struct {
+	RemoteName string        // optional named remote ("" uses default remote)
 	Since      string        // explicit starting event ID (overrides persisted cursor on first poll)
 	CursorFile string        // optional file path to persist WatchCursor (defaults to local state.db)
 	SkewWindow time.Duration // clock-skew lookback window (default 30s; negative disables lookback)
@@ -75,7 +76,11 @@ func parseEventTime(id string) (time.Time, bool) {
 }
 
 func (r *Repo) emitPushEvent(ctx context.Context, branch, before, after string) error {
-	if r.Remote == nil {
+	return r.emitPushEventTo(ctx, r.Remote, branch, before, after)
+}
+
+func (r *Repo) emitPushEventTo(ctx context.Context, st store.Store, branch, before, after string) error {
+	if st == nil {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -98,7 +103,7 @@ func (r *Repo) emitPushEvent(ctx context.Context, branch, before, after string) 
 		Message:   msg,
 		Timestamp: now,
 	}
-	return r.writeEvent(ctx, r.Remote, ev)
+	return r.writeEvent(ctx, st, ev)
 }
 
 func (r *Repo) writeEvent(ctx context.Context, st store.Store, ev Event) error {
@@ -142,8 +147,19 @@ func (r *Repo) readEvent(ctx context.Context, st store.Store, key string) (*Even
 	return &ev, nil
 }
 
+func (r *Repo) watchCursorMetaKey(remoteName string) string {
+	if remoteName == "" {
+		return watchMetaKey
+	}
+	return watchMetaKey + ":" + remoteName
+}
+
 // LoadWatchCursor loads the persisted watermark from cursorFile or state.db.
 func (r *Repo) LoadWatchCursor(cursorFile string) (WatchCursor, error) {
+	return r.loadWatchCursorFor(cursorFile, "")
+}
+
+func (r *Repo) loadWatchCursorFor(cursorFile, remoteName string) (WatchCursor, error) {
 	var raw string
 	if cursorFile != "" {
 		b, err := os.ReadFile(cursorFile)
@@ -155,9 +171,20 @@ func (r *Repo) LoadWatchCursor(cursorFile string) (WatchCursor, error) {
 		}
 		raw = string(b)
 	} else {
-		v, ok, err := r.DB.GetMeta(watchMetaKey)
-		if err != nil || !ok {
+		key := r.watchCursorMetaKey(remoteName)
+		v, ok, err := r.DB.GetMeta(key)
+		if err != nil {
 			return WatchCursor{}, err
+		}
+		// Migrate/read legacy unscoped `watch_cursor` when reading the default remote.
+		if !ok && remoteName != "" && remoteName == r.Cfg.DefaultRemote {
+			v, ok, err = r.DB.GetMeta(watchMetaKey)
+			if err != nil {
+				return WatchCursor{}, err
+			}
+		}
+		if !ok {
+			return WatchCursor{}, nil
 		}
 		raw = v
 	}
@@ -171,6 +198,10 @@ func (r *Repo) LoadWatchCursor(cursorFile string) (WatchCursor, error) {
 
 // SaveWatchCursor persists the watermark to cursorFile or state.db.
 func (r *Repo) SaveWatchCursor(cursorFile string, cur WatchCursor) error {
+	return r.saveWatchCursorFor(cursorFile, "", cur)
+}
+
+func (r *Repo) saveWatchCursorFor(cursorFile, remoteName string, cur WatchCursor) error {
 	b, err := json.MarshalIndent(cur, "", "  ")
 	if err != nil {
 		return err
@@ -182,16 +213,25 @@ func (r *Repo) SaveWatchCursor(cursorFile string, cur WatchCursor) error {
 		}
 		return os.WriteFile(cursorFile, b, 0o644)
 	}
-	return r.DB.PutMeta(watchMetaKey, string(b))
+	return r.DB.PutMeta(r.watchCursorMetaKey(remoteName), string(b))
 }
 
 // PollEvents fetches unseen events from the remote (or local store) using
 // cursor-based ListAfter with a clock-skew lookback window, deduplicates
 // already-delivered IDs, and persists the advanced watermark.
 func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, WatchCursor, error) {
-	st := r.Remote
+	var (
+		st        store.Store
+		canonical string
+		err       error
+	)
 	if opts.UseLocal {
 		st = r.Local
+	} else {
+		st, canonical, err = r.openRemoteByName(ctx, opts.RemoteName)
+		if err != nil {
+			return nil, WatchCursor{}, err
+		}
 	}
 	if st == nil {
 		return nil, WatchCursor{}, fmt.Errorf("repo: no remote configured")
@@ -202,7 +242,7 @@ func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, Watc
 		skew = defaultSkewLook
 	}
 
-	cur, err := r.LoadWatchCursor(opts.CursorFile)
+	cur, err := r.loadWatchCursorFor(opts.CursorFile, canonical)
 	if err != nil {
 		return nil, WatchCursor{}, err
 	}
@@ -278,7 +318,7 @@ func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, Watc
 		}
 		sort.Strings(kept)
 		cur.RecentIDs = kept
-		if err := r.SaveWatchCursor(opts.CursorFile, cur); err != nil {
+		if err := r.saveWatchCursorFor(opts.CursorFile, canonical, cur); err != nil {
 			return out, cur, err
 		}
 	}

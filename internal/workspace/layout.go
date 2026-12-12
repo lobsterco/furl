@@ -25,9 +25,10 @@ var (
 const (
 	DefaultMaxCacheBytes = 20 << 30
 	DefaultConcurrency   = 16
+	DefaultRemoteName    = "origin"
 )
 
-// RemoteConfig describes the bound remote, if any.
+// RemoteConfig describes one configured remote object store.
 type RemoteConfig struct {
 	URI       string `json:"uri"`
 	Endpoint  string `json:"endpoint,omitempty"`
@@ -36,13 +37,68 @@ type RemoteConfig struct {
 
 // RepoConfig is .furl/repo.json.
 type RepoConfig struct {
-	Version          int          `json:"version"`
-	RepoID           string       `json:"repo_id"`
-	Remote           RemoteConfig `json:"remote"`
-	MaxCacheBytes    int64        `json:"max_cache_bytes"`
-	Concurrency      int          `json:"concurrency"`
-	RespectGitignore *bool        `json:"respect_gitignore,omitempty"`
-	RequireSigned    bool         `json:"require_signed,omitempty"`
+	Version          int                     `json:"version"`
+	RepoID           string                  `json:"repo_id"`
+	Remote           RemoteConfig            `json:"remote"`
+	DefaultRemote    string                  `json:"default_remote,omitempty"`
+	Remotes          map[string]RemoteConfig `json:"remotes,omitempty"`
+	MaxCacheBytes    int64                   `json:"max_cache_bytes"`
+	Concurrency      int                     `json:"concurrency"`
+	RespectGitignore *bool                   `json:"respect_gitignore,omitempty"`
+	RequireSigned    bool                    `json:"require_signed,omitempty"`
+}
+
+// ValidateRemoteName checks whether name is a valid remote identifier.
+// "remote", "local", and "HEAD" are reserved keywords/source identifiers.
+func ValidateRemoteName(name string) error {
+	trimmed := strings.Trim(name, " \t\r\n\v\f")
+	if trimmed == "" || trimmed != name {
+		return fmt.Errorf("workspace: invalid remote name %q", name)
+	}
+	if name == "remote" || name == "local" || name == "HEAD" {
+		return fmt.Errorf("workspace: remote name %q is reserved", name)
+	}
+	if strings.HasPrefix(name, "-") || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("workspace: remote name %q cannot start with %q", name, name[:1])
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.'
+		if !ok {
+			return fmt.Errorf("workspace: remote name %q contains invalid character %q", name, r)
+		}
+	}
+	return nil
+}
+
+// LookupRemote resolves a remote name ("" or "remote" means the default remote)
+// to its config and canonical name.
+func (c *RepoConfig) LookupRemote(name string) (RemoteConfig, string, bool) {
+	if c == nil {
+		return RemoteConfig{}, "", false
+	}
+	trimmed := strings.Trim(name, " \t\r\n\v\f")
+	if trimmed == "" || trimmed == "remote" {
+		if c.DefaultRemote != "" {
+			if rc, ok := c.Remotes[c.DefaultRemote]; ok && strings.TrimSpace(rc.URI) != "" {
+				return rc, c.DefaultRemote, true
+			}
+		}
+		if strings.TrimSpace(c.Remote.URI) != "" {
+			def := c.DefaultRemote
+			if def == "" {
+				def = DefaultRemoteName
+			}
+			return c.Remote, def, true
+		}
+		return RemoteConfig{}, "", false
+	}
+	if rc, ok := c.Remotes[trimmed]; ok && strings.TrimSpace(rc.URI) != "" {
+		return rc, trimmed, true
+	}
+	return RemoteConfig{}, "", false
 }
 
 // ShouldRespectGitignore reports whether .gitignore files should be honored
@@ -54,7 +110,8 @@ func (c *RepoConfig) ShouldRespectGitignore() bool {
 	return *c.RespectGitignore
 }
 
-// Normalize fills defaults.
+// Normalize fills defaults and keeps the legacy `Remote` field synchronized
+// with `Remotes[DefaultRemote]`.
 func (c *RepoConfig) Normalize() {
 	if c.Version == 0 {
 		c.Version = 1
@@ -65,6 +122,42 @@ func (c *RepoConfig) Normalize() {
 	if c.Concurrency <= 0 {
 		c.Concurrency = DefaultConcurrency
 	}
+	// Strip any blank entries from Remotes.
+	for k, v := range c.Remotes {
+		if strings.TrimSpace(v.URI) == "" {
+			delete(c.Remotes, k)
+		}
+	}
+	if len(c.Remotes) == 0 {
+		if strings.TrimSpace(c.Remote.URI) != "" {
+			name := c.DefaultRemote
+			if name == "" {
+				name = DefaultRemoteName
+			}
+			c.Remotes = map[string]RemoteConfig{name: c.Remote}
+			c.DefaultRemote = name
+		} else {
+			c.Remotes = nil
+			c.DefaultRemote = ""
+			c.Remote = RemoteConfig{}
+		}
+		return
+	}
+	// Ensure DefaultRemote points to an existing remote.
+	if _, ok := c.Remotes[c.DefaultRemote]; !ok {
+		if _, hasOrigin := c.Remotes[DefaultRemoteName]; hasOrigin {
+			c.DefaultRemote = DefaultRemoteName
+		} else {
+			first := ""
+			for k := range c.Remotes {
+				if first == "" || k < first {
+					first = k
+				}
+			}
+			c.DefaultRemote = first
+		}
+	}
+	c.Remote = c.Remotes[c.DefaultRemote]
 }
 
 // MergeRef records a branch or snapshot merged into this checkout that will

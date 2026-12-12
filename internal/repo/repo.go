@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/internal/chunk"
@@ -35,6 +36,9 @@ type Repo struct {
 	DB      *workspace.DB
 	Cache   *workspace.Cache
 	Cipher  *furlcrypto.Cipher // nil when unencrypted
+
+	remotesMu sync.Mutex
+	remotes   map[string]store.Store
 }
 
 // InitOptions configures repository initialization.
@@ -91,16 +95,10 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 
 	cfg := workspace.RepoConfig{RepoID: workspace.NewID("rep")}
 	if remoteURI != "" {
-		if strings.HasPrefix(remoteURI, "r2://") && endpoint == "" {
-			if ep := strings.Trim(os.Getenv("R2_ENDPOINT"), " \t\r\n\v\f"); ep != "" {
-				endpoint = ep
-			} else if acct := strings.Trim(os.Getenv("R2_ACCOUNT_ID"), " \t\r\n\v\f"); acct != "" {
-				endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
-			} else if acct := strings.Trim(os.Getenv("CLOUDFLARE_ACCOUNT_ID"), " \t\r\n\v\f"); acct != "" {
-				endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
-			}
-		}
-		cfg.Remote = workspace.RemoteConfig{URI: remoteURI, Endpoint: endpoint, PathStyle: pathStyle}
+		rc := resolveRemoteConfig(workspace.RemoteConfig{URI: remoteURI, Endpoint: endpoint, PathStyle: pathStyle})
+		cfg.Remote = rc
+		cfg.DefaultRemote = workspace.DefaultRemoteName
+		cfg.Remotes = map[string]workspace.RemoteConfig{workspace.DefaultRemoteName: rc}
 	}
 	if err = workspace.SaveRepoConfig(abs, cfg); err != nil {
 		rollback()
@@ -273,34 +271,12 @@ func openRepo(repoRoot, dir string, info workspace.CheckoutInfo) (*Repo, error) 
 }
 
 func openRemote(ctx context.Context, cfg *workspace.RepoConfig) (store.Store, error) {
-	uri := strings.Trim(cfg.Remote.URI, " \t\r\n\v\f")
-	if uri == "" {
+	cfg.Normalize()
+	rc, _, ok := cfg.LookupRemote("")
+	if !ok {
 		return nil, nil
 	}
-	switch {
-	case strings.HasPrefix(uri, "s3://"):
-		st, err := store.NewS3(ctx, uri, cfg.Remote.Endpoint, cfg.Remote.PathStyle)
-		if err != nil {
-			return nil, err
-		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
-	case strings.HasPrefix(uri, "r2://"):
-		st, err := store.NewR2(ctx, uri, cfg.Remote.Endpoint)
-		if err != nil {
-			return nil, err
-		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
-	case strings.HasPrefix(uri, "gs://"):
-		st, err := store.NewGCS(ctx, uri, cfg.Remote.Endpoint)
-		if err != nil {
-			return nil, err
-		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
-	case strings.HasPrefix(uri, "file://"):
-		return store.NewLocalFS(strings.TrimPrefix(uri, "file://"))
-	default:
-		return store.NewLocalFS(uri)
-	}
+	return openRemoteConfig(ctx, rc)
 }
 
 // Open locates the nearest checkout from startDir and opens it.
@@ -386,7 +362,14 @@ func (r *Repo) Matcher() (*view.Matcher, error) {
 	return matcherFor(r.RepoRoot, r.Info.View)
 }
 
-func (r *Repo) writeRepoConfig(ctx context.Context) error {
+func (r *Repo) ensureLocalRepoConfig(ctx context.Context) ([]byte, error) {
+	if rc, _, err := r.Local.Get(ctx, "config.json"); err == nil {
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr == nil {
+			return data, nil
+		}
+	}
 	var enc any
 	if r.Cipher != nil {
 		enc = defaultEncryptionConfig()
@@ -405,10 +388,18 @@ func (r *Repo) writeRepoConfig(ctx context.Context) error {
 	}
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	body = append(body, '\n')
-	if _, err := r.Content.PutIfAbsent(ctx, "config.json", bytes.NewReader(body)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+	if _, err := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(body)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (r *Repo) writeRepoConfig(ctx context.Context) error {
+	body, err := r.ensureLocalRepoConfig(ctx)
+	if err != nil {
 		return err
 	}
 	if r.Remote != nil {
@@ -485,10 +476,17 @@ func (r *Repo) SyncLocalIndexes(ctx context.Context) error {
 	return r.syncIndexesFrom(ctx, r.Local, "local")
 }
 
-// SyncIndexes merges new remote/local pack indexes into the local database so
-// chunk lookups stay O(1).
+// SyncIndexes merges new local and default-remote pack indexes into state.db
+// so chunk lookups stay O(1). Default-remote chunks are tagged with the
+// remote's canonical name so switching default remotes never re-points them.
 func (r *Repo) SyncIndexes(ctx context.Context) error {
-	return r.syncIndexesFrom(ctx, r.Content, "remote")
+	if err := r.SyncLocalIndexes(ctx); err != nil {
+		return err
+	}
+	if r.Remote == nil {
+		return nil
+	}
+	return r.syncIndexesFromRemote(ctx, r.Remote, r.Cfg.DefaultRemote)
 }
 
 func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source string) error {
@@ -570,13 +568,13 @@ func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if data, ok := r.getVerifiedCachedChunk(hash); ok {
 		return data, nil
 	}
-	loc, ok, err := r.DB.ChunkLocation(hash)
+	loc, source, ok, err := r.DB.ChunkLocationWithSource(hash)
 	if err != nil {
 		return nil, err
 	}
 	if !ok && r.Remote != nil {
 		if syncErr := r.SyncIndexes(ctx); syncErr == nil {
-			loc, ok, err = r.DB.ChunkLocation(hash)
+			loc, source, ok, err = r.DB.ChunkLocationWithSource(hash)
 			if err != nil {
 				return nil, err
 			}
@@ -585,7 +583,7 @@ func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("repo: chunk %s is unknown; run `furl pull`", hash)
 	}
-	data, err := chunk.ReadChunkWithCipher(ctx, r.Content, loc.PackHash, chunk.PackEntry{
+	data, err := chunk.ReadChunkWithCipher(ctx, r.storeForSource(ctx, source), loc.PackHash, chunk.PackEntry{
 		Hash:        hash,
 		Offset:      loc.Offset,
 		StoredLen:   loc.StoredLen,

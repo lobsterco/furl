@@ -262,16 +262,27 @@ func (d *DB) DeleteStat(checkoutID, path string) error {
 
 // ChunkLocation looks up where a chunk lives.
 func (d *DB) ChunkLocation(hash string) (chunk.Location, bool, error) {
-	row := d.sql.QueryRow(`SELECT pack_hash, offset, stored_len, raw_len, compression FROM pack_index WHERE chunk_hash = ?`, hash)
-	var l chunk.Location
-	err := row.Scan(&l.PackHash, &l.Offset, &l.StoredLen, &l.RawLen, &l.Compression)
+	loc, _, ok, err := d.ChunkLocationWithSource(hash)
+	return loc, ok, err
+}
+
+// ChunkLocationWithSource looks up where a chunk lives along with the source
+// tier/remote name ("local", "remote", or a configured remote name) that
+// indexed it.
+func (d *DB) ChunkLocationWithSource(hash string) (chunk.Location, string, bool, error) {
+	row := d.sql.QueryRow(`SELECT pack_hash, offset, stored_len, raw_len, compression, source FROM pack_index WHERE chunk_hash = ?`, hash)
+	var (
+		l      chunk.Location
+		source string
+	)
+	err := row.Scan(&l.PackHash, &l.Offset, &l.StoredLen, &l.RawLen, &l.Compression, &source)
 	if err == sql.ErrNoRows {
-		return chunk.Location{}, false, nil
+		return chunk.Location{}, "", false, nil
 	}
 	if err != nil {
-		return chunk.Location{}, false, err
+		return chunk.Location{}, "", false, err
 	}
-	return l, true, nil
+	return l, source, true, nil
 }
 
 const packIndexInsert = `
@@ -419,6 +430,30 @@ func (d *DB) DeleteIngestedIndex(idxKey string) error {
 	return err
 }
 
+// RenamePackSource updates pack_index.source when a remote is renamed.
+func (d *DB) RenamePackSource(oldSource, newSource string) error {
+	_, err := d.sql.Exec(`UPDATE pack_index SET source = ? WHERE source = ?`, newSource, oldSource)
+	return err
+}
+
+// DeletePackSource removes pack_index entries belonging to a removed or
+// repointed remote and clears ingested_indexes so surviving remotes re-ingest
+// any shared .idx keys cleanly.
+func (d *DB) DeletePackSource(source string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM pack_index WHERE source = ?`, source); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM ingested_indexes`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // GetMeta reads a key from the local meta table.
 func (d *DB) GetMeta(key string) (string, bool, error) {
 	var v string
@@ -436,4 +471,22 @@ func (d *DB) GetMeta(key string) (string, bool, error) {
 func (d *DB) PutMeta(key, value string) error {
 	_, err := d.sql.Exec(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
+}
+
+// DeleteMeta removes a key from the local meta table.
+func (d *DB) DeleteMeta(key string) error {
+	_, err := d.sql.Exec(`DELETE FROM meta WHERE key = ?`, key)
+	return err
+}
+
+// RenameMeta moves a meta value from oldKey to newKey if oldKey exists.
+func (d *DB) RenameMeta(oldKey, newKey string) error {
+	v, ok, err := d.GetMeta(oldKey)
+	if err != nil || !ok {
+		return err
+	}
+	if err := d.PutMeta(newKey, v); err != nil {
+		return err
+	}
+	return d.DeleteMeta(oldKey)
 }

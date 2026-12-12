@@ -73,18 +73,69 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl clone s3://my-bucket/proj ./proj --view code --branch exp-1",
 		},
 	},
-	"push": {
-		Synopsis: "furl push",
-		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes.",
+	"remote": {
+		Synopsis: "furl remote [ls|add|set-url|rename|rm|default] [flags]",
+		Summary:  "List or manage named object-storage remotes (default: origin). Named remotes can be passed to `push`, `pull`, `watch`, `check`, `clean`, and `<remote>/<branch>` refs.",
 		Examples: []string{
-			"furl push",
+			"furl remote                                    # list configured remotes",
+			"furl remote add r2 r2://my-bucket/proj         # add a second remote",
+			"furl remote default r2                         # switch default remote",
+			"furl remote set-url origin s3://new-bucket/p   # update a remote URI",
+			"furl remote rename r2 public                   # rename a remote",
+			"furl remote rm public                          # remove a remote",
+		},
+	},
+	"remote add": {
+		Synopsis: "furl remote add <name> <uri> [flags]",
+		Summary:  "Register a new named remote (r2://, s3://, gs://, or file://). Pass -d/--default to make it the default remote.",
+		Examples: []string{
+			"furl remote add origin r2://my-bucket/proj",
+			"furl remote add mirror gs://my-gcs-bucket/proj",
+			"furl remote add s3 s3://my-bucket/proj --endpoint http://127.0.0.1:9000 --path-style",
+		},
+	},
+	"remote set-url": {
+		Synopsis: "furl remote set-url <name> <uri> [flags]",
+		Summary:  "Update the URI, endpoint, or path-style settings for an existing remote.",
+		Examples: []string{
+			"furl remote set-url origin r2://new-bucket/proj",
+		},
+	},
+	"remote rename": {
+		Synopsis: "furl remote rename <old> <new>",
+		Summary:  "Rename a configured remote.",
+		Examples: []string{
+			"furl remote rename origin upstream",
+		},
+	},
+	"remote rm": {
+		Synopsis: "furl remote rm <name>",
+		Summary:  "Remove a configured remote from .furl/repo.json (does not delete objects from the bucket).",
+		Examples: []string{
+			"furl remote rm mirror",
+		},
+	},
+	"remote default": {
+		Synopsis: "furl remote default <name>",
+		Summary:  "Set the default remote used when no remote name is passed to push, pull, watch, or remote/<branch>.",
+		Examples: []string{
+			"furl remote default r2",
+		},
+	},
+	"push": {
+		Synopsis: "furl push [remote]",
+		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes. Pass a remote name to push/mirror to a non-default remote.",
+		Examples: []string{
+			"furl push                        # push to default remote (origin)",
+			"furl push r2                     # push/mirror to named remote 'r2'",
 		},
 	},
 	"pull": {
-		Synopsis: "furl pull",
-		Summary:  "Fast-forward the current branch from the remote. If histories diverged, leaves HEAD untouched and directs you to `furl merge remote/<branch>`.",
+		Synopsis: "furl pull [remote]",
+		Summary:  "Fast-forward the current branch from the default (or named) remote. If histories diverged, leaves HEAD untouched and directs you to `furl merge <remote>/<branch>`.",
 		Examples: []string{
-			"furl pull",
+			"furl pull                        # pull from default remote",
+			"furl pull r2                     # pull from named remote 'r2'",
 		},
 	},
 	"status": {
@@ -192,19 +243,21 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"check": {
-		Synopsis: "furl check [flags]",
-		Summary:  "Verify reachability of all branches, snapshots, manifests, and commit signatures. Add --deep to verify BLAKE3 digests of every chunk.",
+		Synopsis: "furl check [remote] [flags]",
+		Summary:  "Verify reachability of all branches, snapshots, manifests, and commit signatures. Pass --remote (or a named remote) to verify a remote bucket, and --deep to verify BLAKE3 digests of every chunk.",
 		Examples: []string{
 			"furl check",
 			"furl check --deep --remote",
+			"furl check --deep r2",
 		},
 	},
 	"clean": {
-		Synopsis: "furl clean [flags]",
-		Summary:  "Clear the local read-through chunk cache (--cache) or garbage-collect unreferenced objects older than the safety grace window (default 24h).",
+		Synopsis: "furl clean [remote] [flags]",
+		Summary:  "Clear the local read-through chunk cache (--cache) or garbage-collect unreferenced objects older than the safety grace window (default 24h). Pass --remote (or a named remote) to clean a remote bucket.",
 		Examples: []string{
 			"furl clean --cache",
 			"furl clean --remote --dry-run",
+			"furl clean r2 --dry-run",
 			"furl clean --older-than 48h",
 		},
 	},
@@ -317,10 +370,11 @@ Keys:
 		},
 	},
 	"watch": {
-		Synopsis: "furl watch [flags]",
-		Summary:  "Poll watermarked push events from the remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS).",
+		Synopsis: "furl watch [remote] [flags]",
+		Summary:  "Poll watermarked push events from the default (or named) remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS).",
 		Examples: []string{
 			"furl watch --once --json",
+			"furl watch r2 --once --json",
 			"furl watch --interval 5s --cursor ~/.cache/furl-watch.json",
 		},
 	},
@@ -417,7 +471,7 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 
 func printCommandHelpTo(w io.Writer, name string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	if name == "branch" || name == "key" {
+	if name == "branch" || name == "key" || name == "remote" {
 		fs.Bool("json", false, "emit JSON")
 	}
 	printFlagSetUsage(w, name, fs)

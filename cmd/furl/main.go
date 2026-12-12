@@ -19,6 +19,7 @@ import (
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/internal/workspace"
 )
 
 var version = "0.1.0-dev"
@@ -49,7 +50,7 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
 		}
 		target = append(target, "--help")
@@ -58,6 +59,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdInit(normalizeSubcommandHelp(rest)))
 	case "clone":
 		return handleHelpErr(cmdClone(normalizeSubcommandHelp(rest)))
+	case "remote":
+		return handleHelpErr(cmdRemote(rest))
 	case "push":
 		return handleHelpErr(cmdPush(normalizeSubcommandHelp(rest)))
 	case "pull":
@@ -120,11 +123,12 @@ func usage() {
 
 usage: furl <command> [flags]
 
-Setup & Remote:
+Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
-  push                               upload commits and fast-forward the remote branch
-  pull                               fast-forward the current branch from remote
+  remote [ls|add|set-url|rename|rm|default] manage named object-storage remotes (default: origin)
+  push [remote]                      upload commits and fast-forward the remote branch
+  pull [remote]                      fast-forward the current branch from a remote
 
 Current branch:
   status                             working-tree changes, active view, pending merge links
@@ -999,8 +1003,12 @@ func cmdPush(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) > 0 {
-		return fmt.Errorf("push takes no positional arguments (got %q)", pos[0])
+	if len(pos) > 1 {
+		return fmt.Errorf("push accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
 	}
 	r, err := open()
 	if err != nil {
@@ -1009,11 +1017,15 @@ func cmdPush(args []string) error {
 	defer r.Close()
 	ctx, doneProgress := withTTYProgress(context.Background())
 	defer doneProgress()
-	if err := r.Push(ctx); err != nil {
+	if err := r.PushTo(ctx, remoteName); err != nil {
 		return err
 	}
 	doneProgress()
-	fmt.Printf("pushed %s\n", r.Info.Branch)
+	if remoteName != "" {
+		fmt.Printf("pushed %s to %s\n", r.Info.Branch, remoteName)
+	} else {
+		fmt.Printf("pushed %s\n", r.Info.Branch)
+	}
 	return nil
 }
 
@@ -1023,8 +1035,12 @@ func cmdPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) > 0 {
-		return fmt.Errorf("pull takes no positional arguments (got %q)", pos[0])
+	if len(pos) > 1 {
+		return fmt.Errorf("pull accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
 	}
 	r, err := open()
 	if err != nil {
@@ -1033,12 +1049,195 @@ func cmdPull(args []string) error {
 	defer r.Close()
 	ctx, doneProgress := withTTYProgress(context.Background())
 	defer doneProgress()
-	msg, err := r.Pull(ctx)
+	msg, err := r.PullFrom(ctx, remoteName)
 	if err != nil {
 		return err
 	}
 	doneProgress()
 	fmt.Println(msg)
+	return nil
+}
+
+func cmdRemote(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdRemote([]string{args[1], "--help"})
+		}
+		printCommandHelpTo(os.Stdout, "remote")
+		return nil
+	}
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+		switch sub {
+		case "ls", "list":
+			return cmdRemoteList(rest)
+		case "add":
+			return cmdRemoteAdd(rest)
+		case "set-url":
+			return cmdRemoteSetURL(rest)
+		case "rename":
+			return cmdRemoteRename(rest)
+		case "rm", "remove":
+			return cmdRemoteRM(rest)
+		case "default", "set-default":
+			return cmdRemoteDefault(rest)
+		default:
+			printCommandHelpTo(os.Stderr, "remote")
+			return fmt.Errorf("unknown remote subcommand %q", sub)
+		}
+	}
+	return cmdRemoteList(args)
+}
+
+func cmdRemoteList(args []string) error {
+	fs := newFlagSet("remote")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("remote list takes no positional arguments (got %q)", pos[0])
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	remotes := r.ListRemotes()
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(remotes)
+	}
+	if len(remotes) == 0 {
+		fmt.Println("no remotes configured (use `furl remote add origin <uri>`)")
+		return nil
+	}
+	for _, rm := range remotes {
+		marker := " "
+		if rm.Default {
+			marker = "*"
+		}
+		extra := ""
+		if rm.Endpoint != "" {
+			extra = fmt.Sprintf("  (endpoint %s)", rm.Endpoint)
+		}
+		fmt.Printf("%s %-16s %s%s\n", marker, rm.Name, rm.URI, extra)
+	}
+	return nil
+}
+
+func cmdRemoteAdd(args []string) error {
+	fs := newFlagSet("remote add")
+	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
+	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	var setDefault bool
+	boolFlag(fs, &setDefault, "d", "default", false, "make this the default remote")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("remote add requires <name> <uri>")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	rc := workspace.RemoteConfig{URI: pos[1], Endpoint: *endpoint, PathStyle: *pathStyle}
+	if err := r.AddRemote(context.Background(), pos[0], rc, setDefault); err != nil {
+		return err
+	}
+	fmt.Printf("added remote %s (%s)\n", pos[0], pos[1])
+	return nil
+}
+
+func cmdRemoteSetURL(args []string) error {
+	fs := newFlagSet("remote set-url")
+	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
+	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("remote set-url requires <name> <uri>")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	rc := workspace.RemoteConfig{URI: pos[1], Endpoint: *endpoint, PathStyle: *pathStyle}
+	if err := r.SetRemoteURL(context.Background(), pos[0], rc); err != nil {
+		return err
+	}
+	fmt.Printf("updated remote %s (%s)\n", pos[0], pos[1])
+	return nil
+}
+
+func cmdRemoteRename(args []string) error {
+	fs := newFlagSet("remote rename")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("remote rename requires <old> <new>")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.RenameRemote(pos[0], pos[1]); err != nil {
+		return err
+	}
+	fmt.Printf("renamed remote %s -> %s\n", pos[0], pos[1])
+	return nil
+}
+
+func cmdRemoteRM(args []string) error {
+	fs := newFlagSet("remote rm")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("remote rm requires <name>")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.RemoveRemote(pos[0]); err != nil {
+		return err
+	}
+	fmt.Printf("removed remote %s\n", pos[0])
+	return nil
+}
+
+func cmdRemoteDefault(args []string) error {
+	fs := newFlagSet("remote default")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("remote default requires <name>")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.SetDefaultRemote(context.Background(), pos[0]); err != nil {
+		return err
+	}
+	fmt.Printf("default remote is now %s\n", pos[0])
 	return nil
 }
 
@@ -1314,8 +1513,16 @@ func cmdCheck(args []string) error {
 	remote := fs.Bool("remote", false, "verify remote bucket instead of local repository")
 	deep := fs.Bool("deep", false, "decompress and verify BLAKE3 digests of every reachable chunk")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	if _, err := parseArgs(fs, args); err != nil {
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("check accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
 	}
 	r, err := open()
 	if err != nil {
@@ -1324,8 +1531,9 @@ func cmdCheck(args []string) error {
 	defer r.Close()
 
 	rep, err := r.Check(context.Background(), repo.CheckOptions{
-		Remote: *remote,
-		Deep:   *deep,
+		Remote:     *remote || remoteName != "",
+		RemoteName: remoteName,
+		Deep:       *deep,
 	})
 	if err != nil {
 		return err
@@ -1364,8 +1572,16 @@ func cmdClean(args []string) error {
 	olderThan := fs.Duration("older-than", repo.DefaultCleanGrace, "safety grace window; objects newer than this are kept")
 	dryRun := fs.Bool("dry-run", false, "preview what would be removed without deleting anything")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	if _, err := parseArgs(fs, args); err != nil {
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("clean accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
 	}
 	if *olderThan < 0 {
 		return fmt.Errorf("clean: --older-than must be >= 0")
@@ -1377,10 +1593,11 @@ func cmdClean(args []string) error {
 	defer r.Close()
 
 	rep, err := r.Clean(context.Background(), repo.CleanOptions{
-		Remote:    *remote,
-		Cache:     *cache,
-		OlderThan: *olderThan,
-		DryRun:    *dryRun,
+		Remote:     *remote || remoteName != "",
+		RemoteName: remoteName,
+		Cache:      *cache,
+		OlderThan:  *olderThan,
+		DryRun:     *dryRun,
 	})
 	if err != nil {
 		return err
@@ -1841,8 +2058,16 @@ func cmdWatch(args []string) error {
 	skew := fs.Duration("skew", 30*time.Second, "clock-skew lookback window")
 	once := fs.Bool("once", false, "poll once, update watermark, and exit")
 	asJSON := fs.Bool("json", false, "emit NDJSON (one JSON event per line)")
-	if _, err := parseArgs(fs, args); err != nil {
+	pos, err := parseArgs(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("watch accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
 	}
 
 	r, err := open()
@@ -1855,6 +2080,7 @@ func cmdWatch(args []string) error {
 	defer stop()
 
 	opts := repo.WatchOptions{
+		RemoteName: remoteName,
 		Since:      *since,
 		CursorFile: *cursorFile,
 		SkewWindow: *skew,
