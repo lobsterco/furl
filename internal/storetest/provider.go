@@ -77,6 +77,24 @@ func Acquire(t testing.TB) *Provider {
 	return startRustFS(t)
 }
 
+// AcquireOrLocal returns the configured FURL_TEST_STORE_URI provider (and
+// registers automatic Cleanup) when set, or a fast local file:// temp store
+// otherwise. Use this for tests that should stay sub-second during normal
+// `go test ./...` runs while still participating in full cloud-provider runs
+// against R2, S3, or GCS.
+func AcquireOrLocal(t testing.TB) *Provider {
+	t.Helper()
+	if trimWS(os.Getenv("FURL_TEST_STORE_URI")) != "" {
+		p := Acquire(t)
+		Cleanup(t, Open(t, context.Background(), p))
+		return p
+	}
+	return &Provider{
+		Kind: "file",
+		URI:  "file://" + t.TempDir(),
+	}
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if trimmed := trimWS(v); trimmed != "" {

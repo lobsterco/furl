@@ -103,5 +103,13 @@ func (c *Cache) evict() error {
 	return nil
 }
 
+// Delete removes a single chunk from disk and the local cache index.
+func (c *Cache) Delete(hash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_ = os.Remove(c.Path(hash))
+	_ = c.db.CacheRemove(hash)
+}
+
 // Total reports the current cached byte count.
 func (c *Cache) Total() (int64, error) { return c.db.CacheTotal() }

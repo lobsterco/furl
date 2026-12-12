@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/storetest"
 	"github.com/lobsterco/furl/internal/view"
@@ -121,9 +122,20 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 		}
 	}
 
-	// Phase 1: Deterministic 80-step randomized multi-client operations.
+	// Phase 1: Deterministic randomized multi-client operations (80 steps on
+	// local/RustFS; 25 steps over real WAN cloud providers to stay crisp in
+	// live R2/GCS/S3 runs, overridable via FURL_SIM_STEPS).
+	steps := 80
+	if p.Kind != "file" && !strings.Contains(p.Endpoint, "127.0.0.1") && !strings.Contains(p.Endpoint, "localhost") {
+		steps = 25
+	}
+	if rawSteps := strings.TrimSpace(os.Getenv("FURL_SIM_STEPS")); rawSteps != "" {
+		if n, serr := fmt.Sscanf(rawSteps, "%d", &steps); serr != nil || n != 1 || steps <= 0 {
+			steps = 25
+		}
+	}
 	rng := rand.New(rand.NewSource(20261211))
-	for step := 1; step <= 80; step++ {
+	for step := 1; step <= steps; step++ {
 		c := clients[rng.Intn(len(clients))]
 		op := rng.Intn(7)
 		label := fmt.Sprintf("step=%d client=%s op=%d", step, c.name, op)
@@ -261,4 +273,154 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 		t.Fatalf("final remote deep check failed: rep=%+v err=%v", checkRep, err)
 	}
 	t.Logf("simulator verified %d snapshots, %d chunks across 5 mixed full/sparse clients with 0 invariant violations", checkRep.Snapshots, checkRep.Chunks)
+}
+
+// TestEncryptedMultiClientSimulator runs a 5-client encrypted (`--encrypt`)
+// mixed full/sparse concurrent workload with key sharing (`KeyAdd`) and a
+// 5-way push race against any `storetest.Acquire` backend (RustFS, R2, GCS, S3),
+// verifying zero plaintext leaks in the remote bucket and 100% deep integrity.
+func TestEncryptedMultiClientSimulator(t *testing.T) {
+	p := storetest.Acquire(t)
+	ctx := context.Background()
+	raw := storetest.Open(t, ctx, p)
+	storetest.Cleanup(t, raw)
+
+	keyFile := filepath.Join(t.TempDir(), "team-key.txt")
+	pub1, err := furlcrypto.GenerateAgeKeyFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile2 := filepath.Join(t.TempDir(), "teammate-key.txt")
+	pub2, err := furlcrypto.GenerateAgeKeyFile(keyFile2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FURL_KEY_FILE", keyFile)
+
+	seedDir := t.TempDir()
+	seedRepo, err := InitWithOptions(seedDir, InitOptions{
+		RemoteURI:  p.URI,
+		Endpoint:   p.Endpoint,
+		PathStyle:  p.PathStyle,
+		Encrypt:    true,
+		Recipients: []string{pub1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seedRepo.Close()
+
+	// Authorize second recipient before pushing.
+	if _, err := seedRepo.KeyAdd(ctx, pub2, "teammate"); err != nil {
+		t.Fatalf("KeyAdd: %v", err)
+	}
+
+	secretMarker := "TOP-SECRET-WEIGHTS-CANARY-99182"
+	writeFile(t, seedDir, ".furl/views/default.view", []byte("src/**\n.furl/views/**\n"))
+	writeFile(t, seedDir, "src/config.py", []byte("secret = \""+secretMarker+"\"\n"))
+	pinnedWeights := buildBigSafetensors(8080, 256<<10, false)
+	writeFile(t, seedDir, "weights/secret.safetensors", pinnedWeights)
+	mustSnap(t, seedRepo, "encrypted seed")
+	if err := seedRepo.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spin up 5 encrypted clients (mixed full & sparse).
+	type encClient struct {
+		dir string
+		r   *Repo
+	}
+	clients := make([]*encClient, 5)
+	for i := 0; i < 5; i++ {
+		dir := t.TempDir()
+		spec := view.FullSpec()
+		if i%2 == 1 {
+			spec = view.ViewSpec{} // sparse: src/** only
+		}
+		r, err := Clone(ctx, p.URI, dir, "main", spec, p.Endpoint, p.PathStyle, false)
+		if err != nil {
+			t.Fatalf("encrypted clone %d: %v", i, err)
+		}
+		defer r.Close()
+		clients[i] = &encClient{dir: dir, r: r}
+	}
+
+	// Each client commits a unique file, then all 5 race Push simultaneously under -race.
+	for i, c := range clients {
+		writeFile(t, c.dir, fmt.Sprintf("src/enc-%d.txt", i), []byte(fmt.Sprintf("confidential-%d\n", i)))
+		if _, err := c.r.Commit(ctx, fmt.Sprintf("enc commit %d", i), nil, false); err != nil {
+			t.Fatalf("enc commit %d: %v", i, err)
+		}
+	}
+	var wg sync.WaitGroup
+	pushErrs := make([]error, len(clients))
+	for i, c := range clients {
+		i, c := i, c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pushErrs[i] = c.r.Push(ctx)
+		}()
+	}
+	wg.Wait()
+
+	// Reconcile losers via merge remote/main --incoming -> commit -> push.
+	for i, c := range clients {
+		if pushErrs[i] == nil {
+			continue
+		}
+		if _, err := c.r.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
+			t.Fatalf("enc reconcile merge %d: %v", i, err)
+		}
+		if _, err := c.r.Commit(ctx, fmt.Sprintf("enc reconcile %d", i), nil, false); err != nil {
+			t.Fatalf("enc reconcile commit %d: %v", i, err)
+		}
+		if err := c.r.Push(ctx); err != nil {
+			t.Fatalf("enc reconcile push %d: %v", i, err)
+		}
+	}
+
+	// Verify every client's file + unmaterialized weights/secret.safetensors survived,
+	// AND zero remote pack/manifest objects contain the plaintext secretMarker!
+	entries, err := seedRepo.Tree(ctx, "remote/main", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	present := map[string]bool{}
+	for _, e := range entries {
+		present[e.Path] = true
+	}
+	if !present["weights/secret.safetensors"] {
+		t.Fatal("encrypted remote/main missing weights/secret.safetensors")
+	}
+	for i := range clients {
+		want := fmt.Sprintf("src/enc-%d.txt", i)
+		if !present[want] {
+			t.Fatalf("encrypted remote/main missing %s", want)
+		}
+	}
+
+	for _, prefix := range []string{"packs/", "manifests/", "snapshots/"} {
+		objs, err := raw.List(ctx, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range objs {
+			rc, _, err := raw.Get(ctx, o.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(rc)
+			_ = rc.Close()
+			if bytes.Contains(buf.Bytes(), []byte(secretMarker)) {
+				t.Fatalf("PLAINTEXT LEAK: remote object %s contains %q", o.Key, secretMarker)
+			}
+		}
+	}
+
+	checkRep, err := seedRepo.Check(ctx, CheckOptions{Remote: true, Deep: true})
+	if err != nil || !checkRep.OK {
+		t.Fatalf("encrypted remote deep check failed: rep=%+v err=%v", checkRep, err)
+	}
 }
