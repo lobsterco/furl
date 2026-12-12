@@ -6,8 +6,11 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/internal/workspace"
+	"golang.org/x/sync/errgroup"
 )
 
 // layered reads local first and falls back to the remote, while every write
@@ -105,32 +108,121 @@ func (l *layered) Delete(ctx context.Context, key string) error {
 }
 
 // copyPrefix copies every object under prefix from src to dst, skipping
-// objects dst already has. Content-addressed objects make this idempotent.
+// objects dst already has (making interrupted uploads 100% resumable without
+// re-streaming already-present packs) and uploading missing objects in
+// parallel. Content-addressed objects make this idempotent.
 func copyPrefix(ctx context.Context, src, dst store.Store, prefix string) (int, error) {
-	infos, err := src.List(ctx, prefix)
-	if err != nil {
+	return copyPrefixConcurrent(ctx, src, dst, prefix, workspace.DefaultConcurrency, "")
+}
+
+func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string) (int, error) {
+	if concurrency <= 0 {
+		concurrency = workspace.DefaultConcurrency
+	}
+	var (
+		srcInfos []store.ObjectInfo
+		dstInfos []store.ObjectInfo
+	)
+	listGroup, lctx := errgroup.WithContext(ctx)
+	listGroup.Go(func() error {
+		var err error
+		srcInfos, err = src.List(lctx, prefix)
+		return err
+	})
+	listGroup.Go(func() error {
+		var err error
+		dstInfos, err = dst.List(lctx, prefix)
+		return err
+	})
+	if err := listGroup.Wait(); err != nil {
 		return 0, err
 	}
-	copied := 0
-	for _, info := range infos {
+
+	have := make(map[string]struct{}, len(dstInfos))
+	for _, info := range dstInfos {
+		have[info.Key] = struct{}{}
+	}
+
+	var missing []store.ObjectInfo
+	var totalBytes int64
+	for _, info := range srcInfos {
 		if !strings.HasPrefix(info.Key, prefix) {
 			continue
 		}
-		body, _, err := src.Get(ctx, info.Key)
-		if err != nil {
-			return copied, err
+		if _, exists := have[info.Key]; exists {
+			continue
 		}
-		_, putErr := dst.PutIfAbsent(ctx, info.Key, body)
-		closeErr := body.Close()
-		if putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-			return copied, putErr
-		}
-		if closeErr != nil {
-			return copied, closeErr
-		}
-		if putErr == nil {
-			copied++
-		}
+		missing = append(missing, info)
+		totalBytes += info.Size
 	}
-	return copied, nil
+	if len(missing) == 0 {
+		return 0, nil
+	}
+
+	label := strings.TrimSuffix(prefix, "/")
+	totalItems := int64(len(missing))
+	if phase != "" {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      phase,
+			Label:      label,
+			TotalItems: totalItems,
+			TotalBytes: totalBytes,
+		})
+	}
+
+	var (
+		copied    atomic.Int64
+		doneItems atomic.Int64
+		doneBytes atomic.Int64
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, info := range missing {
+		info := info
+		g.Go(func() error {
+			body, _, err := src.Get(gctx, info.Key)
+			if err != nil {
+				return err
+			}
+			_, putErr := dst.PutIfAbsent(gctx, info.Key, body)
+			closeErr := body.Close()
+			if putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
+				return putErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if putErr == nil {
+				copied.Add(1)
+			}
+			items := doneItems.Add(1)
+			bytesDone := doneBytes.Add(info.Size)
+			if phase != "" {
+				reportProgress(ctx, ProgressEvent{
+					Phase:      phase,
+					Label:      label,
+					DoneItems:  items,
+					TotalItems: totalItems,
+					DoneBytes:  bytesDone,
+					TotalBytes: totalBytes,
+				})
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return int(copied.Load()), err
+	}
+	if phase != "" {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      phase,
+			Label:      label,
+			DoneItems:  totalItems,
+			TotalItems: totalItems,
+			DoneBytes:  totalBytes,
+			TotalBytes: totalBytes,
+			Done:       true,
+		})
+	}
+	return int(copied.Load()), nil
 }

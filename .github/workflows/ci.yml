@@ -40,6 +40,25 @@ jobs:
       - name: Run test suite (-race)
         run: CGO_ENABLED=1 go test -race -count=1 ./...
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build & vet (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 go build ./cmd/furl
+          CGO_ENABLED=0 go vet ./...
+
+      - name: Run macOS APFS & CLI test suite (-race)
+        env:
+          FURL_SKIP_S3_EMULATOR: "1"
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
   web:
     runs-on: ubuntu-latest
     defaults:

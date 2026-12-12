@@ -380,8 +380,10 @@ func cmdClone(args []string) error {
 	if len(pos) > 1 {
 		dir = pos[1]
 	}
-	ctx := context.Background()
+	ctx, doneProgress := withTTYProgress(context.Background())
+	defer doneProgress()
 	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
+	doneProgress()
 	if err != nil {
 		return err
 	}
@@ -1005,9 +1007,12 @@ func cmdPush(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.Push(context.Background()); err != nil {
+	ctx, doneProgress := withTTYProgress(context.Background())
+	defer doneProgress()
+	if err := r.Push(ctx); err != nil {
 		return err
 	}
+	doneProgress()
 	fmt.Printf("pushed %s\n", r.Info.Branch)
 	return nil
 }
@@ -1026,10 +1031,13 @@ func cmdPull(args []string) error {
 		return err
 	}
 	defer r.Close()
-	msg, err := r.Pull(context.Background())
+	ctx, doneProgress := withTTYProgress(context.Background())
+	defer doneProgress()
+	msg, err := r.Pull(ctx)
 	if err != nil {
 		return err
 	}
+	doneProgress()
 	fmt.Println(msg)
 	return nil
 }
@@ -1158,7 +1166,8 @@ func cmdFetch(args []string) error {
 	}
 	defer r.Close()
 
-	ctx := context.Background()
+	ctx, doneProgress := withTTYProgress(context.Background())
+	defer doneProgress()
 	total := 0
 	switch {
 	case *full:
@@ -1189,6 +1198,7 @@ func cmdFetch(args []string) error {
 	if err != nil {
 		return err
 	}
+	doneProgress()
 	fmt.Printf("fetched %d path(s)\n", total)
 	return nil
 }

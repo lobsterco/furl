@@ -727,8 +727,11 @@ func entryFromCache(cached *workspace.StatRow, rel string, mode uint32, size int
 
 // verifyStaged fails when a snapshot references a chunk that was never stored.
 // This is a correctness backstop: a snapshot whose chunks are missing must
-// never be written.
+// never be written. If local state.db was rebuilt from scratch on a sparse
+// checkout, lazily sync remote pack indexes once before rejecting a carried-
+// forward chunk.
 func (r *Repo) verifyStaged(ctx context.Context, w *chunk.PackWriter, knownChunks map[string]struct{}, entries []manifest.Entry) error {
+	syncedRemote := false
 	for _, e := range entries {
 		for _, h := range e.Chunks {
 			if w.Has(h) {
@@ -738,9 +741,24 @@ func (r *Repo) verifyStaged(ctx context.Context, w *chunk.PackWriter, knownChunk
 				if _, ok := knownChunks[h]; ok {
 					continue
 				}
-			} else if _, known, err := r.DB.ChunkLocation(h); err != nil {
+			}
+			_, known, err := r.DB.ChunkLocation(h)
+			if err != nil {
 				return err
-			} else if known {
+			}
+			if !known && r.Remote != nil && !syncedRemote {
+				syncedRemote = true
+				if syncErr := r.SyncIndexes(ctx); syncErr == nil {
+					_, known, err = r.DB.ChunkLocation(h)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if known {
+				if knownChunks != nil {
+					knownChunks[h] = struct{}{}
+				}
 				continue
 			}
 			return fmt.Errorf("repo: refusing to snapshot %s: chunk %s was never staged", e.Path, h)

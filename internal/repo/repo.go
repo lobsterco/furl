@@ -279,11 +279,23 @@ func openRemote(ctx context.Context, cfg *workspace.RepoConfig) (store.Store, er
 	}
 	switch {
 	case strings.HasPrefix(uri, "s3://"):
-		return store.NewS3(ctx, uri, cfg.Remote.Endpoint, cfg.Remote.PathStyle)
+		st, err := store.NewS3(ctx, uri, cfg.Remote.Endpoint, cfg.Remote.PathStyle)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
 	case strings.HasPrefix(uri, "r2://"):
-		return store.NewR2(ctx, uri, cfg.Remote.Endpoint)
+		st, err := store.NewR2(ctx, uri, cfg.Remote.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
 	case strings.HasPrefix(uri, "gs://"):
-		return store.NewGCS(ctx, uri, cfg.Remote.Endpoint)
+		st, err := store.NewGCS(ctx, uri, cfg.Remote.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
 	case strings.HasPrefix(uri, "file://"):
 		return store.NewLocalFS(strings.TrimPrefix(uri, "file://"))
 	default:

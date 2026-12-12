@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lobsterco/furl/internal/chunk"
@@ -114,6 +115,15 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 
 	out := make(map[string][]byte, len(locs))
 	var mu sync.Mutex
+	var doneBytes atomic.Int64
+	var doneChunks atomic.Int64
+	totalChunks := int64(len(locs))
+	reportProgress(ctx, ProgressEvent{
+		Phase:      "fetch",
+		Label:      "chunks",
+		TotalItems: totalChunks,
+		TotalBytes: plannedBytes,
+	})
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(conc)
 
@@ -130,6 +140,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 				return readErr
 			}
 			local := make(map[string][]byte, len(rg.Hashes))
+			var rangeRaw int64
 			for _, h := range rg.Hashes {
 				loc := locs[h]
 				relOff := loc.Offset - rg.Offset
@@ -147,18 +158,36 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 					return err
 				}
 				local[h] = plain
+				rangeRaw += loc.RawLen
 			}
 			mu.Lock()
 			for k, v := range local {
 				out[k] = v
 			}
 			mu.Unlock()
+			reportProgress(ctx, ProgressEvent{
+				Phase:      "fetch",
+				Label:      "chunks",
+				DoneItems:  doneChunks.Add(int64(len(rg.Hashes))),
+				TotalItems: totalChunks,
+				DoneBytes:  doneBytes.Add(rangeRaw),
+				TotalBytes: plannedBytes,
+			})
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	reportProgress(ctx, ProgressEvent{
+		Phase:      "fetch",
+		Label:      "chunks",
+		DoneItems:  totalChunks,
+		TotalItems: totalChunks,
+		DoneBytes:  plannedBytes,
+		TotalBytes: plannedBytes,
+		Done:       true,
+	})
 	return out, nil
 }
 
@@ -201,7 +230,7 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 	}
 
 	var prefetched map[string][]byte
-	if len(toFetch) > 1 {
+	if len(toFetch) > 1 || (len(toFetch) == 1 && len(toFetch[0].Chunks) > 1) {
 		var err error
 		prefetched, err = r.prefetchChunks(ctx, toFetch)
 		if err != nil {

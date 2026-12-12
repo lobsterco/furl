@@ -1,0 +1,43 @@
+package repo
+
+import "context"
+
+// ProgressEvent describes incremental transfer progress during push, clone,
+// pull, or fetch operations.
+type ProgressEvent struct {
+	Phase      string // "push", "clone", "pull", "fetch"
+	Label      string // e.g. "packs", "files", "chunks"
+	DoneItems  int64
+	TotalItems int64
+	DoneBytes  int64
+	TotalBytes int64
+	Done       bool
+}
+
+// ProgressFunc receives live transfer progress updates. Implementations must
+// be safe for concurrent calls from worker goroutines.
+type ProgressFunc func(ProgressEvent)
+
+type progressCtxKey struct{}
+
+// WithProgress attaches a progress callback to ctx for Push, Pull, Clone, and Fetch.
+func WithProgress(ctx context.Context, fn ProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+func progressFrom(ctx context.Context) ProgressFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(progressCtxKey{}).(ProgressFunc)
+	return fn
+}
+
+func reportProgress(ctx context.Context, ev ProgressEvent) {
+	if fn := progressFrom(ctx); fn != nil {
+		fn(ev)
+	}
+}
