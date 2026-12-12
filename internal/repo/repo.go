@@ -543,9 +543,31 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 	return nil
 }
 
+// getVerifiedCachedChunk reads a cached chunk and verifies its BLAKE3 (or
+// keyed BLAKE3 when encrypted) digest. On mismatch (bit-rot or truncated disk
+// write), it evicts the corrupt entry so callers transparently re-fetch clean
+// bytes from the pack or remote store.
+func (r *Repo) getVerifiedCachedChunk(hash string) ([]byte, bool) {
+	data, ok := r.Cache.Get(hash)
+	if !ok {
+		return nil, false
+	}
+	var sum [32]byte
+	if r.Cipher != nil {
+		sum = r.Cipher.ChunkID(data)
+	} else {
+		sum = chunk.HashBytes(data)
+	}
+	if chunk.Hex(sum) != hash {
+		r.Cache.Delete(hash)
+		return nil, false
+	}
+	return data, true
+}
+
 // fetchChunk resolves one chunk through the local cache, then the stores.
 func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
-	if data, ok := r.Cache.Get(hash); ok {
+	if data, ok := r.getVerifiedCachedChunk(hash); ok {
 		return data, nil
 	}
 	loc, ok, err := r.DB.ChunkLocation(hash)

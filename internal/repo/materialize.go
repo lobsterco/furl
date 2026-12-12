@@ -77,7 +77,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 			if _, ok := locs[h]; ok {
 				continue
 			}
-			if _, ok := r.Cache.Get(h); ok {
+			if _, ok := r.getVerifiedCachedChunk(h); ok {
 				continue
 			}
 			loc, ok, err := r.DB.ChunkLocation(h)
@@ -159,6 +159,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 				}
 				local[h] = plain
 				rangeRaw += loc.RawLen
+				_ = r.Cache.Put(h, plain)
 			}
 			mu.Lock()
 			for k, v := range local {
@@ -330,34 +331,16 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 		return err
 	}
 
-	// Process deletions first (and prune empty parent dirs) so file<->directory
-	// replacements never collide when writes run next.
-	for _, c := range changes {
-		if c.Kind == manifest.ChangeDeleted {
-			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, c.Path))
-		}
-	}
-
-	var keep []manifest.Entry
-	for _, c := range changes {
-		switch c.Kind {
-		case manifest.ChangeAdded, manifest.ChangeModified:
-			if err := r.writeEntries(ctx, r.Dir, newMatcher, []manifest.Entry{*c.New}, srcDir); err != nil {
-				return err
-			}
-		}
-		if c.New != nil {
-			keep = append(keep, *c.New)
-		}
-	}
-
-	// Prune anything that was materialized before but is outside the new tree
-	// or scope.
-	keepSet := make(map[string]struct{}, len(keep))
+	// Compute the set of materialized paths in the target snapshot & view so
+	// ALL deletions and scope prunings run BEFORE any writes. Running removals
+	// before writes prevents BOTH file<->directory collisions AND case-only
+	// rename clobbering (e.g. readme.md -> README.md) on case-insensitive
+	// filesystems like macOS APFS.
 	newEntries, err := manifest.EntriesSealed(ctx, r.Content, newManifest, r.Cipher)
 	if err != nil {
 		return err
 	}
+	keepSet := make(map[string]struct{}, len(newEntries))
 	for _, e := range newEntries {
 		if newMatcher.Match(e.Path) {
 			keepSet[e.Path] = struct{}{}
@@ -367,12 +350,26 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	if err != nil {
 		return err
 	}
+	for _, c := range changes {
+		if c.Kind == manifest.ChangeDeleted {
+			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, c.Path))
+		}
+	}
 	for _, e := range oldEntries {
 		if _, ok := keepSet[e.Path]; ok {
 			continue
 		}
 		if oldMatcher.Match(e.Path) {
 			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, e.Path))
+		}
+	}
+
+	for _, c := range changes {
+		switch c.Kind {
+		case manifest.ChangeAdded, manifest.ChangeModified:
+			if err := r.writeEntries(ctx, r.Dir, newMatcher, []manifest.Entry{*c.New}, srcDir); err != nil {
+				return err
+			}
 		}
 	}
 

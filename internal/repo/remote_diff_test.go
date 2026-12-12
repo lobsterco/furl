@@ -223,11 +223,10 @@ func TestRemoteRefResolutionEverywhere(t *testing.T) {
 //     is explicitly set.
 func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	ctx := context.Background()
-	remoteDir := filepath.Join(t.TempDir(), "remote")
-	remoteURI := "file://" + remoteDir
+	p := storetest.AcquireOrLocal(t)
 
 	aliceDir := t.TempDir()
-	alice, err := Init(aliceDir, remoteURI, "", false)
+	alice, err := Init(aliceDir, p.URI, p.Endpoint, p.PathStyle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +246,7 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 
 	// Bob clones sparsely (only src/** on disk; weights/** & blobs/** are [remote]).
 	bobDir := t.TempDir()
-	bob, err := Clone(ctx, remoteURI, bobDir, "main", view.ViewSpec{}, "", false, false)
+	bob, err := Clone(ctx, p.URI, bobDir, "main", view.ViewSpec{}, p.Endpoint, p.PathStyle, false)
 	if err != nil {
 		t.Fatal(err)
 	}
