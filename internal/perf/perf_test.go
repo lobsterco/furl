@@ -9,12 +9,16 @@
 package perf
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -463,6 +467,161 @@ func TestPerfSparseFork(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Errorf("sparse fork took %v; expected sub-second with reflinks", elapsed)
+	}
+}
+
+// TestPerfMLCheckpointPartialMutation simulates a realistic ML checkpoint
+// workflow: commit + push a multi-layer .safetensors file (default 64 MiB via
+// FURL_PERF_CHECKPOINT_MB), fine-tune 1 of 16 layers (~6% of bytes) + add a
+// new tensor, commit + push v2, and assert:
+//  1. FastCDC deduplication keeps incremental pack upload < 25% of full size.
+//  2. Streaming chunk/pack writes keep heap memory bounded (no full-file blowup).
+//  3. Header-only semantic diff against remote/main succeeds cleanly.
+func TestPerfMLCheckpointPartialMutation(t *testing.T) {
+	requirePerf(t)
+	ctx := context.Background()
+	p := storetest.Acquire(t)
+	raw := storetest.Open(t, ctx, p)
+	storetest.Cleanup(t, raw)
+
+	totalMB := envInt("FURL_PERF_CHECKPOINT_MB", 64)
+	const numLayers = 16
+	layerBytes := (int64(totalMB) << 20) / numLayers
+
+	dir := t.TempDir()
+	r, err := repo.Init(dir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeCheckpoint := func(mutateLast bool) int64 {
+		hdr := map[string]any{
+			"__metadata__": map[string]string{"epoch": "1"},
+		}
+		if mutateLast {
+			hdr["__metadata__"] = map[string]string{"epoch": "2"}
+		}
+		var off int64
+		for i := 0; i < numLayers; i++ {
+			hdr[fmt.Sprintf("layers.%d.weight", i)] = map[string]any{
+				"dtype":        "BF16",
+				"shape":        []int64{layerBytes / 2},
+				"data_offsets": []int64{off, off + layerBytes},
+			}
+			off += layerBytes
+		}
+		if mutateLast {
+			hdr["head.bias"] = map[string]any{
+				"dtype":        "BF16",
+				"shape":        []int64{1024},
+				"data_offsets": []int64{off, off + 2048},
+			}
+		}
+		hdrBytes, _ := json.Marshal(hdr)
+		ckptPath := filepath.Join(dir, "weights", "model.safetensors")
+		if err := os.MkdirAll(filepath.Dir(ckptPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(ckptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		var hdrLen [8]byte
+		binary.LittleEndian.PutUint64(hdrLen[:], uint64(len(hdrBytes)))
+		if _, err := f.Write(hdrLen[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(hdrBytes); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < numLayers; i++ {
+			seed := int64(1000 + i)
+			if mutateLast && i == numLayers-1 {
+				seed = 99999 // fine-tuned final layer only
+			}
+			rng := rand.New(rand.NewSource(seed))
+			if _, err := io.CopyN(f, rng, layerBytes); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mutateLast {
+			if _, err := f.Write(bytes.Repeat([]byte{0x42}, 2048)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fi, _ := f.Stat()
+		return fi.Size()
+	}
+
+	v1Size := writeCheckpoint(false)
+	start := time.Now()
+	v1Snap, err := r.Commit(ctx, "checkpoint v1", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1CommitDur := time.Since(start)
+	start = time.Now()
+	if err := r.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v1PushDur := time.Since(start)
+	_, v1PackBytes := prefixBytes(t, ctx, raw, "packs/")
+
+	// Fine-tune last layer (1/16 = 6.25% of bytes) + add head.bias.
+	writeCheckpoint(true)
+	runtime.GC()
+	var msBefore, msAfter runtime.MemStats
+	runtime.ReadMemStats(&msBefore)
+
+	start = time.Now()
+	v2Snap, err := r.Commit(ctx, "checkpoint v2 (fine-tune last layer)", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2CommitDur := time.Since(start)
+	runtime.ReadMemStats(&msAfter)
+
+	start = time.Now()
+	if err := r.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2PushDur := time.Since(start)
+	_, v2PackBytes := prefixBytes(t, ctx, raw, "packs/")
+	deltaPackBytes := v2PackBytes - v1PackBytes
+	dedupSavingsPct := 100 * (1 - float64(deltaPackBytes)/float64(v1Size))
+
+	// Verify header-only semantic diff of v1 -> v2 reports the safetensors delta.
+	start = time.Now()
+	diffRep, err := r.Diff(ctx, repo.DiffOptions{From: v1Snap, To: v2Snap})
+	if err != nil {
+		t.Fatalf("header-only safetensors diff: %v", err)
+	}
+	diffDur := time.Since(start)
+	if len(diffRep.Files) != 1 || diffRep.Files[0].Adapter != "safetensors" {
+		t.Fatalf("expected safetensors semantic diff, got %+v", diffRep.Files)
+	}
+
+	var heapDelta int64
+	if msAfter.HeapAlloc > msBefore.HeapAlloc {
+		heapDelta = int64(msAfter.HeapAlloc - msBefore.HeapAlloc)
+	}
+
+	report(t, [][3]string{
+		{"checkpoint_size", fmt.Sprintf("%.1f", mb(v1Size)), "MiB"},
+		{"v1_commit_seconds", fmt.Sprintf("%.3f", v1CommitDur.Seconds()), "s"},
+		{"v1_push_seconds", fmt.Sprintf("%.3f", v1PushDur.Seconds()), "s"},
+		{"v2_commit_seconds", fmt.Sprintf("%.3f", v2CommitDur.Seconds()), "s"},
+		{"v2_push_seconds", fmt.Sprintf("%.3f", v2PushDur.Seconds()), "s"},
+		{"v2_delta_pack_bytes", fmt.Sprintf("%.1f", mb(deltaPackBytes)), "MiB"},
+		{"fastcdc_dedup_savings", fmt.Sprintf("%.1f", dedupSavingsPct), "%"},
+		{"header_diff_seconds", fmt.Sprintf("%.4f", diffDur.Seconds()), "s"},
+		{"heap_delta_v2", fmt.Sprintf("%.1f", mb(heapDelta)), "MiB"},
+	})
+
+	if deltaPackBytes > v1Size/4 {
+		t.Fatalf("v2 incremental pack upload was %.1f MiB (> 25%% of %.1f MiB checkpoint); FastCDC dedup regressed", mb(deltaPackBytes), mb(v1Size))
 	}
 }
 

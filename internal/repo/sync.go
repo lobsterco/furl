@@ -145,8 +145,12 @@ func (r *Repo) Push(ctx context.Context) error {
 		return err
 	}
 
+	conc := r.Cfg.Concurrency
+	if conc <= 0 {
+		conc = workspace.DefaultConcurrency
+	}
 	for _, prefix := range []string{"keys/", "packs/", "indexes/", "manifests/", "snapshots/"} {
-		if _, err := copyPrefix(ctx, r.Local, r.Remote, prefix); err != nil {
+		if _, err := copyPrefixConcurrent(ctx, r.Local, r.Remote, prefix, conc, "push"); err != nil {
 			return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 		}
 	}

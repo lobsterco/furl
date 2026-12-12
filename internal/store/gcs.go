@@ -34,8 +34,9 @@ type GCS struct {
 	bucket string
 	prefix string
 
-	bucketOnce sync.Once
-	bucketErr  error
+	bucketMu      sync.Mutex
+	bucketChecked bool
+	bucketErr     error
 }
 
 // NewGCS builds a GCS store from a gs://bucket/optional/prefix URI.
@@ -83,20 +84,31 @@ func (g *GCS) trim(k string) string {
 }
 
 // ensureBucket distinguishes a missing bucket from a missing object once.
+// Transient errors are NOT permanently cached so RetryStore can recover on
+// cold-start 503s.
 func (g *GCS) ensureBucket(ctx context.Context) error {
-	g.bucketOnce.Do(func() {
-		_, err := g.client.Bucket(g.bucket).Attrs(ctx)
-		if errors.Is(err, storage.ErrBucketNotExist) {
-			g.bucketErr = fmt.Errorf("%w: %s", ErrNoBucket, g.bucket)
-			return
-		}
-		if mapped := mapGCSError(err); errors.Is(mapped, ErrPermissionDenied) {
-			g.bucketErr = fmt.Errorf("%w: %s", ErrPermissionDenied, g.bucket)
-			return
-		}
-		g.bucketErr = err
-	})
-	return g.bucketErr
+	g.bucketMu.Lock()
+	defer g.bucketMu.Unlock()
+	if g.bucketChecked {
+		return g.bucketErr
+	}
+	_, err := g.client.Bucket(g.bucket).Attrs(ctx)
+	if err == nil {
+		g.bucketChecked = true
+		g.bucketErr = nil
+		return nil
+	}
+	if errors.Is(err, storage.ErrBucketNotExist) {
+		g.bucketChecked = true
+		g.bucketErr = fmt.Errorf("%w: %s", ErrNoBucket, g.bucket)
+		return g.bucketErr
+	}
+	if mapped := mapGCSError(err); errors.Is(mapped, ErrPermissionDenied) {
+		g.bucketChecked = true
+		g.bucketErr = fmt.Errorf("%w: %s", ErrPermissionDenied, g.bucket)
+		return g.bucketErr
+	}
+	return err
 }
 
 func mapGCSError(err error) error {

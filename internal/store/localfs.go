@@ -90,6 +90,12 @@ func hashBytes(b []byte) string {
 	return fmt.Sprintf("%x", sum[:])
 }
 
+type bytesReadSeekCloser struct {
+	*bytes.Reader
+}
+
+func (bytesReadSeekCloser) Close() error { return nil }
+
 func (s *LocalFS) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, "", err
@@ -104,7 +110,7 @@ func (s *LocalFS) Get(ctx context.Context, key string) (io.ReadCloser, string, e
 		}
 		return nil, "", err
 	}
-	return io.NopCloser(bytes.NewReader(b)), hashBytes(b), nil
+	return bytesReadSeekCloser{bytes.NewReader(b)}, hashBytes(b), nil
 }
 
 func (s *LocalFS) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
