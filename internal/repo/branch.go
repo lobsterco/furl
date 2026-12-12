@@ -86,30 +86,53 @@ func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
 	return out, nil
 }
 
-// resolveSnapshot turns a branch name, `remote/<branch>`, snapshot hash, or
-// HEAD into a snapshot hash.
+// resolveSnapshot turns a branch name, `remote/<branch>`, `<remote>/<branch>`,
+// snapshot hash, or HEAD into a snapshot hash.
 func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
 	switch trimmed {
 	case "", "HEAD":
 		return r.Info.Head, nil
 	}
+	// Reserved `remote/<branch>` always targets the default remote first.
 	if strings.HasPrefix(trimmed, "remote/") {
-		if r.Remote == nil {
-			return "", fmt.Errorf("repo: no remote configured")
-		}
 		branch := strings.TrimPrefix(trimmed, "remote/")
-		obj, _, err := manifest.ReadRef(ctx, r.Remote, branch)
+		st, canonical, err := r.openRemoteByName(ctx, "")
 		if err != nil {
-			return "", fmt.Errorf("repo: read remote branch %q: %w", branch, err)
+			return "", err
+		}
+		obj, _, err := manifest.ReadRef(ctx, st, branch)
+		if err != nil {
+			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
+		}
+		return obj.Snapshot, nil
+	}
+	// Check exact local branch before `<remote>/<branch>` so slash-delimited
+	// local branches (e.g. `feature/login`) are never shadowed by a remote name.
+	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
+		return obj.Snapshot, nil
+	}
+	if remoteName, branch, ok := r.splitRemoteRef(trimmed); ok {
+		st, canonical, err := r.openRemoteByName(ctx, remoteName)
+		if err != nil {
+			return "", err
+		}
+		obj, _, err := manifest.ReadRef(ctx, st, branch)
+		if err != nil {
+			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
+		}
+		if st != r.Remote {
+			if err := r.syncIndexesFromRemote(ctx, st, canonical); err != nil {
+				return "", err
+			}
+			if err := r.cacheRemoteMetadata(ctx, st, obj.Snapshot); err != nil {
+				return "", err
+			}
 		}
 		return obj.Snapshot, nil
 	}
 	if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, trimmed, r.Cipher); err == nil {
 		return trimmed, nil
-	}
-	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
-		return obj.Snapshot, nil
 	}
 	if r.Remote != nil {
 		if obj, _, err := manifest.ReadRef(ctx, r.Remote, trimmed); err == nil {

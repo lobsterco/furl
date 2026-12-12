@@ -69,6 +69,9 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	if err := r.SyncIndexes(ctx); err != nil {
 		return nil, err
 	}
+	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
+		return nil, err
+	}
 
 	m, _, err := r.manifestAndHash(ctx, ref.Snapshot)
 	if err != nil {
@@ -107,15 +110,25 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	return r, nil
 }
 
-// Push copies local objects to the remote and fast-forwards the remote branch.
+// Push copies local objects to the default remote and fast-forwards the remote branch.
 func (r *Repo) Push(ctx context.Context) error {
-	if r.Remote == nil {
-		return fmt.Errorf("repo: no remote configured")
+	return r.PushTo(ctx, "")
+}
+
+// PushTo copies objects to the named remote ("" means the default remote) and
+// fast-forwards the remote branch. When pushing to a secondary remote, objects
+// are sourced from local + default remote so cross-cloud mirroring and bucket
+// migrations (`clone s3://... && remote add r2 r2://... && push r2`) work in
+// one command.
+func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
+	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
+	if err != nil {
+		return err
 	}
 	if r.Info.Branch == "" {
 		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
 	}
-	if err := r.writeRepoConfig(ctx); err != nil {
+	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
 		return err
 	}
 
@@ -125,19 +138,27 @@ func (r *Repo) Push(ctx context.Context) error {
 		return fmt.Errorf("repo: read local branch %q: %w", branch, err)
 	}
 
+	var checkStore store.Store = r.Content
+	if dst != r.Remote {
+		checkStore = &layered{local: &layered{local: r.Local, remote: dst}, remote: r.Remote}
+	}
+
 	var (
 		remoteETag string
 		beforeSnap string
 	)
-	if remoteRef, etag, err := manifest.ReadRef(ctx, r.Remote, branch); err == nil {
+	if remoteRef, etag, err := manifest.ReadRef(ctx, dst, branch); err == nil {
 		remoteETag = etag
 		beforeSnap = remoteRef.Snapshot
 		if remoteRef.Snapshot != localRef.Snapshot {
-			ancestor, ancErr := manifest.IsAncestorSealed(ctx, r.Content, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
 			if ancErr != nil {
 				return ancErr
 			}
 			if !ancestor {
+				if remoteName != "" {
+					return fmt.Errorf("repo: remote %s branch %q has commits you do not have; run `furl pull %s` first", dstName, branch, dstName)
+				}
 				return fmt.Errorf("repo: remote %q has commits you do not have; run `furl pull` first", branch)
 			}
 		}
@@ -149,18 +170,33 @@ func (r *Repo) Push(ctx context.Context) error {
 	if conc <= 0 {
 		conc = workspace.DefaultConcurrency
 	}
+	var src store.Store = r.Local
+	if dst != r.Remote && r.Remote != nil {
+		// Mirror from local + default remote when pushing to a secondary remote,
+		// unless default remote is unreachable/offline (in which case local-only
+		// uploads still proceed cleanly).
+		if _, listErr := r.Remote.List(ctx, "snapshots/"); listErr == nil {
+			src = r.Content
+		}
+	}
 	for _, prefix := range []string{"keys/", "packs/", "indexes/", "manifests/", "snapshots/"} {
-		if _, err := copyPrefixConcurrent(ctx, r.Local, r.Remote, prefix, conc, "push"); err != nil {
+		if _, err := copyPrefixConcurrent(ctx, src, dst, prefix, conc, "push"); err != nil {
 			return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 		}
+	}
+	// If localRef or any newly pushed ancestor commit references chunks pulled
+	// from another remote (e.g. `furl pull gcs && furl push origin`), ensure
+	// their packs & indexes are copied to dst too.
+	if err := r.copyReferencedSecondaryPacks(ctx, dst, dstName, localRef.Snapshot, beforeSnap, conc); err != nil {
+		return err
 	}
 
 	ref := manifest.Ref{Snapshot: localRef.Snapshot, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	for attempt := 0; attempt < 3; attempt++ {
-		_, err = manifest.WriteRef(ctx, r.Remote, branch, ref, remoteETag)
+		_, err = manifest.WriteRef(ctx, dst, branch, ref, remoteETag)
 		if err == nil {
 			if beforeSnap != localRef.Snapshot {
-				if evErr := r.emitPushEvent(ctx, branch, beforeSnap, localRef.Snapshot); evErr != nil {
+				if evErr := r.emitPushEventTo(ctx, dst, branch, beforeSnap, localRef.Snapshot); evErr != nil {
 					return evErr
 				}
 			}
@@ -169,15 +205,18 @@ func (r *Repo) Push(ctx context.Context) error {
 		if !errors.Is(err, store.ErrPreconditionFailed) {
 			return err
 		}
-		if remoteRef, etag, readErr := manifest.ReadRef(ctx, r.Remote, branch); readErr == nil {
+		if remoteRef, etag, readErr := manifest.ReadRef(ctx, dst, branch); readErr == nil {
 			if remoteRef.Snapshot == localRef.Snapshot {
 				return nil
 			}
-			ancestor, ancErr := manifest.IsAncestorSealed(ctx, r.Content, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
 			if ancErr != nil {
 				return ancErr
 			}
 			if !ancestor {
+				if remoteName != "" {
+					return fmt.Errorf("repo: remote %s branch %q has commits you do not have; run `furl pull %s` first", dstName, branch, dstName)
+				}
 				return fmt.Errorf("repo: remote %q has commits you do not have; run `furl pull` first", branch)
 			}
 			remoteETag = etag
@@ -192,18 +231,131 @@ func (r *Repo) Push(ctx context.Context) error {
 	return fmt.Errorf("repo: remote branch %q kept changing; retry", branch)
 }
 
-// Pull fast-forwards the checkout onto the remote branch.
-func (r *Repo) Pull(ctx context.Context) (string, error) {
-	if r.Remote == nil {
-		return "", fmt.Errorf("repo: no remote configured")
+// copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until
+// reaching beforeSnap), checks which referenced packs are NOT yet present on
+// dst, and copies indexes & packs only from source remotes that actually hold
+// missing packs (so offline remotes whose packs dst already has are never
+// contacted).
+func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store, dstName, snapHash, beforeSnap string, conc int) error {
+	if snapHash == "" || len(r.Cfg.Remotes) < 2 {
+		return nil
 	}
-	branch := r.Info.Branch
-	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
+	readStore := &layered{local: r.Local, remote: dst}
+	if r.Remote != nil && r.Remote != dst {
+		readStore = &layered{local: readStore, remote: r.Remote}
+	}
+
+	visited := map[string]bool{}
+	queue := []string{snapHash}
+	neededBySource := map[string]map[string]struct{}{}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == "" || cur == beforeSnap || visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		snap, err := manifest.ReadSnapshotSealed(ctx, readStore, cur, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: inspect pushed snapshot %s: %w", cur, err)
+		}
+		m, err := manifest.LoadSealed(ctx, readStore, snap.Manifest, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: load manifest for snapshot %s: %w", cur, err)
+		}
+		entries, err := manifest.EntriesSealed(ctx, readStore, m, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: read entries for snapshot %s: %w", cur, err)
+		}
+		for _, e := range entries {
+			for _, h := range e.Chunks {
+				loc, srcName, ok, err := r.DB.ChunkLocationWithSource(h)
+				if err != nil {
+					return err
+				}
+				if !ok || srcName == "" || srcName == "local" || srcName == "remote" || srcName == dstName {
+					continue
+				}
+				if neededBySource[srcName] == nil {
+					neededBySource[srcName] = map[string]struct{}{}
+				}
+				neededBySource[srcName][loc.PackHash] = struct{}{}
+			}
+		}
+		for _, parent := range snap.Parents {
+			if parent != "" && parent != beforeSnap && !visited[parent] {
+				queue = append(queue, parent)
+			}
+		}
+	}
+	if len(neededBySource) == 0 {
+		return nil
+	}
+
+	// Check which packs dst already has so we skip any source remote whose
+	// referenced packs are already mirrored (and never fail when it is offline).
+	dstPackObjs, err := dst.List(ctx, "packs/")
+	if err != nil {
+		return fmt.Errorf("repo: list destination packs: %w", err)
+	}
+	dstPacks := make(map[string]struct{}, len(dstPackObjs))
+	for _, info := range dstPackObjs {
+		dstPacks[info.Key] = struct{}{}
+	}
+
+	for srcName, packHashes := range neededBySource {
+		needsCopy := false
+		for ph := range packHashes {
+			if _, present := dstPacks["packs/"+ph+".pack"]; !present {
+				needsCopy = true
+				break
+			}
+		}
+		if !needsCopy {
+			continue
+		}
+		srcStore, _, err := r.openRemoteByName(ctx, srcName)
+		if err != nil {
+			return fmt.Errorf("repo: open source remote %q for cross-remote push: %w", srcName, err)
+		}
+		if srcStore == nil || srcStore == dst {
+			continue
+		}
+		// Copy indexes before packs so an interrupted pack copy leaves dst
+		// missing a pack and ensures retry re-copies both cleanly.
+		for _, prefix := range []string{"indexes/", "packs/"} {
+			if _, err := copyPrefixConcurrent(ctx, srcStore, dst, prefix, conc, "push"); err != nil {
+				return fmt.Errorf("repo: mirror %s from %s: %w", strings.TrimSuffix(prefix, "/"), srcName, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Pull fast-forwards the checkout onto the default remote branch.
+func (r *Repo) Pull(ctx context.Context) (string, error) {
+	return r.PullFrom(ctx, "")
+}
+
+// PullFrom fast-forwards the checkout onto the named remote's branch ("" means
+// the default remote).
+func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) {
+	src, srcName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
 		return "", err
 	}
-	if err := r.SyncIndexes(ctx); err != nil {
+	branch := r.Info.Branch
+	ref, _, err := manifest.ReadRef(ctx, src, branch)
+	if err != nil {
 		return "", err
+	}
+	if err := r.syncIndexesFromRemote(ctx, src, srcName); err != nil {
+		return "", err
+	}
+	if src != r.Remote {
+		if err := r.cacheRemoteMetadata(ctx, src, ref.Snapshot); err != nil {
+			return "", err
+		}
 	}
 	if ref.Snapshot == r.Info.Head {
 		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
@@ -216,7 +368,11 @@ func (r *Repo) Pull(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", fmt.Errorf("repo: local branch and remote %q have diverged; run `furl merge remote/%s` to reconcile", branch, branch)
+		mergeTarget := "remote/" + branch
+		if remoteName != "" {
+			mergeTarget = srcName + "/" + branch
+		}
+		return "", fmt.Errorf("repo: local branch and remote %q have diverged; run `furl merge %s` to reconcile", branch, mergeTarget)
 	}
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return "", err

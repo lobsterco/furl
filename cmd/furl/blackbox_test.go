@@ -677,3 +677,97 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 	}
 	mustFurl(t, bin, encDir, envKey, "key", "rm", "-f", fields[0])
 }
+
+// TestBlackBoxMultiRemoteCLI exercises the full `furl remote` CLI surface plus
+// named-remote `push`, `pull`, `diff <remote>/main`, `check`, `clean`, `watch`,
+// and grouped help output.
+func TestBlackBoxMultiRemoteCLI(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	originURI := "file://" + filepath.Join(tmp, "origin")
+	r2URI := "file://" + filepath.Join(tmp, "r2")
+	r2NewURI := "file://" + filepath.Join(tmp, "r2-new")
+
+	// Help consistency for `remote` & subcommands.
+	for _, args := range [][]string{
+		{"remote", "-h"},
+		{"help", "remote"},
+		{"remote", "add", "-h"},
+		{"help", "remote", "add"},
+		{"remote", "set-url", "-h"},
+		{"remote", "rename", "-h"},
+		{"remote", "rm", "-h"},
+		{"remote", "default", "-h"},
+	} {
+		out := mustFurl(t, bin, tmp, nil, args...)
+		if !strings.Contains(out, "usage:") {
+			t.Fatalf("furl %v missing usage:\n%s", args, out)
+		}
+	}
+	if !strings.Contains(mustFurl(t, bin, tmp, nil, "remote", "add", "-h"), "-d, --default") {
+		t.Fatal("remote add -h missing grouped -d, --default flag")
+	}
+
+	dir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, dir, nil, "init", originURI)
+	writeDemoFile(t, dir, "a.txt", "v1\n")
+	mustFurl(t, bin, dir, nil, "commit", "v1")
+	mustFurl(t, bin, dir, nil, "push")
+
+	// remote add, ls, --json, set-url, rename, default
+	mustFurl(t, bin, dir, nil, "remote", "add", "r2", r2URI)
+	mustFurl(t, bin, dir, nil, "remote", "set-url", "r2", r2NewURI)
+	mustFurl(t, bin, dir, nil, "remote", "rename", "r2", "mirror")
+	lsOut := mustFurl(t, bin, dir, nil, "remote")
+	if !strings.Contains(lsOut, "* origin") || !strings.Contains(lsOut, "mirror") {
+		t.Fatalf("furl remote unexpected output:\n%s", lsOut)
+	}
+	jsonOut := mustFurl(t, bin, dir, nil, "remote", "--json")
+	if !strings.Contains(jsonOut, `"name": "mirror"`) || !strings.Contains(jsonOut, `"default": true`) {
+		t.Fatalf("furl remote --json unexpected:\n%s", jsonOut)
+	}
+
+	// Push to named remote `mirror`, verify check, clean, watch, and `<remote>/<branch>` diff.
+	pushOut := mustFurl(t, bin, dir, nil, "push", "mirror")
+	if !strings.Contains(pushOut, "pushed main to mirror") {
+		t.Fatalf("furl push mirror = %q", pushOut)
+	}
+	checkOut := mustFurl(t, bin, dir, nil, "check", "mirror", "--deep")
+	if !strings.Contains(checkOut, "check remote:mirror (deep): ok") {
+		t.Fatalf("furl check mirror --deep = %q", checkOut)
+	}
+	cleanOut := mustFurl(t, bin, dir, nil, "clean", "mirror", "--dry-run")
+	if !strings.Contains(cleanOut, "clean remote:mirror:") {
+		t.Fatalf("furl clean mirror --dry-run = %q", cleanOut)
+	}
+	watchOut := mustFurl(t, bin, dir, nil, "watch", "mirror", "--once", "--json")
+	if !strings.Contains(watchOut, `"branch":"main"`) {
+		t.Fatalf("furl watch mirror --once --json = %q", watchOut)
+	}
+
+	// Edit & commit locally, diff against `mirror/main`, switch default to mirror, push, then remove origin.
+	writeDemoFile(t, dir, "a.txt", "v2\n")
+	mustFurl(t, bin, dir, nil, "commit", "v2")
+	diffOut := mustFurl(t, bin, dir, nil, "diff", "mirror/main", "HEAD")
+	if !strings.Contains(diffOut, "a.txt") {
+		t.Fatalf("furl diff mirror/main HEAD missing a.txt:\n%s", diffOut)
+	}
+	mustFurl(t, bin, dir, nil, "remote", "default", "mirror")
+	mustFurl(t, bin, dir, nil, "push") // now pushes to mirror by default!
+	mustFurl(t, bin, dir, nil, "remote", "rm", "origin")
+
+	// Clone from mirror and pull from mirror cleanly.
+	cloneDir := filepath.Join(tmp, "clone")
+	mustFurl(t, bin, tmp, nil, "clone", r2NewURI, cloneDir)
+	gotA, _ := os.ReadFile(filepath.Join(cloneDir, "a.txt"))
+	if string(gotA) != "v2\n" {
+		t.Fatalf("cloned from mirror a.txt = %q, want v2", gotA)
+	}
+	pullOut := mustFurl(t, bin, cloneDir, nil, "pull", "origin")
+	if !strings.Contains(pullOut, "already up to date") {
+		t.Fatalf("furl pull origin = %q", pullOut)
+	}
+}

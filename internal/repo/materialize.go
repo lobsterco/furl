@@ -67,6 +67,7 @@ func removeFileAndEmptyParents(root, abs string) {
 func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (map[string][]byte, error) {
 	const maxPrefetchBytes = 128 << 20
 	locs := make(map[string]chunk.Location)
+	sources := make(map[string]string)
 	var plannedBytes int64
 	syncedOnce := false
 	for _, e := range entries {
@@ -80,14 +81,14 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 			if _, ok := r.getVerifiedCachedChunk(h); ok {
 				continue
 			}
-			loc, ok, err := r.DB.ChunkLocation(h)
+			loc, source, ok, err := r.DB.ChunkLocationWithSource(h)
 			if err != nil {
 				return nil, err
 			}
 			if !ok && r.Remote != nil && !syncedOnce {
 				syncedOnce = true
 				if syncErr := r.SyncIndexes(ctx); syncErr == nil {
-					loc, ok, err = r.DB.ChunkLocation(h)
+					loc, source, ok, err = r.DB.ChunkLocationWithSource(h)
 					if err != nil {
 						return nil, err
 					}
@@ -100,6 +101,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 				break
 			}
 			locs[h] = loc
+			sources[h] = source
 			plannedBytes += loc.RawLen
 		}
 	}
@@ -107,7 +109,27 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 		return nil, nil
 	}
 
-	ranges := chunk.Coalesce(locs)
+	// Group locations by source store and pre-resolve each source store BEFORE
+	// launching worker goroutines (avoids redundant lookups and concurrent config access).
+	type sourcedRange struct {
+		st store.Store
+		rg chunk.Range
+	}
+	bySource := map[string]map[string]chunk.Location{}
+	for h, loc := range locs {
+		src := sources[h]
+		if bySource[src] == nil {
+			bySource[src] = map[string]chunk.Location{}
+		}
+		bySource[src][h] = loc
+	}
+	var ranges []sourcedRange
+	for src, srcLocs := range bySource {
+		st := r.storeForSource(ctx, src)
+		for _, rg := range chunk.Coalesce(srcLocs) {
+			ranges = append(ranges, sourcedRange{st: st, rg: rg})
+		}
+	}
 	conc := r.Cfg.Concurrency
 	if conc <= 0 {
 		conc = workspace.DefaultConcurrency
@@ -127,10 +149,11 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(conc)
 
-	for _, rg := range ranges {
-		rg := rg
+	for _, sr := range ranges {
+		sr := sr
+		rg := sr.rg
 		g.Go(func() error {
-			rc, err := r.Content.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
+			rc, err := sr.st.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
 			if err != nil {
 				return err
 			}

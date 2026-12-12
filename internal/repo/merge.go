@@ -52,8 +52,8 @@ type MergeReport struct {
 	Conflicts []MergeConflict `json:"conflicts"`
 }
 
-// resolveMergeRef resolves a ref for merge, including `remote/<branch>` to
-// reconcile diverged remote branches cleanly.
+// resolveMergeRef resolves a ref for merge, including `remote/<branch>` and
+// `<remote>/<branch>` to reconcile diverged remote branches cleanly.
 func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
 	snap, err := r.resolveSnapshot(ctx, trimmed)
@@ -61,7 +61,7 @@ func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) 
 		return "", err
 	}
 	if r.Remote != nil {
-		if strings.HasPrefix(trimmed, "remote/") {
+		if remoteName, _, ok := r.splitRemoteRef(trimmed); ok && (remoteName == "" || remoteName == r.Cfg.DefaultRemote) {
 			if err := r.SyncIndexes(ctx); err != nil {
 				return "", err
 			}
