@@ -1,0 +1,20 @@
+{{define "content"}}
+<div style="max-width:440px;margin:28px auto;">
+  <div class="card">
+    {{if .Error}}
+      <h1 class="display" style="margin:0 0 8px;font-size:26px;">Sign-in link expired</h1>
+      <div class="alert alert-err">{{.Error}}</div>
+      <a href="/login" class="btn btn-primary" style="width:100%;">Request a new link</a>
+    {{else}}
+      <h1 class="display" style="margin:0 0 8px;font-size:26px;">Complete sign-in</h1>
+      <p class="muted" style="margin:0 0 18px;font-size:14px;">
+        Sign in to hub.furl.sh as <strong>@{{.Handle}}</strong> ({{.Email}}).
+      </p>
+      <form method="POST" action="/auth/magic">
+        <input type="hidden" name="token" value="{{.Token}}" />
+        <button type="submit" class="btn btn-primary" style="width:100%;">Sign in as @{{.Handle}} →</button>
+      </form>
+    {{end}}
+  </div>
+</div>
+{{end}}

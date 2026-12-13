@@ -1,0 +1,30 @@
+{{define "content"}}
+<div style="max-width:460px;margin:28px auto;">
+  <div class="card">
+    {{if .Pending}}
+      <h1 class="display" style="margin:0 0 8px;font-size:26px;">Check your inbox</h1>
+      <div class="alert alert-ok">
+        We sent a verification link{{if .Email}} to <strong>{{.Email}}</strong>{{end}}. Click the link inside to activate your account and sign in.
+      </div>
+      <p class="muted" style="font-size:13px;margin:0 0 14px;">Didn't get it? Check spam or request another link below:</p>
+      <form method="POST" action="/verify-email/resend" style="display:flex;gap:8px;">
+        <input name="email" type="email" value="{{.Email}}" placeholder="you@example.com" required />
+        <button type="submit" class="btn btn-accent btn-sm" style="flex-shrink:0;">Resend</button>
+      </form>
+    {{else if .Error}}
+      <h1 class="display" style="margin:0 0 8px;font-size:26px;">Verification link issue</h1>
+      <div class="alert alert-err">{{.Error}}</div>
+      <a href="/login" class="btn btn-primary" style="width:100%;">Back to Sign in</a>
+    {{else}}
+      <h1 class="display" style="margin:0 0 8px;font-size:26px;">Confirm your email</h1>
+      <p class="muted" style="margin:0 0 18px;font-size:14px;">
+        Click below to verify <strong>{{.Email}}</strong> and sign in to hub.furl.sh.
+      </p>
+      <form method="POST" action="/verify-email">
+        <input type="hidden" name="token" value="{{.Token}}" />
+        <button type="submit" class="btn btn-primary" style="width:100%;">Verify &amp; Sign in →</button>
+      </form>
+    {{end}}
+  </div>
+</div>
+{{end}}

@@ -31,15 +31,17 @@ var templatesFS embed.FS
 
 // Config configures a furl Hub server.
 type Config struct {
-	DB                 *db.Store
-	ManagedStore       store.Store
-	BaseURL            string // e.g. "https://hub.furl.sh" (inferred from request when empty)
-	SecretKey          []byte
-	InviteOnly         bool
-	PrivateAlpha       bool // when true, require login for all web pages (even public repos)
-	AdminEmails        []string
-	GitHubClientID     string
-	GitHubClientSecret string
+	DB                   *db.Store
+	ManagedStore         store.Store
+	BaseURL              string // e.g. "https://hub.furl.sh" (inferred from request when empty)
+	SecretKey            []byte
+	InviteOnly           bool
+	PrivateAlpha         bool // when true, require login for all web pages (even public repos)
+	RequireVerifiedEmail bool
+	AdminEmails          []string
+	Mailer               Mailer
+	GitHubClientID       string
+	GitHubClientSecret   string
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -47,6 +49,7 @@ type Server struct {
 	cfg           Config
 	db            *db.Store
 	managedStore  store.Store
+	mailer        Mailer
 	secretKey     []byte
 	secureCookies bool
 	adminEmails   map[string]struct{}
@@ -88,6 +91,10 @@ func New(cfg Config) (*Server, error) {
 		"home.html",
 		"login.html",
 		"register.html",
+		"verify_email.html",
+		"magic_login.html",
+		"forgot_password.html",
+		"reset_password.html",
 		"device.html",
 		"new_repo.html",
 		"repo.html",
@@ -117,10 +124,16 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	mailer := cfg.Mailer
+	if mailer == nil {
+		mailer = LogMailer{}
+	}
+
 	s := &Server{
 		cfg:           cfg,
 		db:            cfg.DB,
 		managedStore:  cfg.ManagedStore,
+		mailer:        mailer,
 		secretKey:     secret,
 		secureCookies: strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:   adminEmails,
@@ -146,12 +159,15 @@ func (s *Server) EnsureBootstrapAdmin(ctx context.Context, handle, email, passwo
 	if err != nil {
 		return false, err
 	}
+	// EnsureBootstrapAdmin creates the initial admin user when the users table is
+	// empty and handle+password are supplied (e.g., via HUB_ADMIN_HANDLE/PASSWORD).
 	_, err = s.db.CreateUser(ctx, db.CreateUserParams{
-		Handle:       handle,
-		Email:        email,
-		DisplayName:  handle,
-		PasswordHash: pwHash,
-		IsAdmin:      true,
+		Handle:        handle,
+		Email:         email,
+		EmailVerified: true,
+		DisplayName:   handle,
+		PasswordHash:  pwHash,
+		IsAdmin:       true,
 	})
 	if err != nil {
 		return false, err
@@ -205,6 +221,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
 	s.mux.HandleFunc("POST /register", s.handleRegisterSubmit)
+	s.mux.HandleFunc("GET /verify-email", s.handleVerifyEmailPage)
+	s.mux.HandleFunc("POST /verify-email", s.handleVerifyEmailSubmit)
+	s.mux.HandleFunc("POST /verify-email/resend", s.handleResendVerifyEmail)
+	s.mux.HandleFunc("GET /auth/magic", s.handleMagicLoginPage)
+	s.mux.HandleFunc("POST /auth/magic", s.handleMagicLoginSubmit)
+	s.mux.HandleFunc("POST /auth/magic/request", s.handleMagicLoginRequest)
+	s.mux.HandleFunc("GET /forgot-password", s.handleForgotPasswordPage)
+	s.mux.HandleFunc("POST /forgot-password", s.handleForgotPasswordSubmit)
+	s.mux.HandleFunc("GET /reset-password", s.handleResetPasswordPage)
+	s.mux.HandleFunc("POST /reset-password", s.handleResetPasswordSubmit)
 	s.mux.HandleFunc("GET /invite/{code}", s.handleInviteRedirect)
 	s.mux.HandleFunc("POST /logout", s.handleLogout)
 	s.mux.HandleFunc("GET /auth/github", s.handleGitHubStart)
@@ -1005,14 +1031,33 @@ func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request)
 	if maxUses <= 0 {
 		maxUses = 1
 	}
+	sendEmail := strings.TrimSpace(r.FormValue("send_email"))
+	if sendEmail != "" && !isValidEmail(sendEmail) {
+		http.Redirect(w, r, "/admin/invites?err=Invalid+recipient+email+address", http.StatusSeeOther)
+		return
+	}
+	note := strings.TrimSpace(r.FormValue("note"))
+	targetHint := strings.TrimSpace(r.FormValue("target_hint"))
+	if targetHint == "" && sendEmail != "" {
+		targetHint = sendEmail
+	}
 	inv, err := s.db.CreateInvite(r.Context(), db.Invite{
 		CreatedBy:  u.ID,
-		Note:       strings.TrimSpace(r.FormValue("note")),
-		TargetHint: strings.TrimSpace(r.FormValue("target_hint")),
+		Note:       note,
+		TargetHint: targetHint,
 		MaxUses:    maxUses,
 	})
 	if err != nil {
 		http.Error(w, "could not create invite", http.StatusInternalServerError)
+		return
+	}
+	if sendEmail != "" {
+		if err := s.sendInviteEmail(r.Context(), s.baseURL(r), sendEmail, u.Handle, inv.Code, note); err != nil {
+			log.Printf("hub: send invite email to %s: %v", sendEmail, err)
+			http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code)+"&err="+url.QueryEscape("Invite created, but email delivery failed"), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code)+"&msg="+url.QueryEscape("Invite emailed to "+sendEmail), http.StatusSeeOther)
 		return
 	}
 	http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code), http.StatusSeeOther)

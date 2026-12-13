@@ -84,6 +84,30 @@ variable "hub_cloudflare_proxied" {
   default     = false
 }
 
+variable "enable_hub_resend" {
+  description = "Bind furl-hub-resend-api-key into Cloud Run furl-hub (enable after adding a version to Secret Manager secret furl-hub-resend-api-key)."
+  type        = bool
+  default     = false
+}
+
+variable "hub_email_from" {
+  description = "Sender address for transactional Hub emails sent via Resend."
+  type        = string
+  default     = "furl Hub <noreply@furl.sh>"
+}
+
+variable "enable_hub_github_oauth" {
+  description = "Bind GitHub OAuth credentials into Cloud Run furl-hub (enable after setting hub_github_client_id and adding a version to furl-hub-github-client-secret)."
+  type        = bool
+  default     = false
+}
+
+variable "hub_github_client_id" {
+  description = "GitHub OAuth App Client ID for hub.furl.sh."
+  type        = string
+  default     = ""
+}
+
 locals {
   hub_cf_account_id = var.hub_r2_account_id != "" ? var.hub_r2_account_id : (
     var.manage_cloudflare_dns && var.cloudflare_zone_id == "" ? data.cloudflare_zone.furl[0].account.id : ""
@@ -99,6 +123,8 @@ locals {
     "furl-hub-secret-key",
     "furl-hub-r2-access-key-id",
     "furl-hub-r2-secret-access-key",
+    "furl-hub-resend-api-key",
+    "furl-hub-github-client-secret",
   ]) : toset([])
 }
 
@@ -287,6 +313,41 @@ resource "google_cloud_run_v2_service" "hub" {
       env {
         name  = "HUB_ADMIN_EMAILS"
         value = var.hub_admin_emails
+      }
+      env {
+        name  = "HUB_EMAIL_FROM"
+        value = var.hub_email_from
+      }
+      dynamic "env" {
+        for_each = var.enable_hub_resend ? [1] : []
+        content {
+          name = "HUB_RESEND_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.hub["furl-hub-resend-api-key"].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_hub_github_oauth ? [1] : []
+        content {
+          name  = "HUB_GITHUB_CLIENT_ID"
+          value = var.hub_github_client_id
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_hub_github_oauth ? [1] : []
+        content {
+          name = "HUB_GITHUB_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.hub["furl-hub-github-client-secret"].secret_id
+              version = "latest"
+            }
+          }
+        }
       }
       env {
         name = "DATABASE_URL"

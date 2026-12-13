@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -728,6 +730,249 @@ func TestHubAdminEmailsBootstrapAndAdminToggle(t *testing.T) {
 	if !taylorReloaded.IsAdmin {
 		t.Fatalf("admin should not be able to demote themselves")
 	}
+}
+
+type captureMailer struct {
+	mu   sync.Mutex
+	msgs []hub.EmailMessage
+}
+
+func (m *captureMailer) Send(_ context.Context, msg hub.EmailMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.msgs = append(m.msgs, msg)
+	return nil
+}
+
+func (m *captureMailer) last() hub.EmailMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.msgs[len(m.msgs)-1]
+}
+
+func (m *captureMailer) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.msgs)
+}
+
+func extractTokenFromEmail(t *testing.T, text string) string {
+	t.Helper()
+	re := regexp.MustCompile(`token=([A-Za-z0-9_-]+)`)
+	m := re.FindStringSubmatch(text)
+	if len(m) != 2 {
+		t.Fatalf("could not extract token from email:\n%s", text)
+	}
+	return m[1]
+}
+
+func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "mail-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	mailer := &captureMailer{}
+	srv, err := hub.New(hub.Config{
+		DB:                   pg,
+		ManagedStore:         blobRoot,
+		SecretKey:            []byte("email-auth-test-secret-key-32b!!"),
+		InviteOnly:           true,
+		RequireVerifiedEmail: true,
+		AdminEmails:          []string{"taylor@lobstercomputer.com", "fivetentaylor@gmail.com"},
+		Mailer:               mailer,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Register allowlisted admin email when RequireVerifiedEmail=true:
+	//    allowed without invite, starts unverified + non-admin until email link clicked.
+	regResp, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=taylor&email=taylor@lobstercomputer.com&password=initialpass123"))
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register = (%v, %v), want 200 Check your inbox", err, regResp.StatusCode)
+	}
+	for _, c := range regResp.Cookies() {
+		if c.Name == "furl_hub_session" {
+			t.Fatalf("unverified registration must not issue a session cookie")
+		}
+	}
+	_ = regResp.Body.Close()
+	if mailer.count() != 1 {
+		t.Fatalf("expected 1 verification email, got %d", mailer.count())
+	}
+	uBefore, _ := pg.GetUserByHandle(ctx, "taylor")
+	if uBefore.IsEmailVerified() || uBefore.IsAdmin {
+		t.Fatalf("user before verification should be unverified & non-admin: %+v", uBefore)
+	}
+
+	// Unverified login via web and CLI API must be rejected with 403.
+	webLogin, _ := noRedir.Post(ts.URL+"/login", "application/x-www-form-urlencoded",
+		strings.NewReader("username=taylor&password=initialpass123"))
+	if webLogin.StatusCode != http.StatusForbidden {
+		t.Fatalf("unverified web login = %d, want 403", webLogin.StatusCode)
+	}
+	_ = webLogin.Body.Close()
+
+	apiLogin, _ := noRedir.Post(ts.URL+"/api/v1/auth/login", "application/json",
+		strings.NewReader(`{"username":"taylor","password":"initialpass123"}`))
+	if apiLogin.StatusCode != http.StatusForbidden {
+		t.Fatalf("unverified API login = %d, want 403", apiLogin.StatusCode)
+	}
+	_ = apiLogin.Body.Close()
+
+	// Unverified account must NOT receive a magic link (prevents blessing an unverified password).
+	unvMagic, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
+		strings.NewReader("email=taylor@lobstercomputer.com"))
+	if unvMagic.StatusCode != http.StatusOK || mailer.count() != 1 {
+		t.Fatalf("unverified magic request: status=%d mails=%d (want 200, 1)", unvMagic.StatusCode, mailer.count())
+	}
+	_ = unvMagic.Body.Close()
+
+	// After first user exists, another allowlisted admin email CANNOT be pre-registered without an invite!
+	squatResp, _ := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=squatter&email=fivetentaylor@gmail.com&password=evilpassword123"))
+	if squatResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("post-bootstrap admin email squatting = %d, want 403", squatResp.StatusCode)
+	}
+	_ = squatResp.Body.Close()
+
+	// Reflected arbitrary ?msg= must not be echoed on /login.
+	refResp, _ := noRedir.Get(ts.URL + "/login?msg=spoofed_banner_text")
+	refBody, _ := io.ReadAll(refResp.Body)
+	_ = refResp.Body.Close()
+	if strings.Contains(string(refBody), "spoofed_banner_text") {
+		t.Fatalf("unvalidated ?msg= was reflected in /login HTML")
+	}
+
+	// GET /verify-email must NOT consume token (protects against email link scanners).
+	verifyTok := extractTokenFromEmail(t, mailer.last().Text)
+	getVer, _ := noRedir.Get(ts.URL + "/verify-email?token=" + url.QueryEscape(verifyTok))
+	if getVer.StatusCode != http.StatusOK {
+		t.Fatalf("GET /verify-email = %d, want 200", getVer.StatusCode)
+	}
+	_ = getVer.Body.Close()
+
+	// POST /verify-email consumes token, marks verified, promotes admin, issues session!
+	postVer, err := noRedir.Post(ts.URL+"/verify-email", "application/x-www-form-urlencoded",
+		strings.NewReader("token="+url.QueryEscape(verifyTok)))
+	if err != nil || postVer.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /verify-email = (%v, %v), want 303", err, postVer.StatusCode)
+	}
+	var oldSession *http.Cookie
+	for _, c := range postVer.Cookies() {
+		if c.Name == "furl_hub_session" {
+			oldSession = c
+		}
+	}
+	_ = postVer.Body.Close()
+	if oldSession == nil {
+		t.Fatalf("expected session cookie after email verification")
+	}
+	uAfter, _ := pg.GetUserByHandle(ctx, "taylor")
+	if !uAfter.IsEmailVerified() || !uAfter.IsAdmin {
+		t.Fatalf("expected verified admin after verification, got %+v", uAfter)
+	}
+	// Replay of verification token must fail.
+	replayVer, _ := noRedir.Post(ts.URL+"/verify-email", "application/x-www-form-urlencoded",
+		strings.NewReader("token="+url.QueryEscape(verifyTok)))
+	if replayVer.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replayed verify token = %d, want 400", replayVer.StatusCode)
+	}
+	_ = replayVer.Body.Close()
+
+	// 2. Admin emails an invite directly from /admin/invites.
+	invReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/invites",
+		strings.NewReader("send_email=dave@example.com&note=welcome&max_uses=1"))
+	invReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	invReq.AddCookie(oldSession)
+	invResp, err := noRedir.Do(invReq)
+	if err != nil || invResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /admin/invites email = (%v, %v), want 303", err, invResp.StatusCode)
+	}
+	_ = invResp.Body.Close()
+	if mailer.count() != 2 || mailer.last().To != "dave@example.com" || !strings.Contains(mailer.last().Text, "/invite/inv_") {
+		t.Fatalf("unexpected invite email: %+v", mailer.last())
+	}
+
+	// 3. Magic link login + anti-enumeration.
+	enumResp, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
+		strings.NewReader("email=nobody@example.com"))
+	if enumResp.StatusCode != http.StatusOK || mailer.count() != 2 {
+		t.Fatalf("unknown email magic request: status=%d mails=%d", enumResp.StatusCode, mailer.count())
+	}
+	_ = enumResp.Body.Close()
+
+	magicReq, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
+		strings.NewReader("email=taylor@lobstercomputer.com"))
+	if magicReq.StatusCode != http.StatusOK || mailer.count() != 3 {
+		t.Fatalf("valid email magic request: status=%d mails=%d", magicReq.StatusCode, mailer.count())
+	}
+	_ = magicReq.Body.Close()
+	magicTok := extractTokenFromEmail(t, mailer.last().Text)
+	getMagic, _ := noRedir.Get(ts.URL + "/auth/magic?token=" + url.QueryEscape(magicTok))
+	if getMagic.StatusCode != http.StatusOK {
+		t.Fatalf("GET /auth/magic = %d, want 200", getMagic.StatusCode)
+	}
+	_ = getMagic.Body.Close()
+	postMagic, _ := noRedir.Post(ts.URL+"/auth/magic", "application/x-www-form-urlencoded",
+		strings.NewReader("token="+url.QueryEscape(magicTok)))
+	if postMagic.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /auth/magic = %d, want 303", postMagic.StatusCode)
+	}
+	_ = postMagic.Body.Close()
+	// Replaying magic token must fail.
+	replayMagic, _ := noRedir.Post(ts.URL+"/auth/magic", "application/x-www-form-urlencoded",
+		strings.NewReader("token="+url.QueryEscape(magicTok)))
+	if replayMagic.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replayed magic token = %d, want 400", replayMagic.StatusCode)
+	}
+	_ = replayMagic.Body.Close()
+
+	// 4. Forgot / Reset Password invalidates old sessions and activates new password.
+	fpResp, _ := noRedir.Post(ts.URL+"/forgot-password", "application/x-www-form-urlencoded",
+		strings.NewReader("email=taylor@lobstercomputer.com"))
+	if fpResp.StatusCode != http.StatusOK || mailer.count() != 4 {
+		t.Fatalf("forgot password: status=%d mails=%d", fpResp.StatusCode, mailer.count())
+	}
+	_ = fpResp.Body.Close()
+	resetTok := extractTokenFromEmail(t, mailer.last().Text)
+	rpResp, _ := noRedir.Post(ts.URL+"/reset-password", "application/x-www-form-urlencoded",
+		strings.NewReader("token="+url.QueryEscape(resetTok)+"&password=newpassword999"))
+	if rpResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /reset-password = %d, want 303", rpResp.StatusCode)
+	}
+	_ = rpResp.Body.Close()
+
+	// Old session cookie must now be invalidated!
+	whoOld, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/whoami", nil)
+	whoOld.AddCookie(oldSession)
+	whoOldResp, _ := noRedir.Do(whoOld)
+	if whoOldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old session after password reset = %d, want 401", whoOldResp.StatusCode)
+	}
+	_ = whoOldResp.Body.Close()
+
+	// New password succeeds; old password fails.
+	badPw, _ := noRedir.Post(ts.URL+"/login", "application/x-www-form-urlencoded",
+		strings.NewReader("username=taylor&password=initialpass123"))
+	if badPw.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old password after reset = %d, want 401", badPw.StatusCode)
+	}
+	_ = badPw.Body.Close()
+
+	goodPw, _ := noRedir.Post(ts.URL+"/login", "application/x-www-form-urlencoded",
+		strings.NewReader("username=taylor&password=newpassword999"))
+	if goodPw.StatusCode != http.StatusSeeOther {
+		t.Fatalf("new password after reset = %d, want 303", goodPw.StatusCode)
+	}
+	_ = goodPw.Body.Close()
 }
 
 func assertPageContains(t *testing.T, client *http.Client, u string, needles ...string) {

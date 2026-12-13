@@ -119,13 +119,15 @@ func derefString(p *string) string {
 type CreateUserParams struct {
 	Handle              string
 	Email               string
+	EmailVerified       bool
 	DisplayName         string
 	AvatarURL           string
 	PasswordHash        string
 	GitHubID            *int64
 	GitHubLogin         string
 	IsAdmin             bool
-	BootstrapFirstAdmin bool   // when true, atomically verifies users table is empty and grants is_admin=true
+	BootstrapFirstAdmin bool   // when true, atomically verifies users table is empty (and grants is_admin unless DeferAdminUntilVerified)
+	DeferAdmin          bool   // when true with BootstrapFirstAdmin, keep is_admin=false until email verification completes
 	InviteCode          string // optional; atomically consumed inside the same tx when non-empty
 }
 
@@ -154,7 +156,9 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		if n > 0 {
 			return nil, ErrInvalidInvite
 		}
-		p.IsAdmin = true
+		if !p.DeferAdmin {
+			p.IsAdmin = true
+		}
 	}
 
 	var invitedBy *string
@@ -178,23 +182,29 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		invitedBy = creator
 	}
 
+	var verifiedAt *time.Time
+	if p.EmailVerified {
+		now := time.Now().UTC()
+		verifiedAt = &now
+	}
 	u := User{
-		ID:           NewID("usr"),
-		Handle:       handle,
-		Email:        strings.TrimSpace(p.Email),
-		DisplayName:  strings.TrimSpace(p.DisplayName),
-		AvatarURL:    strings.TrimSpace(p.AvatarURL),
-		PasswordHash: p.PasswordHash,
-		GitHubID:     p.GitHubID,
-		GitHubLogin:  strings.TrimSpace(p.GitHubLogin),
-		IsAdmin:      p.IsAdmin,
-		InvitedBy:    derefString(invitedBy),
+		ID:              NewID("usr"),
+		Handle:          handle,
+		Email:           strings.TrimSpace(p.Email),
+		EmailVerifiedAt: verifiedAt,
+		DisplayName:     strings.TrimSpace(p.DisplayName),
+		AvatarURL:       strings.TrimSpace(p.AvatarURL),
+		PasswordHash:    p.PasswordHash,
+		GitHubID:        p.GitHubID,
+		GitHubLogin:     strings.TrimSpace(p.GitHubLogin),
+		IsAdmin:         p.IsAdmin,
+		InvitedBy:       derefString(invitedBy),
 	}
 	err = tx.QueryRow(ctx, `
-		INSERT INTO users (id, handle, email, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO users (id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING created_at, updated_at
-	`, u.ID, u.Handle, nullString(u.Email), u.DisplayName, u.AvatarURL, nullString(u.PasswordHash),
+	`, u.ID, u.Handle, nullString(u.Email), verifiedAt, u.DisplayName, u.AvatarURL, nullString(u.PasswordHash),
 		u.GitHubID, nullString(u.GitHubLogin), u.IsAdmin, invitedBy).Scan(&u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return nil, mapPGError(err)
@@ -214,7 +224,7 @@ func scanUser(row pgx.Row) (*User, error) {
 		invitedBy *string
 	)
 	err := row.Scan(
-		&u.ID, &u.Handle, &email, &u.DisplayName, &u.AvatarURL,
+		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
 		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
@@ -228,7 +238,7 @@ func scanUser(row pgx.Row) (*User, error) {
 	return &u, nil
 }
 
-const userColumns = `id, handle, email, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, created_at, updated_at`
+const userColumns = `id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, created_at, updated_at`
 
 func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id))
@@ -236,6 +246,14 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 
 func (s *Store) GetUserByHandle(ctx context.Context, handle string) (*User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE lower(handle) = lower($1)`, strings.TrimSpace(handle)))
+}
+
+func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return nil, ErrNotFound
+	}
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE lower(email) = lower($1) LIMIT 1`, email))
 }
 
 func (s *Store) GetUserByLogin(ctx context.Context, login string) (*User, error) {
@@ -285,6 +303,104 @@ func (s *Store) SetUserAdmin(ctx context.Context, userID string, isAdmin bool) e
 		return ErrNotFound
 	}
 	return nil
+}
+
+// MarkEmailVerified marks a user's email verified when it still matches the
+// token's bound email, optionally granting is_admin=true when the verified
+// address matches HUB_ADMIN_EMAILS.
+func (s *Store) MarkEmailVerified(ctx context.Context, userID, email string, grantAdmin bool) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `
+		UPDATE users
+		SET email_verified_at = coalesce(email_verified_at, now()),
+		    is_admin = CASE WHEN $3 THEN TRUE ELSE is_admin END,
+		    updated_at = now()
+		WHERE id = $1 AND lower(email) = lower($2)
+		RETURNING `+userColumns, userID, strings.TrimSpace(email), grantAdmin))
+}
+
+// UpdateUserPasswordAndInvalidateSessions updates a user's password hash,
+// marks their email verified (proven via reset token), and revokes all active
+// browser sessions atomically inside one transaction.
+func (s *Store) UpdateUserPasswordAndInvalidateSessions(ctx context.Context, userID, email, passwordHash string, grantAdmin bool) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+		    email_verified_at = coalesce(email_verified_at, now()),
+		    is_admin = CASE WHEN $4 THEN TRUE ELSE is_admin END,
+		    updated_at = now()
+		WHERE id = $1 AND lower(email) = lower($3)
+	`, userID, passwordHash, strings.TrimSpace(email), grantAdmin)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) CreateEmailToken(ctx context.Context, tokenHash, userID, email, purpose string, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO email_tokens (token_hash, user_id, email, purpose, expires_at)
+		VALUES ($1, $2, $3, $4, $5)
+	`, tokenHash, userID, strings.TrimSpace(email), purpose, expiresAt)
+	return mapPGError(err)
+}
+
+// ConsumeEmailToken atomically marks a matching unused, unexpired token as
+// used and returns its (userID, email).
+func (s *Store) ConsumeEmailToken(ctx context.Context, tokenHash, purpose string) (userID, email string, err error) {
+	err = s.pool.QueryRow(ctx, `
+		UPDATE email_tokens
+		SET used_at = now()
+		WHERE token_hash = $1
+		  AND purpose = $2
+		  AND used_at IS NULL
+		  AND expires_at > now()
+		RETURNING user_id, email
+	`, tokenHash, purpose).Scan(&userID, &email)
+	if err != nil {
+		return "", "", mapPGError(err)
+	}
+	return userID, email, nil
+}
+
+// PeekEmailToken checks whether an email token is currently valid without
+// consuming it (used by GET confirmation pages so email link-scanners cannot
+// burn single-use tokens).
+func (s *Store) PeekEmailToken(ctx context.Context, tokenHash, purpose string) (userID, email string, err error) {
+	err = s.pool.QueryRow(ctx, `
+		SELECT user_id, email
+		FROM email_tokens
+		WHERE token_hash = $1
+		  AND purpose = $2
+		  AND used_at IS NULL
+		  AND expires_at > now()
+	`, tokenHash, purpose).Scan(&userID, &email)
+	if err != nil {
+		return "", "", mapPGError(err)
+	}
+	return userID, email, nil
+}
+
+// RecentEmailTokenCount counts tokens issued for (userID, purpose) since cutoff
+// to bound outgoing email sends per account.
+func (s *Store) RecentEmailTokenCount(ctx context.Context, userID, purpose string, since time.Time) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM email_tokens
+		WHERE user_id = $1 AND purpose = $2 AND created_at >= $3
+	`, userID, purpose, since).Scan(&n)
+	return n, err
 }
 
 func (s *Store) LinkGitHubAccount(ctx context.Context, userID string, ghID int64, ghLogin, avatarURL string) error {
@@ -378,7 +494,7 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash, userID, userAgent 
 
 func (s *Store) GetUserBySessionHash(ctx context.Context, tokenHash string) (*User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `
-		SELECT u.id, u.handle, u.email, u.display_name, u.avatar_url,
+		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
 		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
 		       u.created_at, u.updated_at
 		FROM sessions s
@@ -420,7 +536,7 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 		invitedBy *string
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.handle, u.email, u.display_name, u.avatar_url,
+		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
 		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
 		       u.created_at, u.updated_at,
 		       t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scopes,
@@ -431,7 +547,7 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 		  AND t.revoked_at IS NULL
 		  AND (t.expires_at IS NULL OR t.expires_at > now())
 	`, tokenHash).Scan(
-		&u.ID, &u.Handle, &email, &u.DisplayName, &u.AvatarURL,
+		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
 		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
 		&u.CreatedAt, &u.UpdatedAt,
 		&tok.ID, &tok.UserID, &tok.Name, &tok.TokenPrefix, &tok.TokenHash, &tok.Scopes,
