@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,12 +25,25 @@ import (
 
 var version = "0.1.0-dev"
 
+type hintedError struct {
+	err  error
+	hint string
+}
+
+func (e *hintedError) Error() string { return e.err.Error() }
+func (e *hintedError) Unwrap() error { return e.err }
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		if isErrHelp(err) {
 			return
 		}
-		fmt.Fprintln(os.Stderr, "furl:", err)
+		ep := stderrPalette()
+		fmt.Fprintf(os.Stderr, "%s %s\n", ep.boldRed("furl:"), err)
+		var he *hintedError
+		if errors.As(err, &he) && he.hint != "" {
+			fmt.Fprintln(os.Stderr, he.hint)
+		}
 		os.Exit(1)
 	}
 }
@@ -87,6 +101,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdRM(normalizeSubcommandHelp(rest)))
 	case "restore":
 		return handleHelpErr(cmdRestore(normalizeSubcommandHelp(rest)))
+	case "reset":
+		return handleHelpErr(cmdReset(normalizeSubcommandHelp(rest)))
 	case "check":
 		return handleHelpErr(cmdCheck(normalizeSubcommandHelp(rest)))
 	case "clean":
@@ -142,7 +158,7 @@ usage: furl <command> [flags]
 Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
-  remote [ls|add|set|rename|default|rm] manage named object-storage remotes (default: origin)
+  remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
   login [host]                       authenticate with a furl Hub (browser device flow or password)
   logout [host]                      remove saved furl Hub credentials
   whoami [host]                      show the authenticated furl Hub user
@@ -161,6 +177,7 @@ Current branch:
   evict <path>                       drop local copy from disk (keeps file in repo)
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
+  reset <ref> [--soft] [-f] [-y]     move the current branch ref to <ref> (e.g. remote/main)
 
 Identity, Security & Maintenance:
   identity [ls|set|unset]            view or update author name, email, and SSH signing key
@@ -841,7 +858,30 @@ func cmdCD(args []string) error {
 		return err
 	}
 	fmt.Println(dir)
+	if os.Getenv("FURL_SHELL_WRAPPER") == "" && isTerminal(os.Stdout) {
+		fmt.Fprintln(os.Stderr, formatCDNoWrapperHint(dir, os.Getenv("SHELL"), stderrPalette()))
+	}
 	return nil
+}
+
+func formatCDNoWrapperHint(dir, shellPath string, p cliPalette) string {
+	shell := filepath.Base(strings.TrimSpace(shellPath))
+	initCmd := `eval "$(furl shell-init zsh)"`
+	rcFile := "~/.zshrc"
+	switch shell {
+	case "bash":
+		initCmd = `eval "$(furl shell-init bash)"`
+		rcFile = "~/.bashrc"
+	case "fish":
+		initCmd = `furl shell-init fish | source`
+		rcFile = "~/.config/fish/config.fish"
+	}
+	return fmt.Sprintf(
+		"%s your shell did not change directory (shell-init is not active)\n  %s %s\n  %s %s",
+		p.boldYellow("note:"),
+		p.dim("run:"), p.cyan("cd "+dir),
+		p.dim("or enable `furl cd` in "+rcFile+":"), p.boldCyan(initCmd),
+	)
 }
 
 func cmdShellInit(args []string) error {
@@ -867,7 +907,7 @@ func cmdShellInit(args []string) error {
       case "$_arg" in -h|--help) command furl cd "$@"; return $? ;; esac
     done
     local target
-    target="$(command furl cd "$@")" || return $?
+    target="$(FURL_SHELL_WRAPPER=1 command furl cd "$@")" || return $?
     [ -n "$target" ] && builtin cd "$target"
   elif [ "$1" = "branch" ] && [ "$2" = "cd" ]; then
     shift 2
@@ -880,7 +920,7 @@ func cmdShellInit(args []string) error {
       case "$_arg" in -h|--help) command furl branch cd "$@"; return $? ;; esac
     done
     local target
-    target="$(command furl branch cd "$@")" || return $?
+    target="$(FURL_SHELL_WRAPPER=1 command furl branch cd "$@")" || return $?
     [ -n "$target" ] && builtin cd "$target"
   else
     command furl "$@"
@@ -901,7 +941,7 @@ func cmdShellInit(args []string) error {
         return $status
       end
     end
-    set -l target (command furl cd $argv[2..]); or return $status
+    set -l target (begin; set -lx FURL_SHELL_WRAPPER 1; command furl cd $argv[2..]; end); or return $status
     if test -n "$target"
       builtin cd "$target"
     end
@@ -916,7 +956,7 @@ func cmdShellInit(args []string) error {
         return $status
       end
     end
-    set -l target (command furl branch cd $argv[3..]); or return $status
+    set -l target (begin; set -lx FURL_SHELL_WRAPPER 1; command furl branch cd $argv[3..]; end); or return $status
     if test -n "$target"
       builtin cd "$target"
     end
@@ -1066,6 +1106,20 @@ func cmdPush(args []string) error {
 	ctx, doneProgress := withTTYProgress(context.Background())
 	defer doneProgress()
 	if err := r.PushTo(ctx, remoteName); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "direct pushes are disabled") {
+			branch := r.Info.Branch
+			if branch == "" {
+				branch = "main"
+			}
+			remoteRef := "remote/" + branch
+			if remoteName != "" {
+				remoteRef = remoteName + "/" + branch
+			}
+			return &hintedError{
+				err:  err,
+				hint: formatProtectedBranchHint(branch, remoteRef, stderrPalette()),
+			}
+		}
 		return err
 	}
 	doneProgress()
@@ -1075,6 +1129,19 @@ func cmdPush(args []string) error {
 		fmt.Printf("pushed %s\n", r.Info.Branch)
 	}
 	return nil
+}
+
+func formatProtectedBranchHint(branch, remoteRef string, p cliPalette) string {
+	return fmt.Sprintf(
+		"%s branch %s is protected against direct pushes.\n"+
+			"  %s %-34s %s\n"+
+			"  %s %-34s %s\n"+
+			"  %s %-34s %s",
+		p.boldCyan("hint:"), p.boldYellow(branch),
+		p.dim("1."), "save your commit on a new branch:", p.green("furl branch new <name>"),
+		p.dim("2."), "rewind local "+branch+" to remote:", p.green("furl reset "+remoteRef),
+		p.dim("3."), "jump to the branch & push for PR:", p.green("furl cd <name> && furl push"),
+	)
 }
 
 func cmdPull(args []string) error {
@@ -1129,6 +1196,8 @@ func cmdRemote(args []string) error {
 			return cmdRemoteRM(rest)
 		case "default", "set-default":
 			return cmdRemoteDefault(rest)
+		case "probe":
+			return cmdRemoteProbe(rest)
 		default:
 			printCommandHelpTo(os.Stderr, "remote")
 			return fmt.Errorf("unknown remote subcommand %q", sub)
@@ -1322,6 +1391,117 @@ func cmdRemoteDefault(args []string) error {
 		return err
 	}
 	fmt.Printf("default remote is now %s\n", pos[0])
+	return nil
+}
+
+func cmdRemoteProbe(args []string) error {
+	fs := newFlagSet("remote probe")
+	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
+	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("remote probe accepts at most one remote name or URI (got %q)", pos[1])
+	}
+
+	var rc workspace.RemoteConfig
+	targetLabel := ""
+	if len(pos) == 1 && strings.Contains(pos[0], "://") {
+		rc = workspace.RemoteConfig{
+			URI:       pos[0],
+			Endpoint:  *endpoint,
+			PathStyle: *pathStyle,
+		}
+		targetLabel = pos[0]
+	} else {
+		r, oerr := open()
+		if oerr != nil {
+			if len(pos) == 0 {
+				return fmt.Errorf("not inside a furl repository (pass a bucket URI directly, e.g. `furl remote probe s3://bucket/prefix`)")
+			}
+			return oerr
+		}
+		defer r.Close()
+		name := ""
+		if len(pos) == 1 {
+			name = pos[0]
+		}
+		var resolvedName string
+		var ok bool
+		rc, resolvedName, ok = r.Cfg.LookupRemote(name)
+		if !ok {
+			if name == "" {
+				return fmt.Errorf("no remote configured (pass a URI or run `furl remote add origin <uri>`)")
+			}
+			return fmt.Errorf("unknown remote %q (run `furl remote` to list remotes, or pass a URI like s3://bucket/prefix)", name)
+		}
+		if *endpoint != "" {
+			rc.Endpoint = *endpoint
+		}
+		if *pathStyle {
+			rc.PathStyle = true
+		}
+		targetLabel = fmt.Sprintf("%s (%s)", resolvedName, rc.URI)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	rep, err := repo.ProbeRemote(ctx, rc)
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	} else {
+		p := stdoutPalette()
+		header := fmt.Sprintf("%s %s", p.bold("Probing"), p.boldCyan(targetLabel))
+		if rep.Endpoint != "" {
+			header += " " + p.dim("(endpoint "+rep.Endpoint+")")
+		}
+		fmt.Println(header)
+
+		maxName := 0
+		for _, chk := range rep.Checks {
+			if len(chk.Name) > maxName {
+				maxName = len(chk.Name)
+			}
+		}
+		failed := 0
+		for _, chk := range rep.Checks {
+			dur := p.dim(fmt.Sprintf("(%dms)", chk.DurationMS))
+			if chk.OK {
+				fmt.Printf("  %s %-*s  %s %s\n", p.boldGreen("✓"), maxName, chk.Name, p.dim(chk.Detail), dur)
+			} else {
+				failed++
+				fmt.Printf("  %s %-*s  %s %s\n", p.boldRed("✗"), maxName, chk.Name, p.red(chk.Error), dur)
+			}
+		}
+		fmt.Println()
+		if rep.Compatible {
+			fmt.Printf("%s %s\n",
+				p.boldGreen("✓ COMPATIBLE"),
+				p.dim(fmt.Sprintf("— ready for furl (%dms)", rep.DurationMS)),
+			)
+		} else {
+			fmt.Printf("%s %s\n",
+				p.boldRed("✗ INCOMPATIBLE"),
+				p.dim(fmt.Sprintf("— %d check(s) failed (%dms)", failed, rep.DurationMS)),
+			)
+		}
+	}
+
+	if !rep.Compatible {
+		return fmt.Errorf("remote %s failed compatibility probe", rep.URI)
+	}
 	return nil
 }
 
@@ -1588,6 +1768,93 @@ func cmdRestore(args []string) error {
 		fmt.Printf("restored %d path(s) from %s\n", n, *from)
 	} else {
 		fmt.Printf("restored %d path(s)\n", n)
+	}
+	return nil
+}
+
+func cmdReset(args []string) error {
+	fs := newFlagSet("reset")
+	soft := fs.Bool("soft", false, "move branch ref only; keep working-tree files on disk intact")
+	var force bool
+	boolFlag(fs, &force, "f", "force", false, "discard uncommitted working-tree changes")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("reset requires a target ref (e.g. `furl reset remote/main` or `furl reset <hash>`)")
+	}
+
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ctx := context.Background()
+	preview, err := r.ResolveResetTarget(ctx, pos[0], *soft, force)
+	if err != nil {
+		return err
+	}
+	if preview.From == preview.To && (!force || !preview.WasDirty || *soft) {
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(preview)
+		}
+		p := stdoutPalette()
+		fmt.Printf("%s %s is already at %s\n", p.boldGreen("✓"), p.boldCyan(preview.Branch), p.yellow(short(preview.To)))
+		return nil
+	}
+
+	var prompt string
+	switch {
+	case *soft:
+		prompt = fmt.Sprintf("Soft-reset branch %q ref from %s to %s (keeps files on disk)?",
+			preview.Branch, short(preview.From), short(preview.To))
+	case preview.WasDirty && force:
+		prompt = fmt.Sprintf("Reset branch %q from %s to %s and DISCARD uncommitted working-tree changes?",
+			preview.Branch, short(preview.From), short(preview.To))
+	default:
+		prompt = fmt.Sprintf("Reset branch %q from %s to %s (updates working tree)?",
+			preview.Branch, short(preview.From), short(preview.To))
+	}
+	if err := confirmAction(yes, prompt); err != nil {
+		return err
+	}
+
+	res, err := r.Reset(ctx, pos[0], *soft, force)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+
+	p := stdoutPalette()
+	line := fmt.Sprintf("%s reset %s  %s %s %s",
+		p.boldGreen("✓"),
+		p.boldCyan(res.Branch),
+		p.dim(short(res.From)),
+		p.dim("→"),
+		p.boldGreen(short(res.To)),
+	)
+	if res.ToMessage != "" {
+		line += "  " + p.dim(fmt.Sprintf("%q", res.ToMessage))
+	}
+	fmt.Println(line)
+	if res.Soft {
+		fmt.Printf("  %s\n", p.dim("soft reset — working-tree files left intact on disk"))
+	} else {
+		fmt.Printf("  %s\n", p.dim("working tree updated to match "+short(res.To)))
+		if res.Discarded > 0 {
+			fmt.Printf("  %s\n", p.yellow(fmt.Sprintf("discarded %d uncommitted modification(s)", res.Discarded)))
+		}
 	}
 	return nil
 }

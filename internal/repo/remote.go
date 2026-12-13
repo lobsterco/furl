@@ -77,6 +77,8 @@ func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Sto
 		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
 	case strings.HasPrefix(uri, "file://"):
 		return store.NewLocalFS(strings.TrimPrefix(uri, "file://"))
+	case strings.Contains(uri, "://"):
+		return nil, fmt.Errorf("repo: unsupported remote URI scheme %q (supported: s3://, r2://, gs://, https://, file://)", uri)
 	default:
 		return store.NewLocalFS(uri)
 	}
