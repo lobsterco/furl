@@ -295,6 +295,10 @@ func TestGitIncrementalImportMatchesFreshImport(t *testing.T) {
 	if err != nil || rep1.CommitsImported != 2 {
 		t.Fatalf("batch 1 import = %+v err=%v", rep1, err)
 	}
+	// After Materialize: false (--no-checkout), working-tree status MUST remain clean (no false deletions!).
+	if st1, err := r.Status(ctx); err != nil || len(st1.Changes) != 0 {
+		t.Fatalf("status after --no-checkout import should be clean, got changes=%+v err=%v", st1, err)
+	}
 
 	// Add new branch + commit + merge + tag in source Git repo.
 	gitExec(t, srcGit, nil, "checkout", "-b", "exp")
@@ -311,6 +315,16 @@ func TestGitIncrementalImportMatchesFreshImport(t *testing.T) {
 	}
 	if rep2.CommitsSkipped != 2 || rep2.CommitsImported != 2 {
 		t.Fatalf("incremental import expected skipped=2 imported=2, got %+v", rep2)
+	}
+	// After Materialize: true following --no-checkout, ALL files (including unchanged a.txt & b.txt)
+	// MUST be materialized on disk and status MUST be 100% clean!
+	for _, want := range []string{"a.txt", "b.txt", "exp.txt"} {
+		if _, err := os.Stat(filepath.Join(furlDir, want)); err != nil {
+			t.Fatalf("file %q missing after Materialize: true following --no-checkout: %v", want, err)
+		}
+	}
+	if st2, err := r.Status(ctx); err != nil || len(st2.Changes) != 0 {
+		t.Fatalf("status after incremental Materialize: true should be clean, got changes=%+v err=%v", st2, err)
 	}
 
 	dstGit := filepath.Join(t.TempDir(), "exported")
@@ -502,9 +516,10 @@ func TestGitCoexistenceHooksAndExclude(t *testing.T) {
 		t.Fatalf("EnsureGitExclude idempotent call: added=%v err=%v", addedAgain, err)
 	}
 
-	// Existing custom user hook must NOT be overwritten without Force.
+	// Existing custom non-executable (0644) user hook must NOT be overwritten without Force,
+	// and when overwritten with Force it MUST become executable (0755)!
 	customHook := filepath.Join(dir, ".git", "hooks", "post-commit")
-	_ = os.WriteFile(customHook, []byte("#!/bin/sh\necho custom\n"), 0o755)
+	_ = os.WriteFile(customHook, []byte("#!/bin/sh\necho custom\n"), 0o644)
 	if _, err := InstallHooks(dir, HookOptions{}); err == nil {
 		t.Fatal("expected InstallHooks to refuse overwriting non-furl hook without Force")
 	}
@@ -515,10 +530,13 @@ func TestGitCoexistenceHooksAndExclude(t *testing.T) {
 		t.Fatalf("RemoveHooks unexpectedly touched custom hook: removed=%v err=%v", removed, err)
 	}
 
-	// InstallHooks with Force + Push installs both hooks cleanly.
+	// InstallHooks with Force + Push installs both hooks cleanly with 0755 permissions.
 	installed, err := InstallHooks(dir, HookOptions{Push: true, Force: true})
 	if err != nil || len(installed) != 2 {
 		t.Fatalf("InstallHooks(Force, Push) = %v err=%v", installed, err)
+	}
+	if fi, err := os.Stat(customHook); err != nil || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("overwritten post-commit hook is not executable: mode=%v err=%v", fi.Mode(), err)
 	}
 	statuses, err := HookStatus(dir)
 	if err != nil || len(statuses) != 2 || !statuses[0].Managed || !statuses[1].Managed {

@@ -242,6 +242,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			entries := make([]manifest.Entry, 0, len(items))
 			var subs map[string]string
 			for _, it := range items {
+				if isReservedImportPath(it.Path) {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped reserved metadata path %q", it.Path))
+					continue
+				}
 				if it.Mode == "160000" {
 					if !opts.SkipSubmodules {
 						return nil, fmt.Errorf("gitbridge: submodule %q at commit %s (re-run with submodule skipping enabled)", it.Path, sha)
@@ -436,6 +440,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	}
 
 	// 7. Point checkout at default branch (and optionally materialize working tree).
+	// When Materialize is false (--no-checkout), keep r.Info.Head at the actually
+	// materialized snapshot so `furl status` never reports false deletions and a
+	// subsequent Materialize: true import writes the full tree cleanly (while
+	// `furl push`, `furl check`, and `furl export` read refs/branches/<branch>).
 	if defaultBranch != "" {
 		defSnap := rep.Branches[defaultBranch]
 		if opts.Materialize {
@@ -444,7 +452,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			}
 		} else {
 			r.Info.Branch = defaultBranch
-			r.Info.Head = defSnap
 			if err := saveCheckoutMeta(r); err != nil {
 				return nil, err
 			}
@@ -762,6 +769,9 @@ func parseGitTreeObject(cat *gitCatFileBatch, treeOID string) ([]rawTreeEntry, e
 			return nil, fmt.Errorf("malformed git tree %s: invalid filename", treeOID)
 		}
 		name := string(raw[i : i+nul])
+		if name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+			return nil, fmt.Errorf("malformed git tree %s: unsafe path segment %q", treeOID, name)
+		}
 		i += nul + 1
 
 		if i+oidByteLen > len(raw) {
@@ -992,6 +1002,25 @@ func resolveLFSObject(ctx context.Context, gitDir, gitCommonDir, oid string, wan
 		}
 	}
 	return nil, fmt.Errorf("LFS object %s not found in %s (run `git lfs fetch --all` in source repo first)", oid, objPath)
+}
+
+// isReservedImportPath rejects Git metadata (`.git/...`) and untracked `.furl/`
+// runtime files (while allowing tracked `.furl/views/...`, `.furl/diff.toml`,
+// and `.furl/allowed_signers`).
+func isReservedImportPath(p string) bool {
+	if p == ".git" || strings.HasPrefix(p, ".git/") {
+		return true
+	}
+	if p == ".furl" {
+		return true
+	}
+	if strings.HasPrefix(p, ".furl/") {
+		if strings.HasPrefix(p, ".furl/views/") || p == ".furl/diff.toml" || p == ".furl/allowed_signers" {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func sortedKeys(m map[string]string) []string {

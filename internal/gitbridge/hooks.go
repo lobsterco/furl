@@ -131,6 +131,9 @@ func InstallHooks(repoRoot string, opts HookOptions) ([]string, error) {
 		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
 			return installed, err
 		}
+		if err := os.Chmod(p, 0o755); err != nil {
+			return installed, err
+		}
 		installed = append(installed, name)
 	}
 	return installed, nil
