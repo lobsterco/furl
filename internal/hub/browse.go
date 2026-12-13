@@ -1,0 +1,474 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lobsterco/furl/internal/chunk"
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+type BrowseBranch struct {
+	Name      string
+	Snapshot  string
+	ShortHash string
+	UpdatedAt time.Time
+	UpdatedBy string
+	Protected bool
+}
+
+type BrowseEntry struct {
+	Name  string
+	Path  string
+	Kind  string // "dir" | "file" | "symlink"
+	Size  int64
+	Files int
+}
+
+type BrowseCommit struct {
+	Hash      string
+	ShortHash string
+	Parents   []string
+	Message   string
+	Author    string
+	CreatedAt time.Time
+	Signed    bool
+	Meta      map[string]string
+	Statuses  []db.CommitStatus
+}
+
+type BrowseView struct {
+	Name string
+	Path string
+}
+
+type RepoBrowseState struct {
+	Empty         bool
+	Encrypted     bool
+	Branch        string
+	Snapshot      *manifest.Snapshot
+	SnapshotHash  string
+	Branches      []BrowseBranch
+	Entries       []BrowseEntry
+	TotalFiles    int
+	TotalBytes    int64
+	Views         []BrowseView
+	ReadmeName    string
+	ReadmeContent string
+	DirPath       string
+	Breadcrumbs   []Breadcrumb
+}
+
+type Breadcrumb struct {
+	Name string
+	Path string
+}
+
+func shortHash(h string) string {
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
+}
+
+func isRepoEncrypted(ctx context.Context, st store.Store) bool {
+	rc, _, err := st.Get(ctx, "config.json")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = rc.Close() }()
+	var cfg struct {
+		Encryption json.RawMessage `json:"encryption"`
+	}
+	if err := json.NewDecoder(io.LimitReader(rc, 64<<10)).Decode(&cfg); err != nil {
+		return false
+	}
+	raw := strings.TrimSpace(string(cfg.Encryption))
+	return raw != "" && raw != "null"
+}
+
+func listRepoBranches(ctx context.Context, st store.Store, rules []db.BranchRule) ([]BrowseBranch, error) {
+	refs, err := manifest.ListBranches(ctx, st)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]BrowseBranch, 0, len(refs))
+	for name, ref := range refs {
+		prot := false
+		for _, r := range rules {
+			if matchBranchPattern(r.Pattern, name) {
+				prot = true
+				break
+			}
+		}
+		out = append(out, BrowseBranch{
+			Name:      name,
+			Snapshot:  ref.Snapshot,
+			ShortHash: shortHash(ref.Snapshot),
+			UpdatedAt: ref.UpdatedAt,
+			UpdatedBy: ref.UpdatedBy,
+			Protected: prot,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, dirPath string, rules []db.BranchRule) (*RepoBrowseState, error) {
+	state := &RepoBrowseState{
+		DirPath: strings.Trim(dirPath, "/"),
+	}
+	if isRepoEncrypted(ctx, st) {
+		state.Encrypted = true
+	}
+	branches, err := listRepoBranches(ctx, st, rules)
+	if err != nil {
+		return nil, err
+	}
+	state.Branches = branches
+	if len(branches) == 0 {
+		state.Empty = true
+		return state, nil
+	}
+
+	branch := strings.TrimSpace(reqRef)
+	if branch == "" {
+		branch = defaultBranch
+	}
+	var snapHash string
+	for _, b := range branches {
+		if b.Name == branch {
+			snapHash = b.Snapshot
+			break
+		}
+	}
+	if snapHash == "" {
+		// Fall back to first available branch if default doesn't exist yet.
+		if reqRef == "" {
+			branch = branches[0].Name
+			snapHash = branches[0].Snapshot
+		} else {
+			// Might be a direct snapshot hash.
+			snapHash = branch
+		}
+	}
+	state.Branch = branch
+	state.SnapshotHash = snapHash
+
+	if state.Encrypted {
+		return state, nil
+	}
+
+	snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
+	if err != nil {
+		return nil, err
+	}
+	state.Snapshot = snap
+
+	m, err := manifest.Load(ctx, st, snap.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	state.TotalFiles = m.TotalFiles
+	state.TotalBytes = m.TotalBytes
+
+	// Discover versioned sparse views from .furl/views/*.view.
+	if viewEntries, verr := manifest.WalkPrefix(ctx, st, m, ".furl/views/"); verr == nil {
+		for _, ve := range viewEntries {
+			if strings.HasSuffix(ve.Path, ".view") {
+				base := strings.TrimSuffix(path.Base(ve.Path), ".view")
+				state.Views = append(state.Views, BrowseView{Name: base, Path: ve.Path})
+			}
+		}
+	}
+
+	var rawEntries []manifest.Entry
+	if state.DirPath == "" {
+		rawEntries, err = manifest.Entries(ctx, st, m)
+	} else {
+		rawEntries, err = manifest.WalkPrefix(ctx, st, m, state.DirPath+"/")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	state.Entries = aggregateDirEntries(rawEntries, state.DirPath)
+	state.Breadcrumbs = buildBreadcrumbs(state.DirPath)
+
+	// Load root README preview when viewing repo root.
+	if state.DirPath == "" {
+		for _, e := range rawEntries {
+			low := strings.ToLower(e.Path)
+			if low == "readme.md" || low == "readme" || low == "readme.txt" {
+				if data, rerr := readEntryBytes(ctx, st, e, 128<<10); rerr == nil && utf8.Valid(data) {
+					state.ReadmeName = e.Path
+					state.ReadmeContent = string(data)
+				}
+				break
+			}
+		}
+	}
+	return state, nil
+}
+
+func aggregateDirEntries(entries []manifest.Entry, dirPrefix string) []BrowseEntry {
+	prefixSlash := ""
+	if dirPrefix != "" {
+		prefixSlash = dirPrefix + "/"
+	}
+	type dirAgg struct {
+		name  string
+		path  string
+		size  int64
+		files int
+	}
+	dirs := map[string]*dirAgg{}
+	var files []BrowseEntry
+
+	for _, e := range entries {
+		if prefixSlash != "" && !strings.HasPrefix(e.Path, prefixSlash) {
+			continue
+		}
+		rest := strings.TrimPrefix(e.Path, prefixSlash)
+		if rest == "" {
+			continue
+		}
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			name := rest[:slash]
+			agg, ok := dirs[name]
+			if !ok {
+				agg = &dirAgg{
+					name: name + "/",
+					path: prefixSlash + name,
+				}
+				dirs[name] = agg
+			}
+			agg.size += e.Size
+			agg.files++
+			continue
+		}
+		kind := "file"
+		if e.IsSymlink() {
+			kind = "symlink"
+		}
+		files = append(files, BrowseEntry{
+			Name: rest,
+			Path: e.Path,
+			Kind: kind,
+			Size: e.Size,
+		})
+	}
+	out := make([]BrowseEntry, 0, len(dirs)+len(files))
+	for _, d := range dirs {
+		out = append(out, BrowseEntry{
+			Name:  d.name,
+			Path:  d.path,
+			Kind:  "dir",
+			Size:  d.size,
+			Files: d.files,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+	return append(out, files...)
+}
+
+func buildBreadcrumbs(dirPath string) []Breadcrumb {
+	if dirPath == "" {
+		return nil
+	}
+	parts := strings.Split(dirPath, "/")
+	out := make([]Breadcrumb, 0, len(parts))
+	cur := ""
+	for i, p := range parts {
+		if i > 0 {
+			cur += "/"
+		}
+		cur += p
+		out = append(out, Breadcrumb{Name: p, Path: cur})
+	}
+	return out
+}
+
+func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, snapHash string, limit int) ([]BrowseCommit, []string, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	cur := snapHash
+	seen := map[string]struct{}{}
+	metaKeysSet := map[string]struct{}{}
+	var out []BrowseCommit
+
+	for cur != "" && len(out) < limit {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		snap, err := manifest.ReadSnapshot(ctx, st, cur)
+		if err != nil {
+			return nil, nil, err
+		}
+		statuses, _ := hubDB.ListCommitStatuses(ctx, repoID, cur)
+		for k := range snap.Meta {
+			metaKeysSet[k] = struct{}{}
+		}
+		out = append(out, BrowseCommit{
+			Hash:      cur,
+			ShortHash: shortHash(cur),
+			Parents:   snap.Parents,
+			Message:   snap.Message,
+			Author:    snap.DisplayAuthor(),
+			CreatedAt: snap.CreatedAt,
+			Signed:    snap.Signature != nil,
+			Meta:      snap.Meta,
+			Statuses:  statuses,
+		})
+		if len(snap.Parents) == 0 {
+			break
+		}
+		cur = snap.Parents[0]
+	}
+
+	metaKeys := make([]string, 0, len(metaKeysSet))
+	for k := range metaKeysSet {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	return out, metaKeys, nil
+}
+
+func findEntryAtRef(ctx context.Context, st store.Store, branch, filePath string) (*manifest.Entry, string, error) {
+	ref, _, err := manifest.ReadRef(ctx, st, branch)
+	snapHash := branch
+	if err == nil {
+		snapHash = ref.Snapshot
+	}
+	snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
+	if err != nil {
+		return nil, "", err
+	}
+	m, err := manifest.Load(ctx, st, snap.Manifest)
+	if err != nil {
+		return nil, "", err
+	}
+	filePath = strings.Trim(filePath, "/")
+	entries, err := manifest.WalkPrefix(ctx, st, m, filePath)
+	if err != nil {
+		return nil, "", err
+	}
+	for i := range entries {
+		if entries[i].Path == filePath {
+			return &entries[i], snapHash, nil
+		}
+	}
+	return nil, snapHash, store.ErrNotFound
+}
+
+// readEntryBytes materializes up to maxBytes of one file entry directly from
+// blob storage pack byte ranges without cloning the repository.
+func readEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, maxBytes int64) ([]byte, error) {
+	if entry.Size == 0 || len(entry.Chunks) == 0 {
+		return nil, nil
+	}
+	needed := map[string]struct{}{}
+	for _, h := range entry.Chunks {
+		needed[h] = struct{}{}
+	}
+	locs, err := locateChunks(ctx, st, needed)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for _, h := range entry.Chunks {
+		loc, ok := locs[h]
+		if !ok {
+			return nil, fmt.Errorf("hub: chunk %s not found in pack indexes", shortHash(h))
+		}
+		raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
+			Hash:        h,
+			Offset:      loc.Offset,
+			StoredLen:   loc.StoredLen,
+			RawLen:      loc.RawLen,
+			Compression: loc.Compression,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if maxBytes > 0 && int64(buf.Len())+int64(len(raw)) > maxBytes {
+			rem := maxBytes - int64(buf.Len())
+			if rem > 0 {
+				buf.Write(raw[:rem])
+			}
+			break
+		}
+		buf.Write(raw)
+	}
+	return buf.Bytes(), nil
+}
+
+func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{}) (map[string]chunk.Location, error) {
+	infos, err := st.List(ctx, "indexes/")
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]chunk.Location, len(needed))
+	for _, info := range infos {
+		if len(found) == len(needed) {
+			break
+		}
+		rc, _, err := st.Get(ctx, info.Key)
+		if err != nil {
+			return nil, err
+		}
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		idx, err := chunk.ParseIndex(data)
+		if err != nil {
+			continue
+		}
+		for _, p := range idx.Packs {
+			for _, c := range p.Chunks {
+				if _, want := needed[c.Hash]; want {
+					found[c.Hash] = chunk.Location{
+						PackHash:    p.PackHash,
+						Offset:      c.Offset,
+						StoredLen:   c.StoredLen,
+						RawLen:      c.RawLen,
+						Compression: c.Compression,
+					}
+				}
+			}
+		}
+	}
+	return found, nil
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(n)/float64(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}

@@ -1,0 +1,52 @@
+# Local dev stack for furl.dev + hub.furl.dev:
+# - Postgres 17 (lean control plane on 127.0.0.1:5433)
+# - RustFS (S3/R2-compatible blob storage on 127.0.0.1:9000, console on :9001)
+# - Caddy reverse proxy on 127.0.0.1:443 (terminating mkcert TLS for furl.dev
+#   -> furl-web:8081 and hub.furl.dev -> furl-hub:8443)
+#
+# Fixed project name keeps `just dev` 100% idempotent across multiple worktrees.
+name: furl-hub-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: furl
+      POSTGRES_PASSWORD: furl_dev_password
+      POSTGRES_DB: furl_hub
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U furl -d furl_hub"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    volumes:
+      - furl_hub_pgdata:/var/lib/postgresql/data
+
+  rustfs:
+    image: rustfs/rustfs:1.0.3
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - furl_hub_rustfs:/data
+
+  caddy:
+    profiles: ["https-443"]
+    image: caddy:2.9-alpine
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:443:443"
+    volumes:
+      - ./scripts/Caddyfile.dev:/etc/caddy/Caddyfile:ro
+      - ${FURL_DEV_CERT_DIR:-~/.config/furl/dev-certs}:/certs:ro
+    restart: unless-stopped
+
+volumes:
+  furl_hub_pgdata:
+  furl_hub_rustfs:

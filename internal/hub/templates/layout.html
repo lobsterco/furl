@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{.Title}}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --cream: #FBF7EF;
+      --cream-dark: #F4ECDC;
+      --navy: #14213D;
+      --coral: #FF6B4A;
+      --yellow: #FFD166;
+      --teal: #2EC4B6;
+      --sky: #BAE6FD;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--cream);
+      color: var(--navy);
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+    .display { font-family: "Bricolage Grotesque", sans-serif; }
+    .container { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+    header.topbar {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(251,247,239,0.96);
+      backdrop-filter: blur(8px);
+      border-bottom: 2px solid var(--navy);
+    }
+    .topbar-inner {
+      height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-mark {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: var(--yellow); border: 2px solid var(--navy);
+      box-shadow: 2px 2px 0 var(--navy);
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .brand-title { font-family: "Bricolage Grotesque", sans-serif; font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+    .brand-title span { color: var(--coral); }
+    .brand-sub { font-family: "JetBrains Mono", monospace; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.65; display: block; margin-top: -2px; }
+    nav.nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 14px; border-radius: 10px; font-weight: 700; font-size: 13px;
+      border: 2px solid var(--navy); background: #fff; color: var(--navy);
+      box-shadow: 2px 2px 0 var(--navy); cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease;
+    }
+    .btn:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--navy); }
+    .btn-primary { background: var(--teal); }
+    .btn-accent { background: var(--yellow); }
+    .btn-danger { background: var(--coral); color: #fff; }
+    .btn-dark { background: var(--navy); color: var(--cream); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+    .btn-ghost { border-color: transparent; background: transparent; box-shadow: none; }
+    .btn-ghost:hover { background: rgba(20,33,61,0.06); transform: none; box-shadow: none; }
+    main { flex: 1; padding: 28px 0 48px; }
+    footer.foot {
+      border-top: 2px solid var(--navy); background: var(--cream-dark);
+      padding: 20px 0; font-size: 12px; color: rgba(20,33,61,0.72);
+    }
+    .card {
+      background: #fff; border: 2px solid var(--navy); border-radius: 14px;
+      box-shadow: 4px 4px 0 var(--navy); padding: 20px;
+    }
+    .card-flat {
+      background: #fff; border: 2px solid var(--navy); border-radius: 14px; overflow: hidden;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1.5px solid var(--navy); background: var(--cream);
+      font-family: "JetBrains Mono", monospace;
+    }
+    .pill-yellow { background: var(--yellow); }
+    .pill-teal { background: var(--teal); }
+    .pill-coral { background: var(--coral); color: #fff; }
+    .pill-sky { background: var(--sky); }
+    .alert {
+      padding: 12px 14px; border-radius: 10px; border: 2px solid var(--navy);
+      font-size: 13px; font-weight: 600; margin-bottom: 16px;
+    }
+    .alert-err { background: #FFE2DC; color: #7A1A0A; }
+    .alert-ok { background: #D1FAF4; color: #0B4A44; }
+    label.field-label { display: block; font-size: 12px; font-weight: 700; margin-bottom: 5px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.8; }
+    input[type=text], input[type=email], input[type=password], input[type=number], input[type=url], select, textarea {
+      width: 100%; padding: 9px 12px; border-radius: 9px;
+      border: 2px solid var(--navy); background: #fff; color: var(--navy);
+      font: inherit; font-size: 14px;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; box-shadow: 0 0 0 3px var(--yellow); }
+    .form-row { margin-bottom: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    @media (max-width: 760px) { .grid-2 { grid-template-columns: 1fr; } }
+    table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    table.tbl th, table.tbl td { padding: 10px 14px; text-align: left; border-bottom: 1px solid rgba(20,33,61,0.12); }
+    table.tbl th { background: var(--cream-dark); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-family: "JetBrains Mono", monospace; }
+    table.tbl tr:last-child td { border-bottom: none; }
+    table.tbl tbody tr:hover { background: rgba(255,209,102,0.14); }
+    .cmd-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--navy); color: var(--cream); padding: 10px 14px;
+      border-radius: 10px; border: 2px solid var(--navy); font-size: 12.5px;
+      font-family: "JetBrains Mono", monospace; overflow-x: auto;
+    }
+    .tabs { display: flex; gap: 6px; border-bottom: 2px solid var(--navy); margin-bottom: 18px; padding-bottom: 10px; flex-wrap: wrap; }
+    .tab { padding: 6px 12px; border-radius: 8px; font-weight: 700; font-size: 13px; border: 2px solid transparent; }
+    .tab.active { background: var(--yellow); border-color: var(--navy); box-shadow: 2px 2px 0 var(--navy); }
+    .tab:hover:not(.active) { background: rgba(20,33,61,0.07); }
+    .muted { color: rgba(20,33,61,0.65); }
+    pre.code {
+      margin: 0; padding: 16px; overflow-x: auto; background: #0F1A30; color: #FBF7EF;
+      font-size: 12.5px; line-height: 1.55;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark">
+          <svg width="26" height="26" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <path d="M18 5C25 8 28 15 27 21H18V5Z" fill="#FF6B4A" stroke="#14213D" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M16 9C11.5 12 9.5 16.5 10 21H16V9Z" fill="#FBF7EF" stroke="#14213D" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M7 22H29L26.5 29.5C26.1 30.7 25 31.5 23.7 31.5H12.3C11 31.5 9.9 30.7 9.5 29.5L7 22Z" fill="#2EC4B6" stroke="#14213D" stroke-width="2" stroke-linejoin="round"/>
+            <circle cx="14.5" cy="26" r="1.2" fill="#14213D"/>
+            <circle cx="21.5" cy="26" r="1.2" fill="#14213D"/>
+            <path d="M16 28C17 29.2 19 29.2 20 28" stroke="#14213D" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <div>
+          <span class="brand-title">hub.furl<span>.sh</span></span>
+          <span class="brand-sub">Blob-Native VCS Hub</span>
+        </div>
+      </a>
+      <nav class="nav">
+        {{if .User}}
+          <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
+          <a href="/settings/tokens" class="btn btn-ghost btn-sm">Tokens</a>
+          {{if .User.IsAdmin}}
+            <a href="/admin/invites" class="btn btn-accent btn-sm">Invites</a>
+          {{end}}
+          <span class="pill">@{{.User.Handle}}</span>
+          <form method="POST" action="/logout" style="margin:0;">
+            <button type="submit" class="btn btn-ghost btn-sm">Sign out</button>
+          </form>
+        {{else}}
+          <a href="/login" class="btn btn-sm">Sign in</a>
+          <a href="/register" class="btn btn-accent btn-sm">Join with invite</a>
+        {{end}}
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="container">
+      {{template "content" .}}
+    </div>
+  </main>
+
+  <footer class="foot">
+    <div class="container" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+      <div><strong class="display">hub.furl.sh</strong> · Direct-to-R2/S3/GCS data plane · Lean control plane</div>
+      <div class="mono"><a href="{{marketingURL}}" style="text-decoration:underline;">furl.sh</a> · © {{year}}</div>
+    </div>
+  </footer>
+
+  <script>
+    function copyText(text, btn) {
+      navigator.clipboard.writeText(text).then(() => {
+        const old = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => btn.textContent = old, 1400);
+      });
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,220 @@
+// Package db implements the lean Postgres control-plane store for hub.furl.sh.
+//
+// Only identity, invites, auth tokens, repository coordinates, permissions,
+// branch protection rules, stars, pull requests, and commit statuses live in
+// Postgres. All repository blobs, Prolly manifests, snapshots, refs, and cached
+// diffs live directly in object storage (Cloudflare R2 / S3 / GCS).
+package db
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var (
+	ErrNotFound      = errors.New("hub db: not found")
+	ErrConflict      = errors.New("hub db: already exists")
+	ErrInvalidInvite = errors.New("hub db: invite is invalid, expired, or exhausted")
+	ErrInvalidInput  = errors.New("hub db: invalid input")
+)
+
+var (
+	handleRE   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,38}$`)
+	repoNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$`)
+)
+
+// NewID generates a compact vanity ID such as "usr_..." or "rep_...".
+func NewID(prefix string) string {
+	var b [10]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+// ValidateHandle validates a user handle (2-39 ASCII alphanumeric, '-', '_').
+func ValidateHandle(h string) error {
+	h = strings.TrimSpace(h)
+	if !handleRE.MatchString(h) {
+		return ErrInvalidInput
+	}
+	lower := strings.ToLower(h)
+	switch lower {
+	case "api", "auth", "login", "logout", "register", "signup", "settings", "admin",
+		"new", "explore", "stars", "device", "invite", "invites", "static", "health",
+		"healthz", "oembed", "og", "badge", "d", "docs", "install.sh", "favicon.ico":
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+// ValidateRepoName validates a repository name.
+func ValidateRepoName(name string) error {
+	name = strings.TrimSpace(name)
+	if !repoNameRE.MatchString(name) || name == "." || name == ".." {
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+type User struct {
+	ID           string
+	Handle       string
+	Email        string
+	DisplayName  string
+	AvatarURL    string
+	PasswordHash string
+	GitHubID     *int64
+	GitHubLogin  string
+	IsAdmin      bool
+	InvitedBy    string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+type Invite struct {
+	Code       string
+	CreatedBy  string
+	Note       string
+	TargetHint string
+	MaxUses    int
+	Uses       int
+	ExpiresAt  *time.Time
+	RevokedAt  *time.Time
+	CreatedAt  time.Time
+}
+
+func (i Invite) IsActive(now time.Time) bool {
+	if i.RevokedAt != nil {
+		return false
+	}
+	if i.ExpiresAt != nil && now.After(*i.ExpiresAt) {
+		return false
+	}
+	return i.Uses < i.MaxUses
+}
+
+type Session struct {
+	TokenHash  string
+	UserID     string
+	UserAgent  string
+	ExpiresAt  time.Time
+	CreatedAt  time.Time
+	LastSeenAt time.Time
+}
+
+type APIToken struct {
+	ID          string
+	UserID      string
+	Name        string
+	TokenPrefix string
+	TokenHash   string
+	Scopes      string
+	LastUsedAt  *time.Time
+	ExpiresAt   *time.Time
+	RevokedAt   *time.Time
+	CreatedAt   time.Time
+}
+
+type DeviceCode struct {
+	DeviceCodeHash string
+	UserCode       string
+	UserID         string
+	ApprovedAt     *time.Time
+	ConsumedAt     *time.Time
+	ExpiresAt      time.Time
+	CreatedAt      time.Time
+}
+
+type Repo struct {
+	ID               string
+	OwnerID          string
+	OwnerHandle      string
+	Name             string
+	Description      string
+	Visibility       string // "public" | "private"
+	StorageMode      string // "managed" | "byobs"
+	StoragePrefix    string
+	StorageURI       string
+	StorageEndpoint  string
+	StoragePathStyle bool
+	DefaultBranch    string
+	WebhookURL       string
+	StarCount        int
+	LogicalBytes     int64
+	PhysicalBytes    int64
+	LastPushAt       *time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+type Collaborator struct {
+	RepoID     string
+	UserID     string
+	UserHandle string
+	Role       string // "read" | "write" | "admin"
+	CreatedAt  time.Time
+}
+
+type BranchRule struct {
+	ID             string
+	RepoID         string
+	Pattern        string
+	RequirePR      bool
+	AllowForcePush bool
+	RequireSigned  bool
+	CreatedAt      time.Time
+}
+
+type CommitStatus struct {
+	ID           string
+	RepoID       string
+	SnapshotHash string
+	Context      string
+	State        string // "pending" | "success" | "failure" | "error"
+	Description  string
+	TargetURL    string
+	CreatorID    string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+type PullRequest struct {
+	ID             string
+	RepoID         string
+	Number         int
+	Title          string
+	Body           string
+	AuthorID       string
+	AuthorHandle   string
+	HeadBranch     string
+	BaseBranch     string
+	HeadSnapshot   string
+	BaseSnapshot   string
+	State          string // "open" | "merged" | "closed"
+	MergedSnapshot string
+	MergedBy       string
+	MergedAt       *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+type PRComment struct {
+	ID           string
+	PRID         string
+	AuthorID     string
+	AuthorHandle string
+	Body         string
+	CreatedAt    time.Time
+}
+
+type SharedDiff struct {
+	ShortID   string
+	BlobKey   string
+	Title     string
+	CreatedBy string
+	ExpiresAt *time.Time
+	CreatedAt time.Time
+}

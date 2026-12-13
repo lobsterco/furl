@@ -1,0 +1,974 @@
+// Package hub implements the hub.furl.sh control plane, auth server,
+// direct-to-blob Remote Protocol API, and web UI.
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+//go:embed templates/*.html
+var templatesFS embed.FS
+
+// Config configures a furl Hub server.
+type Config struct {
+	DB                 *db.Store
+	ManagedStore       store.Store
+	BaseURL            string // e.g. "https://hub.furl.sh" (inferred from request when empty)
+	SecretKey          []byte
+	InviteOnly         bool
+	PrivateAlpha       bool // when true, require login for all web pages (even public repos)
+	GitHubClientID     string
+	GitHubClientSecret string
+}
+
+// Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
+type Server struct {
+	cfg           Config
+	db            *db.Store
+	managedStore  store.Store
+	secretKey     []byte
+	secureCookies bool
+	templates     map[string]*template.Template
+	mux           *http.ServeMux
+}
+
+// New constructs a Hub Server.
+func New(cfg Config) (*Server, error) {
+	if cfg.DB == nil {
+		return nil, errors.New("hub: Config.DB is required")
+	}
+	secret := cfg.SecretKey
+	if len(secret) < 16 {
+		secret = make([]byte, 32)
+		_, _ = rand.Read(secret)
+	}
+	marketingURL := strings.TrimRight(strings.TrimSpace(os.Getenv("HUB_MARKETING_URL")), "/")
+	if marketingURL == "" {
+		marketingURL = "https://furl.sh"
+	}
+	funcs := template.FuncMap{
+		"year":         func() int { return time.Now().UTC().Year() },
+		"marketingURL": func() string { return marketingURL },
+		"formatBytes":  formatBytes,
+		"shortHash":    shortHash,
+		"timeAgo":      timeAgo,
+		"pathEscape":   url.PathEscape,
+		"metaValue": func(m map[string]string, k string) string {
+			if m == nil {
+				return ""
+			}
+			return m[k]
+		},
+	}
+
+	pageFiles := []string{
+		"home.html",
+		"login.html",
+		"register.html",
+		"device.html",
+		"new_repo.html",
+		"repo.html",
+		"blob.html",
+		"commits.html",
+		"repo_settings.html",
+		"tokens.html",
+		"admin_invites.html",
+	}
+	pages := make(map[string]*template.Template, len(pageFiles))
+	for _, pf := range pageFiles {
+		t, err := template.New("layout.html").Funcs(funcs).ParseFS(
+			templatesFS,
+			"templates/layout.html",
+			"templates/"+pf,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("hub: parse template %s: %w", pf, err)
+		}
+		pages[pf] = t
+	}
+
+	s := &Server{
+		cfg:           cfg,
+		db:            cfg.DB,
+		managedStore:  cfg.ManagedStore,
+		secretKey:     secret,
+		secureCookies: strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
+		templates:     pages,
+		mux:           http.NewServeMux(),
+	}
+	s.routes()
+	return s, nil
+}
+
+// EnsureBootstrapAdmin creates the initial admin user when the users table is
+// empty and handle+password are supplied (e.g., via HUB_ADMIN_HANDLE/PASSWORD).
+func (s *Server) EnsureBootstrapAdmin(ctx context.Context, handle, email, password string) (bool, error) {
+	handle = strings.TrimSpace(handle)
+	if handle == "" || password == "" {
+		return false, nil
+	}
+	n, err := s.db.CountUsers(ctx)
+	if err != nil || n > 0 {
+		return false, err
+	}
+	pwHash, err := HashPassword(password)
+	if err != nil {
+		return false, err
+	}
+	_, err = s.db.CreateUser(ctx, db.CreateUserParams{
+		Handle:       handle,
+		Email:        email,
+		DisplayName:  handle,
+		PasswordHash: pwHash,
+		IsAdmin:      true,
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Server) baseURL(r *http.Request) string {
+	if s.cfg.BaseURL != "" {
+		return strings.TrimRight(s.cfg.BaseURL, "/")
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+// ServeHTTP applies baseline security headers and resolves the authenticated user.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+	u, _ := s.authenticate(r)
+	if u != nil {
+		r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() {
+	// Health
+	s.mux.HandleFunc("GET /health", s.handleHealthz)
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+
+	// Auth (web)
+	s.mux.HandleFunc("GET /login", s.handleLoginPage)
+	s.mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
+	s.mux.HandleFunc("POST /register", s.handleRegisterSubmit)
+	s.mux.HandleFunc("GET /invite/{code}", s.handleInviteRedirect)
+	s.mux.HandleFunc("POST /logout", s.handleLogout)
+	s.mux.HandleFunc("GET /auth/github", s.handleGitHubStart)
+	s.mux.HandleFunc("GET /auth/github/callback", s.handleGitHubCallback)
+	s.mux.HandleFunc("GET /device", s.handleDevicePage)
+	s.mux.HandleFunc("POST /device", s.handleDeviceApprove)
+
+	// Auth & Repo JSON API
+	s.mux.HandleFunc("GET /api/v1/whoami", s.handleAPIWhoami)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAPIPasswordLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/device/start", s.handleAPIDeviceStart)
+	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
+	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-put", s.handleAPISignPut)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/objects/blob", s.handleAPIBlob)
+	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/objects/blob", s.handleAPIBlob)
+	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/objects/cas/{key...}", s.handleAPIObjectCAS)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/objects", s.handleAPIListObjects)
+	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/objects/{key...}", s.handleAPIDeleteObject)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/refs/{ref...}", s.handleAPIGetRef)
+	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/refs/{ref...}", s.handleAPIPutRef)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIPostStatus)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
+
+	// Web UI — Dashboard, Tokens, Invites, Repo creation
+	s.mux.HandleFunc("GET /{$}", s.handleHome)
+	s.mux.HandleFunc("GET /new", s.handleNewRepoPage)
+	s.mux.HandleFunc("POST /new", s.handleNewRepoSubmit)
+	s.mux.HandleFunc("GET /settings/tokens", s.handleTokensPage)
+	s.mux.HandleFunc("POST /settings/tokens", s.handleTokenCreate)
+	s.mux.HandleFunc("POST /settings/tokens/{id}/revoke", s.handleTokenRevoke)
+	s.mux.HandleFunc("GET /admin/invites", s.handleAdminInvitesPage)
+	s.mux.HandleFunc("POST /admin/invites", s.handleAdminInviteCreate)
+	s.mux.HandleFunc("POST /admin/invites/{code}/revoke", s.handleAdminInviteRevoke)
+
+	// Web UI — Repository pages
+	s.mux.HandleFunc("GET /{owner}/{repo}", s.handleRepoTree)
+	s.mux.HandleFunc("GET /{owner}/{repo}/tree/{ref}/{path...}", s.handleRepoTree)
+	s.mux.HandleFunc("GET /{owner}/{repo}/tree/{ref}", s.handleRepoTree)
+	s.mux.HandleFunc("GET /{owner}/{repo}/blob/{ref}/{path...}", s.handleRepoBlob)
+	s.mux.HandleFunc("GET /{owner}/{repo}/raw/{ref}/{path...}", s.handleRepoRaw)
+	s.mux.HandleFunc("GET /{owner}/{repo}/commits/{ref}", s.handleRepoCommits)
+	s.mux.HandleFunc("GET /{owner}/{repo}/commits", s.handleRepoCommits)
+	s.mux.HandleFunc("POST /{owner}/{repo}/star", s.handleRepoStar)
+	s.mux.HandleFunc("GET /{owner}/{repo}/settings", s.handleRepoSettingsPage)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings", s.handleRepoSettingsSave)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators", s.handleRepoCollabAdd)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators/{userID}/remove", s.handleRepoCollabRemove)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches", s.handleRepoBranchRuleAdd)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
+	s.mux.HandleFunc("POST /{owner}/{repo}/branches/create", s.handleRepoBranchCreate)
+	s.mux.HandleFunc("POST /{owner}/{repo}/branches/delete", s.handleRepoBranchDelete)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.db.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy", "db": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, data map[string]any) {
+	if data == nil {
+		data = map[string]any{}
+	}
+	if _, ok := data["User"]; !ok {
+		data["User"] = userFromContext(r.Context())
+	}
+	data["BaseURL"] = s.baseURL(r)
+	t, ok := s.templates[page]
+	if !ok {
+		http.Error(w, "template missing", http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "layout.html", data); err != nil {
+		log.Printf("hub: render %s: %v", page, err)
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if s.cfg.PrivateAlpha && u == nil {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	var myRepos, starredRepos, publicRepos []db.Repo
+	if u != nil {
+		myRepos, _ = s.db.ListReposForUser(r.Context(), u.ID)
+		starredRepos, _ = s.db.ListStarredRepos(r.Context(), u.ID)
+	}
+	publicRepos, _ = s.db.ListPublicRepos(r.Context(), 30)
+	s.render(w, r, "home.html", map[string]any{
+		"Title":        "hub.furl.sh — Object-Storage-Native VCS Hub",
+		"MyRepos":      myRepos,
+		"StarredRepos": starredRepos,
+		"PublicRepos":  publicRepos,
+		"InviteOnly":   s.cfg.InviteOnly,
+	})
+}
+
+func (s *Server) handleNewRepoPage(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if u == nil {
+		http.Redirect(w, r, "/login?next=/new", http.StatusSeeOther)
+		return
+	}
+	s.render(w, r, "new_repo.html", map[string]any{
+		"Title": "New repository · hub.furl.sh",
+	})
+}
+
+func (s *Server) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil {
+		http.Redirect(w, r, "/login?next=/new", http.StatusSeeOther)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	desc := strings.TrimSpace(r.FormValue("description"))
+	vis := r.FormValue("visibility")
+	if vis != "public" {
+		vis = "private"
+	}
+	mode := r.FormValue("storage_mode")
+	if mode != "byobs" {
+		mode = "managed"
+	}
+	storageURI := strings.TrimSpace(r.FormValue("storage_uri"))
+	storageEndpoint := strings.TrimSpace(r.FormValue("storage_endpoint"))
+	protectMain := r.FormValue("protect_main") == "on"
+
+	renderErr := func(msg string) {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "new_repo.html", map[string]any{
+			"Title":           "New repository · hub.furl.sh",
+			"Error":           msg,
+			"Name":            name,
+			"Description":     desc,
+			"Visibility":      vis,
+			"StorageMode":     mode,
+			"StorageURI":      storageURI,
+			"StorageEndpoint": storageEndpoint,
+		})
+	}
+	if mode == "byobs" && storageURI == "" {
+		renderErr("BYOBS storage URI (e.g. r2://bucket/prefix or s3://bucket/prefix) is required.")
+		return
+	}
+	rp, err := s.db.CreateRepo(r.Context(), db.Repo{
+		OwnerID:         u.ID,
+		Name:            name,
+		Description:     desc,
+		Visibility:      vis,
+		StorageMode:     mode,
+		StorageURI:      storageURI,
+		StorageEndpoint: storageEndpoint,
+		DefaultBranch:   "main",
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			renderErr("You already have a repository with that name.")
+			return
+		}
+		renderErr(err.Error())
+		return
+	}
+	if protectMain {
+		_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
+			RepoID:         rp.ID,
+			Pattern:        "main",
+			RequirePR:      true,
+			AllowForcePush: false,
+		})
+	}
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) lookupRepoWeb(w http.ResponseWriter, r *http.Request, minRole string) (*db.Repo, *db.User, string, bool) {
+	u := userFromContext(r.Context())
+	if s.cfg.PrivateAlpha && u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return nil, nil, "", false
+	}
+	rp, err := s.db.GetRepoByOwnerName(r.Context(), r.PathValue("owner"), r.PathValue("repo"))
+	if err != nil {
+		http.NotFound(w, r)
+		return nil, nil, "", false
+	}
+	role, err := s.db.EffectiveRole(r.Context(), rp, u)
+	if err != nil || !roleAtLeast(role, minRole) {
+		if u == nil {
+			http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			return nil, nil, "", false
+		}
+		if rp.Visibility == "private" && role == "" {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
+		return nil, nil, "", false
+	}
+	return rp, u, role, true
+}
+
+func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	dirPath := r.PathValue("path")
+
+	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	st, err := s.repoStoreFor(r.Context(), rp)
+	var browse *RepoBrowseState
+	var browseErr string
+	if err != nil {
+		browseErr = err.Error()
+		browse = &RepoBrowseState{Empty: true}
+	} else {
+		browse, err = browseRepoTree(r.Context(), st, rp.DefaultBranch, ref, dirPath, rules)
+		if err != nil {
+			browseErr = err.Error()
+			browse = &RepoBrowseState{Empty: true}
+		}
+	}
+	starred := false
+	if u != nil {
+		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+	}
+	var headStatuses []db.CommitStatus
+	if browse != nil && browse.SnapshotHash != "" {
+		headStatuses, _ = s.db.ListCommitStatuses(r.Context(), rp.ID, browse.SnapshotHash)
+	}
+	s.render(w, r, "repo.html", map[string]any{
+		"Title":        fmt.Sprintf("%s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Repo":         rp,
+		"Role":         role,
+		"IsAdmin":      role == "admin",
+		"CanWrite":     roleAtLeast(role, "write"),
+		"Starred":      starred,
+		"Browse":       browse,
+		"BrowseErr":    browseErr,
+		"HeadStatuses": headStatuses,
+		"RemoteURI":    fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+		"ActiveTab":    "code",
+	})
+}
+
+func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	filePath := strings.Trim(r.PathValue("path"), "/")
+	st, err := s.repoStoreFor(r.Context(), rp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	entry, snapHash, err := findEntryAtRef(r.Context(), st, ref, filePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	const maxPreviewBytes = 512 << 10
+	ext := strings.ToLower(path.Ext(filePath))
+	isImage := ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".svg"
+	var textPreview string
+	var truncated, isBinary bool
+
+	if !isImage && !entry.IsSymlink() {
+		raw, rerr := readEntryBytes(r.Context(), st, *entry, maxPreviewBytes+1)
+		if rerr == nil {
+			if int64(len(raw)) > maxPreviewBytes {
+				raw = raw[:maxPreviewBytes]
+				truncated = true
+			}
+			if !bytes.ContainsRune(raw, 0) && utf8.Valid(raw) {
+				textPreview = string(raw)
+			} else {
+				isBinary = true
+			}
+		}
+	}
+	starred := false
+	if u != nil {
+		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+	}
+	s.render(w, r, "blob.html", map[string]any{
+		"Title":       fmt.Sprintf("%s · %s/%s · hub.furl.sh", filePath, rp.OwnerHandle, rp.Name),
+		"Repo":        rp,
+		"Role":        role,
+		"IsAdmin":     role == "admin",
+		"Starred":     starred,
+		"Ref":         ref,
+		"Snapshot":    snapHash,
+		"Entry":       entry,
+		"Breadcrumbs": buildBreadcrumbs(filePath),
+		"IsImage":     isImage,
+		"IsBinary":    isBinary,
+		"Truncated":   truncated,
+		"TextPreview": textPreview,
+		"RawURL":      fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(ref), filePath),
+		"RemoteURI":   fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+		"ActiveTab":   "code",
+	})
+}
+
+func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	filePath := strings.Trim(r.PathValue("path"), "/")
+	st, err := s.repoStoreFor(r.Context(), rp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	entry, _, err := findEntryAtRef(r.Context(), st, ref, filePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	const maxDirectDownload = 64 << 20
+	if entry.Size > maxDirectDownload {
+		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
+		return
+	}
+	data, err := readEntryBytes(r.Context(), st, *entry, maxDirectDownload)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	ct := http.DetectContentType(data)
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".svg":
+		// Serve SVG safely as download/attachment to prevent XSS.
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", path.Base(filePath)))
+		ct = "image/svg+xml"
+	case ".png":
+		ct = "image/png"
+	case ".jpg", ".jpeg":
+		ct = "image/jpeg"
+	case ".webp":
+		ct = "image/webp"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	if ref == "" {
+		ref = rp.DefaultBranch
+	}
+	st, err := s.repoStoreFor(r.Context(), rp)
+	var commits []BrowseCommit
+	var metaKeys []string
+	var branches []BrowseBranch
+	if err == nil {
+		rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+		branches, _ = listRepoBranches(r.Context(), st, rules)
+		snapHash := ref
+		if rf, _, rerr := manifest.ReadRef(r.Context(), st, ref); rerr == nil {
+			snapHash = rf.Snapshot
+		}
+		if snapHash != "" {
+			commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp.ID, snapHash, 50)
+		}
+	}
+	starred := false
+	if u != nil {
+		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+	}
+	s.render(w, r, "commits.html", map[string]any{
+		"Title":     fmt.Sprintf("Commits · %s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Repo":      rp,
+		"Role":      role,
+		"IsAdmin":   role == "admin",
+		"Starred":   starred,
+		"Branch":    ref,
+		"Branches":  branches,
+		"Commits":   commits,
+		"MetaKeys":  metaKeys,
+		"ActiveTab": "commits",
+	})
+}
+
+func (s *Server) handleRepoStar(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, u, _, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	if u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(fmt.Sprintf("/%s/%s", rp.OwnerHandle, rp.Name)), http.StatusSeeOther)
+		return
+	}
+	_, _, _ = s.db.ToggleStar(r.Context(), u.ID, rp.ID)
+	back := r.Header.Get("Referer")
+	if back == "" {
+		back = fmt.Sprintf("/%s/%s", rp.OwnerHandle, rp.Name)
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// --- Repo Settings, Collaborators & Branch Controls ---
+
+func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) {
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	collabs, _ := s.db.ListCollaborators(r.Context(), rp.ID)
+	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	var branches []BrowseBranch
+	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
+		branches, _ = listRepoBranches(r.Context(), st, rules)
+	}
+	starred := false
+	if u != nil {
+		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+	}
+	s.render(w, r, "repo_settings.html", map[string]any{
+		"Title":         fmt.Sprintf("Settings · %s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Repo":          rp,
+		"Role":          role,
+		"IsAdmin":       true,
+		"Starred":       starred,
+		"Collaborators": collabs,
+		"BranchRules":   rules,
+		"Branches":      branches,
+		"Flash":         r.URL.Query().Get("msg"),
+		"Error":         r.URL.Query().Get("err"),
+		"ActiveTab":     "settings",
+	})
+}
+
+func (s *Server) handleRepoSettingsSave(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	vis := r.FormValue("visibility")
+	if vis != "public" {
+		vis = "private"
+	}
+	defBranch := strings.TrimSpace(r.FormValue("default_branch"))
+	if defBranch == "" {
+		defBranch = "main"
+	}
+	_ = s.db.UpdateRepoSettings(r.Context(), rp.ID, strings.TrimSpace(r.FormValue("description")), vis, defBranch, strings.TrimSpace(r.FormValue("webhook_url")))
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Settings+saved", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoCollabAdd(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	handle := strings.TrimSpace(r.FormValue("handle"))
+	role := r.FormValue("role")
+	if role != "read" && role != "write" && role != "admin" {
+		role = "write"
+	}
+	target, err := s.db.GetUserByHandle(r.Context(), handle)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("User "+handle+" not found")), http.StatusSeeOther)
+		return
+	}
+	_ = s.db.UpsertCollaborator(r.Context(), rp.ID, target.ID, role)
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Updated collaborator "+target.Handle)), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoCollabRemove(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = s.db.RemoveCollaborator(r.Context(), rp.ID, r.PathValue("userID"))
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Collaborator+removed", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	pattern := strings.TrimSpace(r.FormValue("pattern"))
+	if pattern == "" {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Branch+pattern+is+required", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
+	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
+		RepoID:         rp.ID,
+		Pattern:        pattern,
+		RequirePR:      r.FormValue("require_pr") == "on",
+		AllowForcePush: r.FormValue("allow_force_push") == "on",
+		RequireSigned:  r.FormValue("require_signed") == "on",
+	})
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Saved branch rule "+pattern)), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoBranchRuleDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = s.db.DeleteBranchRule(r.Context(), rp.ID, r.PathValue("ruleID"))
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Branch+rule+removed", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoBranchCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, u, _, ok := s.lookupRepoWeb(w, r, "write")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	newBranch := strings.TrimSpace(r.FormValue("name"))
+	fromBranch := strings.TrimSpace(r.FormValue("from"))
+	if err := store.ValidateRefName(newBranch); err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Invalid+branch+name", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
+	st, err := s.repoStoreFor(r.Context(), rp)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(err.Error())), http.StatusSeeOther)
+		return
+	}
+	srcRef, _, err := manifest.ReadRef(r.Context(), st, fromBranch)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Source branch not found")), http.StatusSeeOther)
+		return
+	}
+	_, err = manifest.WriteRef(r.Context(), st, newBranch, manifest.Ref{
+		Snapshot:  srcRef.Snapshot,
+		UpdatedAt: time.Now().UTC(),
+		UpdatedBy: u.Handle,
+	}, "")
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(err.Error())), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/tree/%s", rp.OwnerHandle, rp.Name, url.PathEscape(newBranch)), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoBranchDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "write")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	branch := strings.TrimSpace(r.FormValue("name"))
+	if branch == "" || branch == rp.DefaultBranch {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+default+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
+	if rules, _ := s.db.ListBranchRules(r.Context(), rp.ID); len(rules) > 0 {
+		for _, rule := range rules {
+			if matchBranchPattern(rule.Pattern, branch) {
+				http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+protected+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+				return
+			}
+		}
+	}
+	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
+		_ = st.Delete(r.Context(), "refs/branches/"+branch)
+	}
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Deleted branch "+branch)), http.StatusSeeOther)
+}
+
+// --- Personal Access Tokens & Admin Invites ---
+
+func (s *Server) handleTokensPage(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if u == nil {
+		http.Redirect(w, r, "/login?next=/settings/tokens", http.StatusSeeOther)
+		return
+	}
+	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
+	s.render(w, r, "tokens.html", map[string]any{
+		"Title":         "Access tokens · hub.furl.sh",
+		"Tokens":        tokens,
+		"GitHubEnabled": s.githubEnabled(),
+	})
+}
+
+func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil {
+		http.Redirect(w, r, "/login?next=/settings/tokens", http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = "personal-token"
+	}
+	plain, prefix, hash := NewAPIToken()
+	_, _ = s.db.CreateAPIToken(r.Context(), db.APIToken{
+		UserID:      u.ID,
+		Name:        name,
+		TokenPrefix: prefix,
+		TokenHash:   hash,
+		Scopes:      "repo:write",
+	})
+	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
+	s.render(w, r, "tokens.html", map[string]any{
+		"Title":         "Access tokens · hub.furl.sh",
+		"Tokens":        tokens,
+		"NewToken":      plain,
+		"GitHubEnabled": s.githubEnabled(),
+	})
+}
+
+func (s *Server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	_ = s.db.RevokeAPIToken(r.Context(), u.ID, r.PathValue("id"))
+	http.Redirect(w, r, "/settings/tokens", http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminInvitesPage(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	invites, _ := s.db.ListInvites(r.Context())
+	s.render(w, r, "admin_invites.html", map[string]any{
+		"Title":   "Invites · hub.furl.sh",
+		"Invites": invites,
+		"NewCode": r.URL.Query().Get("new"),
+	})
+}
+
+func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	maxUses, _ := strconv.Atoi(r.FormValue("max_uses"))
+	if maxUses <= 0 {
+		maxUses = 1
+	}
+	inv, err := s.db.CreateInvite(r.Context(), db.Invite{
+		CreatedBy:  u.ID,
+		Note:       strings.TrimSpace(r.FormValue("note")),
+		TargetHint: strings.TrimSpace(r.FormValue("target_hint")),
+		MaxUses:    maxUses,
+	})
+	if err != nil {
+		http.Error(w, "could not create invite", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code), http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminInviteRevoke(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	_ = s.db.RevokeInvite(r.Context(), r.PathValue("code"))
+	http.Redirect(w, r, "/admin/invites", http.StatusSeeOther)
+}
+
+// --- Helpers ---
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func timeAgo(v any) string {
+	var t time.Time
+	switch x := v.(type) {
+	case time.Time:
+		t = x
+	case *time.Time:
+		if x != nil {
+			t = *x
+		}
+	}
+	if t.IsZero() {
+		return "never"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.UTC().Format("2006-01-02")
+	}
+}

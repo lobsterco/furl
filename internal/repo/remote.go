@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -59,6 +60,17 @@ func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Sto
 		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
 	case strings.HasPrefix(uri, "gs://"):
 		st, err := store.NewGCS(ctx, uri, rc.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+	case store.IsHubURI(uri):
+		ref, err := store.ParseHubURI(uri)
+		if err != nil {
+			return nil, err
+		}
+		tok := config.LookupHubToken(ref.Host)
+		st, err := store.NewHub(uri, tok, nil)
 		if err != nil {
 			return nil, err
 		}

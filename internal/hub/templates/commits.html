@@ -1,0 +1,59 @@
+{{define "content"}}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+  <h1 class="display mono" style="margin:0;font-size:26px;">
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · Commits
+  </h1>
+  <select aria-label="Branch" style="width:auto;padding:6px 10px;font-weight:700;" class="mono" onchange="window.location='/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/' + encodeURIComponent(this.value)">
+    {{range .Branches}}
+      <option value="{{.Name}}" {{if eq .Name $.Branch}}selected{{end}}>{{.Name}}</option>
+    {{end}}
+  </select>
+</div>
+
+<div class="tabs">
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/{{pathEscape .Branch}}" class="tab">Code &amp; Data</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}" class="tab active">Commits</a>
+  {{if .IsAdmin}}
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab">Settings &amp; Branches</a>
+  {{end}}
+</div>
+
+<div class="card-flat">
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th>Snapshot</th>
+        <th>Message</th>
+        <th>Author</th>
+        {{range .MetaKeys}}<th>{{.}}</th>{{end}}
+        <th>Checks</th>
+        <th>When</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Commits}}
+        <tr>
+          <td class="mono" style="font-weight:700;">
+            <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}" style="text-decoration:underline;">{{.ShortHash}}</a>
+            {{if .Signed}}<span class="pill pill-teal" style="margin-left:4px;">sig</span>{{end}}
+          </td>
+          <td style="font-weight:600;">{{.Message}}</td>
+          <td class="muted" style="font-size:12.5px;">{{.Author}}</td>
+          {{$c := .}}
+          {{range $.MetaKeys}}
+            <td class="mono" style="font-size:12px;">{{metaValue $c.Meta .}}</td>
+          {{end}}
+          <td>
+            {{range .Statuses}}
+              <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
+            {{end}}
+          </td>
+          <td class="muted" style="font-size:12px;white-space:nowrap;">{{timeAgo .CreatedAt}}</td>
+        </tr>
+      {{else}}
+        <tr><td colspan="6" class="muted">No commits on this branch yet.</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

@@ -83,6 +83,62 @@ type ConditionalProber interface {
 	ProbeConditionalWrites(ctx context.Context) error
 }
 
+// PresignedRequest describes a short-lived direct-to-object-storage HTTP
+// request minted by a backend that supports presigning (S3 / R2).
+type PresignedRequest struct {
+	URL     string            `json:"url"`
+	Method  string            `json:"method"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// Presigner is implemented by object-storage backends that can mint
+// direct-to-bucket presigned URLs so clients transfer packs without proxying
+// through an intermediate server.
+type Presigner interface {
+	PresignGet(ctx context.Context, key string, ttl time.Duration) (PresignedRequest, error)
+	PresignPutIfAbsent(ctx context.Context, key string, ttl time.Duration) (PresignedRequest, error)
+}
+
+// SubStorer derives a prefix-isolated child Store reusing the parent's
+// underlying client and credentials.
+type SubStorer interface {
+	Sub(prefix string) (Store, error)
+}
+
+// AsPresigner unwraps wrapper stores (such as RetryStore) to locate an
+// underlying Presigner implementation.
+func AsPresigner(s Store) (Presigner, bool) {
+	for s != nil {
+		if p, ok := s.(Presigner); ok {
+			return p, true
+		}
+		u, ok := s.(interface{ Unwrap() Store })
+		if !ok {
+			return nil, false
+		}
+		s = u.Unwrap()
+	}
+	return nil, false
+}
+
+// SubStore derives a prefix-isolated child store from s.
+func SubStore(s Store, prefix string) (Store, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, err
+	}
+	for cur := s; cur != nil; {
+		if ss, ok := cur.(SubStorer); ok {
+			return ss.Sub(prefix)
+		}
+		u, ok := cur.(interface{ Unwrap() Store })
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
+	}
+	return nil, errors.New("store: backend does not support prefix sub-stores")
+}
+
 // ValidateKey enforces the shared key namespace: POSIX-style relative paths,
 // no empty or dot segments, no backslashes, no control characters.
 func ValidateKey(key string) error {

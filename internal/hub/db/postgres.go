@@ -1,0 +1,857 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+// Store wraps a pgx connection pool for the furl Hub control plane.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// Open connects to Postgres and applies embedded Goose migrations.
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	if strings.TrimSpace(databaseURL) == "" {
+		return nil, fmt.Errorf("hub db: DATABASE_URL is required")
+	}
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("hub db: parse database url: %w", err)
+	}
+	cfg.MaxConns = 16
+	cfg.MinConns = 1
+	cfg.MaxConnLifetime = 30 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("hub db: connect: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("hub db: ping: %w", err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &Store{pool: pool}, nil
+}
+
+// Migrate runs embedded Goose migrations up to the latest version.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	sqlDB := stdlib.OpenDBFromPool(pool)
+	defer func() { _ = sqlDB.Close() }()
+
+	goose.SetBaseFS(migrationsFS)
+	goose.SetLogger(goose.NopLogger())
+	if err := goose.SetDialect("postgres"); err != nil {
+		return fmt.Errorf("hub db: goose dialect: %w", err)
+	}
+	if err := goose.UpContext(ctx, sqlDB, "migrations"); err != nil {
+		return fmt.Errorf("hub db: migrate: %w", err)
+	}
+	return nil
+}
+
+// Close closes the underlying pool.
+func (s *Store) Close() {
+	if s != nil && s.pool != nil {
+		s.pool.Close()
+	}
+}
+
+// Ping verifies database connectivity.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
+func mapPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return ErrConflict
+	}
+	return err
+}
+
+func nullString(s string) *string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	v := strings.TrimSpace(s)
+	return &v
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// --- Users & Invites ---
+
+type CreateUserParams struct {
+	Handle       string
+	Email        string
+	DisplayName  string
+	AvatarURL    string
+	PasswordHash string
+	GitHubID     *int64
+	GitHubLogin  string
+	IsAdmin      bool
+	InviteCode   string // optional; atomically consumed inside the same tx when non-empty
+}
+
+// CreateUser registers a user and (if InviteCode != "") atomically consumes
+// the invite code inside a single transaction.
+func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, error) {
+	handle := strings.TrimSpace(p.Handle)
+	if err := ValidateHandle(handle); err != nil {
+		return nil, fmt.Errorf("%w: invalid handle %q", err, p.Handle)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var invitedBy *string
+	if code := strings.TrimSpace(p.InviteCode); code != "" {
+		var creator *string
+		err := tx.QueryRow(ctx, `
+			UPDATE invites
+			SET uses = uses + 1
+			WHERE code = $1
+			  AND revoked_at IS NULL
+			  AND (expires_at IS NULL OR expires_at > now())
+			  AND uses < max_uses
+			RETURNING created_by
+		`, code).Scan(&creator)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrInvalidInvite
+			}
+			return nil, err
+		}
+		invitedBy = creator
+	}
+
+	u := User{
+		ID:           NewID("usr"),
+		Handle:       handle,
+		Email:        strings.TrimSpace(p.Email),
+		DisplayName:  strings.TrimSpace(p.DisplayName),
+		AvatarURL:    strings.TrimSpace(p.AvatarURL),
+		PasswordHash: p.PasswordHash,
+		GitHubID:     p.GitHubID,
+		GitHubLogin:  strings.TrimSpace(p.GitHubLogin),
+		IsAdmin:      p.IsAdmin,
+		InvitedBy:    derefString(invitedBy),
+	}
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (id, handle, email, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		RETURNING created_at, updated_at
+	`, u.ID, u.Handle, nullString(u.Email), u.DisplayName, u.AvatarURL, nullString(u.PasswordHash),
+		u.GitHubID, nullString(u.GitHubLogin), u.IsAdmin, invitedBy).Scan(&u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func scanUser(row pgx.Row) (*User, error) {
+	var (
+		u         User
+		email     *string
+		pwHash    *string
+		ghLogin   *string
+		invitedBy *string
+	)
+	err := row.Scan(
+		&u.ID, &u.Handle, &email, &u.DisplayName, &u.AvatarURL,
+		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
+		&u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u.Email = derefString(email)
+	u.PasswordHash = derefString(pwHash)
+	u.GitHubLogin = derefString(ghLogin)
+	u.InvitedBy = derefString(invitedBy)
+	return &u, nil
+}
+
+const userColumns = `id, handle, email, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, created_at, updated_at`
+
+func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id))
+}
+
+func (s *Store) GetUserByHandle(ctx context.Context, handle string) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE lower(handle) = lower($1)`, strings.TrimSpace(handle)))
+}
+
+func (s *Store) GetUserByLogin(ctx context.Context, login string) (*User, error) {
+	login = strings.TrimSpace(login)
+	return scanUser(s.pool.QueryRow(ctx, `
+		SELECT `+userColumns+` FROM users
+		WHERE lower(handle) = lower($1) OR lower(email) = lower($1)
+		LIMIT 1
+	`, login))
+}
+
+func (s *Store) GetUserByGitHubID(ctx context.Context, ghID int64) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE github_id = $1`, ghID))
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Store) LinkGitHubAccount(ctx context.Context, userID string, ghID int64, ghLogin, avatarURL string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE users
+		SET github_id = $2,
+		    github_login = $3,
+		    avatar_url = CASE WHEN avatar_url = '' THEN $4 ELSE avatar_url END,
+		    updated_at = now()
+		WHERE id = $1
+	`, userID, ghID, ghLogin, avatarURL)
+	return mapPGError(err)
+}
+
+// CreateInvite inserts a new invite code.
+func (s *Store) CreateInvite(ctx context.Context, inv Invite) (*Invite, error) {
+	if inv.Code == "" {
+		inv.Code = NewID("inv")
+	}
+	if inv.MaxUses <= 0 {
+		inv.MaxUses = 1
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO invites (code, created_by, note, target_hint, max_uses, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING uses, created_at
+	`, inv.Code, nullString(inv.CreatedBy), inv.Note, inv.TargetHint, inv.MaxUses, inv.ExpiresAt).
+		Scan(&inv.Uses, &inv.CreatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &inv, nil
+}
+
+func (s *Store) GetInvite(ctx context.Context, code string) (*Invite, error) {
+	var (
+		inv       Invite
+		createdBy *string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
+		FROM invites WHERE code = $1
+	`, strings.TrimSpace(code)).Scan(
+		&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
+		&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	inv.CreatedBy = derefString(createdBy)
+	return &inv, nil
+}
+
+func (s *Store) ListInvites(ctx context.Context) ([]Invite, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
+		FROM invites ORDER BY created_at DESC LIMIT 200
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Invite
+	for rows.Next() {
+		var inv Invite
+		var createdBy *string
+		if err := rows.Scan(&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
+			&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		inv.CreatedBy = derefString(createdBy)
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RevokeInvite(ctx context.Context, code string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE invites SET revoked_at = now() WHERE code = $1 AND revoked_at IS NULL`, code)
+	return err
+}
+
+// --- Sessions, API Tokens & CLI Device Codes ---
+
+func (s *Store) CreateSession(ctx context.Context, tokenHash, userID, userAgent string, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, user_id, user_agent, expires_at)
+		VALUES ($1, $2, $3, $4)
+	`, tokenHash, userID, userAgent, expiresAt)
+	return err
+}
+
+func (s *Store) GetUserBySessionHash(ctx context.Context, tokenHash string) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `
+		SELECT u.id, u.handle, u.email, u.display_name, u.avatar_url,
+		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
+		       u.created_at, u.updated_at
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at > now()
+	`, tokenHash))
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, tokenHash)
+	return err
+}
+
+func (s *Store) CreateAPIToken(ctx context.Context, t APIToken) (*APIToken, error) {
+	if t.ID == "" {
+		t.ID = NewID("tok")
+	}
+	if t.Scopes == "" {
+		t.Scopes = "repo:write"
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING created_at
+	`, t.ID, t.UserID, t.Name, t.TokenPrefix, t.TokenHash, t.Scopes, t.ExpiresAt).Scan(&t.CreatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &t, nil
+}
+
+func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*User, *APIToken, error) {
+	var (
+		u         User
+		tok       APIToken
+		email     *string
+		pwHash    *string
+		ghLogin   *string
+		invitedBy *string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.id, u.handle, u.email, u.display_name, u.avatar_url,
+		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
+		       u.created_at, u.updated_at,
+		       t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scopes,
+		       t.last_used_at, t.expires_at, t.revoked_at, t.created_at
+		FROM api_tokens t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = $1
+		  AND t.revoked_at IS NULL
+		  AND (t.expires_at IS NULL OR t.expires_at > now())
+	`, tokenHash).Scan(
+		&u.ID, &u.Handle, &email, &u.DisplayName, &u.AvatarURL,
+		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
+		&u.CreatedAt, &u.UpdatedAt,
+		&tok.ID, &tok.UserID, &tok.Name, &tok.TokenPrefix, &tok.TokenHash, &tok.Scopes,
+		&tok.LastUsedAt, &tok.ExpiresAt, &tok.RevokedAt, &tok.CreatedAt,
+	)
+	if err != nil {
+		return nil, nil, mapPGError(err)
+	}
+	u.Email = derefString(email)
+	u.PasswordHash = derefString(pwHash)
+	u.GitHubLogin = derefString(ghLogin)
+	u.InvitedBy = derefString(invitedBy)
+	_, _ = s.pool.Exec(ctx, `UPDATE api_tokens SET last_used_at = now() WHERE id = $1`, tok.ID)
+	return &u, &tok, nil
+}
+
+func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]APIToken, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, name, token_prefix, token_hash, scopes, last_used_at, expires_at, revoked_at, created_at
+		FROM api_tokens
+		WHERE user_id = $1 AND revoked_at IS NULL
+		ORDER BY created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []APIToken
+	for rows.Next() {
+		var t APIToken
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.TokenPrefix, &t.TokenHash, &t.Scopes,
+			&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RevokeAPIToken(ctx context.Context, userID, tokenID string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE api_tokens SET revoked_at = now()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+	`, tokenID, userID)
+	return err
+}
+
+func (s *Store) CreateDeviceCode(ctx context.Context, deviceCodeHash, userCode string, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO device_codes (device_code_hash, user_code, expires_at)
+		VALUES ($1, $2, $3)
+	`, deviceCodeHash, strings.ToUpper(strings.TrimSpace(userCode)), expiresAt)
+	return mapPGError(err)
+}
+
+func (s *Store) ApproveDeviceCode(ctx context.Context, userCode, userID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE device_codes
+		SET user_id = $2, approved_at = now()
+		WHERE user_code = $1
+		  AND approved_at IS NULL
+		  AND consumed_at IS NULL
+		  AND expires_at > now()
+	`, strings.ToUpper(strings.TrimSpace(userCode)), userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ConsumeApprovedDeviceCode atomically consumes an approved device code and
+// returns the approving user's ID. Returns (userID, approved, err).
+func (s *Store) ConsumeApprovedDeviceCode(ctx context.Context, deviceCodeHash string) (string, bool, error) {
+	var userID *string
+	err := s.pool.QueryRow(ctx, `
+		UPDATE device_codes
+		SET consumed_at = now()
+		WHERE device_code_hash = $1
+		  AND approved_at IS NOT NULL
+		  AND consumed_at IS NULL
+		  AND expires_at > now()
+		RETURNING user_id
+	`, deviceCodeHash).Scan(&userID)
+	if err == nil {
+		return derefString(userID), true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", false, err
+	}
+	// Check whether the device code still exists and is merely pending.
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM device_codes
+			WHERE device_code_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+		)
+	`, deviceCodeHash).Scan(&exists); err != nil {
+		return "", false, err
+	}
+	if !exists {
+		return "", false, ErrNotFound
+	}
+	return "", false, nil
+}
+
+// --- Repositories, Collaborators, Branch Rules, Stars & Statuses ---
+
+func (s *Store) CreateRepo(ctx context.Context, r Repo) (*Repo, error) {
+	r.Name = strings.TrimSpace(r.Name)
+	if err := ValidateRepoName(r.Name); err != nil {
+		return nil, fmt.Errorf("%w: invalid repository name %q", err, r.Name)
+	}
+	if r.ID == "" {
+		r.ID = NewID("rep")
+	}
+	if r.Visibility == "" {
+		r.Visibility = "private"
+	}
+	if r.StorageMode == "" {
+		r.StorageMode = "managed"
+	}
+	if r.StorageMode == "managed" && r.StoragePrefix == "" {
+		r.StoragePrefix = "repos/" + r.ID
+	}
+	if r.DefaultBranch == "" {
+		r.DefaultBranch = "main"
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO repos (
+			id, owner_id, name, description, visibility, storage_mode,
+			storage_prefix, storage_uri, storage_endpoint, storage_path_style,
+			default_branch, webhook_url
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		RETURNING created_at, updated_at
+	`, r.ID, r.OwnerID, r.Name, r.Description, r.Visibility, r.StorageMode,
+		r.StoragePrefix, r.StorageURI, r.StorageEndpoint, r.StoragePathStyle,
+		r.DefaultBranch, r.WebhookURL).Scan(&r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return s.GetRepoByID(ctx, r.ID)
+}
+
+const repoSelect = `
+	SELECT r.id, r.owner_id, u.handle, r.name, r.description, r.visibility,
+	       r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
+	       r.default_branch, r.webhook_url, r.star_count, r.logical_bytes, r.physical_bytes,
+	       r.last_push_at, r.created_at, r.updated_at
+	FROM repos r
+	JOIN users u ON u.id = r.owner_id
+`
+
+func scanRepo(row pgx.Row) (*Repo, error) {
+	var r Repo
+	err := row.Scan(
+		&r.ID, &r.OwnerID, &r.OwnerHandle, &r.Name, &r.Description, &r.Visibility,
+		&r.StorageMode, &r.StoragePrefix, &r.StorageURI, &r.StorageEndpoint, &r.StoragePathStyle,
+		&r.DefaultBranch, &r.WebhookURL, &r.StarCount, &r.LogicalBytes, &r.PhysicalBytes,
+		&r.LastPushAt, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &r, nil
+}
+
+func (s *Store) GetRepoByID(ctx context.Context, id string) (*Repo, error) {
+	return scanRepo(s.pool.QueryRow(ctx, repoSelect+` WHERE r.id = $1`, id))
+}
+
+func (s *Store) GetRepoByOwnerName(ctx context.Context, ownerHandle, repoName string) (*Repo, error) {
+	return scanRepo(s.pool.QueryRow(ctx, repoSelect+` WHERE lower(u.handle) = lower($1) AND lower(r.name) = lower($2)`,
+		strings.TrimSpace(ownerHandle), strings.TrimSpace(repoName)))
+}
+
+func (s *Store) ListReposForUser(ctx context.Context, userID string) ([]Repo, error) {
+	rows, err := s.pool.Query(ctx, repoSelect+`
+		WHERE r.owner_id = $1
+		   OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1)
+		ORDER BY coalesce(r.last_push_at, r.updated_at) DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Repo
+	for rows.Next() {
+		r, err := scanRepo(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListPublicRepos(ctx context.Context, limit int) ([]Repo, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, repoSelect+`
+		WHERE r.visibility = 'public'
+		ORDER BY r.star_count DESC, coalesce(r.last_push_at, r.updated_at) DESC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Repo
+	for rows.Next() {
+		r, err := scanRepo(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListStarredRepos(ctx context.Context, userID string) ([]Repo, error) {
+	rows, err := s.pool.Query(ctx, repoSelect+`
+		JOIN stars st ON st.repo_id = r.id
+		WHERE st.user_id = $1
+		ORDER BY st.created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Repo
+	for rows.Next() {
+		r, err := scanRepo(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateRepoSettings(ctx context.Context, repoID, description, visibility, defaultBranch, webhookURL string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE repos
+		SET description = $2,
+		    visibility = $3,
+		    default_branch = $4,
+		    webhook_url = $5,
+		    updated_at = now()
+		WHERE id = $1
+	`, repoID, description, visibility, defaultBranch, webhookURL)
+	return err
+}
+
+func (s *Store) TouchRepoPush(ctx context.Context, repoID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE repos SET last_push_at = now(), updated_at = now() WHERE id = $1`, repoID)
+	return err
+}
+
+func (s *Store) UpdateRepoStats(ctx context.Context, repoID string, logicalBytes, physicalBytes int64) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE repos SET logical_bytes = $2, physical_bytes = $3, updated_at = now() WHERE id = $1
+	`, repoID, logicalBytes, physicalBytes)
+	return err
+}
+
+func (s *Store) DeleteRepo(ctx context.Context, repoID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM repos WHERE id = $1`, repoID)
+	return err
+}
+
+// EffectiveRole returns "admin", "write", "read", or "" for userID on repo.
+func (s *Store) EffectiveRole(ctx context.Context, repo *Repo, user *User) (string, error) {
+	if user != nil {
+		if user.IsAdmin || repo.OwnerID == user.ID {
+			return "admin", nil
+		}
+		var role string
+		err := s.pool.QueryRow(ctx, `
+			SELECT role FROM repo_collaborators WHERE repo_id = $1 AND user_id = $2
+		`, repo.ID, user.ID).Scan(&role)
+		if err == nil {
+			return role, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+	}
+	if repo.Visibility == "public" {
+		return "read", nil
+	}
+	return "", nil
+}
+
+func (s *Store) UpsertCollaborator(ctx context.Context, repoID, userID, role string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO repo_collaborators (repo_id, user_id, role)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (repo_id, user_id) DO UPDATE SET role = EXCLUDED.role
+	`, repoID, userID, role)
+	return err
+}
+
+func (s *Store) RemoveCollaborator(ctx context.Context, repoID, userID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM repo_collaborators WHERE repo_id = $1 AND user_id = $2`, repoID, userID)
+	return err
+}
+
+func (s *Store) ListCollaborators(ctx context.Context, repoID string) ([]Collaborator, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.repo_id, c.user_id, u.handle, c.role, c.created_at
+		FROM repo_collaborators c
+		JOIN users u ON u.id = c.user_id
+		WHERE c.repo_id = $1
+		ORDER BY lower(u.handle)
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Collaborator
+	for rows.Next() {
+		var c Collaborator
+		if err := rows.Scan(&c.RepoID, &c.UserID, &c.UserHandle, &c.Role, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// --- Branch Rules ---
+
+func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchRule, error) {
+	if rule.ID == "" {
+		rule.ID = NewID("brl")
+	}
+	rule.Pattern = strings.TrimSpace(rule.Pattern)
+	if rule.Pattern == "" {
+		return nil, ErrInvalidInput
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (repo_id, pattern) DO UPDATE
+		SET require_pr = EXCLUDED.require_pr,
+		    allow_force_push = EXCLUDED.allow_force_push,
+		    require_signed = EXCLUDED.require_signed
+		RETURNING id, created_at
+	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned).
+		Scan(&rule.ID, &rule.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &rule, nil
+}
+
+func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRule, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, created_at
+		FROM branch_rules
+		WHERE repo_id = $1
+		ORDER BY pattern ASC
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BranchRule
+	for rows.Next() {
+		var r BranchRule
+		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteBranchRule(ctx context.Context, repoID, ruleID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM branch_rules WHERE id = $1 AND repo_id = $2`, ruleID, repoID)
+	return err
+}
+
+// --- Stars ---
+
+func (s *Store) ToggleStar(ctx context.Context, userID, repoID string) (starred bool, count int, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM stars WHERE user_id = $1 AND repo_id = $2`, userID, repoID)
+	if err != nil {
+		return false, 0, err
+	}
+	if tag.RowsAffected() > 0 {
+		err = tx.QueryRow(ctx, `UPDATE repos SET star_count = GREATEST(star_count - 1, 0) WHERE id = $1 RETURNING star_count`, repoID).Scan(&count)
+		if err != nil {
+			return false, 0, err
+		}
+		return false, count, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO stars (user_id, repo_id) VALUES ($1, $2)`, userID, repoID); err != nil {
+		return false, 0, err
+	}
+	if err := tx.QueryRow(ctx, `UPDATE repos SET star_count = star_count + 1 WHERE id = $1 RETURNING star_count`, repoID).Scan(&count); err != nil {
+		return false, 0, err
+	}
+	return true, count, tx.Commit(ctx)
+}
+
+func (s *Store) IsStarred(ctx context.Context, userID, repoID string) (bool, error) {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM stars WHERE user_id = $1 AND repo_id = $2)`, userID, repoID).Scan(&ok)
+	return ok, err
+}
+
+// --- Commit Statuses ---
+
+func (s *Store) UpsertCommitStatus(ctx context.Context, st CommitStatus) (*CommitStatus, error) {
+	if st.ID == "" {
+		st.ID = NewID("cst")
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO commit_statuses (id, repo_id, snapshot_hash, context, state, description, target_url, creator_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (repo_id, snapshot_hash, context) DO UPDATE
+		SET state = EXCLUDED.state,
+		    description = EXCLUDED.description,
+		    target_url = EXCLUDED.target_url,
+		    creator_id = EXCLUDED.creator_id,
+		    updated_at = now()
+		RETURNING id, created_at, updated_at
+	`, st.ID, st.RepoID, st.SnapshotHash, st.Context, st.State, st.Description, st.TargetURL, nullString(st.CreatorID)).
+		Scan(&st.ID, &st.CreatedAt, &st.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (s *Store) ListCommitStatuses(ctx context.Context, repoID, snapshotHash string) ([]CommitStatus, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, repo_id, snapshot_hash, context, state, description, target_url, creator_id, created_at, updated_at
+		FROM commit_statuses
+		WHERE repo_id = $1 AND snapshot_hash = $2
+		ORDER BY context ASC
+	`, repoID, snapshotHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CommitStatus
+	for rows.Next() {
+		var cs CommitStatus
+		var creator *string
+		if err := rows.Scan(&cs.ID, &cs.RepoID, &cs.SnapshotHash, &cs.Context, &cs.State,
+			&cs.Description, &cs.TargetURL, &creator, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
+			return nil, err
+		}
+		cs.CreatorID = derefString(creator)
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}

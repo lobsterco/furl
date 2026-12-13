@@ -93,9 +93,17 @@ func main() {
 		}
 	}()
 
-	log.Printf("furl.sh listening on %s (backend=%s)", server.DisplayURL(*addr), st.Backend())
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("listen: %v", err)
+	tlsCert := strings.TrimSpace(os.Getenv("FURL_TLS_CERT"))
+	tlsKey := strings.TrimSpace(os.Getenv("FURL_TLS_KEY"))
+	log.Printf("furl.sh listening on %s (backend=%s, tls=%v)", server.DisplayURL(*addr), st.Backend(), tlsCert != "" && tlsKey != "")
+	var listenErr error
+	if tlsCert != "" && tlsKey != "" {
+		listenErr = httpSrv.ListenAndServeTLS(tlsCert, tlsKey)
+	} else {
+		listenErr = httpSrv.ListenAndServe()
+	}
+	if listenErr != nil && listenErr != http.ErrServerClosed {
+		log.Fatalf("listen: %v", listenErr)
 	}
 	<-shutDone
 }

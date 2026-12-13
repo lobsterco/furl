@@ -1,0 +1,158 @@
+package hub
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+)
+
+const (
+	argonTime    = 1
+	argonMemory  = 64 * 1024 // 64 MiB
+	argonThreads = 4
+	argonKeyLen  = 32
+	argonSaltLen = 16
+)
+
+// HashPassword hashes a plaintext password with Argon2id and a random 16-byte
+// salt, returning a standard PHC string.
+func HashPassword(password string) (string, error) {
+	if len(password) < 8 {
+		return "", errors.New("password must be at least 8 characters")
+	}
+	salt := make([]byte, argonSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	hash := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version,
+		argonMemory,
+		argonTime,
+		argonThreads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(hash),
+	), nil
+}
+
+// VerifyPassword verifies a plaintext password against a stored Argon2id PHC hash.
+func VerifyPassword(password, encoded string) bool {
+	if encoded == "" || password == "" {
+		return false
+	}
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	var mem, t uint32
+	var threads uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &threads); err != nil {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil {
+		return false
+	}
+	want, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, t, mem, threads, uint32(len(want)))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// HashToken returns the hex SHA-256 digest of a bearer/session/device secret.
+func HashToken(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// NewSessionToken returns (plaintextCookieValue, sha256Hash).
+func NewSessionToken() (plain, hash string) {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	plain = base64.RawURLEncoding.EncodeToString(b)
+	return plain, HashToken(plain)
+}
+
+// NewAPIToken returns (plaintextToken, prefix, sha256Hash).
+func NewAPIToken() (plain, prefix, hash string) {
+	raw := randomHex(24)
+	plain = "furl_" + raw
+	prefix = "furl_" + raw[:8]
+	return plain, prefix, HashToken(plain)
+}
+
+const userCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+// NewDeviceCodes returns (deviceSecret, deviceHash, humanUserCode like "ABCD-EFGH").
+func NewDeviceCodes() (deviceSecret, deviceHash, userCode string) {
+	deviceSecret = randomHex(24)
+	deviceHash = HashToken(deviceSecret)
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	var chars [8]byte
+	for i := range chars {
+		chars[i] = userCodeAlphabet[int(raw[i])%len(userCodeAlphabet)]
+	}
+	userCode = string(chars[:4]) + "-" + string(chars[4:])
+	return deviceSecret, deviceHash, userCode
+}
+
+// SignBlobToken mints an HMAC-SHA256 signature for fallback localfs blob URLs
+// when the underlying object store does not support native S3/R2 presigning.
+func SignBlobToken(secret []byte, repoID, method, key string, expiresUnix int64) string {
+	mac := hmac.New(sha256.New, secret)
+	fmt.Fprintf(mac, "%s\n%s\n%s\n%d", repoID, method, key, expiresUnix)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyBlobToken validates an HMAC-SHA256 fallback blob signature and expiry.
+func VerifyBlobToken(secret []byte, repoID, method, key, expStr, sig string) bool {
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	want := SignBlobToken(secret, repoID, method, key, exp)
+	return subtle.ConstantTimeCompare([]byte(want), []byte(sig)) == 1
+}
+
+// SignState signs a short-lived OAuth state payload with HMAC-SHA256.
+func SignState(secret []byte, payload string) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyState validates and decodes a signed OAuth state token.
+func VerifyState(secret []byte, token string) (string, bool) {
+	p64, _, ok := strings.Cut(token, ".")
+	if !ok {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(p64)
+	if err != nil {
+		return "", false
+	}
+	want := SignState(secret, string(raw))
+	if subtle.ConstantTimeCompare([]byte(want), []byte(token)) != 1 {
+		return "", false
+	}
+	return string(raw), true
+}

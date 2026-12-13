@@ -1,0 +1,34 @@
+{{define "content"}}
+<div style="max-width:440px;margin:24px auto;">
+  <div class="card">
+    <h1 class="display" style="margin:0 0 6px;font-size:26px;">Sign in to hub.furl.sh</h1>
+    <p class="muted" style="margin:0 0 18px;font-size:13.5px;">Use your username &amp; password or GitHub account.</p>
+
+    {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+
+    {{if .GitHubEnabled}}
+      <a href="/auth/github{{if .Next}}?next={{.Next}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;">
+        Continue with GitHub
+      </a>
+      <div style="text-align:center;font-size:12px;margin-bottom:16px;" class="muted mono">— or sign in with password —</div>
+    {{end}}
+
+    <form method="POST" action="/login">
+      <input type="hidden" name="next" value="{{.Next}}" />
+      <div class="form-row">
+        <label class="field-label" for="username">Username or Email</label>
+        <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required autofocus />
+      </div>
+      <div class="form-row">
+        <label class="field-label" for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Sign in</button>
+    </form>
+
+    <div style="margin-top:16px;padding-top:14px;border-top:1px dashed rgba(20,33,61,0.2);font-size:13px;text-align:center;">
+      Have an invite? <a href="/register" style="font-weight:700;text-decoration:underline;">Create an account →</a>
+    </div>
+  </div>
+</div>
+{{end}}
