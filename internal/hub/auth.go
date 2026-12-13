@@ -121,7 +121,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		flash = "Password updated. Please sign in."
 	}
 	s.render(w, r, "login.html", map[string]any{
-		"Title":         "Sign in · hub.furl.sh",
+		"Title":         "Sign in · furl hub",
 		"Next":          safeNextPath(r.URL.Query().Get("next")),
 		"Flash":         flash,
 		"GitHubEnabled": s.githubEnabled(),
@@ -146,7 +146,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !VerifyPassword(pw, u.PasswordHash) {
 		w.WriteHeader(http.StatusUnauthorized)
 		s.render(w, r, "login.html", map[string]any{
-			"Title":         "Sign in · hub.furl.sh",
+			"Title":         "Sign in · furl hub",
 			"Error":         "Invalid username/email or password.",
 			"Username":      login,
 			"Next":          next,
@@ -158,7 +158,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "login.html", map[string]any{
-			"Title":            "Sign in · hub.furl.sh",
+			"Title":            "Sign in · furl hub",
 			"Error":            "Please verify your email address before signing in. Check your inbox or request a new verification link below.",
 			"NeedsVerifyEmail": u.Email,
 			"Username":         login,
@@ -216,7 +216,7 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 	}
 	invite := strings.TrimSpace(r.URL.Query().Get("invite"))
 	s.render(w, r, "register.html", map[string]any{
-		"Title":                "Create account · hub.furl.sh",
+		"Title":                "Create account · furl hub",
 		"Invite":               invite,
 		"InviteOnly":           s.cfg.InviteOnly,
 		"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
@@ -244,7 +244,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 	renderErr := func(status int, msg string) {
 		w.WriteHeader(status)
 		s.render(w, r, "register.html", map[string]any{
-			"Title":                "Create account · hub.furl.sh",
+			"Title":                "Create account · furl hub",
 			"Error":                msg,
 			"Handle":               handle,
 			"Email":                email,
@@ -316,7 +316,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 
 	if s.cfg.RequireVerifiedEmail {
 		s.render(w, r, "verify_email.html", map[string]any{
-			"Title":   "Check your inbox · hub.furl.sh",
+			"Title":   "Check your inbox · furl hub",
 			"Pending": true,
 			"Email":   u.Email,
 		})
@@ -355,7 +355,7 @@ func (s *Server) handleVerifyEmailPage(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
-			"Title": "Verify email · hub.furl.sh",
+			"Title": "Verify email · furl hub",
 			"Error": "Missing verification token.",
 		})
 		return
@@ -364,13 +364,13 @@ func (s *Server) handleVerifyEmailPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
-			"Title": "Verify email · hub.furl.sh",
+			"Title": "Verify email · furl hub",
 			"Error": "This verification link is invalid or has expired. Request a fresh link from the sign-in page.",
 		})
 		return
 	}
 	s.render(w, r, "verify_email.html", map[string]any{
-		"Title": "Confirm email · hub.furl.sh",
+		"Title": "Confirm email · furl hub",
 		"Token": token,
 		"Email": email,
 	})
@@ -391,7 +391,7 @@ func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
-			"Title": "Verify email · hub.furl.sh",
+			"Title": "Verify email · furl hub",
 			"Error": "This verification link is invalid, expired, or has already been used.",
 		})
 		return
@@ -400,7 +400,7 @@ func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
-			"Title": "Verify email · hub.furl.sh",
+			"Title": "Verify email · furl hub",
 			"Error": "Could not verify email address.",
 		})
 		return
@@ -430,7 +430,7 @@ func (s *Server) handleResendVerifyEmail(w http.ResponseWriter, r *http.Request)
 	}
 	// Anti-enumeration: identical response regardless of whether email exists.
 	s.render(w, r, "verify_email.html", map[string]any{
-		"Title":   "Check your inbox · hub.furl.sh",
+		"Title":   "Check your inbox · furl hub",
 		"Pending": true,
 		"Email":   email,
 	})
@@ -454,7 +454,7 @@ func (s *Server) handleMagicLoginRequest(w http.ResponseWriter, r *http.Request)
 	}
 	// Anti-enumeration: identical response whether or not the account exists.
 	s.render(w, r, "login.html", map[string]any{
-		"Title":         "Sign in · hub.furl.sh",
+		"Title":         "Sign in · furl hub",
 		"Flash":         "If an account exists for that email, we sent a one-time sign-in link. Check your inbox!",
 		"GitHubEnabled": s.githubEnabled(),
 		"InviteOnly":    s.cfg.InviteOnly,
@@ -466,7 +466,7 @@ func (s *Server) handleMagicLoginPage(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
-			"Title": "Sign in link · hub.furl.sh",
+			"Title": "Sign in link · furl hub",
 			"Error": "Missing magic sign-in token.",
 		})
 		return
@@ -475,7 +475,7 @@ func (s *Server) handleMagicLoginPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
-			"Title": "Sign in link · hub.furl.sh",
+			"Title": "Sign in link · furl hub",
 			"Error": "This sign-in link is invalid or has expired. Request a new one from the sign-in page.",
 		})
 		return
@@ -484,13 +484,13 @@ func (s *Server) handleMagicLoginPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
-			"Title": "Sign in link · hub.furl.sh",
+			"Title": "Sign in link · furl hub",
 			"Error": "Account not found.",
 		})
 		return
 	}
 	s.render(w, r, "magic_login.html", map[string]any{
-		"Title":  "Complete sign in · hub.furl.sh",
+		"Title":  "Complete sign in · furl hub",
 		"Token":  token,
 		"Handle": u.Handle,
 		"Email":  email,
@@ -508,7 +508,7 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
-			"Title": "Sign in link · hub.furl.sh",
+			"Title": "Sign in link · furl hub",
 			"Error": "This sign-in link is invalid, expired, or has already been used.",
 		})
 		return
@@ -517,7 +517,7 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 	if err != nil || !strings.EqualFold(u.Email, email) || (s.cfg.RequireVerifiedEmail && !u.IsEmailVerified()) {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
-			"Title": "Sign in link · hub.furl.sh",
+			"Title": "Sign in link · furl hub",
 			"Error": "Could not complete sign-in for this email.",
 		})
 		return
@@ -531,7 +531,7 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "forgot_password.html", map[string]any{
-		"Title": "Forgot password · hub.furl.sh",
+		"Title": "Forgot password · furl hub",
 	})
 }
 
@@ -552,7 +552,7 @@ func (s *Server) handleForgotPasswordSubmit(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	s.render(w, r, "forgot_password.html", map[string]any{
-		"Title": "Check your inbox · hub.furl.sh",
+		"Title": "Check your inbox · furl hub",
 		"Sent":  true,
 	})
 }
@@ -562,7 +562,7 @@ func (s *Server) handleResetPasswordPage(w http.ResponseWriter, r *http.Request)
 	if token == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Reset password · hub.furl.sh",
+			"Title": "Reset password · furl hub",
 			"Error": "Missing password reset token.",
 		})
 		return
@@ -570,13 +570,13 @@ func (s *Server) handleResetPasswordPage(w http.ResponseWriter, r *http.Request)
 	if _, _, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "reset_password"); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Reset password · hub.furl.sh",
+			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid or has expired.",
 		})
 		return
 	}
 	s.render(w, r, "reset_password.html", map[string]any{
-		"Title": "Choose a new password · hub.furl.sh",
+		"Title": "Choose a new password · furl hub",
 		"Token": token,
 	})
 }
@@ -594,7 +594,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 	if token == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Reset password · hub.furl.sh",
+			"Title": "Reset password · furl hub",
 			"Error": "Missing password reset token.",
 		})
 		return
@@ -603,7 +603,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 	if _, _, err := s.db.PeekEmailToken(r.Context(), tokenHash, "reset_password"); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Reset password · hub.furl.sh",
+			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid, expired, or has already been used.",
 		})
 		return
@@ -612,7 +612,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Choose a new password · hub.furl.sh",
+			"Title": "Choose a new password · furl hub",
 			"Token": token,
 			"Error": err.Error(),
 		})
@@ -622,7 +622,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
-			"Title": "Reset password · hub.furl.sh",
+			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid, expired, or has already been used.",
 		})
 		return
@@ -830,7 +830,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	} else if linkErr != nil {
 		w.WriteHeader(http.StatusConflict)
 		s.render(w, r, "login.html", map[string]any{
-			"Title":         "Sign in · hub.furl.sh",
+			"Title":         "Sign in · furl hub",
 			"Error":         linkErr.Error(),
 			"GitHubEnabled": true,
 			"InviteOnly":    s.cfg.InviteOnly,
@@ -842,7 +842,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.InviteOnly && strings.TrimSpace(st.Invite) == "" && !ghIsAdmin {
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "register.html", map[string]any{
-			"Title":         "Invite required · hub.furl.sh",
+			"Title":         "Invite required · furl hub",
 			"Error":         "hub.furl.sh is invite-only. Enter your invite code below, then click Continue with GitHub.",
 			"InviteOnly":    true,
 			"BootstrapOpen": s.isBootstrapOpen(r.Context()),
@@ -886,7 +886,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "register.html", map[string]any{
-			"Title":         "Create account · hub.furl.sh",
+			"Title":         "Create account · furl hub",
 			"Error":         msg,
 			"Invite":        st.Invite,
 			"InviteOnly":    s.cfg.InviteOnly,
@@ -1037,11 +1037,12 @@ func (s *Server) handleAPIDeviceStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_code":      secret,
-		"user_code":        userCode,
-		"verification_uri": s.baseURL(r) + "/device",
-		"expires_in":       600,
-		"interval":         2,
+		"device_code":               secret,
+		"user_code":                 userCode,
+		"verification_uri":          s.baseURL(r) + "/device",
+		"verification_uri_complete": s.baseURL(r) + "/device?code=" + url.QueryEscape(userCode),
+		"expires_in":                600,
+		"interval":                  2,
 	})
 }
 
@@ -1090,15 +1091,21 @@ func (s *Server) handleAPIDevicePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDevicePage(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("code")))
 	u := userFromContext(r.Context())
 	if u == nil {
-		http.Redirect(w, r, "/login?next=/device", http.StatusSeeOther)
+		next := "/device"
+		if code != "" {
+			next = "/device?code=" + url.QueryEscape(code)
+		}
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(next), http.StatusSeeOther)
 		return
 	}
 	s.render(w, r, "device.html", map[string]any{
-		"Title": "Authorize CLI · hub.furl.sh",
-		"User":  u,
-		"Code":  strings.TrimSpace(r.URL.Query().Get("code")),
+		"Title":     "Authorize CLI · furl hub",
+		"User":      u,
+		"Code":      code,
+		"Prefilled": code != "",
 	})
 }
 
@@ -1120,7 +1127,7 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	if err := s.db.ApproveDeviceCode(r.Context(), code, u.ID); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "device.html", map[string]any{
-			"Title": "Authorize CLI · hub.furl.sh",
+			"Title": "Authorize CLI · furl hub",
 			"User":  u,
 			"Code":  code,
 			"Error": "Invalid or expired device code. Check your terminal and try again.",
@@ -1128,7 +1135,7 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, r, "device.html", map[string]any{
-		"Title":    "CLI Authorized · hub.furl.sh",
+		"Title":    "CLI Authorized · furl hub",
 		"User":     u,
 		"Approved": true,
 	})

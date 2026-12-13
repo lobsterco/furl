@@ -3,20 +3,33 @@
   <div class="card">
     <h1 class="display" style="margin:0 0 8px;font-size:26px;">Authorize furl CLI</h1>
     {{if .Approved}}
-      <div class="alert alert-ok">CLI authorized as <strong>@{{.User.Handle}}</strong>! You can return to your terminal now.</div>
+      <div class="alert alert-ok">CLI authorized as <strong>@{{.User.Handle}}</strong>! You can close this tab and return to your terminal.</div>
       <a href="/" class="btn btn-primary" style="width:100%;">Back to Dashboard</a>
     {{else}}
-      <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
-        Enter the code displayed by <code>furl login</code> to grant CLI access for <strong>@{{.User.Handle}}</strong>.
-      </p>
       {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
-      <form method="POST" action="/device">
-        <div class="form-row">
-          <label class="field-label" for="code">Device Code</label>
-          <input id="code" name="code" type="text" class="mono" value="{{.Code}}" placeholder="ABCD-EFGH" style="font-size:20px;letter-spacing:0.12em;text-align:center;text-transform:uppercase;" required autofocus />
+      {{if and .Prefilled (not .Error)}}
+        <p class="muted" style="margin:0 0 14px;font-size:13.5px;">
+          Verify this code matches your terminal to authorize <code>furl</code> CLI access for <strong>@{{.User.Handle}}</strong>:
+        </p>
+        <div class="mono" style="font-size:26px;font-weight:800;letter-spacing:0.14em;text-align:center;padding:14px 16px;margin-bottom:18px;border-radius:12px;background:var(--yellow);border:2px solid var(--navy);box-shadow:3px 3px 0 var(--navy);">
+          {{.Code}}
         </div>
-        <button type="submit" class="btn btn-primary" style="width:100%;">Approve CLI Access</button>
-      </form>
+        <form method="POST" action="/device">
+          <input type="hidden" name="code" value="{{.Code}}" />
+          <button type="submit" class="btn btn-primary" style="width:100%;" autofocus>Confirm &amp; Authorize CLI →</button>
+        </form>
+      {{else}}
+        <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
+          Enter the code displayed by <code>furl login</code> to grant CLI access for <strong>@{{.User.Handle}}</strong>.
+        </p>
+        <form method="POST" action="/device">
+          <div class="form-row">
+            <label class="field-label" for="code">Device Code</label>
+            <input id="code" name="code" type="text" class="mono" value="{{.Code}}" placeholder="ABCD-EFGH" style="font-size:20px;letter-spacing:0.12em;text-align:center;text-transform:uppercase;" required autofocus />
+          </div>
+          <button type="submit" class="btn btn-primary" style="width:100%;">Approve CLI Access</button>
+        </form>
+      {{end}}
     {{end}}
   </div>
 </div>

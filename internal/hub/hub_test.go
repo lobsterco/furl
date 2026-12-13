@@ -199,11 +199,23 @@ func TestHubEndToEndAuthPushCloneBranchProtectionAndBrowse(t *testing.T) {
 		t.Fatalf("device start failed: %v", err)
 	}
 	var devStart struct {
-		DeviceCode string `json:"device_code"`
-		UserCode   string `json:"user_code"`
+		DeviceCode              string `json:"device_code"`
+		UserCode                string `json:"user_code"`
+		VerificationURIComplete string `json:"verification_uri_complete"`
 	}
 	_ = json.NewDecoder(devStartResp.Body).Decode(&devStart)
 	_ = devStartResp.Body.Close()
+	if !strings.HasSuffix(devStart.VerificationURIComplete, "/device?code="+devStart.UserCode) {
+		t.Fatalf("unexpected verification_uri_complete: %q", devStart.VerificationURIComplete)
+	}
+
+	// Verify /favicon.ico, /static/favicon.svg, and clean tab title.
+	favResp, err := ts.Client().Get(ts.URL + "/favicon.ico")
+	if err != nil || favResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /favicon.ico = (%v, %v), want 200", err, favResp.StatusCode)
+	}
+	_ = favResp.Body.Close()
+	assertPageContains(t, ts.Client(), ts.URL+"/login", "<title>Sign in · furl hub</title>", `/static/favicon.svg`)
 
 	// Approve device code as admin, then poll to exchange for a CLI token.
 	if err := pg.ApproveDeviceCode(ctx, devStart.UserCode, admin.ID); err != nil {
@@ -326,11 +338,17 @@ func TestHubEndToEndAuthPushCloneBranchProtectionAndBrowse(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "README.md"), []byte("# Direct push attempt"), 0o644); err != nil {
 		t.Fatalf("write README 2: %v", err)
 	}
-	if _, err := r.Commit(ctx, "try direct push to protected main", nil, false); err != nil {
+	snap2, err := r.Commit(ctx, "try direct push to protected main", nil, false)
+	if err != nil {
 		t.Fatalf("r.Commit 2: %v", err)
 	}
 	if err := r.Push(ctx); !errors.Is(err, store.ErrPermissionDenied) {
 		t.Fatalf("expected ErrPermissionDenied pushing to protected main, got: %v", err)
+	}
+	// Verify preflight rejected BEFORE uploading snap2 to remote blob storage!
+	hubSt, _ := store.NewHub(remoteURI, loginOut.Token, ts.Client())
+	if _, _, gerr := hubSt.Get(ctx, "snapshots/"+snap2+".json"); !errors.Is(gerr, store.ErrNotFound) {
+		t.Fatalf("preflight should have prevented uploading snap2 before rejecting protected main, got err=%v", gerr)
 	}
 
 	// Pushing to a non-protected feature branch must still succeed!

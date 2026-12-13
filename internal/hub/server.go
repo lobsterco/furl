@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -28,6 +29,9 @@ import (
 
 //go:embed templates/*.html
 var templatesFS embed.FS
+
+//go:embed static/*
+var staticEmbedFS embed.FS
 
 // Config configures a furl Hub server.
 type Config struct {
@@ -53,6 +57,7 @@ type Server struct {
 	secretKey     []byte
 	secureCookies bool
 	adminEmails   map[string]struct{}
+	staticFS      fs.FS
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
 }
@@ -129,6 +134,11 @@ func New(cfg Config) (*Server, error) {
 		mailer = LogMailer{}
 	}
 
+	staticSub, err := fs.Sub(staticEmbedFS, "static")
+	if err != nil {
+		return nil, fmt.Errorf("hub: static fs: %w", err)
+	}
+
 	s := &Server{
 		cfg:           cfg,
 		db:            cfg.DB,
@@ -137,6 +147,7 @@ func New(cfg Config) (*Server, error) {
 		secretKey:     secret,
 		secureCookies: strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:   adminEmails,
+		staticFS:      staticSub,
 		templates:     pages,
 		mux:           http.NewServeMux(),
 	}
@@ -212,6 +223,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
+	// Static assets & favicons (use exact /static/{file} so ServeMux precedence beats /{owner}/{repo})
+	s.mux.HandleFunc("GET /static/{file}", s.handleStaticAsset)
+	s.mux.HandleFunc("GET /favicon.ico", s.serveStaticFile("favicon.ico", "image/x-icon"))
+	s.mux.HandleFunc("GET /apple-touch-icon.png", s.serveStaticFile("apple-touch-icon.png", "image/png"))
+
 	// Health
 	s.mux.HandleFunc("GET /health", s.handleHealthz)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -245,6 +261,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
 	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/preflight", s.handleAPIPreflightPush)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-put", s.handleAPISignPut)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/objects/blob", s.handleAPIBlob)
@@ -286,6 +303,36 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/create", s.handleRepoBranchCreate)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/delete", s.handleRepoBranchDelete)
+}
+
+func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
+	name := path.Base(strings.TrimSpace(r.PathValue("file")))
+	var ct string
+	switch name {
+	case "favicon.svg":
+		ct = "image/svg+xml"
+	case "favicon.ico":
+		ct = "image/x-icon"
+	case "favicon-32x32.png", "favicon-16x16.png", "apple-touch-icon.png":
+		ct = "image/png"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	s.serveStaticFile(name, ct)(w, r)
+}
+
+func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := fs.ReadFile(s.staticFS, name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -334,7 +381,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	}
 	publicRepos, _ = s.db.ListPublicRepos(r.Context(), 30)
 	s.render(w, r, "home.html", map[string]any{
-		"Title":        "hub.furl.sh — Object-Storage-Native VCS Hub",
+		"Title":        "furl hub",
 		"MyRepos":      myRepos,
 		"StarredRepos": starredRepos,
 		"PublicRepos":  publicRepos,
@@ -349,7 +396,7 @@ func (s *Server) handleNewRepoPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, r, "new_repo.html", map[string]any{
-		"Title": "New repository · hub.furl.sh",
+		"Title": "New repository · furl hub",
 	})
 }
 
@@ -384,7 +431,7 @@ func (s *Server) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request) {
 	renderErr := func(msg string) {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "new_repo.html", map[string]any{
-			"Title":           "New repository · hub.furl.sh",
+			"Title":           "New repository · furl hub",
 			"Error":           msg,
 			"Name":            name,
 			"Description":     desc,
@@ -491,7 +538,7 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		headStatuses, _ = s.db.ListCommitStatuses(r.Context(), rp.ID, browse.SnapshotHash)
 	}
 	s.render(w, r, "repo.html", map[string]any{
-		"Title":        fmt.Sprintf("%s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Title":        fmt.Sprintf("%s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":         rp,
 		"Role":         role,
 		"IsAdmin":      role == "admin",
@@ -548,7 +595,7 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
 	s.render(w, r, "blob.html", map[string]any{
-		"Title":       fmt.Sprintf("%s · %s/%s · hub.furl.sh", filePath, rp.OwnerHandle, rp.Name),
+		"Title":       fmt.Sprintf("%s · %s/%s · furl hub", filePath, rp.OwnerHandle, rp.Name),
 		"Repo":        rp,
 		"Role":        role,
 		"IsAdmin":     role == "admin",
@@ -648,7 +695,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
 	s.render(w, r, "commits.html", map[string]any{
-		"Title":     fmt.Sprintf("Commits · %s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Title":     fmt.Sprintf("Commits · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":      rp,
 		"Role":      role,
 		"IsAdmin":   role == "admin",
@@ -704,7 +751,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
 	s.render(w, r, "repo_settings.html", map[string]any{
-		"Title":         fmt.Sprintf("Settings · %s/%s · hub.furl.sh", rp.OwnerHandle, rp.Name),
+		"Title":         fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":          rp,
 		"Role":          role,
 		"IsAdmin":       true,
@@ -922,7 +969,7 @@ func (s *Server) handleTokensPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
 	s.render(w, r, "tokens.html", map[string]any{
-		"Title":         "Access tokens · hub.furl.sh",
+		"Title":         "Access tokens · furl hub",
 		"Tokens":        tokens,
 		"GitHubEnabled": s.githubEnabled(),
 	})
@@ -953,7 +1000,7 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	})
 	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
 	s.render(w, r, "tokens.html", map[string]any{
-		"Title":         "Access tokens · hub.furl.sh",
+		"Title":         "Access tokens · furl hub",
 		"Tokens":        tokens,
 		"NewToken":      plain,
 		"GitHubEnabled": s.githubEnabled(),
@@ -983,7 +1030,7 @@ func (s *Server) handleAdminInvitesPage(w http.ResponseWriter, r *http.Request) 
 	invites, _ := s.db.ListInvites(r.Context())
 	users, _ := s.db.ListUsers(r.Context())
 	s.render(w, r, "admin_invites.html", map[string]any{
-		"Title":   "Admin · hub.furl.sh",
+		"Title":   "Admin · furl hub",
 		"Invites": invites,
 		"Users":   users,
 		"NewCode": r.URL.Query().Get("new"),

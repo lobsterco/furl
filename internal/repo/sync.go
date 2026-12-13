@@ -146,14 +146,25 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	if r.Info.Branch == "" {
 		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
 	}
-	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
-		return err
-	}
 
 	branch := r.Info.Branch
 	localRef, _, err := manifest.ReadRef(ctx, r.Local, branch)
 	if err != nil {
 		return fmt.Errorf("repo: read local branch %q: %w", branch, err)
+	}
+
+	// Fast preflight on Hub remotes: fail in one round-trip on protected
+	// branches, read-only repos, or missing signatures before uploading any packs.
+	localSigned := false
+	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Local, localRef.Snapshot, r.Cipher); serr == nil {
+		localSigned = snap.Signature != nil
+	}
+	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
+		return err
+	}
+
+	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
+		return err
 	}
 
 	var checkStore store.Store = r.Content
