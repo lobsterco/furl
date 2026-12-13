@@ -1141,11 +1141,15 @@ func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
 		t.Fatalf("hard reset -f did not restore a.txt: %q", got)
 	}
 
-	// 3. `shell-init` emits FURL_SHELL_WRAPPER=1 across zsh, bash, and fish.
+	// 3. `shell-init` marks wrapped cd calls via FURL_SHELL_WRAPPER across zsh, bash, and fish
+	// without invoking `env ... command` (which breaks on Linux where /usr/bin/command does not exist).
 	for _, sh := range []string{"zsh", "bash", "fish"} {
 		initOut := mustFurl(t, bin, tmp, nil, "shell-init", sh)
-		if !strings.Contains(initOut, "FURL_SHELL_WRAPPER=1") {
-			t.Fatalf("shell-init %s missing FURL_SHELL_WRAPPER=1:\n%s", sh, initOut)
+		if !strings.Contains(initOut, "FURL_SHELL_WRAPPER") {
+			t.Fatalf("shell-init %s missing FURL_SHELL_WRAPPER:\n%s", sh, initOut)
+		}
+		if strings.Contains(initOut, "env FURL_SHELL_WRAPPER=1 command") {
+			t.Fatalf("shell-init %s must not pass builtin `command` to /usr/bin/env:\n%s", sh, initOut)
 		}
 	}
 

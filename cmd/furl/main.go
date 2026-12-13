@@ -941,7 +941,7 @@ func cmdShellInit(args []string) error {
         return $status
       end
     end
-    set -l target (env FURL_SHELL_WRAPPER=1 command furl cd $argv[2..]); or return $status
+    set -l target (begin; set -lx FURL_SHELL_WRAPPER 1; command furl cd $argv[2..]; end); or return $status
     if test -n "$target"
       builtin cd "$target"
     end
@@ -956,7 +956,7 @@ func cmdShellInit(args []string) error {
         return $status
       end
     end
-    set -l target (env FURL_SHELL_WRAPPER=1 command furl branch cd $argv[3..]); or return $status
+    set -l target (begin; set -lx FURL_SHELL_WRAPPER 1; command furl branch cd $argv[3..]; end); or return $status
     if test -n "$target"
       builtin cd "$target"
     end
@@ -1106,7 +1106,7 @@ func cmdPush(args []string) error {
 	ctx, doneProgress := withTTYProgress(context.Background())
 	defer doneProgress()
 	if err := r.PushTo(ctx, remoteName); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "is protected") {
+		if strings.Contains(strings.ToLower(err.Error()), "direct pushes are disabled") {
 			branch := r.Info.Branch
 			if branch == "" {
 				branch = "main"
@@ -1799,7 +1799,7 @@ func cmdReset(args []string) error {
 	if err != nil {
 		return err
 	}
-	if preview.From == preview.To && (!force || !preview.WasDirty) {
+	if preview.From == preview.To && (!force || !preview.WasDirty || *soft) {
 		if *asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")

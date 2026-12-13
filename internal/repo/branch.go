@@ -327,6 +327,9 @@ func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force b
 	if err != nil {
 		return nil, err
 	}
+	if targetSnap == "" {
+		return nil, fmt.Errorf("repo: ref %q has no snapshots yet", trimmed)
+	}
 	dirty, err := r.isDirty(ctx)
 	if err != nil {
 		return nil, err
@@ -361,20 +364,20 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 		return nil, err
 	}
 
-	if r.Remote != nil {
-		_ = r.SyncIndexes(ctx)
-	}
-
-	// Clear any pending merge links/overrides before resetting.
-	r.Info.Merging = nil
-	r.Info.PendingOverrides = nil
-
 	if soft {
-		r.Info.Head = res.To
 		if err := r.setLocalRef(ctx, res.Branch, res.To); err != nil {
 			return nil, err
 		}
+		prevHead := r.Info.Head
+		prevMerging := r.Info.Merging
+		prevOverrides := r.Info.PendingOverrides
+		r.Info.Head = res.To
+		r.Info.Merging = nil
+		r.Info.PendingOverrides = nil
 		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+			r.Info.Head = prevHead
+			r.Info.Merging = prevMerging
+			r.Info.PendingOverrides = prevOverrides
 			return nil, err
 		}
 		if err := r.register(); err != nil {
@@ -383,7 +386,13 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 		return res, nil
 	}
 
+	prevMerging := r.Info.Merging
+	prevOverrides := r.Info.PendingOverrides
+	r.Info.Merging = nil
+	r.Info.PendingOverrides = nil
 	if err := r.applySnapshot(ctx, res.To, r.Info.View, r.Dir); err != nil {
+		r.Info.Merging = prevMerging
+		r.Info.PendingOverrides = prevOverrides
 		return nil, err
 	}
 	if err := r.setLocalRef(ctx, res.Branch, res.To); err != nil {
@@ -405,7 +414,7 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 			}
 		}
 		if len(dirtyTracked) > 0 {
-			n, rerr := r.Restore(ctx, res.To, dirtyTracked)
+			n, rerr := r.Restore(ctx, "HEAD", dirtyTracked)
 			if rerr != nil {
 				return nil, rerr
 			}

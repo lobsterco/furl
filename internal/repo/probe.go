@@ -116,11 +116,17 @@ func ProbeRemoteStore(ctx context.Context, uri string, st store.Store) *ProbeRep
 	missingKey := ".furl-probe-missing-" + tag
 
 	created := false
+	createdMissing := false
 	defer func() {
-		if created {
+		if created || createdMissing {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_ = st.Delete(cleanCtx, probeKey)
+			if created {
+				_ = st.Delete(cleanCtx, probeKey)
+			}
+			if createdMissing {
+				_ = st.Delete(cleanCtx, missingKey)
+			}
 		}
 	}()
 
@@ -196,6 +202,9 @@ func ProbeRemoteStore(ctx context.Context, uri string, st store.Store) *ProbeRep
 	if err == nil {
 		// Missing key with non-empty ETag MUST fail with ErrPreconditionFailed!
 		_, missErr := st.CompareAndSwap(ctx, missingKey, etag2, bytes.NewReader([]byte("ghost")))
+		if missErr == nil {
+			createdMissing = true
+		}
 		if !errors.Is(missErr, store.ErrPreconditionFailed) {
 			err = fmt.Errorf("missing-key CompareAndSwap returned %v, want ErrPreconditionFailed", missErr)
 		}

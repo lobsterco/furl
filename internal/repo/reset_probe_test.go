@@ -30,6 +30,14 @@ func TestResetHardSoftForceAndProtectedMainFlow(t *testing.T) {
 	}
 	defer r.Close()
 
+	// Unborn branch with empty HEAD must refuse Reset("HEAD") cleanly.
+	savedHead := r.Info.Head
+	r.Info.Head = ""
+	if _, err := r.Reset(ctx, "HEAD", false, true); err == nil || !strings.Contains(err.Error(), "no snapshots yet") {
+		t.Fatalf("expected unborn HEAD reset to fail, got %v", err)
+	}
+	r.Info.Head = savedHead
+
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
 	s1 := mustSnap(t, r, "v1")
 	if err := r.Push(ctx); err != nil {
@@ -113,6 +121,22 @@ func (b *brokenCASStore) CompareAndSwap(ctx context.Context, key, expectedETag s
 	return b.Store.PutIfAbsent(ctx, key, r)
 }
 
+type brokenMissingCASStore struct {
+	store.Store
+}
+
+func (b *brokenMissingCASStore) CompareAndSwap(ctx context.Context, key, expectedETag string, r io.Reader) (string, error) {
+	// Enforce If-Match on existing keys, but wrongly create missing keys unconditionally!
+	rc, _, err := b.Store.Get(ctx, key)
+	if rc != nil {
+		_ = rc.Close()
+	}
+	if err == nil {
+		return b.Store.CompareAndSwap(ctx, key, expectedETag, r)
+	}
+	return b.Store.PutIfAbsent(ctx, key, r)
+}
+
 // TestProbeRemoteCompatibleAndIncompatible verifies ProbeRemote passes all 5
 // checks on LocalFS and RustFS (leaving 0 objects behind) and catches a broken
 // S3 endpoint that silently ignores If-Match!
@@ -166,5 +190,19 @@ func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 	leftovers2, _ := local.List(ctx, ".furl-probe-")
 	if len(leftovers2) != 0 {
 		t.Fatalf("failed probe leaked objects: %+v", leftovers2)
+	}
+
+	// 3. Broken missing-key CAS store MUST fail probe AND clean up `.furl-probe-missing-*` too!
+	local3, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRep3 := ProbeRemoteStore(ctx, "s3://broken-missing-cas/test", &brokenMissingCASStore{Store: local3})
+	if badRep3.Compatible {
+		t.Fatalf("expected broken missing-key CAS store to fail probe, got %+v", badRep3)
+	}
+	leftovers3, _ := local3.List(ctx, ".furl-probe-")
+	if len(leftovers3) != 0 {
+		t.Fatalf("failed missing-key CAS probe leaked objects: %+v", leftovers3)
 	}
 }
