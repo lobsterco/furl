@@ -121,7 +121,7 @@ Without --token or --username, starts a browser device-code login flow.
 		verifyURL = baseURL + verifyURL
 	}
 
-	if !*noBrowser && openBrowser(verifyURL) == nil {
+	if !*noBrowser && openBrowserForBase(verifyURL, baseURL) == nil {
 		fmt.Printf("Opened %s in your browser.\nConfirm the code matches:  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
 	} else {
 		fmt.Printf("Open %s in your browser and confirm code:\n\n  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
@@ -297,15 +297,45 @@ type hubDeviceStartResponse struct {
 	Interval                int    `json:"interval"`
 }
 
-func openBrowser(rawURL string) error {
+func validateBrowserURL(rawURL, expectedBaseURL string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", fmt.Errorf("empty URL")
+	}
+	for _, r := range rawURL {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("URL contains whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("unsupported browser URL scheme %q", u.Scheme)
+	}
+	if strings.TrimSpace(expectedBaseURL) != "" {
+		base, err := url.Parse(strings.TrimSpace(expectedBaseURL))
+		if err != nil || !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+			return "", fmt.Errorf("verification URL origin %s://%s does not match Hub %s", u.Scheme, u.Host, expectedBaseURL)
+		}
+	}
+	return u.String(), nil
+}
+
+func openBrowserForBase(rawURL, expectedBaseURL string) error {
+	safeURL, err := validateBrowserURL(rawURL, expectedBaseURL)
+	if err != nil {
+		return err
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", rawURL)
+		cmd = exec.Command("open", safeURL)
 	case "linux":
-		cmd = exec.Command("xdg-open", rawURL)
+		cmd = exec.Command("xdg-open", safeURL)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", safeURL)
 	default:
 		return fmt.Errorf("unsupported platform %s", runtime.GOOS)
 	}

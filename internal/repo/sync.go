@@ -156,7 +156,7 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	// Fast preflight on Hub remotes: fail in one round-trip on protected
 	// branches, read-only repos, or missing signatures before uploading any packs.
 	localSigned := false
-	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Local, localRef.Snapshot, r.Cipher); serr == nil {
+	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, localRef.Snapshot, r.Cipher); serr == nil {
 		localSigned = snap.Signature != nil
 	}
 	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
