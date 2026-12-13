@@ -301,6 +301,130 @@ func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) er
 	return r.register()
 }
 
+// ResetResult summarizes a branch reset operation (or preview before confirmation).
+type ResetResult struct {
+	Branch    string `json:"branch"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	ToMessage string `json:"to_message,omitempty"`
+	Soft      bool   `json:"soft"`
+	WasDirty  bool   `json:"was_dirty,omitempty"`
+	Discarded int    `json:"discarded,omitempty"`
+}
+
+// ResolveResetTarget validates that the checkout can be reset to ref (not
+// detached, ref exists, working tree clean unless soft or force) without
+// mutating refs or files. Used by CLI confirmation prompts and Reset.
+func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force bool) (*ResetResult, error) {
+	if r.Info.Branch == "" {
+		return nil, fmt.Errorf("repo: cannot reset a detached checkout; switch to a branch first (`furl branch switch <name>` or `furl branch new <name> --here`)")
+	}
+	trimmed := strings.Trim(ref, " \t\r\n\v\f")
+	if trimmed == "" {
+		return nil, fmt.Errorf("repo: reset requires a target ref (e.g. `furl reset remote/%s` or a snapshot hash)", r.Info.Branch)
+	}
+	targetSnap, err := r.resolveSnapshot(ctx, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if targetSnap == "" {
+		return nil, fmt.Errorf("repo: ref %q has no snapshots yet", trimmed)
+	}
+	dirty, err := r.isDirty(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if dirty && !soft && !force {
+		return nil, fmt.Errorf("repo: working tree has uncommitted changes; commit them, pass --soft to keep edits on disk, or pass -f/--force to discard")
+	}
+	msg := ""
+	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, targetSnap, r.Cipher); serr == nil {
+		msg = snap.Message
+	}
+	return &ResetResult{
+		Branch:    r.Info.Branch,
+		From:      r.Info.Head,
+		To:        targetSnap,
+		ToMessage: msg,
+		Soft:      soft,
+		WasDirty:  dirty,
+	}, nil
+}
+
+// Reset moves the current local branch ref to targetRef (supporting
+// `remote/<branch>`, `<remote>/<branch>`, branch names, or snapshot hashes).
+//
+// With soft=false (default), updates the working tree to match targetRef
+// (requiring a clean tree unless force=true, in which case tracked dirty edits
+// are discarded). With soft=true, moves only the branch ref and HEAD while
+// keeping working-tree files on disk intact.
+func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*ResetResult, error) {
+	res, err := r.ResolveResetTarget(ctx, targetRef, soft, force)
+	if err != nil {
+		return nil, err
+	}
+
+	if soft {
+		if err := r.setLocalRef(ctx, res.Branch, res.To); err != nil {
+			return nil, err
+		}
+		prevHead := r.Info.Head
+		prevMerging := r.Info.Merging
+		prevOverrides := r.Info.PendingOverrides
+		r.Info.Head = res.To
+		r.Info.Merging = nil
+		r.Info.PendingOverrides = nil
+		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+			r.Info.Head = prevHead
+			r.Info.Merging = prevMerging
+			r.Info.PendingOverrides = prevOverrides
+			return nil, err
+		}
+		if err := r.register(); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+
+	prevMerging := r.Info.Merging
+	prevOverrides := r.Info.PendingOverrides
+	r.Info.Merging = nil
+	r.Info.PendingOverrides = nil
+	if err := r.applySnapshot(ctx, res.To, r.Info.View, r.Dir); err != nil {
+		r.Info.Merging = prevMerging
+		r.Info.PendingOverrides = prevOverrides
+		return nil, err
+	}
+	if err := r.setLocalRef(ctx, res.Branch, res.To); err != nil {
+		return nil, err
+	}
+
+	// When --force is passed on a dirty checkout, also restore any tracked
+	// files that were modified/deleted on disk despite being unchanged between
+	// old HEAD and target snapshot (applySnapshot only rewrites manifest diffs).
+	if force && res.WasDirty {
+		st, serr := r.Status(ctx)
+		if serr != nil {
+			return nil, serr
+		}
+		var dirtyTracked []string
+		for _, ch := range st.Changes {
+			if ch.Status == StatusModified || ch.Status == StatusDeleted {
+				dirtyTracked = append(dirtyTracked, ch.Path)
+			}
+		}
+		if len(dirtyTracked) > 0 {
+			n, rerr := r.Restore(ctx, "HEAD", dirtyTracked)
+			if rerr != nil {
+				return nil, rerr
+			}
+			res.Discarded = n
+		}
+	}
+
+	return res, nil
+}
+
 // EnsureCheckout returns the local directory for branch, creating and
 // materializing a checkout under .furl/work/<branch> if none exists yet (and
 // fetching from the remote when the branch only exists remotely). An empty

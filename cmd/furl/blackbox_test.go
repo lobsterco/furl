@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lobsterco/furl/internal/repo"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -459,6 +460,11 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		{"help", "branch", "fork"},
 		{"help", "restore"},
 		{"restore", "help"},
+		{"help", "reset"},
+		{"reset", "-h"},
+		{"reset", "help"},
+		{"remote", "probe", "-h"},
+		{"help", "remote", "probe"},
 		{"key", "-h"},
 		{"key", "help", "help"},
 		{"help", "key", "help"},
@@ -1035,5 +1041,133 @@ func TestBlackBoxGitMigrationAndCoexistenceHooks(t *testing.T) {
 	dstTree := runGitCmd(expDir, nil, "rev-parse", "HEAD^{tree}")
 	if srcTree != dstTree {
 		t.Fatalf("CLI round-trip tree hash mismatch: %s != %s", srcTree, dstTree)
+	}
+}
+
+func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+
+	// 1. Standalone `furl remote probe` works OUTSIDE any repository (human + JSON).
+	probeStoreDir := filepath.Join(tmp, "standalone-store")
+	probeURI := "file://" + probeStoreDir
+	out := mustFurl(t, bin, tmp, nil, "remote", "probe", probeURI)
+	if !strings.Contains(out, "COMPATIBLE") || !strings.Contains(out, "CAS update") {
+		t.Fatalf("unexpected standalone probe output:\n%s", out)
+	}
+	jsonOut := mustFurl(t, bin, tmp, nil, "remote", "probe", probeURI, "--json")
+	var rep repo.ProbeReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("probe --json invalid JSON: %v\n%s", err, jsonOut)
+	}
+	if !rep.Compatible || len(rep.Checks) != 5 {
+		t.Fatalf("expected compatible 5-check JSON probe report, got %+v", rep)
+	}
+
+	// Failing probe exits non-zero AND emits valid JSON with compatible=false when --json is set.
+	failOut, failErrOut, err := runFurl(t, bin, tmp, nil, "remote", "probe", "ftp://unsupported.invalid/bucket", "--json")
+	if err == nil {
+		t.Fatalf("expected failing probe to exit non-zero; stdout=%q stderr=%q", failOut, failErrOut)
+	}
+	var failRep repo.ProbeReport
+	if jerr := json.Unmarshal([]byte(failOut), &failRep); jerr != nil {
+		t.Fatalf("failed probe --json did not emit valid JSON: %v\nstdout=%s\nstderr=%s", jerr, failOut, failErrOut)
+	}
+	if failRep.Compatible {
+		t.Fatalf("expected compatible=false in failed probe report, got %+v", failRep)
+	}
+
+	// 2. Repo-scoped `furl remote probe` + full `furl reset` workflow.
+	remoteDir := filepath.Join(tmp, "remote-store")
+	repoDir := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+	mustFurl(t, bin, repoDir, nil, "init", "file://"+remoteDir)
+
+	repoProbe := mustFurl(t, bin, repoDir, nil, "remote", "probe")
+	if !strings.Contains(repoProbe, "origin") || !strings.Contains(repoProbe, "COMPATIBLE") {
+		t.Fatalf("unexpected default repo probe output:\n%s", repoProbe)
+	}
+
+	writeDemoFile(t, repoDir, "a.txt", "v1\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "initial commit")
+	mustFurl(t, bin, repoDir, nil, "push")
+
+	// Simulate accidentally committing on main, saving on branch `first`, then rewinding main!
+	writeDemoFile(t, repoDir, "test.csv", "1\n2\n3\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "oops on main")
+	mustFurl(t, bin, repoDir, nil, "branch", "new", "first")
+
+	// Non-interactive `furl reset` without -y must refuse safely.
+	if _, _, err := runFurl(t, bin, repoDir, nil, "reset", "remote/main"); err == nil {
+		t.Fatal("expected non-interactive `furl reset` without -y to fail")
+	}
+
+	// `furl reset remote/main -y` rewinds main cleanly back to remote/main!
+	resetOut := mustFurl(t, bin, repoDir, nil, "reset", "remote/main", "-y")
+	if !strings.Contains(resetOut, "reset main") || !strings.Contains(resetOut, "initial commit") {
+		t.Fatalf("unexpected reset output:\n%s", resetOut)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "test.csv")); !os.IsNotExist(err) {
+		t.Fatalf("expected test.csv removed on main after hard reset, err=%v", err)
+	}
+	// Branch `first` still preserves test.csv untouched!
+	firstCSV, err := os.ReadFile(filepath.Join(repoDir, ".furl", "work", "first", "test.csv"))
+	if err != nil || string(firstCSV) != "1\n2\n3\n" {
+		t.Fatalf("branch first missing test.csv after resetting main: content=%q err=%v", firstCSV, err)
+	}
+
+	// Re-commit on main, then verify `--soft -y --json` keeps files on disk while moving ref!
+	writeDemoFile(t, repoDir, "keep.txt", "keep me\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "temp commit")
+	softJSON := mustFurl(t, bin, repoDir, nil, "reset", "remote/main", "--soft", "-y", "--json")
+	var softRes repo.ResetResult
+	if err := json.Unmarshal([]byte(softJSON), &softRes); err != nil {
+		t.Fatalf("reset --json invalid JSON: %v\n%s", err, softJSON)
+	}
+	if !softRes.Soft || softRes.Branch != "main" {
+		t.Fatalf("unexpected soft reset JSON: %+v", softRes)
+	}
+	if got, err := os.ReadFile(filepath.Join(repoDir, "keep.txt")); err != nil || string(got) != "keep me\n" {
+		t.Fatalf("soft reset did not preserve keep.txt: %q err=%v", got, err)
+	}
+
+	// Dirty tree refuses hard reset without -f, succeeds with -f -y!
+	writeDemoFile(t, repoDir, "a.txt", "dirty\n")
+	if _, _, err := runFurl(t, bin, repoDir, nil, "reset", "remote/main", "-y"); err == nil {
+		t.Fatal("expected dirty hard reset without -f to fail")
+	}
+	mustFurl(t, bin, repoDir, nil, "reset", "remote/main", "-f", "-y")
+	if got, _ := os.ReadFile(filepath.Join(repoDir, "a.txt")); string(got) != "v1\n" {
+		t.Fatalf("hard reset -f did not restore a.txt: %q", got)
+	}
+
+	// 3. `shell-init` marks wrapped cd calls via FURL_SHELL_WRAPPER across zsh, bash, and fish
+	// without invoking `env ... command` (which breaks on Linux where /usr/bin/command does not exist).
+	for _, sh := range []string{"zsh", "bash", "fish"} {
+		initOut := mustFurl(t, bin, tmp, nil, "shell-init", sh)
+		if !strings.Contains(initOut, "FURL_SHELL_WRAPPER") {
+			t.Fatalf("shell-init %s missing FURL_SHELL_WRAPPER:\n%s", sh, initOut)
+		}
+		if strings.Contains(initOut, "env FURL_SHELL_WRAPPER=1 command") {
+			t.Fatalf("shell-init %s must not pass builtin `command` to /usr/bin/env:\n%s", sh, initOut)
+		}
+	}
+
+	// 4. Direct helper checks for CD no-wrapper hint & protected-branch push hint (plain & colored).
+	plain := cliPalette{on: false}
+	colored := cliPalette{on: true}
+	zshHint := formatCDNoWrapperHint("/tmp/work/first", "/bin/zsh", plain)
+	if !strings.Contains(zshHint, "cd /tmp/work/first") || !strings.Contains(zshHint, `eval "$(furl shell-init zsh)"`) {
+		t.Fatalf("unexpected zsh cd hint:\n%s", zshHint)
+	}
+	fishHint := formatCDNoWrapperHint("/tmp/work/first", "/opt/homebrew/bin/fish", colored)
+	if !strings.Contains(fishHint, "furl shell-init fish | source") || !strings.Contains(fishHint, "\x1b[") {
+		t.Fatalf("unexpected colored fish cd hint:\n%s", fishHint)
+	}
+	pushHint := formatProtectedBranchHint("main", "remote/main", colored)
+	if !strings.Contains(pushHint, "furl branch new <name>") ||
+		!strings.Contains(pushHint, "furl reset remote/main") ||
+		!strings.Contains(pushHint, "\x1b[") {
+		t.Fatalf("unexpected colored protected-branch push hint:\n%s", pushHint)
 	}
 }
