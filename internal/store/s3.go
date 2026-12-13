@@ -171,6 +171,9 @@ func (s *S3) trim(k string) string {
 	return strings.TrimPrefix(k, s.prefix+"/")
 }
 
+// Bucket returns the S3/R2 bucket name backing this store.
+func (s *S3) Bucket() string { return s.bucket }
+
 // Sub derives a child S3 store scoped to an additional key prefix while
 // sharing the parent's S3 and presign clients.
 func (s *S3) Sub(prefix string) (Store, error) {

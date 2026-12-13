@@ -420,6 +420,42 @@ func readEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, m
 	return buf.Bytes(), nil
 }
 
+// streamEntryBytes streams file chunks directly to w one chunk at a time so
+// large raw downloads never buffer the entire file in memory.
+func streamEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, w io.Writer) error {
+	if entry.Size == 0 || len(entry.Chunks) == 0 {
+		return nil
+	}
+	needed := map[string]struct{}{}
+	for _, h := range entry.Chunks {
+		needed[h] = struct{}{}
+	}
+	locs, err := locateChunks(ctx, st, needed)
+	if err != nil {
+		return err
+	}
+	for _, h := range entry.Chunks {
+		loc, ok := locs[h]
+		if !ok {
+			return fmt.Errorf("hub: chunk %s not found in pack indexes", shortHash(h))
+		}
+		raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
+			Hash:        h,
+			Offset:      loc.Offset,
+			StoredLen:   loc.StoredLen,
+			RawLen:      loc.RawLen,
+			Compression: loc.Compression,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{}) (map[string]chunk.Location, error) {
 	infos, err := st.List(ctx, "indexes/")
 	if err != nil {

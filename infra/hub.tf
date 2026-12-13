@@ -243,7 +243,7 @@ resource "google_cloud_run_v2_service" "hub" {
       resources {
         limits = {
           cpu    = "1"
-          memory = "512Mi"
+          memory = "1Gi"
         }
         cpu_idle          = true
         startup_cpu_boost = true

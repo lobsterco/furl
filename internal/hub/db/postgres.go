@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"time"
 
@@ -52,17 +53,21 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	return &Store{pool: pool}, nil
 }
 
-// Migrate runs embedded Goose migrations up to the latest version.
+// Migrate runs embedded Goose migrations up to the latest version using an
+// isolated provider instance (safe for concurrent tests).
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	sqlDB := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = sqlDB.Close() }()
 
-	goose.SetBaseFS(migrationsFS)
-	goose.SetLogger(goose.NopLogger())
-	if err := goose.SetDialect("postgres"); err != nil {
-		return fmt.Errorf("hub db: goose dialect: %w", err)
+	subFS, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("hub db: migrations fs: %w", err)
 	}
-	if err := goose.UpContext(ctx, sqlDB, "migrations"); err != nil {
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, subFS)
+	if err != nil {
+		return fmt.Errorf("hub db: goose provider: %w", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("hub db: migrate: %w", err)
 	}
 	return nil
@@ -612,6 +617,11 @@ func (s *Store) ListStarredRepos(ctx context.Context, userID string) ([]Repo, er
 	rows, err := s.pool.Query(ctx, repoSelect+`
 		JOIN stars st ON st.repo_id = r.id
 		WHERE st.user_id = $1
+		  AND (
+		    r.visibility = 'public'
+		    OR r.owner_id = $1
+		    OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1)
+		  )
 		ORDER BY st.created_at DESC
 	`, userID)
 	if err != nil {

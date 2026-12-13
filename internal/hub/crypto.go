@@ -24,6 +24,16 @@ const (
 	argonSaltLen = 16
 )
 
+// argonSem bounds concurrent 64 MiB Argon2id derivations so simultaneous login
+// requests cannot OOM a Cloud Run container.
+var argonSem = make(chan struct{}, 4)
+
+func deriveArgon2(password string, salt []byte, t, mem uint32, threads uint8, keyLen uint32) []byte {
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
+	return argon2.IDKey([]byte(password), salt, t, mem, threads, keyLen)
+}
+
 // HashPassword hashes a plaintext password with Argon2id and a random 16-byte
 // salt, returning a standard PHC string.
 func HashPassword(password string) (string, error) {
@@ -34,7 +44,7 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	hash := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	hash := deriveArgon2(password, salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version,
 		argonMemory,
@@ -59,6 +69,9 @@ func VerifyPassword(password, encoded string) bool {
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &threads); err != nil {
 		return false
 	}
+	if mem == 0 || mem > 256*1024 || t == 0 || t > 10 || threads == 0 || threads > 16 {
+		return false
+	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
 		return false
@@ -67,7 +80,7 @@ func VerifyPassword(password, encoded string) bool {
 	if err != nil || len(want) == 0 {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, t, mem, threads, uint32(len(want)))
+	got := deriveArgon2(password, salt, t, mem, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

@@ -148,10 +148,12 @@ if [ "$USE_TLS" -eq 1 ]; then
     HUB_PORT="$PRIMARY_HUB_PORT"
     WEB_PORT="$PRIMARY_WEB_PORT"
     MODE_LABEL="primary"
-    caddy_running="$(docker compose -f "$COMPOSE_FILE" --profile https-443 ps -q caddy 2>/dev/null || true)"
-    if [ -n "$caddy_running" ] || ! port_in_use 443; then
-      if docker compose -f "$COMPOSE_FILE" --profile https-443 up -d caddy >/dev/null 2>&1; then
-        USING_CADDY=1
+    if [ "$HAS_HOST" -eq 1 ]; then
+      caddy_running="$(docker compose -f "$COMPOSE_FILE" --profile https-443 ps -q caddy 2>/dev/null || true)"
+      if [ -n "$caddy_running" ] || ! port_in_use 443; then
+        if docker compose -f "$COMPOSE_FILE" --profile https-443 up -d caddy >/dev/null 2>&1; then
+          USING_CADDY=1
+        fi
       fi
     fi
     if [ "$USING_CADDY" -eq 1 ]; then

@@ -262,10 +262,16 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 	}
 	invite := strings.TrimSpace(r.URL.Query().Get("invite"))
 	next := safeNextPath(r.URL.Query().Get("next"))
-	payload, _ := json.Marshal(map[string]string{
-		"nonce":  randomHex(12),
-		"invite": invite,
-		"next":   next,
+	payload, _ := json.Marshal(struct {
+		Nonce  string `json:"nonce"`
+		Invite string `json:"invite"`
+		Next   string `json:"next"`
+		Exp    int64  `json:"exp"`
+	}{
+		Nonce:  randomHex(12),
+		Invite: invite,
+		Next:   next,
+		Exp:    time.Now().UTC().Add(10 * time.Minute).Unix(),
 	})
 	signed := SignState(s.secretKey, string(payload))
 	http.SetCookie(w, &http.Cookie{
@@ -294,6 +300,15 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	stateParam := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
 	c, err := r.Cookie(oauthStateCookieName)
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    "",
+		Path:     "/auth/github",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.secureCookies,
+		SameSite: http.SameSiteLaxMode,
+	})
 	if err != nil || c.Value == "" || c.Value != stateParam || code == "" {
 		http.Error(w, "invalid OAuth state", http.StatusBadRequest)
 		return
@@ -306,8 +321,12 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	var st struct {
 		Invite string `json:"invite"`
 		Next   string `json:"next"`
+		Exp    int64  `json:"exp"`
 	}
-	_ = json.Unmarshal([]byte(rawPayload), &st)
+	if err := json.Unmarshal([]byte(rawPayload), &st); err != nil || (st.Exp > 0 && time.Now().UTC().Unix() > st.Exp) {
+		http.Error(w, "expired OAuth state", http.StatusBadRequest)
+		return
+	}
 
 	// Exchange code for access token.
 	form := url.Values{}
@@ -597,7 +616,16 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 
 func safeNextPath(next string) string {
 	next = strings.TrimSpace(next)
-	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
+	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsRune(next, '\\') {
+		return "/"
+	}
+	for _, r := range next {
+		if r < 0x20 || r == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(next)
+	if err != nil || u.Scheme != "" || u.Host != "" {
 		return "/"
 	}
 	return next

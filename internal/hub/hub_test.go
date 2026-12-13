@@ -424,6 +424,180 @@ func TestHubDirectPresignedS3PushClone(t *testing.T) {
 	}
 }
 
+func TestHubSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "sec-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("security-regression-test-secret-32b!"),
+		InviteOnly:   true,
+		PrivateAlpha: true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	if _, err := srv.EnsureBootstrapAdmin(ctx, "taylor", "t@example.com", "adminpass123"); err != nil {
+		t.Fatalf("EnsureBootstrapAdmin: %v", err)
+	}
+	admin, _ := pg.GetUserByHandle(ctx, "taylor")
+	adminTok, aPrefix, aHash := hub.NewAPIToken()
+	_, _ = pg.CreateAPIToken(ctx, db.APIToken{UserID: admin.ID, Name: "admin", TokenPrefix: aPrefix, TokenHash: aHash, Scopes: "repo:write"})
+
+	inv, _ := pg.CreateInvite(ctx, db.Invite{CreatedBy: admin.ID, MaxUses: 1})
+	alicePW, _ := hub.HashPassword("alicepass123")
+	alice, err := pg.CreateUser(ctx, db.CreateUserParams{Handle: "alice", PasswordHash: alicePW, InviteCode: inv.Code})
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	aliceTok, alPrefix, alHash := hub.NewAPIToken()
+	_, _ = pg.CreateAPIToken(ctx, db.APIToken{UserID: alice.ID, Name: "alice", TokenPrefix: alPrefix, TokenHash: alHash, Scopes: "repo:write"})
+
+	rp, err := pg.CreateRepo(ctx, db.Repo{OwnerID: admin.ID, Name: "sec", Visibility: "public", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+
+	// #7: PrivateAlpha blocks unauthenticated /api/v1/* reads even on public repos.
+	unauthResp, err := ts.Client().Get(ts.URL + "/api/v1/repos/taylor/sec")
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("PrivateAlpha unauth API GET = (%v, %v), want 401", err, unauthResp.StatusCode)
+	}
+	_ = unauthResp.Body.Close()
+
+	// #2: BYOBS blocks non-admins, file:// LFI, and private/metadata storage_endpoint SSRF.
+	for _, tc := range []struct {
+		name   string
+		token  string
+		body   string
+		status int
+	}{
+		{"non-admin-byobs", aliceTok, `{"name":"b1","storage_mode":"byobs","storage_uri":"s3://ext-bucket/p"}`, http.StatusForbidden},
+		{"file-lfi", adminTok, `{"name":"b2","storage_mode":"byobs","storage_uri":"file:///etc"}`, http.StatusBadRequest},
+		{"metadata-ssrf", adminTok, `{"name":"b3","storage_mode":"byobs","storage_uri":"s3://ext-bucket/p","storage_endpoint":"http://169.254.169.254/latest"}`, http.StatusBadRequest},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/repos", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil || resp.StatusCode != tc.status {
+			t.Fatalf("BYOBS %s: got status %v (err=%v), want %d", tc.name, resp.StatusCode, err, tc.status)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Push a commit containing an HTML file for #1 (XSS) & #3 (immutable overwrite) & #5 (branch rules).
+	t.Setenv("FURL_HUB_TOKEN", adminTok)
+	srcDir := filepath.Join(t.TempDir(), "sec-src")
+	r, err := repo.Init(srcDir, ts.URL+"/taylor/sec", "", false)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := os.WriteFile(filepath.Join(srcDir, "poc.html"), []byte("<!doctype html><script>alert(1)</script>"), 0o644); err != nil {
+		t.Fatalf("write poc.html: %v", err)
+	}
+	snap1, err := r.Commit(ctx, "add html", nil, false)
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	// #1: /raw/ must sandbox HTML and force download (never inline text/html).
+	rawReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/sec/raw/main/poc.html", nil)
+	rawReq.Header.Set("Authorization", "Bearer "+adminTok)
+	rawResp, err := ts.Client().Do(rawReq)
+	if err != nil || rawResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET raw poc.html failed: err=%v status=%v", err, rawResp.StatusCode)
+	}
+	_ = rawResp.Body.Close()
+	if ct := rawResp.Header.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("raw HTML Content-Type = %q, want application/octet-stream", ct)
+	}
+	if cd := rawResp.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("raw HTML Content-Disposition = %q, want attachment", cd)
+	}
+	if csp := rawResp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("raw HTML CSP = %q, want sandbox", csp)
+	}
+
+	// #3: Disallowed key in sign-put & immutable snapshot overwrite via objects/cas must be rejected.
+	badPutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/repos/taylor/sec/objects/sign-put", strings.NewReader(`{"key":"arbitrary/evil.txt"}`))
+	badPutReq.Header.Set("Authorization", "Bearer "+adminTok)
+	badPutResp, err := ts.Client().Do(badPutReq)
+	if err != nil || badPutResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("sign-put disallowed key = %v (err=%v), want 400", badPutResp.StatusCode, err)
+	}
+	_ = badPutResp.Body.Close()
+
+	casReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/taylor/sec/objects/cas/snapshots/"+snap1+".json", strings.NewReader(`{"tampered":true}`))
+	casReq.Header.Set("Authorization", "Bearer "+adminTok)
+	casReq.Header.Set("If-Match", `"any-etag"`)
+	casResp, err := ts.Client().Do(casReq)
+	if err != nil || casResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("immutable snapshot overwrite via CAS = %v (err=%v), want 403", casResp.StatusCode, err)
+	}
+	_ = casResp.Body.Close()
+
+	// #5: Branch protection rejects malformed ref JSON, stale ETag, and forged dummy signature.
+	_, _ = pg.UpsertBranchRule(ctx, db.BranchRule{RepoID: rp.ID, Pattern: "release/*", RequirePR: false, AllowForcePush: false, RequireSigned: true})
+	malReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/taylor/sec/refs/branches/release/v1", strings.NewReader(`{}`))
+	malReq.Header.Set("Authorization", "Bearer "+adminTok)
+	malReq.Header.Set("If-None-Match", "*")
+	malResp, err := ts.Client().Do(malReq)
+	if err != nil || malResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed protected ref = %v (err=%v), want 400", malResp.StatusCode, err)
+	}
+	_ = malResp.Body.Close()
+
+	// Unsigned snapshot (snap1) must fail require_signed on release/v1.
+	unsigReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/taylor/sec/refs/branches/release/v1", strings.NewReader(`{"snapshot":"`+snap1+`"}`))
+	unsigReq.Header.Set("Authorization", "Bearer "+adminTok)
+	unsigReq.Header.Set("If-None-Match", "*")
+	unsigResp, err := ts.Client().Do(unsigReq)
+	if err != nil || unsigResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unsigned commit on require_signed branch = %v (err=%v), want 403", unsigResp.StatusCode, err)
+	}
+	_ = unsigResp.Body.Close()
+
+	// #6: Cookie-authenticated cross-origin POST to /api/v1/repos must be rejected (CSRF).
+	sessPlain, sessHash := hub.NewSessionToken()
+	_ = pg.CreateSession(ctx, sessHash, admin.ID, "test", rp.CreatedAt.Add(24*60*60*1e9))
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/repos", strings.NewReader(`{"name":"csrf-repo"}`))
+	csrfReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: sessPlain})
+	csrfReq.Header.Set("Origin", "https://evil.furl.sh")
+	csrfResp, err := ts.Client().Do(csrfReq)
+	if err != nil || csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin cookie POST /api/v1/repos = %v (err=%v), want 403", csrfResp.StatusCode, err)
+	}
+	_ = csrfResp.Body.Close()
+
+	// #4: Private/metadata webhook URL rejected on settings save.
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	whReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/sec/settings",
+		strings.NewReader("description=ok&visibility=public&default_branch=main&webhook_url=http://169.254.169.254/latest/meta-data"))
+	whReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	whReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: sessPlain})
+	whResp, err := noRedir.Do(whReq)
+	if err != nil {
+		t.Fatalf("POST settings webhook: %v", err)
+	}
+	_ = whResp.Body.Close()
+	reloaded, _ := pg.GetRepoByID(ctx, rp.ID)
+	if reloaded.WebhookURL != "" {
+		t.Fatalf("private webhook URL was saved: %q", reloaded.WebhookURL)
+	}
+}
+
 func assertPageContains(t *testing.T, client *http.Client, u string, needles ...string) {
 	t.Helper()
 	resp, err := client.Get(u)

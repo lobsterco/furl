@@ -19,8 +19,9 @@ mise exec -- mkcert \
   -key-file "$KEY_FILE" \
   furl.dev "*.furl.dev" localhost 127.0.0.1 ::1
 
-if grep -qE '(^|[[:space:]])furl\.dev([[:space:]]|$)' /etc/hosts; then
-  echo "==> /etc/hosts already has furl.dev"
+if grep -qE '(^|[[:space:]])furl\.dev([[:space:]]|$)' /etc/hosts && \
+   grep -qE '(^|[[:space:]])hub\.furl\.dev([[:space:]]|$)' /etc/hosts; then
+  echo "==> /etc/hosts already has furl.dev and hub.furl.dev"
 else
   echo "==> Adding furl.dev and hub.furl.dev to /etc/hosts (requires sudo)..."
   printf '\n# furl local dev\n127.0.0.1 furl.dev hub.furl.dev\n' | sudo tee -a /etc/hosts >/dev/null

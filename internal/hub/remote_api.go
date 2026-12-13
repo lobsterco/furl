@@ -21,6 +21,52 @@ import (
 
 const presignTTL = 15 * time.Minute
 
+func (s *Server) managedBucketName() string {
+	cur := s.managedStore
+	for cur != nil {
+		if b, ok := cur.(interface{ Bucket() string }); ok {
+			return strings.ToLower(strings.TrimSpace(b.Bucket()))
+		}
+		u, ok := cur.(interface{ Unwrap() store.Store })
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
+	}
+	return ""
+}
+
+// validateBYOBSConfig enforces that BYOBS repositories only target cloud object
+// storage (never local server files via file://), never point at the Hub's own
+// managed bucket, and use safe external HTTPS endpoints.
+func (s *Server) validateBYOBSConfig(rawURI, endpoint string) error {
+	uri := strings.TrimSpace(rawURI)
+	if uri == "" {
+		return errors.New("storage_uri is required for BYOBS repositories")
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		return fmt.Errorf("invalid storage_uri: %w", err)
+	}
+	switch u.Scheme {
+	case "s3", "r2", "gs":
+	default:
+		return fmt.Errorf("unsupported BYOBS scheme %q (allowed: s3://, r2://, gs://)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return errors.New("BYOBS storage_uri must include a bucket name")
+	}
+	if managed := s.managedBucketName(); managed != "" && strings.EqualFold(u.Host, managed) {
+		return errors.New("BYOBS storage_uri cannot reference the Hub's managed storage bucket")
+	}
+	if strings.TrimSpace(endpoint) != "" {
+		if err := validateExternalHTTPSURL(endpoint); err != nil {
+			return fmt.Errorf("invalid storage_endpoint: %w", err)
+		}
+	}
+	return nil
+}
+
 // repoStoreFor resolves the isolated blob Store for a repository without
 // duplicating S3/R2 clients on managed repositories.
 func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, error) {
@@ -29,6 +75,9 @@ func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, er
 			return nil, fmt.Errorf("hub: managed blob store not configured")
 		}
 		return store.SubStore(s.managedStore, rp.StoragePrefix)
+	}
+	if err := s.validateBYOBSConfig(rp.StorageURI, rp.StorageEndpoint); err != nil {
+		return nil, fmt.Errorf("hub: %w", err)
 	}
 	uri := strings.TrimSpace(rp.StorageURI)
 	switch {
@@ -50,8 +99,6 @@ func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, er
 			return nil, err
 		}
 		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
-	case strings.HasPrefix(uri, "file://"):
-		return store.NewLocalFS(strings.TrimPrefix(uri, "file://"))
 	default:
 		return nil, fmt.Errorf("hub: unsupported BYOBS storage URI %q", uri)
 	}
@@ -77,6 +124,10 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 	owner := r.PathValue("owner")
 	repoName := r.PathValue("repo")
 	u := userFromContext(r.Context())
+	if s.cfg.PrivateAlpha && u == nil {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return nil, nil, "", false
+	}
 	rp, err := s.db.GetRepoByOwnerName(r.Context(), owner, repoName)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -104,13 +155,11 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 	return rp, u, role, true
 }
 
-// isImmutableKey defines the key prefixes that clients may upload directly to
-// blob storage via presigned PutIfAbsent URLs. Mutable refs/* are intentionally
-// excluded so every ref mutation passes through Hub branch protection & CAS.
+// isImmutableKey defines the strict allowlist of key prefixes that clients may
+// create directly in blob storage via presigned PutIfAbsent URLs. Mutable
+// refs/* are excluded so every ref mutation passes through Hub branch
+// protection and atomic CAS.
 func isImmutableKey(key string) bool {
-	if strings.HasPrefix(key, "refs/") {
-		return false
-	}
 	return key == "config.json" ||
 		strings.HasPrefix(key, "packs/") ||
 		strings.HasPrefix(key, "indexes/") ||
@@ -118,8 +167,7 @@ func isImmutableKey(key string) bool {
 		strings.HasPrefix(key, "snapshots/") ||
 		strings.HasPrefix(key, "keys/") ||
 		strings.HasPrefix(key, "events/") ||
-		strings.HasPrefix(key, ".furl-probe-") ||
-		!strings.HasPrefix(key, "refs/")
+		strings.HasPrefix(key, ".furl-probe-")
 }
 
 // --- Direct-to-Blob Presign Endpoints ---
@@ -185,7 +233,7 @@ func (s *Server) handleAPISignPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := store.ValidateKey(body.Key); err != nil || !isImmutableKey(body.Key) {
-		writeJSONError(w, http.StatusBadRequest, "invalid or ref-protected object key")
+		writeJSONError(w, http.StatusBadRequest, "invalid or disallowed object key")
 		return
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
@@ -234,6 +282,10 @@ func (s *Server) handleAPIBlob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "invalid or expired blob signature")
 		return
 	}
+	if err := store.ValidateKey(key); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid object key")
+		return
+	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -274,6 +326,10 @@ func (s *Server) handleAPIBlob(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, rc)
 
 	case http.MethodPut:
+		if !isImmutableKey(key) {
+			writeJSONError(w, http.StatusForbidden, "disallowed object key")
+			return
+		}
 		etag, err := st.PutIfAbsent(r.Context(), key, r.Body)
 		if err != nil {
 			writeStoreError(w, err)
@@ -343,18 +399,26 @@ func (s *Server) handleAPIObjectCAS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimPrefix(r.PathValue("key"), "/")
-	if err := store.ValidateKey(key); err != nil || strings.HasPrefix(key, "refs/") {
-		writeJSONError(w, http.StatusBadRequest, "invalid object key")
+	if err := store.ValidateKey(key); err != nil || !isImmutableKey(key) {
+		writeJSONError(w, http.StatusBadRequest, "invalid or disallowed object key")
+		return
+	}
+	expected := strings.Trim(r.Header.Get("If-Match"), `"`)
+	if r.Header.Get("If-None-Match") == "*" {
+		expected = ""
+	}
+	// Content-addressed objects (snapshots, manifests, packs, indexes, keys,
+	// events, config.json) are strictly write-once/immutable; overwriting them
+	// with If-Match would let a collaborator mutate history behind a protected
+	// branch ref. Only ephemeral conditional-write probe keys may overwrite.
+	if expected != "" && !strings.HasPrefix(key, ".furl-probe-") {
+		writeJSONError(w, http.StatusForbidden, "immutable repository objects cannot be overwritten")
 		return
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	expected := strings.Trim(r.Header.Get("If-Match"), `"`)
-	if r.Header.Get("If-None-Match") == "*" {
-		expected = ""
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	if err != nil {
@@ -392,12 +456,15 @@ func (s *Server) handleAPIDeleteObject(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("cannot delete default branch %q", branch))
 			return
 		}
-		if rules, err := s.db.ListBranchRules(r.Context(), rp.ID); err == nil {
-			for _, rule := range rules {
-				if matchBranchPattern(rule.Pattern, branch) {
-					writeJSONError(w, http.StatusForbidden, fmt.Sprintf("cannot delete protected branch %q (rule %q)", branch, rule.Pattern))
-					return
-				}
+		rules, err := s.db.ListBranchRules(r.Context(), rp.ID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not verify branch protection rules")
+			return
+		}
+		for _, rule := range rules {
+			if matchBranchPattern(rule.Pattern, branch) {
+				writeJSONError(w, http.StatusForbidden, fmt.Sprintf("cannot delete protected branch %q (rule %q)", branch, rule.Pattern))
+				return
 			}
 		}
 	} else if !strings.HasPrefix(key, ".furl-probe-") && role != "admin" {
@@ -469,25 +536,26 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "read ref body failed")
 		return
 	}
+	expected := strings.Trim(r.Header.Get("If-Match"), `"`)
+	if r.Header.Get("If-None-Match") == "*" {
+		expected = ""
+	}
+
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	// Enforce branch protection rules on refs/branches/<branch>.
+	// Enforce branch protection rules on refs/branches/<branch> (fail-closed).
 	if strings.HasPrefix(refPath, "branches/") {
 		branch := strings.TrimPrefix(refPath, "branches/")
-		if err := s.enforceBranchProtection(r.Context(), rp, st, branch, body); err != nil {
-			writeJSONError(w, http.StatusForbidden, err.Error())
+		if status, err := s.enforceBranchProtection(r.Context(), rp, st, branch, body, expected); err != nil {
+			writeJSONError(w, status, err.Error())
 			return
 		}
 	}
 
-	expected := strings.Trim(r.Header.Get("If-Match"), `"`)
-	if r.Header.Get("If-None-Match") == "*" {
-		expected = ""
-	}
 	newETag, err := st.CompareAndSwap(r.Context(), key, expected, bytes.NewReader(body))
 	if err != nil {
 		writeStoreError(w, err)
@@ -503,10 +571,10 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"etag": newETag})
 }
 
-func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st store.Store, branch string, newRefBody []byte) error {
+func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st store.Store, branch string, newRefBody []byte, expectedETag string) (int, error) {
 	rules, err := s.db.ListBranchRules(ctx, rp.ID)
-	if err != nil || len(rules) == 0 {
-		return nil
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("could not verify branch protection rules")
 	}
 	var matched []db.BranchRule
 	for _, rule := range rules {
@@ -515,38 +583,62 @@ func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st st
 		}
 	}
 	if len(matched) == 0 {
-		return nil
+		return 0, nil
 	}
 
+	// Protected branches require a valid manifest.Ref JSON with a non-empty snapshot hash.
 	var incoming manifest.Ref
-	_ = json.Unmarshal(newRefBody, &incoming)
+	if err := json.Unmarshal(newRefBody, &incoming); err != nil || strings.TrimSpace(incoming.Snapshot) == "" {
+		return http.StatusBadRequest, fmt.Errorf("branch %q is protected: ref payload must be valid JSON with a non-empty snapshot", branch)
+	}
 
-	// Allow initial bootstrap push to an empty branch even when require_pr is set
-	// so newly created repos with default main protection can receive their first push.
-	existingRef, _, existErr := manifest.ReadRef(ctx, st, branch)
-	branchExists := existErr == nil
+	// Fail closed on any storage read error other than ErrNotFound.
+	existingRef, existingETag, existErr := manifest.ReadRef(ctx, st, branch)
+	branchExists := false
+	switch {
+	case existErr == nil:
+		branchExists = true
+	case errors.Is(existErr, store.ErrNotFound):
+		branchExists = false
+	default:
+		return http.StatusServiceUnavailable, fmt.Errorf("branch %q protection check failed reading current ref", branch)
+	}
+
+	// Prevent TOCTOU between the protection check and CompareAndSwap: the
+	// caller's expectedETag must match the exact ref state we just verified.
+	if branchExists {
+		if expectedETag == "" || expectedETag != existingETag {
+			return http.StatusPreconditionFailed, store.ErrPreconditionFailed
+		}
+	} else if expectedETag != "" {
+		return http.StatusPreconditionFailed, store.ErrPreconditionFailed
+	}
 
 	for _, rule := range matched {
 		if rule.RequirePR && branchExists {
-			return fmt.Errorf("branch %q is protected (rule %q): direct pushes are disabled; open a pull request", branch, rule.Pattern)
+			return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): direct pushes are disabled; open a pull request", branch, rule.Pattern)
 		}
-		if !rule.AllowForcePush && branchExists && incoming.Snapshot != "" && existingRef.Snapshot != "" && existingRef.Snapshot != incoming.Snapshot {
+		if !rule.AllowForcePush && branchExists && existingRef.Snapshot != incoming.Snapshot {
+			if existingRef.Snapshot == "" {
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): cannot verify ancestry of existing ref", branch, rule.Pattern)
+			}
 			ok, err := manifest.IsAncestor(ctx, st, existingRef.Snapshot, incoming.Snapshot)
 			if err != nil || !ok {
-				return fmt.Errorf("branch %q is protected (rule %q): non-fast-forward force push rejected", branch, rule.Pattern)
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): non-fast-forward force push rejected", branch, rule.Pattern)
 			}
 		}
-		if rule.RequireSigned && incoming.Snapshot != "" {
+		if rule.RequireSigned {
 			snap, err := manifest.ReadSnapshot(ctx, st, incoming.Snapshot)
 			if err != nil {
-				return fmt.Errorf("branch %q is protected (rule %q): cannot inspect snapshot for signature", branch, rule.Pattern)
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): cannot inspect snapshot for signature", branch, rule.Pattern)
 			}
-			if snap.Signature == nil {
-				return fmt.Errorf("branch %q is protected (rule %q): signed commits are required (`furl commit -S`)", branch, rule.Pattern)
+			vr := snap.Verify(nil)
+			if !vr.Signed || !vr.Valid {
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): valid SSHSIG commit signature required (`furl commit -S`)", branch, rule.Pattern)
 			}
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 func matchBranchPattern(pattern, branch string) bool {
@@ -564,6 +656,9 @@ func matchBranchPattern(pattern, branch string) bool {
 }
 
 func (s *Server) firePushWebhook(webhookURL, owner, repoName, refPath string, refBody []byte) {
+	if err := validateExternalHTTPSURL(webhookURL); err != nil {
+		return
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"event":     "push",
 		"owner":     owner,
@@ -580,7 +675,7 @@ func (s *Server) firePushWebhook(webhookURL, owner, repoName, refPath string, re
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "furl-hub-webhook/1")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := newSafeHTTPClient(5 * time.Second).Do(req)
 	if err == nil {
 		_ = resp.Body.Close()
 	}
@@ -624,9 +719,15 @@ func (s *Server) handleAPICreateRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "storage_mode must be 'managed' or 'byobs'")
 		return
 	}
-	if mode == "byobs" && strings.TrimSpace(body.StorageURI) == "" {
-		writeJSONError(w, http.StatusBadRequest, "storage_uri is required for BYOBS repositories")
-		return
+	if mode == "byobs" {
+		if !u.IsAdmin {
+			writeJSONError(w, http.StatusForbidden, "connecting BYOBS buckets requires Hub admin privileges")
+			return
+		}
+		if err := s.validateBYOBSConfig(body.StorageURI, body.StorageEndpoint); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	rp, err := s.db.CreateRepo(r.Context(), db.Repo{
 		OwnerID:          u.ID,

@@ -73,6 +73,7 @@ func New(cfg Config) (*Server, error) {
 		"shortHash":    shortHash,
 		"timeAgo":      timeAgo,
 		"pathEscape":   url.PathEscape,
+		"pathSegments": escapePathSegments,
 		"metaValue": func(m map[string]string, k string) string {
 			if m == nil {
 				return ""
@@ -159,14 +160,26 @@ func (s *Server) baseURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// ServeHTTP applies baseline security headers and resolves the authenticated user.
+// ServeHTTP applies baseline security headers, resolves the authenticated user,
+// and enforces same-origin CSRF protection for all cookie-authenticated
+// state-mutating requests (both HTML forms and /api/v1/* routes).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 
-	u, _ := s.authenticate(r)
+	u, isBearer := s.authenticate(r)
 	if u != nil {
+		if !isBearer && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if !s.verifySameOrigin(r) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					writeJSONError(w, http.StatusForbidden, "cross-origin cookie request rejected")
+				} else {
+					http.Error(w, "invalid origin", http.StatusForbidden)
+				}
+				return
+			}
+		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
 	}
 	s.mux.ServeHTTP(w, r)
@@ -344,9 +357,15 @@ func (s *Server) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request) {
 			"StorageEndpoint": storageEndpoint,
 		})
 	}
-	if mode == "byobs" && storageURI == "" {
-		renderErr("BYOBS storage URI (e.g. r2://bucket/prefix or s3://bucket/prefix) is required.")
-		return
+	if mode == "byobs" {
+		if !u.IsAdmin {
+			renderErr("Connecting BYOBS buckets currently requires Hub admin privileges.")
+			return
+		}
+		if err := s.validateBYOBSConfig(storageURI, storageEndpoint); err != nil {
+			renderErr(err.Error())
+			return
+		}
 	}
 	rp, err := s.db.CreateRepo(r.Context(), db.Repo{
 		OwnerID:         u.ID,
@@ -505,7 +524,7 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		"IsBinary":    isBinary,
 		"Truncated":   truncated,
 		"TextPreview": textPreview,
-		"RawURL":      fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(ref), filePath),
+		"RawURL":      fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(ref), escapePathSegments(filePath)),
 		"RemoteURI":   fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
 		"ActiveTab":   "code",
 	})
@@ -533,27 +552,29 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
 		return
 	}
-	data, err := readEntryBytes(r.Context(), st, *entry, maxDirectDownload)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	ct := http.DetectContentType(data)
-	switch strings.ToLower(path.Ext(filePath)) {
-	case ".svg":
-		// Serve SVG safely as download/attachment to prevent XSS.
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", path.Base(filePath)))
-		ct = "image/svg+xml"
-	case ".png":
-		ct = "image/png"
-	case ".jpg", ".jpeg":
-		ct = "image/jpeg"
-	case ".webp":
-		ct = "image/webp"
-	}
-	w.Header().Set("Content-Type", ct)
+	// Sandbox every /raw/ response so untrusted repository files can never run
+	// scripts same-origin against the authenticated Hub control plane.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=60")
-	_, _ = w.Write(data)
+
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".jpg", ".jpeg":
+		w.Header().Set("Content-Type", "image/jpeg")
+	case ".webp":
+		w.Header().Set("Content-Type", "image/webp")
+	case ".gif":
+		w.Header().Set("Content-Type", "image/gif")
+	default:
+		safeName := sanitizeAttachmentName(path.Base(filePath))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	}
+	if err := streamEntryBytes(r.Context(), st, *entry, w); err != nil {
+		log.Printf("hub: stream raw %s: %v", filePath, err)
+	}
 }
 
 func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
@@ -612,9 +633,13 @@ func (s *Server) handleRepoStar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _, _ = s.db.ToggleStar(r.Context(), u.ID, rp.ID)
-	back := r.Header.Get("Referer")
-	if back == "" {
-		back = fmt.Sprintf("/%s/%s", rp.OwnerHandle, rp.Name)
+	back := fmt.Sprintf("/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name))
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		if ru, err := url.Parse(ref); err == nil && strings.EqualFold(ru.Host, r.Host) {
+			if candidate := safeNextPath(ru.RequestURI()); candidate != "" {
+				back = candidate
+			}
+		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
@@ -669,7 +694,12 @@ func (s *Server) handleRepoSettingsSave(w http.ResponseWriter, r *http.Request) 
 	if defBranch == "" {
 		defBranch = "main"
 	}
-	_ = s.db.UpdateRepoSettings(r.Context(), rp.ID, strings.TrimSpace(r.FormValue("description")), vis, defBranch, strings.TrimSpace(r.FormValue("webhook_url")))
+	webhookURL := strings.TrimSpace(r.FormValue("webhook_url"))
+	if err := validateExternalHTTPSURL(webhookURL); err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Invalid webhook URL: "+err.Error())), http.StatusSeeOther)
+		return
+	}
+	_ = s.db.UpdateRepoSettings(r.Context(), rp.ID, strings.TrimSpace(r.FormValue("description")), vis, defBranch, webhookURL)
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Settings+saved", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
 }
 
@@ -757,6 +787,10 @@ func (s *Server) handleRepoBranchCreate(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if rp.StorageMode == "byobs" {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=BYOBS+repositories+are+read-only", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
 	_ = r.ParseForm()
 	newBranch := strings.TrimSpace(r.FormValue("name"))
 	fromBranch := strings.TrimSpace(r.FormValue("from"))
@@ -795,18 +829,29 @@ func (s *Server) handleRepoBranchDelete(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if rp.StorageMode == "byobs" {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=BYOBS+repositories+are+read-only", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
 	_ = r.ParseForm()
 	branch := strings.TrimSpace(r.FormValue("name"))
-	if branch == "" || branch == rp.DefaultBranch {
+	if err := store.ValidateRefName(branch); err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Invalid+branch+name", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+		return
+	}
+	if branch == rp.DefaultBranch {
 		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+default+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
 		return
 	}
-	if rules, _ := s.db.ListBranchRules(r.Context(), rp.ID); len(rules) > 0 {
-		for _, rule := range rules {
-			if matchBranchPattern(rule.Pattern, branch) {
-				http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+protected+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-				return
-			}
+	rules, err := s.db.ListBranchRules(r.Context(), rp.ID)
+	if err != nil {
+		http.Error(w, "could not verify branch protection rules", http.StatusInternalServerError)
+		return
+	}
+	for _, rule := range rules {
+		if matchBranchPattern(rule.Pattern, branch) {
+			http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+protected+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+			return
 		}
 	}
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
@@ -943,6 +988,30 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func escapePathSegments(p string) string {
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+func sanitizeAttachmentName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' || r == '/' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "download"
+	}
+	return out
 }
 
 func timeAgo(v any) string {

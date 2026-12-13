@@ -11,7 +11,8 @@
     {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
     {{if .GitHubEnabled}}
-      <a href="/auth/github{{if .Invite}}?invite={{.Invite}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;">
+      <a id="gh-signup-btn" href="/auth/github{{if .Invite}}?invite={{.Invite}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;"
+         onclick="var inv=document.getElementById('invite'); if(inv && inv.value.trim()){ this.href='/auth/github?invite='+encodeURIComponent(inv.value.trim()); }">
         Sign up with GitHub{{if .Invite}} (using invite){{end}}
       </a>
       <div style="text-align:center;font-size:12px;margin-bottom:16px;" class="muted mono">— or register with username &amp; password —</div>
