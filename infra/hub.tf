@@ -73,9 +73,9 @@ variable "hub_private_alpha" {
 }
 
 variable "enable_hub_dns_records" {
-  description = "Create Cloudflare DNS records from Cloud Run domain mapping status for hub.furl.sh."
+  description = "Create Cloudflare DNS CNAME record for hub.furl.sh -> Cloud Run."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "hub_cloudflare_proxied" {
@@ -100,11 +100,6 @@ locals {
     "furl-hub-r2-access-key-id",
     "furl-hub-r2-secret-access-key",
   ]) : toset([])
-
-  hub_domain_records = var.enable_hub && var.enable_hub_service && var.manage_cloudflare_dns && var.enable_hub_dns_records ? {
-    for idx, rec in google_cloud_run_domain_mapping.hub[0].status[0].resource_records :
-    "${rec.type}-${idx}" => rec
-  } : {}
 }
 
 resource "google_project_service" "hub_apis" {
@@ -390,6 +385,11 @@ resource "google_cloud_run_v2_service_iam_member" "hub_public" {
   depends_on = [google_org_policy_policy.allow_public_invoker]
 }
 
+import {
+  to = google_cloud_run_domain_mapping.hub[0]
+  id = "locations/us-central1/namespaces/lobsterco-furl/domainmappings/hub.furl.sh"
+}
+
 resource "google_cloud_run_domain_mapping" "hub" {
   count    = var.enable_hub && var.enable_hub_service ? 1 : 0
   project  = var.project_id
@@ -408,14 +408,16 @@ resource "google_cloud_run_domain_mapping" "hub" {
 }
 
 resource "cloudflare_dns_record" "cloud_run_hub" {
-  for_each = local.hub_domain_records
-  zone_id  = local.cf_zone_id
-  name     = var.hub_domain
-  type     = each.value.type
-  content  = each.value.rrdata
-  ttl      = var.hub_cloudflare_proxied ? 1 : 300
-  proxied  = var.hub_cloudflare_proxied
-  comment  = "Managed by furl/infra Terraform -> Cloud Run furl-hub"
+  count   = var.enable_hub && var.enable_hub_service && var.manage_cloudflare_dns && var.enable_hub_dns_records ? 1 : 0
+  zone_id = local.cf_zone_id
+  name    = var.hub_domain
+  type    = "CNAME"
+  content = "ghs.googlehosted.com"
+  ttl     = var.hub_cloudflare_proxied ? 1 : 300
+  proxied = var.hub_cloudflare_proxied
+  comment = "Managed by furl/infra Terraform -> Cloud Run furl-hub"
+
+  depends_on = [google_cloud_run_domain_mapping.hub]
 }
 
 output "hub_cloud_run_url" {
