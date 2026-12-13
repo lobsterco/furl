@@ -108,6 +108,12 @@ func run(args []string) error {
 		return handleHelpErr(cmdCD(normalizeSubcommandHelp(rest)))
 	case "shell-init":
 		return handleHelpErr(cmdShellInit(normalizeSubcommandHelp(rest)))
+	case "login":
+		return handleHelpErr(cmdLogin(normalizeSubcommandHelp(rest)))
+	case "logout":
+		return handleHelpErr(cmdLogout(normalizeSubcommandHelp(rest)))
+	case "whoami":
+		return handleHelpErr(cmdWhoami(normalizeSubcommandHelp(rest)))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -130,6 +136,9 @@ Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
   remote [ls|add|set|rename|default|rm] manage named object-storage remotes (default: origin)
+  login [host]                       authenticate with a furl Hub (browser device flow or password)
+  logout [host]                      remove saved furl Hub credentials
+  whoami [host]                      show the authenticated furl Hub user
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
 
