@@ -54,10 +54,10 @@ variable "hub_r2_location" {
   default     = "enam"
 }
 
-variable "hub_admin_handle" {
-  description = "Initial admin handle bootstrapped when the users table is empty."
+variable "hub_admin_emails" {
+  description = "Comma-separated bootstrap admin emails (first signup bypasses invite gate and grants is_admin=true; verified GitHub OAuth emails also grant admin)."
   type        = string
-  default     = "taylor"
+  default     = "fivetentaylor@gmail.com,taylor@lobstercomputer.com"
 }
 
 variable "hub_sql_tier" {
@@ -93,7 +93,6 @@ locals {
     "furl-hub-secret-key",
     "furl-hub-r2-access-key-id",
     "furl-hub-r2-secret-access-key",
-    "furl-hub-admin-password",
   ]) : toset([])
 
   hub_domain_records = var.enable_hub && var.enable_hub_service && var.manage_cloudflare_dns && var.enable_hub_dns_records ? {
@@ -285,17 +284,8 @@ resource "google_cloud_run_v2_service" "hub" {
         value = tostring(var.hub_private_alpha)
       }
       env {
-        name  = "HUB_ADMIN_HANDLE"
-        value = var.hub_admin_handle
-      }
-      env {
-        name = "HUB_ADMIN_PASSWORD"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.hub["furl-hub-admin-password"].secret_id
-            version = "latest"
-          }
-        }
+        name  = "HUB_ADMIN_EMAILS"
+        value = var.hub_admin_emails
       }
       env {
         name = "DATABASE_URL"

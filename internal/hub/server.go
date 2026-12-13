@@ -37,6 +37,7 @@ type Config struct {
 	SecretKey          []byte
 	InviteOnly         bool
 	PrivateAlpha       bool // when true, require login for all web pages (even public repos)
+	AdminEmails        []string
 	GitHubClientID     string
 	GitHubClientSecret string
 }
@@ -48,6 +49,7 @@ type Server struct {
 	managedStore  store.Store
 	secretKey     []byte
 	secureCookies bool
+	adminEmails   map[string]struct{}
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
 }
@@ -108,12 +110,20 @@ func New(cfg Config) (*Server, error) {
 		pages[pf] = t
 	}
 
+	adminEmails := make(map[string]struct{}, len(cfg.AdminEmails))
+	for _, em := range cfg.AdminEmails {
+		if norm := strings.ToLower(strings.TrimSpace(em)); norm != "" {
+			adminEmails[norm] = struct{}{}
+		}
+	}
+
 	s := &Server{
 		cfg:           cfg,
 		db:            cfg.DB,
 		managedStore:  cfg.ManagedStore,
 		secretKey:     secret,
 		secureCookies: strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
+		adminEmails:   adminEmails,
 		templates:     pages,
 		mux:           http.NewServeMux(),
 	}
@@ -231,6 +241,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /admin/invites", s.handleAdminInvitesPage)
 	s.mux.HandleFunc("POST /admin/invites", s.handleAdminInviteCreate)
 	s.mux.HandleFunc("POST /admin/invites/{code}/revoke", s.handleAdminInviteRevoke)
+	s.mux.HandleFunc("POST /admin/users/{id}/admin", s.handleAdminUserToggle)
 
 	// Web UI — Repository pages
 	s.mux.HandleFunc("GET /{owner}/{repo}", s.handleRepoTree)
@@ -944,11 +955,39 @@ func (s *Server) handleAdminInvitesPage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	invites, _ := s.db.ListInvites(r.Context())
+	users, _ := s.db.ListUsers(r.Context())
 	s.render(w, r, "admin_invites.html", map[string]any{
-		"Title":   "Invites · hub.furl.sh",
+		"Title":   "Admin · hub.furl.sh",
 		"Invites": invites,
+		"Users":   users,
 		"NewCode": r.URL.Query().Get("new"),
+		"Flash":   r.URL.Query().Get("msg"),
+		"Error":   r.URL.Query().Get("err"),
 	})
+}
+
+func (s *Server) handleAdminUserToggle(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	_ = r.ParseForm()
+	wantAdmin := r.FormValue("is_admin") == "true"
+	if targetID == u.ID && !wantAdmin {
+		http.Redirect(w, r, "/admin/invites?err=Cannot+remove+your+own+admin+access", http.StatusSeeOther)
+		return
+	}
+	if err := s.db.SetUserAdmin(r.Context(), targetID, wantAdmin); err != nil {
+		http.Redirect(w, r, "/admin/invites?err=Could+not+update+user", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/admin/invites?msg=Updated+admin+permissions", http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request) {

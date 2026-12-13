@@ -151,7 +151,7 @@
           <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
           <a href="/settings/tokens" class="btn btn-ghost btn-sm">Tokens</a>
           {{if .User.IsAdmin}}
-            <a href="/admin/invites" class="btn btn-accent btn-sm">Invites</a>
+            <a href="/admin/invites" class="btn btn-accent btn-sm">Admin</a>
           {{end}}
           <span class="pill">@{{.User.Handle}}</span>
           <form method="POST" action="/logout" style="margin:0;">
