@@ -83,6 +83,29 @@ type ConditionalProber interface {
 	ProbeConditionalWrites(ctx context.Context) error
 }
 
+// PushPreflighter is optionally implemented by control-plane remotes (such as
+// furl Hub) to reject disallowed pushes (e.g. protected branches, missing
+// signatures, read-only repos) in a single fast round-trip before uploading
+// packs or listing remote objects.
+type PushPreflighter interface {
+	PreflightPush(ctx context.Context, branch string, signed bool) error
+}
+
+// PreflightPush runs a remote push preflight check when supported by s.
+func PreflightPush(ctx context.Context, s Store, branch string, signed bool) error {
+	for cur := s; cur != nil; {
+		if pf, ok := cur.(PushPreflighter); ok {
+			return pf.PreflightPush(ctx, branch, signed)
+		}
+		u, ok := cur.(interface{ Unwrap() Store })
+		if !ok {
+			return nil
+		}
+		cur = u.Unwrap()
+	}
+	return nil
+}
+
 // PresignedRequest describes a short-lived direct-to-object-storage HTTP
 // request minted by a backend that supports presigning (S3 / R2).
 type PresignedRequest struct {
