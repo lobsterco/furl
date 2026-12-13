@@ -189,6 +189,49 @@ extensions = [".myfmt"]`,
 				},
 			},
 		},
+		{
+			Slug:  "migrating-from-git",
+			Title: "Migrating from Git",
+			Lead:  "Run furl alongside Git today to replace Git LFS and DVC, or import full Git history losslessly (and export back any time).",
+			Order: 6,
+			Sections: []Section{
+				{
+					Heading: "1. Coexistence mode: drop Git LFS and DVC without leaving GitHub",
+					Body:    "Initialize furl right inside an existing Git repository. Add --alongside-git to exclude .furl/ from git status automatically, punch holes in .gitignore with .furlignore for large weights or datasets, and install optional Git hooks so every git commit is mirrored into furl.",
+					Lang:    "sh",
+					Code: `cd my-existing-git-repo
+furl init r2://my-bucket/my-project --alongside-git
+
+# Let Git keep ignoring weights/, while furl tracks them natively:
+echo '!weights/**' >> .furlignore
+echo '!data/*.parquet' >> .furlignore
+
+# Optional: auto-mirror every git commit (tagged with git_sha) and push
+furl git hooks install --push
+furl git hooks status`,
+				},
+				{
+					Heading: "2. Full Git history + Git LFS import",
+					Body:    "Import complete Git commit DAGs (branches, tags, multi-parent and octopus merges, orphan roots, executable bits, and symlinks) into furl. Pass --resolve-lfs to dereference Git LFS pointers directly into native FastCDC packs, or --incremental for ongoing CI mirroring.",
+					Lang:    "sh",
+					Code: `mkdir my-furl-repo && cd my-furl-repo
+furl init r2://my-bucket/my-project --encrypt
+furl import git ../my-git-repo --resolve-lfs
+furl check --deep
+furl push
+
+# Ongoing incremental sync from Git (skips already-imported git_sha commits):
+furl import git ../my-git-repo --incremental`,
+				},
+				{
+					Heading: "3. Zero lock-in: export back to Git",
+					Body:    "Export any furl branch or full history back into a Git repository via git fast-import, preserving exact commit DAGs and tree hashes. Use --max-file-size to exclude multi-GB model weights when exporting code back to Git.",
+					Lang:    "sh",
+					Code: `furl export git ./exported-git
+furl export git ./code-only-git --max-file-size 50MiB`,
+				},
+			},
+		},
 	}
 }
 

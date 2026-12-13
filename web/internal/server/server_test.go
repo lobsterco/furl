@@ -34,7 +34,7 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 	srv := newTestServer(t)
 
 	// 1. Core HTML pages render with 200 and baseline security headers.
-	for _, path := range []string{"/", "/docs", "/docs/providers", "/docs/sparse-views", "/docs/security", "/docs/diffs"} {
+	for _, path := range []string{"/", "/docs", "/docs/providers", "/docs/sparse-views", "/docs/security", "/docs/diffs", "/docs/migrating-from-git"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		if rec.Code != http.StatusOK {

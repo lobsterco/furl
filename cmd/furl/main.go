@@ -16,6 +16,7 @@ import (
 
 	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/diff"
+	"github.com/lobsterco/furl/internal/gitbridge"
 	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -49,7 +50,7 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
 		}
 		target = append(target, "--help")
@@ -114,6 +115,12 @@ func run(args []string) error {
 		return handleHelpErr(cmdLogout(normalizeSubcommandHelp(rest)))
 	case "whoami":
 		return handleHelpErr(cmdWhoami(normalizeSubcommandHelp(rest)))
+	case "import":
+		return handleHelpErr(cmdImport(rest))
+	case "export":
+		return handleHelpErr(cmdExport(rest))
+	case "git":
+		return handleHelpErr(cmdGit(rest))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -173,6 +180,11 @@ Branches & Workspaces:
   branch rm <name> [-D]              remove forked folder (-D also deletes branch ref)
   cd [name] [--new]                  shorthand for 'furl branch cd' (via 'furl shell-init')
   shell-init <zsh|bash|fish>         print shell wrapper enabling 'furl cd'
+
+Git Migration & Coexistence:
+  import git <git-dir>               import full Git history (branches, tags, merges, --resolve-lfs, --incremental)
+  export git <out-dir>               export furl history to a Git repo (--max-file-size, --bare)
+  git hooks [status|install|rm]      manage Git coexistence hooks (.git/info/exclude, post-commit, pre-push)
 
 Run "furl <command> --help" for command flags.
 `)
@@ -321,6 +333,7 @@ func cmdInit(args []string) error {
 	var encrypt, sign bool
 	boolFlag(fs, &encrypt, "e", "encrypt", false, "enable at-rest envelope encryption (age / SSH keys)")
 	noGitignore := fs.Bool("no-gitignore", false, "do not honor .gitignore files alongside .furlignore")
+	alongsideGit := fs.Bool("alongside-git", false, "add .furl/ to enclosing .git/info/exclude for Git coexistence")
 	boolFlag(fs, &sign, "S", "sign", false, "require SSH-signed commits in this repository")
 	var recipients stringList
 	fs.Var(&recipients, "recipient", "age1... or ssh-ed25519/ssh-rsa public key or .pub file (repeatable)")
@@ -371,6 +384,15 @@ func cmdInit(args []string) error {
 	}
 	if remote != "" {
 		fmt.Printf("remote: %s\n", remote)
+	}
+	if *alongsideGit {
+		added, err := gitbridge.EnsureGitExclude(r.RepoRoot)
+		if err != nil {
+			return err
+		}
+		if added {
+			fmt.Println("git coexistence: added .furl/ to .git/info/exclude")
+		}
 	}
 	return nil
 }

@@ -916,3 +916,124 @@ func TestBlackBoxIdentityIgnoreSettingsAndYesConfirmations(t *testing.T) {
 		t.Fatalf("clean --cache when empty unexpected output: %q", cleanZero)
 	}
 }
+
+// TestBlackBoxGitMigrationAndCoexistenceHooks verifies the end-to-end CLI flow:
+//  1. `furl init --alongside-git` adds .furl/ to .git/info/exclude cleanly.
+//  2. `furl git hooks install` mirrors a real `git commit` into furl, capturing
+//     BOTH code AND a .gitignore'd weight file un-ignored via .furlignore,
+//     tagged with `git_sha=<sha>`.
+//  3. `furl git hooks rm` enforces `-y/--yes` non-interactively.
+//  4. `furl import git` -> `furl check --deep` -> `furl export git` round-trips
+//     cleanly via the real compiled binary.
+func TestBlackBoxGitMigrationAndCoexistenceHooks(t *testing.T) {
+	bin := furlBinary(t)
+	binDir := filepath.Dir(bin)
+	tmp := t.TempDir()
+
+	// Help consistency for new commands.
+	for _, args := range [][]string{
+		{"import", "-h"},
+		{"import", "git", "-h"},
+		{"help", "import", "git"},
+		{"export", "-h"},
+		{"export", "git", "-h"},
+		{"help", "export", "git"},
+		{"git", "-h"},
+		{"git", "hooks", "-h"},
+	} {
+		out := mustFurl(t, bin, tmp, nil, args...)
+		if !strings.Contains(out, "usage:") {
+			t.Fatalf("furl %v missing usage:\n%s", args, out)
+		}
+	}
+
+	// 1. Coexistence + live post-commit Git hook mirroring code + big ignored weights!
+	coexDir := filepath.Join(tmp, "coex")
+	_ = os.MkdirAll(coexDir, 0o755)
+	runGitCmd := func(dir string, extraEnv []string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Hook Tester",
+			"GIT_AUTHOR_EMAIL=hook@furl.sh",
+			"GIT_COMMITTER_NAME=Hook Tester",
+			"GIT_COMMITTER_EMAIL=hook@furl.sh",
+		)
+		cmd.Env = append(cmd.Env, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitCmd(coexDir, nil, "init", "-b", "main")
+	mustFurl(t, bin, coexDir, nil, "init", "--alongside-git")
+
+	// Verify `.furl/` is invisible to `git status`.
+	if st := runGitCmd(coexDir, nil, "status", "--porcelain"); st != "" {
+		t.Fatalf("expected clean git status after init --alongside-git, got %q", st)
+	}
+
+	mustFurl(t, bin, coexDir, nil, "git", "hooks", "install")
+	hookSt := mustFurl(t, bin, coexDir, nil, "git", "hooks", "status")
+	if !strings.Contains(hookSt, "post-commit") || !strings.Contains(hookSt, "installed (furl)") {
+		t.Fatalf("unexpected git hooks status:\n%s", hookSt)
+	}
+
+	// Git ignores weights/, while .furlignore punches a hole (!weights/**)!
+	writeDemoFile(t, coexDir, ".gitignore", "weights/\n")
+	writeDemoFile(t, coexDir, ".furlignore", "!weights/**\n")
+	writeDemoFile(t, coexDir, "src/train.py", "lr = 3e-4\n")
+	writeDemoFile(t, coexDir, "weights/ckpt.bin", "BIG-WEIGHTS-IGNORED-BY-GIT\n")
+	runGitCmd(coexDir, nil, "add", ".gitignore", ".furlignore", "src/train.py")
+	runGitCmd(coexDir, nil, "commit", "-m", "train v1 with weights")
+	gitSHA := runGitCmd(coexDir, nil, "rev-parse", "HEAD")
+
+	// Confirm the post-commit hook automatically recorded a furl commit with git_sha AND weights/ckpt.bin!
+	logOut := mustFurl(t, bin, coexDir, nil, "log", "-n", "1")
+	if !strings.Contains(logOut, "train v1 with weights") || !strings.Contains(logOut, "git_sha="+gitSHA) {
+		t.Fatalf("post-commit hook did not mirror commit into furl:\n%s", logOut)
+	}
+	lsOut := mustFurl(t, bin, coexDir, nil, "ls", "-R")
+	if !strings.Contains(lsOut, "weights/ckpt.bin") || !strings.Contains(lsOut, "src/train.py") {
+		t.Fatalf("furl ls -R missing mirrored files:\n%s", lsOut)
+	}
+
+	// git hooks rm requires -y non-interactively.
+	if _, _, err := runFurl(t, bin, coexDir, nil, "git", "hooks", "rm"); err == nil {
+		t.Fatal("expected non-interactive git hooks rm without -y to fail")
+	}
+	mustFurl(t, bin, coexDir, nil, "git", "hooks", "rm", "-y")
+
+	// 2. Full `furl import git` -> `furl check --deep` -> `furl export git` via CLI binary!
+	impDir := filepath.Join(tmp, "imported-furl")
+	_ = os.MkdirAll(impDir, 0o755)
+	mustFurl(t, bin, impDir, nil, "init")
+	impOut := mustFurl(t, bin, impDir, nil, "import", "git", coexDir)
+	if !strings.Contains(impOut, "imported 1 commit(s)") {
+		t.Fatalf("furl import git unexpected output: %q", impOut)
+	}
+	if stOut := mustFurl(t, bin, impDir, nil, "status"); !strings.Contains(stOut, "clean") {
+		t.Fatalf("expected clean `furl status` immediately after `furl import git`, got:\n%s", stOut)
+	}
+	mustFurl(t, bin, impDir, nil, "check", "--deep")
+
+	// Overflowing --max-file-size must be rejected cleanly.
+	if _, _, err := runFurl(t, bin, impDir, nil, "export", "git", filepath.Join(tmp, "overflow"), "--max-file-size", "9000000000GiB"); err == nil {
+		t.Fatal("expected overflowing --max-file-size to be rejected")
+	}
+	expDir := filepath.Join(tmp, "exported-git")
+	expOut := mustFurl(t, bin, impDir, nil, "export", "git", expDir, "--max-file-size", "10MiB")
+	if !strings.Contains(expOut, "exported 1 commit(s)") {
+		t.Fatalf("furl export git unexpected output: %q", expOut)
+	}
+	srcTree := runGitCmd(coexDir, nil, "rev-parse", "HEAD^{tree}")
+	dstTree := runGitCmd(expDir, nil, "rev-parse", "HEAD^{tree}")
+	if srcTree != dstTree {
+		t.Fatalf("CLI round-trip tree hash mismatch: %s != %s", srcTree, dstTree)
+	}
+}
