@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/lobsterco/furl/internal/manifest"
@@ -87,9 +88,43 @@ func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
 }
 
 // resolveSnapshot turns a branch name, `remote/<branch>`, `<remote>/<branch>`,
-// snapshot hash, or HEAD into a snapshot hash.
+// full or abbreviated snapshot hash (4–64 hex chars), HEAD, or relative parent
+// syntax (`HEAD~1`, `HEAD^`, `main~2`, `<short-hash>~1`) into a full snapshot hash.
 func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
+	switch trimmed {
+	case "", "HEAD":
+		return r.Info.Head, nil
+	}
+	// Exact local branch always wins before relative suffix parsing so a branch
+	// literally containing '~' or '^' is never shadowed.
+	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
+		return obj.Snapshot, nil
+	}
+	if base, steps, ok := splitRelativeRef(trimmed); ok {
+		cur, err := r.resolveDirectSnapshot(ctx, base)
+		if err != nil {
+			return "", err
+		}
+		if cur == "" {
+			return "", fmt.Errorf("repo: ref %q has no snapshots yet", base)
+		}
+		for i := 0; i < steps; i++ {
+			snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+			if err != nil {
+				return "", fmt.Errorf("repo: resolve parent of %s: %w", shortSnap(cur), err)
+			}
+			if len(snap.Parents) == 0 {
+				return "", fmt.Errorf("repo: ref %q has no parent at step %d (reached root snapshot %s)", ref, i+1, shortSnap(cur))
+			}
+			cur = snap.Parents[0]
+		}
+		return cur, nil
+	}
+	return r.resolveDirectSnapshot(ctx, trimmed)
+}
+
+func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (string, error) {
 	switch trimmed {
 	case "", "HEAD":
 		return r.Info.Head, nil
@@ -131,15 +166,138 @@ func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) 
 		}
 		return obj.Snapshot, nil
 	}
-	if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, trimmed, r.Cipher); err == nil {
-		return trimmed, nil
+	lower := strings.ToLower(trimmed)
+	if len(lower) == 64 && isHexString(lower) {
+		if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, lower, r.Cipher); err == nil {
+			return lower, nil
+		}
+	}
+	// Resolve short hex snapshot prefixes (4..63 chars, e.g. 12-char `furl log`
+	// hashes) locally first to stay offline and fast.
+	isShortHex := len(lower) >= 4 && len(lower) < 64 && isHexString(lower)
+	if isShortHex {
+		if full, matched, err := resolveSnapshotPrefix(ctx, r.Local, lower, trimmed); matched {
+			return full, err
+		}
 	}
 	if r.Remote != nil {
 		if obj, _, err := manifest.ReadRef(ctx, r.Remote, trimmed); err == nil {
 			return obj.Snapshot, nil
 		}
+		if isShortHex {
+			if full, matched, err := resolveSnapshotPrefix(ctx, r.Remote, lower, trimmed); matched {
+				return full, err
+			}
+		}
 	}
-	return "", fmt.Errorf("repo: unknown ref %q", ref)
+	return "", fmt.Errorf("repo: unknown ref %q", trimmed)
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func shortSnap(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
+	objs, err := st.List(ctx, "snapshots/"+prefix)
+	if err != nil {
+		return "", false, nil
+	}
+	seen := make(map[string]struct{}, len(objs))
+	var matches []string
+	for _, o := range objs {
+		if !strings.HasPrefix(o.Key, "snapshots/") || !strings.HasSuffix(o.Key, ".json") {
+			continue
+		}
+		hash := strings.TrimSuffix(strings.TrimPrefix(o.Key, "snapshots/"), ".json")
+		if len(hash) != 64 || !isHexString(hash) || !strings.HasPrefix(hash, prefix) {
+			continue
+		}
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		matches = append(matches, hash)
+	}
+	switch len(matches) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return matches[0], true, nil
+	default:
+		sort.Strings(matches)
+		limit := len(matches)
+		if limit > 4 {
+			limit = 4
+		}
+		shown := make([]string, limit)
+		for i := 0; i < limit; i++ {
+			shown[i] = shortSnap(matches[i])
+		}
+		suffix := ""
+		if len(matches) > limit {
+			suffix = ", ..."
+		}
+		return "", true, fmt.Errorf("repo: ambiguous ref %q matches %d snapshots (%s%s)", rawRef, len(matches), strings.Join(shown, ", "), suffix)
+	}
+}
+
+// splitRelativeRef peels trailing `~[N]` and `^` first-parent modifiers off s.
+// Returns ok=false if s has no valid trailing modifier or leaves an empty base.
+func splitRelativeRef(s string) (base string, steps int, ok bool) {
+	cur := s
+	found := false
+	for len(cur) > 0 {
+		if cur[len(cur)-1] == '^' {
+			steps++
+			cur = cur[:len(cur)-1]
+			found = true
+			continue
+		}
+		// Check for trailing `~` or `~<digits>`.
+		i := len(cur)
+		for i > 0 && cur[i-1] >= '0' && cur[i-1] <= '9' {
+			i--
+		}
+		if i > 0 && cur[i-1] == '~' {
+			digits := cur[i:]
+			n := 1
+			if digits != "" {
+				parsed, err := strconv.Atoi(digits)
+				if err != nil || parsed < 0 || parsed > 1_000_000 {
+					return "", 0, false
+				}
+				n = parsed
+			}
+			steps += n
+			if steps > 1_000_000 {
+				return "", 0, false
+			}
+			cur = cur[:i-1]
+			found = true
+			continue
+		}
+		break
+	}
+	if !found || cur == "" {
+		return "", 0, false
+	}
+	return cur, steps, true
 }
 
 func sanitizeDirName(name string) string {
