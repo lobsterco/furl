@@ -385,11 +385,6 @@ resource "google_cloud_run_v2_service_iam_member" "hub_public" {
   depends_on = [google_org_policy_policy.allow_public_invoker]
 }
 
-import {
-  to = google_cloud_run_domain_mapping.hub[0]
-  id = "locations/us-central1/namespaces/lobsterco-furl/domainmappings/hub.furl.sh"
-}
-
 resource "google_cloud_run_domain_mapping" "hub" {
   count    = var.enable_hub && var.enable_hub_service ? 1 : 0
   project  = var.project_id
