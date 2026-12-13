@@ -262,8 +262,9 @@ var commandHelp = map[string]cmdHelpSpec{
 		Summary:  "Move the current local branch ref to <ref> (such as `remote/main` or an earlier commit hash). By default updates the working tree (requiring a clean tree unless -f/--force is given); pass --soft to keep working-tree files on disk intact. Prompts for confirmation unless -y/--yes is passed.",
 		Examples: []string{
 			"furl reset remote/main                 # rewind local main back to remote/main",
+			"furl reset HEAD~1                      # step back one commit",
 			"furl reset remote/main --soft          # undo local commits, keep edits on disk",
-			"furl reset 33bc38cd7370 -f -y          # reset and discard uncommitted edits",
+			"furl reset 33bc38cd7370 -f -y          # reset to short hash and discard edits",
 		},
 	},
 	"check": {

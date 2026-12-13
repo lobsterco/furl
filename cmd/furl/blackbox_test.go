@@ -1141,6 +1141,34 @@ func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
 		t.Fatalf("hard reset -f did not restore a.txt: %q", got)
 	}
 
+	// Reset by 12-char short hash straight from `furl log` and by `HEAD~1`!
+	writeDemoFile(t, repoDir, "short.txt", "short test\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "short hash target")
+	logLines := strings.Split(strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "log", "-n", "2")), "\n")
+	var hashes []string
+	for _, line := range logLines {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && len(fields[0]) == 12 {
+			hashes = append(hashes, fields[0])
+		}
+	}
+	if len(hashes) < 2 {
+		t.Fatalf("expected >=2 12-char hashes in furl log, got %v from:\n%s", hashes, strings.Join(logLines, "\n"))
+	}
+	mustFurl(t, bin, repoDir, nil, "reset", hashes[1], "-y")
+	if _, err := os.Stat(filepath.Join(repoDir, "short.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected short.txt removed after resetting to 12-char short hash %s", hashes[1])
+	}
+	// Reset forward to the 12-char short hash of "short hash target", then back via HEAD~1!
+	mustFurl(t, bin, repoDir, nil, "reset", hashes[0], "-y")
+	if _, err := os.Stat(filepath.Join(repoDir, "short.txt")); err != nil {
+		t.Fatalf("expected short.txt restored after resetting to %s: %v", hashes[0], err)
+	}
+	mustFurl(t, bin, repoDir, nil, "reset", "HEAD~1", "-y")
+	if _, err := os.Stat(filepath.Join(repoDir, "short.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected short.txt removed after `furl reset HEAD~1`")
+	}
+
 	// 3. `shell-init` marks wrapped cd calls via FURL_SHELL_WRAPPER across zsh, bash, and fish
 	// without invoking `env ... command` (which breaks on Linux where /usr/bin/command does not exist).
 	for _, sh := range []string{"zsh", "bash", "fish"} {
