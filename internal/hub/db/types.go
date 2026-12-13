@@ -60,18 +60,33 @@ func ValidateRepoName(name string) error {
 }
 
 type User struct {
-	ID           string
-	Handle       string
-	Email        string
-	DisplayName  string
-	AvatarURL    string
-	PasswordHash string
-	GitHubID     *int64
-	GitHubLogin  string
-	IsAdmin      bool
-	InvitedBy    string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID              string
+	Handle          string
+	Email           string
+	EmailVerifiedAt *time.Time
+	DisplayName     string
+	AvatarURL       string
+	PasswordHash    string
+	GitHubID        *int64
+	GitHubLogin     string
+	IsAdmin         bool
+	InvitedBy       string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+func (u *User) IsEmailVerified() bool {
+	return u != nil && u.EmailVerifiedAt != nil
+}
+
+type EmailToken struct {
+	TokenHash string
+	UserID    string
+	Email     string
+	Purpose   string // "verify_email" | "reset_password" | "magic_login"
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
 }
 
 type Invite struct {

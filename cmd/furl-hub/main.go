@@ -63,7 +63,10 @@ environment:
   HUB_SECRET_KEY            HMAC signing secret (32+ chars recommended in prod)
   HUB_INVITE_ONLY           require invite codes to register (default: true)
   HUB_PRIVATE_ALPHA         require sign-in on all web pages (default: false)
-  HUB_ADMIN_EMAILS          comma-separated bootstrap admin emails (first signup + verified GitHub OAuth)
+  HUB_ADMIN_EMAILS          comma-separated bootstrap admin emails (first signup + verified GitHub OAuth / verified email)
+  HUB_RESEND_API_KEY        optional Resend API key for transactional email (defaults to local log mailer)
+  HUB_EMAIL_FROM            sender address for Resend emails (default: "furl Hub <noreply@furl.sh>")
+  HUB_REQUIRE_VERIFIED_EMAIL require email verification before login (defaults to true when HUB_RESEND_API_KEY is set)
   HUB_GITHUB_CLIENT_ID      optional GitHub OAuth app client ID
   HUB_GITHUB_CLIENT_SECRET  optional GitHub OAuth app client secret
   HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
@@ -184,16 +187,25 @@ func runServe() error {
 		}
 	}
 
+	var mailer hub.Mailer = hub.LogMailer{}
+	resendKey := strings.TrimSpace(os.Getenv("HUB_RESEND_API_KEY"))
+	if resendKey != "" {
+		mailer = hub.NewResendMailer(resendKey, strings.TrimSpace(os.Getenv("HUB_EMAIL_FROM")))
+	}
+	requireVerified := envBool("HUB_REQUIRE_VERIFIED_EMAIL", resendKey != "")
+
 	srv, err := hub.New(hub.Config{
-		DB:                 pg,
-		ManagedStore:       managedStore,
-		BaseURL:            strings.TrimSpace(os.Getenv("HUB_BASE_URL")),
-		SecretKey:          []byte(os.Getenv("HUB_SECRET_KEY")),
-		InviteOnly:         envBool("HUB_INVITE_ONLY", true),
-		PrivateAlpha:       envBool("HUB_PRIVATE_ALPHA", false),
-		AdminEmails:        adminEmails,
-		GitHubClientID:     strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
-		GitHubClientSecret: strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
+		DB:                   pg,
+		ManagedStore:         managedStore,
+		BaseURL:              strings.TrimSpace(os.Getenv("HUB_BASE_URL")),
+		SecretKey:            []byte(os.Getenv("HUB_SECRET_KEY")),
+		InviteOnly:           envBool("HUB_INVITE_ONLY", true),
+		PrivateAlpha:         envBool("HUB_PRIVATE_ALPHA", false),
+		RequireVerifiedEmail: requireVerified,
+		AdminEmails:          adminEmails,
+		Mailer:               mailer,
+		GitHubClientID:       strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
+		GitHubClientSecret:   strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
 	})
 	if err != nil {
 		return err

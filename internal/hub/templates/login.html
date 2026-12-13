@@ -2,9 +2,17 @@
 <div style="max-width:440px;margin:24px auto;">
   <div class="card">
     <h1 class="display" style="margin:0 0 6px;font-size:26px;">Sign in to hub.furl.sh</h1>
-    <p class="muted" style="margin:0 0 18px;font-size:13.5px;">Use your username &amp; password or GitHub account.</p>
+    <p class="muted" style="margin:0 0 18px;font-size:13.5px;">Use a password, a one-time email magic link{{if .GitHubEnabled}}, or GitHub{{end}}.</p>
 
+    {{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
     {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+
+    {{if .NeedsVerifyEmail}}
+      <form method="POST" action="/verify-email/resend" style="margin-bottom:16px;">
+        <input type="hidden" name="email" value="{{.NeedsVerifyEmail}}" />
+        <button type="submit" class="btn btn-accent btn-sm" style="width:100%;">Resend verification email to {{.NeedsVerifyEmail}}</button>
+      </form>
+    {{end}}
 
     {{if .GitHubEnabled}}
       <a href="/auth/github{{if .Next}}?next={{.Next}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;">
@@ -20,11 +28,22 @@
         <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required autofocus />
       </div>
       <div class="form-row">
-        <label class="field-label" for="password">Password</label>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;">
+          <label class="field-label" for="password">Password</label>
+          <a href="/forgot-password" class="muted" style="font-size:12px;text-decoration:underline;">Forgot password?</a>
+        </div>
         <input id="password" name="password" type="password" autocomplete="current-password" required />
       </div>
       <button type="submit" class="btn btn-primary" style="width:100%;">Sign in</button>
     </form>
+
+    <div style="margin-top:18px;padding-top:16px;border-top:1px dashed rgba(20,33,61,0.2);">
+      <div class="muted mono" style="font-size:11.5px;text-align:center;margin-bottom:10px;">— or email me a magic sign-in link —</div>
+      <form method="POST" action="/auth/magic/request" style="display:flex;gap:8px;">
+        <input name="email" type="email" placeholder="you@example.com" autocomplete="email" required />
+        <button type="submit" class="btn btn-accent btn-sm" style="flex-shrink:0;">Send link</button>
+      </form>
+    </div>
 
     <div style="margin-top:16px;padding-top:14px;border-top:1px dashed rgba(20,33,61,0.2);font-size:13px;text-align:center;">
       Have an invite? <a href="/register" style="font-weight:700;text-decoration:underline;">Create an account →</a>

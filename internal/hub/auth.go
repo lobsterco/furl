@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -116,6 +118,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "login.html", map[string]any{
 		"Title":         "Sign in · hub.furl.sh",
 		"Next":          safeNextPath(r.URL.Query().Get("next")),
+		"Flash":         r.URL.Query().Get("msg"),
 		"GitHubEnabled": s.githubEnabled(),
 		"InviteOnly":    s.cfg.InviteOnly,
 	})
@@ -147,6 +150,19 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "login.html", map[string]any{
+			"Title":            "Sign in · hub.furl.sh",
+			"Error":            "Please verify your email address before signing in. Check your inbox or request a new verification link below.",
+			"NeedsVerifyEmail": u.Email,
+			"Username":         login,
+			"Next":             next,
+			"GitHubEnabled":    s.githubEnabled(),
+			"InviteOnly":       s.cfg.InviteOnly,
+		})
+		return
+	}
 	if err := s.setSessionCookie(w, r, u.ID); err != nil {
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
@@ -157,6 +173,19 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInviteRedirect(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(r.PathValue("code"))
 	http.Redirect(w, r, "/register?invite="+url.QueryEscape(code), http.StatusSeeOther)
+}
+
+func isValidEmail(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 254 || strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	addr, err := mail.ParseAddress(raw)
+	if err != nil || addr.Address != raw {
+		return false
+	}
+	local, domain, ok := strings.Cut(addr.Address, "@")
+	return ok && local != "" && strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
 }
 
 func (s *Server) isAdminEmail(email string) bool {
@@ -182,11 +211,12 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 	}
 	invite := strings.TrimSpace(r.URL.Query().Get("invite"))
 	s.render(w, r, "register.html", map[string]any{
-		"Title":         "Create account · hub.furl.sh",
-		"Invite":        invite,
-		"InviteOnly":    s.cfg.InviteOnly,
-		"BootstrapOpen": s.isBootstrapOpen(r.Context()),
-		"GitHubEnabled": s.githubEnabled(),
+		"Title":                "Create account · hub.furl.sh",
+		"Invite":               invite,
+		"InviteOnly":           s.cfg.InviteOnly,
+		"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
+		"BootstrapOpen":        s.isBootstrapOpen(r.Context()) || (s.cfg.RequireVerifiedEmail && len(s.adminEmails) > 0),
+		"GitHubEnabled":        s.githubEnabled(),
 	})
 }
 
@@ -209,15 +239,16 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 	renderErr := func(status int, msg string) {
 		w.WriteHeader(status)
 		s.render(w, r, "register.html", map[string]any{
-			"Title":         "Create account · hub.furl.sh",
-			"Error":         msg,
-			"Handle":        handle,
-			"Email":         email,
-			"DisplayName":   displayName,
-			"Invite":        invite,
-			"InviteOnly":    s.cfg.InviteOnly,
-			"BootstrapOpen": s.isBootstrapOpen(r.Context()),
-			"GitHubEnabled": s.githubEnabled(),
+			"Title":                "Create account · hub.furl.sh",
+			"Error":                msg,
+			"Handle":               handle,
+			"Email":                email,
+			"DisplayName":          displayName,
+			"Invite":               invite,
+			"InviteOnly":           s.cfg.InviteOnly,
+			"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
+			"BootstrapOpen":        s.isBootstrapOpen(r.Context()) || (s.cfg.RequireVerifiedEmail && len(s.adminEmails) > 0),
+			"GitHubEnabled":        s.githubEnabled(),
 		})
 	}
 
@@ -225,12 +256,25 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		renderErr(http.StatusBadRequest, "Handle must be 2–39 letters, numbers, '-' or '_' and not a reserved word.")
 		return
 	}
-	// First-user bootstrap: when the users table is empty and the supplied
-	// email is in HUB_ADMIN_EMAILS, allow creating the initial admin account
-	// without an invite code (atomically enforced inside CreateUser tx so
-	// unverified emails can never spoof admin after the first user exists).
-	useBootstrap := bootstrapOpen && invite == "" && s.isAdminEmail(email)
-	if s.cfg.InviteOnly && invite == "" && !useBootstrap {
+	if email != "" && !isValidEmail(email) {
+		renderErr(http.StatusBadRequest, "Please enter a valid email address.")
+		return
+	}
+	if s.cfg.RequireVerifiedEmail && !isValidEmail(email) {
+		renderErr(http.StatusBadRequest, "A valid email address is required for verification.")
+		return
+	}
+
+	// Admin-email invite bypass:
+	// - When email verification is required: any HUB_ADMIN_EMAILS address may
+	//   register without an invite as an UNVERIFIED non-admin user; is_admin is
+	//   granted ONLY after clicking the verification link proving inbox ownership.
+	// - When email verification is off (local dev): only the very first user
+	//   (atomic CountUsers==0 lock inside CreateUser) may bootstrap admin.
+	verifiedAdminBypass := s.cfg.RequireVerifiedEmail && invite == "" && s.isAdminEmail(email)
+	useImmediateBootstrap := !s.cfg.RequireVerifiedEmail && bootstrapOpen && invite == "" && s.isAdminEmail(email)
+
+	if s.cfg.InviteOnly && invite == "" && !verifiedAdminBypass && !useImmediateBootstrap {
 		renderErr(http.StatusForbidden, "hub.furl.sh is currently invite-only. Please enter a valid invite code.")
 		return
 	}
@@ -244,7 +288,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		Email:               email,
 		DisplayName:         displayName,
 		PasswordHash:        pwHash,
-		BootstrapFirstAdmin: useBootstrap,
+		BootstrapFirstAdmin: useImmediateBootstrap,
 		InviteCode:          invite,
 	})
 	if err != nil {
@@ -258,11 +302,316 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	if u.Email != "" {
+		if token, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "verify_email", 24*time.Hour); terr == nil && token != "" {
+			if serr := s.sendVerificationEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, token); serr != nil {
+				log.Printf("hub: send verification email to %s: %v", u.Email, serr)
+			}
+		}
+	}
+
+	if s.cfg.RequireVerifiedEmail {
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title":   "Check your inbox · hub.furl.sh",
+			"Pending": true,
+			"Email":   u.Email,
+		})
+		return
+	}
+
 	if err := s.setSessionCookie(w, r, u.ID); err != nil {
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+const maxEmailsPerWindow = 5
+const emailRateWindow = 15 * time.Minute
+
+func (s *Server) issueEmailToken(ctx context.Context, userID, email, purpose string, ttl time.Duration) (string, error) {
+	recent, err := s.db.RecentEmailTokenCount(ctx, userID, purpose, time.Now().UTC().Add(-emailRateWindow))
+	if err != nil {
+		return "", err
+	}
+	if recent >= maxEmailsPerWindow {
+		return "", nil
+	}
+	plain, hash := NewSessionToken()
+	if err := s.db.CreateEmailToken(ctx, hash, userID, email, purpose, time.Now().UTC().Add(ttl)); err != nil {
+		return "", err
+	}
+	return plain, nil
+}
+
+// --- Email Verification, Magic Links & Password Reset ---
+
+func (s *Server) handleVerifyEmailPage(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if token == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · hub.furl.sh",
+			"Error": "Missing verification token.",
+		})
+		return
+	}
+	_, email, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "verify_email")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · hub.furl.sh",
+			"Error": "This verification link is invalid or has expired. Request a fresh link from the sign-in page.",
+		})
+		return
+	}
+	s.render(w, r, "verify_email.html", map[string]any{
+		"Title": "Confirm email · hub.furl.sh",
+		"Token": token,
+		"Email": email,
+	})
+}
+
+func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	token := strings.TrimSpace(r.FormValue("token"))
+	if token == "" {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "verify_email")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · hub.furl.sh",
+			"Error": "This verification link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	u, err := s.db.MarkEmailVerified(r.Context(), userID, email, s.isAdminEmail(email))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · hub.furl.sh",
+			"Error": "Could not verify email address.",
+		})
+		return
+	}
+	if err := s.setSessionCookie(w, r, u.ID); err != nil {
+		http.Error(w, "session error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleResendVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	email := strings.TrimSpace(r.FormValue("email"))
+	if isValidEmail(email) {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && !u.IsEmailVerified() {
+			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "verify_email", 24*time.Hour); terr == nil && tok != "" {
+				if serr := s.sendVerificationEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
+					log.Printf("hub: resend verification email to %s: %v", u.Email, serr)
+				}
+			}
+		}
+	}
+	// Anti-enumeration: identical response regardless of whether email exists.
+	s.render(w, r, "verify_email.html", map[string]any{
+		"Title":   "Check your inbox · hub.furl.sh",
+		"Pending": true,
+		"Email":   email,
+	})
+}
+
+func (s *Server) handleMagicLoginRequest(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	email := strings.TrimSpace(r.FormValue("email"))
+	if isValidEmail(email) {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil {
+			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "magic_login", 15*time.Minute); terr == nil && tok != "" {
+				if serr := s.sendMagicLoginEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
+					log.Printf("hub: send magic link to %s: %v", u.Email, serr)
+				}
+			}
+		}
+	}
+	// Anti-enumeration: identical response whether or not the account exists.
+	s.render(w, r, "login.html", map[string]any{
+		"Title":         "Sign in · hub.furl.sh",
+		"Flash":         "If an account exists for that email, we sent a one-time sign-in link. Check your inbox!",
+		"GitHubEnabled": s.githubEnabled(),
+		"InviteOnly":    s.cfg.InviteOnly,
+	})
+}
+
+func (s *Server) handleMagicLoginPage(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if token == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · hub.furl.sh",
+			"Error": "Missing magic sign-in token.",
+		})
+		return
+	}
+	userID, email, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "magic_login")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · hub.furl.sh",
+			"Error": "This sign-in link is invalid or has expired. Request a new one from the sign-in page.",
+		})
+		return
+	}
+	u, err := s.db.GetUserByID(r.Context(), userID)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · hub.furl.sh",
+			"Error": "Account not found.",
+		})
+		return
+	}
+	s.render(w, r, "magic_login.html", map[string]any{
+		"Title":  "Complete sign in · hub.furl.sh",
+		"Token":  token,
+		"Handle": u.Handle,
+		"Email":  email,
+	})
+}
+
+func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	token := strings.TrimSpace(r.FormValue("token"))
+	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "magic_login")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · hub.furl.sh",
+			"Error": "This sign-in link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	// Clicking a magic link proves inbox ownership -> mark email verified and
+	// promote to admin if the verified address matches HUB_ADMIN_EMAILS.
+	u, err := s.db.MarkEmailVerified(r.Context(), userID, email, s.isAdminEmail(email))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · hub.furl.sh",
+			"Error": "Could not complete sign-in for this email.",
+		})
+		return
+	}
+	if err := s.setSessionCookie(w, r, u.ID); err != nil {
+		http.Error(w, "session error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "forgot_password.html", map[string]any{
+		"Title": "Forgot password · hub.furl.sh",
+	})
+}
+
+func (s *Server) handleForgotPasswordSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	email := strings.TrimSpace(r.FormValue("email"))
+	if isValidEmail(email) {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil {
+			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "reset_password", time.Hour); terr == nil && tok != "" {
+				if serr := s.sendPasswordResetEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
+					log.Printf("hub: send password reset to %s: %v", u.Email, serr)
+				}
+			}
+		}
+	}
+	s.render(w, r, "forgot_password.html", map[string]any{
+		"Title": "Check your inbox · hub.furl.sh",
+		"Sent":  true,
+	})
+}
+
+func (s *Server) handleResetPasswordPage(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if token == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · hub.furl.sh",
+			"Error": "Missing password reset token.",
+		})
+		return
+	}
+	if _, _, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "reset_password"); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · hub.furl.sh",
+			"Error": "This password reset link is invalid or has expired.",
+		})
+		return
+	}
+	s.render(w, r, "reset_password.html", map[string]any{
+		"Title": "Choose a new password · hub.furl.sh",
+		"Token": token,
+	})
+}
+
+func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	_ = r.ParseForm()
+	token := strings.TrimSpace(r.FormValue("token"))
+	pw := r.FormValue("password")
+	pwHash, err := HashPassword(pw)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Choose a new password · hub.furl.sh",
+			"Token": token,
+			"Error": err.Error(),
+		})
+		return
+	}
+	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "reset_password")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · hub.furl.sh",
+			"Error": "This password reset link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	if err := s.db.UpdateUserPasswordAndInvalidateSessions(r.Context(), userID, email, pwHash, s.isAdminEmail(email)); err != nil {
+		http.Error(w, "could not update password", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/login?msg=Password+updated.+Please+sign+in.", http.StatusSeeOther)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -419,6 +768,14 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		if ghIsAdmin && !u.IsAdmin {
 			_ = s.db.SetUserAdmin(r.Context(), u.ID, true)
 		}
+		if !u.IsEmailVerified() && u.Email != "" {
+			for _, em := range verifiedEmails {
+				if strings.EqualFold(em, u.Email) {
+					_, _ = s.db.MarkEmailVerified(r.Context(), u.ID, em, ghIsAdmin)
+					break
+				}
+			}
+		}
 		if err := s.setSessionCookie(w, r, u.ID); err != nil {
 			http.Error(w, "session error", http.StatusInternalServerError)
 			return
@@ -456,16 +813,27 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.db.GetUserByHandle(r.Context(), handle); err == nil {
 		handle = fmt.Sprintf("%s-%s", handle, randomHex(2))
 	}
+	if ghUser.Email == "" && len(verifiedEmails) > 0 {
+		ghUser.Email = verifiedEmails[0]
+	}
+	ghEmailVerified := false
+	for _, em := range verifiedEmails {
+		if strings.EqualFold(em, ghUser.Email) {
+			ghEmailVerified = true
+			break
+		}
+	}
 	ghID := ghUser.ID
 	u, err := s.db.CreateUser(r.Context(), db.CreateUserParams{
-		Handle:      handle,
-		Email:       ghUser.Email,
-		DisplayName: ghUser.Name,
-		AvatarURL:   ghUser.AvatarURL,
-		GitHubID:    &ghID,
-		GitHubLogin: ghUser.Login,
-		IsAdmin:     ghIsAdmin,
-		InviteCode:  st.Invite,
+		Handle:        handle,
+		Email:         ghUser.Email,
+		EmailVerified: ghEmailVerified,
+		DisplayName:   ghUser.Name,
+		AvatarURL:     ghUser.AvatarURL,
+		GitHubID:      &ghID,
+		GitHubLogin:   ghUser.Login,
+		IsAdmin:       ghIsAdmin,
+		InviteCode:    st.Invite,
 	})
 	if err != nil {
 		msg := "Could not create account from GitHub."
@@ -563,6 +931,10 @@ func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) 
 	u, err := s.db.GetUserByLogin(r.Context(), body.Username)
 	if err != nil || !VerifyPassword(body.Password, u.PasswordHash) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
+		writeJSONError(w, http.StatusForbidden, "email verification required before signing in")
 		return
 	}
 	name := strings.TrimSpace(body.TokenName)
