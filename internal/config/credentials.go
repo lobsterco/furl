@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -50,8 +51,14 @@ func NormalizeHubHost(raw string) (hostKey string, baseURL string, err error) {
 		}
 	}
 	if !strings.Contains(s, "://") {
-		hostOnly := strings.ToLower(strings.Split(s, ":")[0])
-		if hostOnly == "localhost" || hostOnly == "127.0.0.1" || hostOnly == "[::1]" {
+		hostOnly := s
+		if h, _, splitErr := net.SplitHostPort(s); splitErr == nil {
+			hostOnly = h
+		} else {
+			hostOnly = strings.Trim(s, "[]")
+		}
+		hostOnly = strings.ToLower(hostOnly)
+		if hostOnly == "localhost" || hostOnly == "127.0.0.1" || hostOnly == "::1" {
 			s = "http://" + s
 		} else {
 			s = "https://" + s
