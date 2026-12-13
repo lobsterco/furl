@@ -74,12 +74,14 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"remote": {
-		Synopsis: "furl remote [ls|add|set|rename|default|rm] [flags]",
-		Summary:  "List or manage named object-storage remotes (default: origin). Named remotes can be passed to `push`, `pull`, `watch`, `check`, `clean`, and `<remote>/<branch>` refs.",
+		Synopsis: "furl remote [ls|add|set|rename|default|rm|probe] [flags]",
+		Summary:  "List, manage, or probe named object-storage remotes (default: origin). Named remotes can be passed to `push`, `pull`, `watch`, `check`, `clean`, and `<remote>/<branch>` refs.",
 		Examples: []string{
 			"furl remote                                    # list configured remotes",
 			"furl remote add r2 r2://my-bucket/proj         # add a second remote",
 			"furl remote set origin s3://new-bucket/proj    # update a remote URI or flags",
+			"furl remote probe                              # verify default remote compatibility",
+			"furl remote probe s3://my-bucket/test          # probe any bucket URI directly",
 			"furl remote default r2                         # switch default remote",
 			"furl remote rename r2 public                   # rename a remote",
 			"furl remote rm public -y                       # remove a remote",
@@ -123,6 +125,16 @@ var commandHelp = map[string]cmdHelpSpec{
 		Summary:  "Set the default remote used when no remote name is passed to push, pull, watch, or remote/<branch>.",
 		Examples: []string{
 			"furl remote default r2",
+		},
+	},
+	"remote probe": {
+		Synopsis: "furl remote probe [name|uri] [flags]",
+		Summary:  "Run a live 5-step compatibility probe (auth/bucket, If-None-Match create-once, If-Match CAS, byte-range read, and Delete cleanup) against a configured remote or any bucket URI (works outside a repository too).",
+		Examples: []string{
+			"furl remote probe",
+			"furl remote probe origin",
+			"furl remote probe s3://my-bucket/probe --endpoint https://s3.us-east-005.backblazeb2.com",
+			"furl remote probe r2://my-bucket/probe --json",
 		},
 	},
 	"push": {
@@ -243,6 +255,15 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl restore AGENTS.md",
 			"furl restore .                         # discard all changes in current dir",
 			"furl restore --from main src/train.py  # cherry-pick file bytes from main",
+		},
+	},
+	"reset": {
+		Synopsis: "furl reset <ref> [--soft] [-f|--force] [-y|--yes] [--json]",
+		Summary:  "Move the current local branch ref to <ref> (such as `remote/main` or an earlier commit hash). By default updates the working tree (requiring a clean tree unless -f/--force is given); pass --soft to keep working-tree files on disk intact. Prompts for confirmation unless -y/--yes is passed.",
+		Examples: []string{
+			"furl reset remote/main                 # rewind local main back to remote/main",
+			"furl reset remote/main --soft          # undo local commits, keep edits on disk",
+			"furl reset 33bc38cd7370 -f -y          # reset and discard uncommitted edits",
 		},
 	},
 	"check": {
