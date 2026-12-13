@@ -214,6 +214,51 @@ func (h *Hub) signObject(ctx context.Context, endpoint, key string) (PresignedRe
 	return pr, nil
 }
 
+// PreflightPush checks write access and branch protection rules on the Hub in
+// one lightweight round-trip before uploading any packs or listing objects.
+// Falls back cleanly (returns nil) on older Hub servers returning 404 for the
+// preflight endpoint.
+func (h *Hub) PreflightPush(ctx context.Context, branch string, signed bool) error {
+	if err := ValidateRefName(branch); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(struct {
+		Branch string `json:"branch"`
+		Signed bool   `json:"signed"`
+	}{
+		Branch: branch,
+		Signed: signed,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.repoAPI("/preflight"), bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	h.setAuth(req)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	// Backwards-compatible fallback if talking to an older Hub without /preflight,
+	// unless the error body explicitly indicates the repository itself was not found.
+	if resp.StatusCode == http.StatusNotFound {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var er hubErrorResponse
+		if json.Unmarshal(body, &er) == nil && er.Error != "" {
+			return fmt.Errorf("%w: %s", ErrNotFound, er.Error)
+		}
+		return nil
+	}
+	return decodeHubError(resp)
+}
+
 func (h *Hub) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, "", err

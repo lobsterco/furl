@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +27,7 @@ func cmdLogin(args []string) error {
 	usernameFlag := fs.String("username", "", "username or email for password login")
 	passwordFlag := fs.String("password", "", "password (avoid on shared shells; prompts if omitted)")
 	tokenName := fs.String("name", "", "label for the minted CLI token")
+	noBrowser := fs.Bool("no-browser", false, "do not automatically open the verification URL in your browser")
 	fs.Usage = func() {
 		fmt.Print(`usage: furl login [host] [--token <tok> | --username <handle> [--password <pw>]]
 
@@ -100,11 +104,28 @@ Without --token or --username, starts a browser device-code login flow.
 	if err != nil {
 		return err
 	}
-	verifyURL := startResp.VerificationURI
-	if strings.HasPrefix(verifyURL, "/") {
+	verifyURL := startResp.VerificationURIComplete
+	if verifyURL == "" {
+		verifyURL = startResp.VerificationURI
+		if strings.HasPrefix(verifyURL, "/") {
+			verifyURL = baseURL + verifyURL
+		}
+		if startResp.UserCode != "" {
+			sep := "?"
+			if strings.Contains(verifyURL, "?") {
+				sep = "&"
+			}
+			verifyURL += sep + "code=" + url.QueryEscape(startResp.UserCode)
+		}
+	} else if strings.HasPrefix(verifyURL, "/") {
 		verifyURL = baseURL + verifyURL
 	}
-	fmt.Printf("Open %s in your browser and enter code:\n\n  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
+
+	if !*noBrowser && openBrowserForBase(verifyURL, baseURL) == nil {
+		fmt.Printf("Opened %s in your browser.\nConfirm the code matches:  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
+	} else {
+		fmt.Printf("Open %s in your browser and confirm code:\n\n  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
+	}
 
 	interval := time.Duration(startResp.Interval) * time.Second
 	if interval <= 0 {
@@ -268,11 +289,57 @@ func loginHubPassword(ctx context.Context, client *http.Client, baseURL, usernam
 }
 
 type hubDeviceStartResponse struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURI string `json:"verification_uri"`
-	ExpiresIn       int    `json:"expires_in"`
-	Interval        int    `json:"interval"`
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+func validateBrowserURL(rawURL, expectedBaseURL string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", fmt.Errorf("empty URL")
+	}
+	for _, r := range rawURL {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("URL contains whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("unsupported browser URL scheme %q", u.Scheme)
+	}
+	if strings.TrimSpace(expectedBaseURL) != "" {
+		base, err := url.Parse(strings.TrimSpace(expectedBaseURL))
+		if err != nil || !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+			return "", fmt.Errorf("verification URL origin %s://%s does not match Hub %s", u.Scheme, u.Host, expectedBaseURL)
+		}
+	}
+	return u.String(), nil
+}
+
+func openBrowserForBase(rawURL, expectedBaseURL string) error {
+	safeURL, err := validateBrowserURL(rawURL, expectedBaseURL)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", safeURL)
+	case "linux":
+		cmd = exec.Command("xdg-open", safeURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", safeURL)
+	default:
+		return fmt.Errorf("unsupported platform %s", runtime.GOOS)
+	}
+	return cmd.Start()
 }
 
 func startHubDeviceFlow(ctx context.Context, client *http.Client, baseURL string) (hubDeviceStartResponse, error) {

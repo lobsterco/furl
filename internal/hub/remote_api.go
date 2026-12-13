@@ -170,6 +170,84 @@ func isImmutableKey(key string) bool {
 		strings.HasPrefix(key, ".furl-probe-")
 }
 
+// --- Fast Push Preflight ---
+
+func (s *Server) handleAPIPreflightPush(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "write")
+	if !ok {
+		return
+	}
+	if rp.StorageMode == "byobs" {
+		writeJSONError(w, http.StatusForbidden, "connected BYOBS repositories are read-only")
+		return
+	}
+	var body struct {
+		Branch string `json:"branch"`
+		Signed bool   `json:"signed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	branch := strings.TrimSpace(body.Branch)
+	if err := store.ValidateRefName(branch); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid branch name")
+		return
+	}
+	rules, err := s.db.ListBranchRules(r.Context(), rp.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not verify branch protection rules")
+		return
+	}
+	var matched []db.BranchRule
+	for _, rule := range rules {
+		if matchBranchPattern(rule.Pattern, branch) {
+			matched = append(matched, rule)
+		}
+	}
+	if len(matched) == 0 {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	// Only inspect blob storage for branch existence when a RequirePR rule matches.
+	needExists := false
+	for _, rule := range matched {
+		if rule.RequirePR {
+			needExists = true
+			break
+		}
+	}
+	branchExists := false
+	if needExists {
+		st, err := s.repoStoreFor(r.Context(), rp)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_, _, existErr := manifest.ReadRef(r.Context(), st, branch)
+		switch {
+		case existErr == nil:
+			branchExists = true
+		case errors.Is(existErr, store.ErrNotFound):
+			branchExists = false
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, "could not read current branch ref")
+			return
+		}
+	}
+	for _, rule := range matched {
+		if rule.RequirePR && branchExists {
+			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("branch %q is protected (rule %q): direct pushes are disabled; open a pull request", branch, rule.Pattern))
+			return
+		}
+		if rule.RequireSigned && !body.Signed {
+			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("branch %q is protected (rule %q): valid SSHSIG commit signature required (`furl commit -S`)", branch, rule.Pattern))
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // --- Direct-to-Blob Presign Endpoints ---
 
 func (s *Server) handleAPISignGet(w http.ResponseWriter, r *http.Request) {

@@ -322,6 +322,16 @@ func (s *RetryStore) Sub(prefix string) (Store, error) {
 	return WithRetry(sub, s.policy), nil
 }
 
+// PreflightPush forwards to the underlying store when it implements PushPreflighter.
+func (s *RetryStore) PreflightPush(ctx context.Context, branch string, signed bool) error {
+	if pf, ok := s.base.(PushPreflighter); ok {
+		return s.do(ctx, func(int) error {
+			return pf.PreflightPush(ctx, branch, signed)
+		})
+	}
+	return nil
+}
+
 // ProbeConditionalWrites forwards to the underlying store when it implements ConditionalProber.
 func (s *RetryStore) ProbeConditionalWrites(ctx context.Context) error {
 	if p, ok := s.base.(ConditionalProber); ok {
