@@ -310,6 +310,18 @@ func (s *RetryStore) Delete(ctx context.Context, key string) error {
 	})
 }
 
+// Unwrap returns the underlying Store wrapped by RetryStore.
+func (s *RetryStore) Unwrap() Store { return s.base }
+
+// Sub derives a retry-wrapped child store under prefix when supported.
+func (s *RetryStore) Sub(prefix string) (Store, error) {
+	sub, err := SubStore(s.base, prefix)
+	if err != nil {
+		return nil, err
+	}
+	return WithRetry(sub, s.policy), nil
+}
+
 // ProbeConditionalWrites forwards to the underlying store when it implements ConditionalProber.
 func (s *RetryStore) ProbeConditionalWrites(ctx context.Context) error {
 	if p, ok := s.base.(ConditionalProber); ok {
