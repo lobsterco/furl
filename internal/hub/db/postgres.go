@@ -404,15 +404,21 @@ func (s *Store) RecentEmailTokenCount(ctx context.Context, userID, purpose strin
 }
 
 func (s *Store) LinkGitHubAccount(ctx context.Context, userID string, ghID int64, ghLogin, avatarURL string) error {
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE users
 		SET github_id = $2,
 		    github_login = $3,
 		    avatar_url = CASE WHEN avatar_url = '' THEN $4 ELSE avatar_url END,
 		    updated_at = now()
-		WHERE id = $1
+		WHERE id = $1 AND (github_id IS NULL OR github_id = $2)
 	`, userID, ghID, ghLogin, avatarURL)
-	return mapPGError(err)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // CreateInvite inserts a new invite code.

@@ -817,6 +817,27 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 2.5. Auto-link an existing Hub account when BOTH Hub and GitHub have
+	// verified the exact same email address and the Hub account is not already
+	// linked to a different GitHub identity.
+	if linked, linkErr := s.tryAutoLinkGitHubByVerifiedEmail(r.Context(), ghUser.ID, ghUser.Login, ghUser.AvatarURL, verifiedEmails, ghIsAdmin); linked != nil {
+		if err := s.setSessionCookie(w, r, linked.ID); err != nil {
+			http.Error(w, "session error", http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(w, r, safeNextPath(st.Next), http.StatusSeeOther)
+		return
+	} else if linkErr != nil {
+		w.WriteHeader(http.StatusConflict)
+		s.render(w, r, "login.html", map[string]any{
+			"Title":         "Sign in · hub.furl.sh",
+			"Error":         linkErr.Error(),
+			"GitHubEnabled": true,
+			"InviteOnly":    s.cfg.InviteOnly,
+		})
+		return
+	}
+
 	// 3. New user registration via GitHub (verified HUB_ADMIN_EMAILS bypass invite gate).
 	if s.cfg.InviteOnly && strings.TrimSpace(st.Invite) == "" && !ghIsAdmin {
 		w.WriteHeader(http.StatusForbidden)
@@ -857,8 +878,11 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		msg := "Could not create account from GitHub."
-		if errors.Is(err, db.ErrInvalidInvite) {
+		switch {
+		case errors.Is(err, db.ErrInvalidInvite):
 			msg = "That invite code is invalid, expired, or exhausted."
+		case errors.Is(err, db.ErrConflict):
+			msg = "An account with that email already exists. Sign in with your password or magic link, then link GitHub from Settings → Tokens."
 		}
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "register.html", map[string]any{
@@ -875,6 +899,33 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, safeNextPath(st.Next), http.StatusSeeOther)
+}
+
+// TryAutoLinkGitHubByVerifiedEmail matches a GitHub OAuth sign-in against an
+// existing Hub account whose email has already been verified on BOTH sides.
+// Exported for direct unit testing of the linking invariants.
+func (s *Server) tryAutoLinkGitHubByVerifiedEmail(ctx context.Context, ghID int64, ghLogin, avatarURL string, verifiedEmails []string, ghIsAdmin bool) (*db.User, error) {
+	for _, em := range verifiedEmails {
+		existing, err := s.db.GetUserByEmail(ctx, em)
+		if err != nil {
+			continue
+		}
+		if existing.GitHubID != nil && *existing.GitHubID != ghID {
+			return nil, errors.New("that email is already linked to a different GitHub account")
+		}
+		if !existing.IsEmailVerified() {
+			return nil, errors.New("an unverified Hub account with that email already exists; verify your email or sign in with password first")
+		}
+		if err := s.db.LinkGitHubAccount(ctx, existing.ID, ghID, ghLogin, avatarURL); err != nil {
+			return nil, errors.New("could not link GitHub to existing account")
+		}
+		if ghIsAdmin && !existing.IsAdmin {
+			_ = s.db.SetUserAdmin(ctx, existing.ID, true)
+			existing.IsAdmin = true
+		}
+		return existing, nil
+	}
+	return nil, nil
 }
 
 func fetchGitHubVerifiedEmails(ctx context.Context, client *http.Client, accessToken string) []string {
