@@ -1,9 +1,12 @@
 package repo
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -45,10 +48,25 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 		return nil, fmt.Errorf("repo: fetch keys: %w", err)
 	}
 	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
-		_, putErr := r.Local.PutIfAbsent(ctx, "config.json", rc)
+		cfgBytes, readErr := io.ReadAll(rc)
 		_ = rc.Close()
-		if putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
+		if readErr != nil {
+			return nil, readErr
+		}
+		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
 			return nil, putErr
+		}
+		var remoteCfg struct {
+			RequireSigned bool `json:"require_signed"`
+		}
+		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
+			return nil, fmt.Errorf("repo: decode config.json: %w", err)
+		}
+		if remoteCfg.RequireSigned {
+			r.Cfg.RequireSigned = true
+			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
+				return nil, err
+			}
 		}
 	} else if !errors.Is(cerr, store.ErrNotFound) {
 		return nil, cerr
