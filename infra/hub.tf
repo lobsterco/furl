@@ -13,9 +13,9 @@ variable "enable_hub" {
 }
 
 variable "enable_hub_service" {
-  description = "Provision Cloud Run v2 furl-hub and hub.furl.sh domain mapping (enable after populating the 5 Secret Manager secret versions and var.hub_r2_account_id)."
+  description = "Provision Cloud Run v2 furl-hub and hub.furl.sh domain mapping (enable after populating the 4 Secret Manager secret versions)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "hub_domain" {
@@ -74,6 +74,12 @@ variable "hub_private_alpha" {
 
 variable "enable_hub_dns_records" {
   description = "Create Cloudflare DNS records from Cloud Run domain mapping status for hub.furl.sh."
+  type        = bool
+  default     = false
+}
+
+variable "hub_cloudflare_proxied" {
+  description = "Enable Cloudflare orange-cloud proxy for hub.furl.sh (keep false until Cloud Run finishes issuing its Google-managed TLS certificate)."
   type        = bool
   default     = false
 }
@@ -407,8 +413,8 @@ resource "cloudflare_dns_record" "cloud_run_hub" {
   name     = var.hub_domain
   type     = each.value.type
   content  = each.value.rrdata
-  ttl      = var.cloudflare_proxied ? 1 : 300
-  proxied  = var.cloudflare_proxied
+  ttl      = var.hub_cloudflare_proxied ? 1 : 300
+  proxied  = var.hub_cloudflare_proxied
   comment  = "Managed by furl/infra Terraform -> Cloud Run furl-hub"
 }
 
