@@ -70,6 +70,13 @@ type gitCommitObj struct {
 	Message   string
 }
 
+type rawTreeEntry struct {
+	Mode  string
+	Name  string
+	OID   string
+	IsDir bool
+}
+
 type gitTreeItem struct {
 	Mode string
 	Kind string
@@ -185,6 +192,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	linkCache := map[string]string{}
 	treeCache := map[string]string{}                 // gitTreeOID -> furl manifestHash
 	treeSubmodules := map[string]map[string]string{} // gitTreeOID -> submodule path -> commit OID
+	rawTreeCache := map[string][]rawTreeEntry{}      // gitTreeOID -> direct (unflattened) child entries only
 
 	rep := &ImportReport{
 		DefaultBranch: defaultBranch,
@@ -227,9 +235,9 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 
 		manifestHash, cachedTree := treeCache[gc.Tree]
 		if !cachedTree {
-			items, err := lsGitTree(ctx, gitDir, gc.Tree)
+			items, err := readGitTreeRecursive(cat, gc.Tree, rawTreeCache)
 			if err != nil {
-				return nil, fmt.Errorf("gitbridge: ls-tree %s (commit %s): %w", gc.Tree, sha, err)
+				return nil, fmt.Errorf("gitbridge: read tree %s (commit %s): %w", gc.Tree, sha, err)
 			}
 			entries := make([]manifest.Entry, 0, len(items))
 			var subs map[string]string
@@ -669,32 +677,107 @@ func revListTopoReverse(ctx context.Context, gitDir string, tips []string) ([]st
 	return shas, nil
 }
 
-func lsGitTree(ctx context.Context, gitDir, treeSHA string) ([]gitTreeItem, error) {
-	out, err := runGit(ctx, gitDir, "ls-tree", "-r", "-z", treeSHA)
+const maxCachedRawTrees = 16384
+
+// readGitTreeRecursive reads and flattens a Git tree object directly from the
+// persistent `git cat-file --batch` stream. Only direct (single-level,
+// unflattened) tree entries are memoized in cache (bounded to maxCachedRawTrees
+// trees), avoiding O(C*N*D) flattened slice retention on massive Git histories
+// while eliminating per-commit `git ls-tree` subprocess forks.
+func readGitTreeRecursive(cat *gitCatFileBatch, rootTreeOID string, cache map[string][]rawTreeEntry) ([]gitTreeItem, error) {
+	var out []gitTreeItem
+	var walk func(treeOID, prefix string) error
+	walk = func(treeOID, prefix string) error {
+		entries, ok := cache[treeOID]
+		if !ok {
+			var err error
+			entries, err = parseGitTreeObject(cat, treeOID)
+			if err != nil {
+				return err
+			}
+			// Never waste cache slots on the commit's root tree (already cached
+			// by treeCache[gc.Tree]), and cap cache size for huge histories.
+			if prefix != "" {
+				if len(cache) >= maxCachedRawTrees {
+					clear(cache)
+				}
+				cache[treeOID] = entries
+			}
+		}
+		for _, e := range entries {
+			path := e.Name
+			if prefix != "" {
+				path = prefix + "/" + e.Name
+			}
+			if e.IsDir {
+				if err := walk(e.OID, path); err != nil {
+					return err
+				}
+				continue
+			}
+			kind := "blob"
+			if e.Mode == "160000" {
+				kind = "commit"
+			}
+			out = append(out, gitTreeItem{
+				Mode: e.Mode,
+				Kind: kind,
+				OID:  e.OID,
+				Path: path,
+			})
+		}
+		return nil
+	}
+	if err := walk(rootTreeOID, ""); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func parseGitTreeObject(cat *gitCatFileBatch, treeOID string) ([]rawTreeEntry, error) {
+	kind, raw, err := cat.Read(treeOID)
 	if err != nil {
 		return nil, err
 	}
-	var items []gitTreeItem
-	for _, rec := range bytes.Split(out, []byte{0}) {
-		if len(rec) == 0 {
-			continue
+	if kind != "tree" {
+		return nil, fmt.Errorf("expected tree for %s, got %s", treeOID, kind)
+	}
+	oidByteLen := len(treeOID) / 2
+	if oidByteLen != 20 && oidByteLen != 32 {
+		oidByteLen = 20
+	}
+
+	var entries []rawTreeEntry
+	i := 0
+	for i < len(raw) {
+		sp := bytes.IndexByte(raw[i:], ' ')
+		if sp <= 0 {
+			return nil, fmt.Errorf("malformed git tree %s: invalid mode", treeOID)
 		}
-		tab := bytes.IndexByte(rec, '\t')
-		if tab < 0 {
-			continue
+		mode := string(raw[i : i+sp])
+		i += sp + 1
+
+		nul := bytes.IndexByte(raw[i:], 0)
+		if nul <= 0 {
+			return nil, fmt.Errorf("malformed git tree %s: invalid filename", treeOID)
 		}
-		meta := strings.Fields(string(rec[:tab]))
-		if len(meta) != 3 {
-			continue
+		name := string(raw[i : i+nul])
+		i += nul + 1
+
+		if i+oidByteLen > len(raw) {
+			return nil, fmt.Errorf("malformed git tree %s: truncated OID", treeOID)
 		}
-		items = append(items, gitTreeItem{
-			Mode: meta[0],
-			Kind: meta[1],
-			OID:  meta[2],
-			Path: string(rec[tab+1:]),
+		oid := hex.EncodeToString(raw[i : i+oidByteLen])
+		i += oidByteLen
+
+		entries = append(entries, rawTreeEntry{
+			Mode:  mode,
+			Name:  name,
+			OID:   oid,
+			IsDir: mode == "40000" || mode == "040000",
 		})
 	}
-	return items, nil
+	return entries, nil
 }
 
 // gitCatFileBatch keeps one `git cat-file --batch` process open for fast
