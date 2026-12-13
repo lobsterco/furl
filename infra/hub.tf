@@ -93,7 +93,7 @@ variable "enable_hub_resend" {
 variable "hub_email_from" {
   description = "Sender address for transactional Hub emails sent via Resend."
   type        = string
-  default     = "furl Hub <noreply@furl.sh>"
+  default     = "furl Hub <noreply@mail.furl.sh>"
 }
 
 variable "enable_hub_github_oauth" {

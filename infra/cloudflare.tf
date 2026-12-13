@@ -51,3 +51,46 @@ resource "cloudflare_zone_setting" "ssl_strict" {
   setting_id = "ssl"
   value      = "strict"
 }
+
+# Resend transactional email DNS records for mail.furl.sh (DKIM, SPF, DMARC).
+resource "cloudflare_dns_record" "resend_dkim" {
+  count   = var.manage_cloudflare_dns ? 1 : 0
+  zone_id = local.cf_zone_id
+  name    = "resend._domainkey.mail.${var.domain}"
+  type    = "TXT"
+  content = "\"p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCkgotllTjO8dSQ7Hcxt2v1bsWc4Z49SFfSBDDh3uKE91Tsn94iyfaB/YIBpAqlW6G2EhXca2iLL5qXWvsWi4MKXbqqEDfjlQs8X4MPlaPcKBSnTVvuwMsTRJ7B/RMciM7nYi8+j/45ccopQSvErQWLC1c1omryoRM6zKdSB3pRGQIDAQAB\""
+  ttl     = 1
+  comment = "Resend DKIM verification for mail.furl.sh"
+}
+
+resource "cloudflare_dns_record" "resend_spf_rsend" {
+  count   = var.manage_cloudflare_dns ? 1 : 0
+  zone_id = local.cf_zone_id
+  name    = "rsend.mail.${var.domain}"
+  type    = "CNAME"
+  content = "rsend.forge.rmta.net"
+  ttl     = 1
+  proxied = false
+  comment = "Resend SPF delegation for mail.furl.sh"
+}
+
+resource "cloudflare_dns_record" "resend_spf_send" {
+  count   = var.manage_cloudflare_dns ? 1 : 0
+  zone_id = local.cf_zone_id
+  name    = "send.mail.${var.domain}"
+  type    = "CNAME"
+  content = "send.forge.rmta.net"
+  ttl     = 1
+  proxied = false
+  comment = "Resend SPF delegation for mail.furl.sh"
+}
+
+resource "cloudflare_dns_record" "dmarc" {
+  count   = var.manage_cloudflare_dns ? 1 : 0
+  zone_id = local.cf_zone_id
+  name    = "_dmarc.${var.domain}"
+  type    = "TXT"
+  content = "\"v=DMARC1; p=none;\""
+  ttl     = 1
+  comment = "DMARC policy for furl.sh / mail.furl.sh"
+}
