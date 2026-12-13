@@ -37,9 +37,21 @@ variable "hub_r2_bucket" {
 }
 
 variable "hub_r2_account_id" {
-  description = "Cloudflare account ID for the Hub R2 bucket."
+  description = "Optional Cloudflare account ID for the Hub R2 bucket (auto-discovered from the furl.sh Cloudflare zone when empty)."
   type        = string
   default     = ""
+}
+
+variable "manage_cloudflare_r2" {
+  description = "Manage the Cloudflare R2 bucket and CORS policy for hub.furl.sh in Terraform (requires Account: Workers R2 Storage: Edit on CLOUDFLARE_API_TOKEN)."
+  type        = bool
+  default     = true
+}
+
+variable "hub_r2_location" {
+  description = "Best-effort Cloudflare R2 bucket location hint (enam, wnam, weur, eeur, apac, oc)."
+  type        = string
+  default     = "enam"
 }
 
 variable "hub_admin_handle" {
@@ -67,6 +79,10 @@ variable "enable_hub_dns_records" {
 }
 
 locals {
+  hub_cf_account_id = var.hub_r2_account_id != "" ? var.hub_r2_account_id : (
+    var.manage_cloudflare_dns && var.cloudflare_zone_id == "" ? data.cloudflare_zone.furl[0].account.id : ""
+  )
+
   hub_apis = var.enable_hub ? toset([
     "sqladmin.googleapis.com",
     "secretmanager.googleapis.com",
@@ -179,6 +195,34 @@ resource "google_sql_database" "hub" {
   name     = "furl_hub"
 }
 
+resource "cloudflare_r2_bucket" "hub" {
+  count         = var.enable_hub && var.manage_cloudflare_r2 ? 1 : 0
+  account_id    = local.hub_cf_account_id
+  name          = var.hub_r2_bucket
+  location      = var.hub_r2_location
+  storage_class = "Standard"
+  force_destroy = false
+}
+
+resource "cloudflare_r2_bucket_cors" "hub" {
+  count       = var.enable_hub && var.manage_cloudflare_r2 ? 1 : 0
+  account_id  = local.hub_cf_account_id
+  bucket_name = cloudflare_r2_bucket.hub[0].name
+
+  rules = [
+    {
+      id = "hub-browser-range-reads"
+      allowed = {
+        origins = ["https://${var.hub_domain}"]
+        methods = ["GET", "HEAD"]
+        headers = ["Range", "If-None-Match", "Content-Type"]
+      }
+      expose_headers  = ["ETag", "Content-Length", "Content-Range", "Accept-Ranges"]
+      max_age_seconds = 3600
+    }
+  ]
+}
+
 resource "google_cloud_run_v2_service" "hub" {
   count               = var.enable_hub && var.enable_hub_service ? 1 : 0
   project             = var.project_id
@@ -230,7 +274,7 @@ resource "google_cloud_run_v2_service" "hub" {
       }
       env {
         name  = "R2_ACCOUNT_ID"
-        value = var.hub_r2_account_id
+        value = local.hub_cf_account_id
       }
       env {
         name  = "HUB_INVITE_ONLY"
@@ -386,4 +430,14 @@ output "hub_cloud_run_url" {
 output "hub_cloudsql_connection_name" {
   description = "Cloud SQL connection name for furl-hub Postgres 17 (when enable_hub = true)."
   value       = var.enable_hub ? google_sql_database_instance.hub[0].connection_name : ""
+}
+
+output "hub_r2_bucket" {
+  description = "Cloudflare R2 bucket name managed for hub.furl.sh."
+  value       = var.enable_hub && var.manage_cloudflare_r2 ? cloudflare_r2_bucket.hub[0].name : var.hub_r2_bucket
+}
+
+output "hub_r2_account_id" {
+  description = "Cloudflare account ID hosting the Hub R2 bucket."
+  value       = var.enable_hub ? local.hub_cf_account_id : ""
 }
