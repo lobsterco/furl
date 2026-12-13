@@ -74,27 +74,35 @@ fi
 
 export FURL_TEST_STORE_URI="$URI"
 
+run_go() {
+  if command -v mise >/dev/null 2>&1; then
+    mise exec -- go "$@"
+  else
+    go "$@"
+  fi
+}
+
 echo "==> Running provider battery against: ${FURL_TEST_STORE_URI} (matrix count=${COUNT})"
 
 if [ "$MATRIX_ONLY" -eq 0 ]; then
   echo "==> 1/4: Store contract, conditional CAS, pagination & range reads (./internal/store)"
-  CGO_ENABLED=1 mise exec -- go test -race -count=1 -timeout 15m -v ./internal/store/
+  CGO_ENABLED=1 run_go test -race -count=1 -timeout 15m -v ./internal/store/
 
   echo "==> 2/4: Remote integration, encryption, conflicts, diffs, chaos & 5-client simulators (./internal/repo)"
-  CGO_ENABLED=1 mise exec -- go test -race -count=1 -timeout 25m -v \
+  CGO_ENABLED=1 run_go test -race -count=1 -timeout 25m -v \
     -run 'TestRemote|TestEncrypted|TestWatch|TestChaos|TestMultiClientRandomizedSimulator|TestTwoUserRemote|TestClean|TestCheck' \
     ./internal/repo/
 fi
 
 echo "==> 3/4: 6-cell Orthogonal Reliability Matrix (none|age|ssh) x (unsigned|signed) x (full+sparse) x ${COUNT}"
-CGO_ENABLED=1 mise exec -- go test -race -count="${COUNT}" -timeout 30m -v \
+CGO_ENABLED=1 run_go test -race -count="${COUNT}" -timeout 30m -v \
   -run '^TestCoreEngineReliabilityMatrix$' \
   ./internal/repo/
 
 if [ "$PERF" -eq 1 ]; then
   echo "==> 4/4: ML checkpoint partial-mutation perf test (FURL_PERF=1)"
   FURL_PERF=1 FURL_PERF_CHECKPOINT_MB="${FURL_PERF_CHECKPOINT_MB:-16}" \
-    CGO_ENABLED=0 mise exec -- go test -count=1 -timeout 15m -v -run 'TestPerfMLCheckpointPartialMutation' ./internal/perf/
+    CGO_ENABLED=0 run_go test -count=1 -timeout 15m -v -run 'TestPerfMLCheckpointPartialMutation' ./internal/perf/
 else
   echo "==> 4/4: Skipping FURL_PERF=1 (pass --perf to include ML checkpoint benchmark)"
 fi

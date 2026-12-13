@@ -1,0 +1,101 @@
+name: Provider Matrix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "internal/store/**"
+      - "internal/repo/**"
+      - "internal/chunk/**"
+      - "internal/manifest/**"
+      - "internal/crypto/**"
+      - "scripts/test-provider.sh"
+      - "scripts/test-all-providers.sh"
+      - ".github/workflows/provider-matrix.yml"
+  release:
+    types: [published]
+  schedule:
+    # Nightly multi-provider sweep at 07:00 UTC.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      matrix_only:
+        description: "Run only the 6-cell orthogonal matrix (skip full store/chaos battery)"
+        type: boolean
+        default: true
+      count:
+        description: "Matrix iterations per provider (positive integer)"
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provider-matrix-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Loops through every configured cloud provider via scripts/test-all-providers.sh.
+  # Cleanly no-ops (exit 0) for any provider whose secrets/variables are unset.
+  providers:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Authenticate to GCP for GCS (optional keyless OIDC)
+        if: vars.GCP_WIF_PROVIDER != '' && vars.FURL_TEST_GCS_URI != '' && vars.FURL_TEST_GCS_SA != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.FURL_TEST_GCS_SA }}
+
+      - name: Run configured provider matrices
+        env:
+          # Cloudflare R2
+          FURL_TEST_R2_URI: ${{ secrets.FURL_TEST_R2_URI }}
+          FURL_TEST_R2_ACCOUNT_ID: ${{ secrets.FURL_TEST_R2_ACCOUNT_ID }}
+          FURL_TEST_R2_ENDPOINT: ${{ secrets.FURL_TEST_R2_ENDPOINT }}
+          FURL_TEST_R2_ACCESS_KEY_ID: ${{ secrets.FURL_TEST_R2_ACCESS_KEY_ID }}
+          FURL_TEST_R2_SECRET_ACCESS_KEY: ${{ secrets.FURL_TEST_R2_SECRET_ACCESS_KEY }}
+          # Google Cloud Storage (keyless OIDC via vars above)
+          FURL_TEST_GCS_URI: ${{ vars.FURL_TEST_GCS_URI }}
+          # AWS S3
+          FURL_TEST_AWS_URI: ${{ secrets.FURL_TEST_AWS_URI }}
+          FURL_TEST_AWS_REGION: ${{ secrets.FURL_TEST_AWS_REGION }}
+          FURL_TEST_AWS_ACCESS_KEY_ID: ${{ secrets.FURL_TEST_AWS_ACCESS_KEY_ID }}
+          FURL_TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.FURL_TEST_AWS_SECRET_ACCESS_KEY }}
+          # Tigris
+          FURL_TEST_TIGRIS_URI: ${{ secrets.FURL_TEST_TIGRIS_URI }}
+          FURL_TEST_TIGRIS_ENDPOINT: ${{ secrets.FURL_TEST_TIGRIS_ENDPOINT }}
+          FURL_TEST_TIGRIS_ACCESS_KEY_ID: ${{ secrets.FURL_TEST_TIGRIS_ACCESS_KEY_ID }}
+          FURL_TEST_TIGRIS_SECRET_ACCESS_KEY: ${{ secrets.FURL_TEST_TIGRIS_SECRET_ACCESS_KEY }}
+          # Backblaze B2
+          FURL_TEST_B2_URI: ${{ secrets.FURL_TEST_B2_URI }}
+          FURL_TEST_B2_ENDPOINT: ${{ secrets.FURL_TEST_B2_ENDPOINT }}
+          FURL_TEST_B2_REGION: ${{ secrets.FURL_TEST_B2_REGION }}
+          FURL_TEST_B2_ACCESS_KEY_ID: ${{ secrets.FURL_TEST_B2_ACCESS_KEY_ID }}
+          FURL_TEST_B2_SECRET_ACCESS_KEY: ${{ secrets.FURL_TEST_B2_SECRET_ACCESS_KEY }}
+          # Custom S3-compatible (MinIO, Ceph, Garage, OCI, Wasabi, Hetzner, etc.)
+          FURL_TEST_CUSTOM_S3_URI: ${{ secrets.FURL_TEST_CUSTOM_S3_URI }}
+          FURL_TEST_CUSTOM_S3_ENDPOINT: ${{ secrets.FURL_TEST_CUSTOM_S3_ENDPOINT }}
+          FURL_TEST_CUSTOM_S3_REGION: ${{ secrets.FURL_TEST_CUSTOM_S3_REGION }}
+          FURL_TEST_CUSTOM_S3_PATH_STYLE: ${{ secrets.FURL_TEST_CUSTOM_S3_PATH_STYLE }}
+          FURL_TEST_CUSTOM_S3_ACCESS_KEY_ID: ${{ secrets.FURL_TEST_CUSTOM_S3_ACCESS_KEY_ID }}
+          FURL_TEST_CUSTOM_S3_SECRET_ACCESS_KEY: ${{ secrets.FURL_TEST_CUSTOM_S3_SECRET_ACCESS_KEY }}
+          # Run controls
+          MATRIX_ONLY: ${{ (github.event_name != 'workflow_dispatch' || inputs.matrix_only) && 'true' || 'false' }}
+          COUNT: ${{ inputs.count || '1' }}
+        run: |
+          args=(--from-env --count "$COUNT")
+          if [ "$MATRIX_ONLY" = "true" ]; then
+            args+=(--matrix-only)
+          fi
+          ./scripts/test-all-providers.sh "${args[@]}"
