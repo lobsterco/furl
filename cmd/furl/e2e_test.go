@@ -260,7 +260,7 @@ func TestCLIMergeFetchEvictRMAndTree(t *testing.T) {
 	writeDemoFile(t, dir, "src/two.py", "two\n")
 	mustRun("commit", "only one", "src/one.py")
 	mustRun("check", "--deep", "--json")
-	mustRun("clean", "--cache")
+	mustRun("clean", "--cache", "-y")
 	mustRun("clean", "--dry-run", "--older-than", "0s")
 }
 

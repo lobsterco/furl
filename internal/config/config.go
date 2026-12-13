@@ -15,7 +15,9 @@ import (
 	"strings"
 )
 
-// Resolved holds the effective configuration for a command invocation.
+// Resolved holds the effective configuration for a command invocation,
+// including provenance (`Sources`) for each canonical key ("default", "git",
+// "global", "local", or "env").
 type Resolved struct {
 	UserName           string
 	UserEmail          string
@@ -24,6 +26,30 @@ type Resolved struct {
 	AllowedSignersFile string
 	GitExcludesFile    string
 	RespectGitignore   bool
+	Sources            map[string]string
+}
+
+// Source returns where the effective value for key came from ("env", "local",
+// "global", "git", or "default").
+func (r Resolved) Source(key string) string {
+	if r.Sources == nil {
+		return "default"
+	}
+	canon, err := CanonicalKey(key)
+	if err != nil {
+		canon = key
+	}
+	if s, ok := r.Sources[canon]; ok && s != "" {
+		return s
+	}
+	return "default"
+}
+
+func (r *Resolved) setSource(key, src string) {
+	if r.Sources == nil {
+		r.Sources = map[string]string{}
+	}
+	r.Sources[key] = src
 }
 
 // AuthorDisplay returns "Name <email>", "Name", "<email>", or "user@host".
@@ -107,6 +133,10 @@ func CanonicalKey(k string) (string, error) {
 func Resolve(checkoutDir, repoRoot string) Resolved {
 	res := Resolved{
 		RespectGitignore: true,
+		Sources: map[string]string{
+			"commit.sign":            "default",
+			"core.respect_gitignore": "default",
+		},
 	}
 
 	// Layer 1: Global Git config (~/.gitconfig and XDG git config).
@@ -131,14 +161,14 @@ func Resolve(checkoutDir, repoRoot string) Resolved {
 	if p := GlobalConfigPath(); p != "" {
 		m := map[string]string{}
 		mergeFile(m, p, false, 0)
-		applyFurlMap(&res, m)
+		applyFurlMap(&res, m, "global")
 	}
 
 	// Layer 4: Repo-local furl config (<repoRoot>/.furl/local.toml).
 	if p := LocalConfigPath(repoRoot); p != "" {
 		m := map[string]string{}
 		mergeFile(m, p, false, 0)
-		applyFurlMap(&res, m)
+		applyFurlMap(&res, m, "local")
 	}
 
 	// Layer 5: Environment variables.
@@ -146,26 +176,33 @@ func Resolve(checkoutDir, repoRoot string) Resolved {
 		name, email := ParseAuthorString(a)
 		if name != "" {
 			res.UserName = name
+			res.setSource("user.name", "env")
 		}
 		if email != "" {
 			res.UserEmail = email
+			res.setSource("user.email", "env")
 		}
 	}
 	if n := trimWS(os.Getenv("FURL_AUTHOR_NAME")); n != "" {
 		res.UserName = n
+		res.setSource("user.name", "env")
 	}
 	if e := trimWS(os.Getenv("FURL_AUTHOR_EMAIL")); e != "" {
 		res.UserEmail = e
+		res.setSource("user.email", "env")
 	}
 	if sk := trimWS(os.Getenv("FURL_SIGNING_KEY")); sk != "" {
 		res.SigningKey = expandTilde(sk)
+		res.setSource("user.signing_key", "env")
 	}
 	if as := trimWS(os.Getenv("FURL_ALLOWED_SIGNERS")); as != "" {
 		res.AllowedSignersFile = expandTilde(as)
+		res.setSource("sign.allowed_signers", "env")
 	}
 	if cs := trimWS(os.Getenv("FURL_COMMIT_SIGN")); cs != "" {
 		if b, err := strconv.ParseBool(cs); err == nil {
 			res.CommitSign = b
+			res.setSource("commit.sign", "env")
 		}
 	}
 
@@ -179,6 +216,7 @@ func Resolve(checkoutDir, repoRoot string) Resolved {
 			cand := filepath.Join(xdg, "git", "ignore")
 			if _, err := os.Stat(cand); err == nil {
 				res.GitExcludesFile = cand
+				res.setSource("core.excludes_file", "git")
 			}
 		}
 	}
@@ -186,6 +224,7 @@ func Resolve(checkoutDir, repoRoot string) Resolved {
 	// Last-resort identity fallback when neither furl nor git configured one.
 	if res.UserName == "" && res.UserEmail == "" {
 		res.UserName = fallbackAuthor()
+		res.setSource("user.name", "default")
 	}
 
 	return res
@@ -242,6 +281,100 @@ func Set(path, key, value string) error {
 	}
 	m[canon] = value
 	return writeTOML(path, m)
+}
+
+// Unset removes one canonical key from a furl config TOML file.
+// Returns (true, nil) if the key existed and was removed.
+func Unset(path, key string) (bool, error) {
+	canon, err := CanonicalKey(key)
+	if err != nil {
+		return false, err
+	}
+	m, err := ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := m[canon]; !ok {
+		return false, nil
+	}
+	delete(m, canon)
+	if err := writeTOML(path, m); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ValidateName verifies an author display name is non-empty and single-line.
+func ValidateName(name string) error {
+	trimmed := trimWS(name)
+	if trimmed == "" {
+		return fmt.Errorf("identity: name cannot be empty")
+	}
+	if strings.ContainsAny(name, "\r\n") {
+		return fmt.Errorf("identity: name cannot contain newlines")
+	}
+	return nil
+}
+
+// ValidateEmail verifies an author email is a single-line address containing '@'.
+func ValidateEmail(email string) error {
+	trimmed := trimWS(email)
+	if trimmed == "" {
+		return fmt.Errorf("identity: email cannot be empty")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Errorf("identity: email %q cannot contain whitespace", email)
+	}
+	local, domain, ok := strings.Cut(trimmed, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return fmt.Errorf("identity: invalid email address %q", email)
+	}
+	return nil
+}
+
+// ValidateSigningKey verifies an SSH signing key is either an inline OpenSSH
+// public key or an existing regular file on disk.
+func ValidateSigningKey(spec string) error {
+	trimmed := trimWS(spec)
+	if trimmed == "" {
+		return fmt.Errorf("identity: signing key cannot be empty")
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return fmt.Errorf("identity: signing key cannot contain newlines")
+	}
+	if strings.HasPrefix(trimmed, "ssh-") || strings.HasPrefix(trimmed, "ecdsa-sha2-") || strings.HasPrefix(trimmed, "sk-ssh-") || strings.HasPrefix(trimmed, "sk-ecdsa-") {
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			return fmt.Errorf("identity: malformed inline SSH public key")
+		}
+		return nil
+	}
+	expanded := expandTilde(trimmed)
+	fi, err := os.Stat(expanded)
+	if err != nil {
+		return fmt.Errorf("identity: signing key file %q not found: %w", spec, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("identity: signing key path %q is not a regular file", spec)
+	}
+	return nil
+}
+
+// ValidateFilePath verifies a configured file path exists and is a regular file.
+func ValidateFilePath(label, p string) error {
+	trimmed := trimWS(p)
+	if trimmed == "" {
+		return fmt.Errorf("%s cannot be empty", label)
+	}
+	expanded := expandTilde(trimmed)
+	fi, err := os.Stat(expanded)
+	if err != nil {
+		return fmt.Errorf("%s %q not found: %w", label, p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s %q is not a regular file", label, p)
+	}
+	return nil
 }
 
 // Get returns the effective value of one canonical key from a Resolved config.
@@ -357,49 +490,61 @@ func FindEnclosingGitCommonDir(startDir string) string {
 func applyGitDefaults(res *Resolved, m map[string]string) {
 	if v := trimWS(m["user.name"]); v != "" {
 		res.UserName = v
+		res.setSource("user.name", "git")
 	}
 	if v := trimWS(m["user.email"]); v != "" {
 		res.UserEmail = v
+		res.setSource("user.email", "git")
 	}
 	if v := trimWS(m["core.excludesfile"]); v != "" {
 		res.GitExcludesFile = expandTilde(v)
+		res.setSource("core.excludes_file", "git")
 	}
 	if v := trimWS(m["gpg.ssh.allowedsignersfile"]); v != "" {
 		res.AllowedSignersFile = expandTilde(v)
+		res.setSource("sign.allowed_signers", "git")
 	}
 	gpgFormat := strings.ToLower(trimWS(m["gpg.format"]))
 	if sk := trimWS(m["user.signingkey"]); sk != "" {
 		skClean := strings.TrimPrefix(sk, "key::")
 		if gpgFormat == "ssh" || looksLikeSSHKey(skClean) {
 			res.SigningKey = expandTilde(skClean)
+			res.setSource("user.signing_key", "git")
 		}
 	}
 }
 
-func applyFurlMap(res *Resolved, m map[string]string) {
+func applyFurlMap(res *Resolved, m map[string]string, source string) {
 	if v, ok := m["user.name"]; ok && v != "" {
 		res.UserName = v
+		res.setSource("user.name", source)
 	}
 	if v, ok := m["user.email"]; ok && v != "" {
 		res.UserEmail = v
+		res.setSource("user.email", source)
 	}
 	if v, ok := m["user.signing_key"]; ok && v != "" {
 		res.SigningKey = expandTilde(v)
+		res.setSource("user.signing_key", source)
 	}
 	if v, ok := m["sign.allowed_signers"]; ok && v != "" {
 		res.AllowedSignersFile = expandTilde(v)
+		res.setSource("sign.allowed_signers", source)
 	}
 	if v, ok := m["core.excludes_file"]; ok && v != "" {
 		res.GitExcludesFile = expandTilde(v)
+		res.setSource("core.excludes_file", source)
 	}
 	if v, ok := m["commit.sign"]; ok {
 		if b, err := strconv.ParseBool(strings.ToLower(trimWS(v))); err == nil {
 			res.CommitSign = b
+			res.setSource("commit.sign", source)
 		}
 	}
 	if v, ok := m["core.respect_gitignore"]; ok {
 		if b, err := strconv.ParseBool(strings.ToLower(trimWS(v))); err == nil {
 			res.RespectGitignore = b
+			res.setSource("core.respect_gitignore", source)
 		}
 	}
 }

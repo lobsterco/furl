@@ -116,3 +116,91 @@ func TestWorktreeGitDirResolution(t *testing.T) {
 		t.Fatalf("FindEnclosingGitCommonDir = %q, want %q", got, realGit)
 	}
 }
+
+func TestConfigProvenanceUnsetAndValidators(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("FURL_AUTHOR", "")
+	t.Setenv("FURL_AUTHOR_NAME", "")
+	t.Setenv("FURL_AUTHOR_EMAIL", "")
+	t.Setenv("FURL_SIGNING_KEY", "")
+	t.Setenv("FURL_ALLOWED_SIGNERS", "")
+	t.Setenv("FURL_COMMIT_SIGN", "")
+
+	repoDir := filepath.Join(home, "repo")
+	_ = os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[user]\n\tname = Git Author\n\temail = git@example.com\n"), 0o644)
+
+	res := Resolve(repoDir, repoDir)
+	if res.Source("user.name") != "git" || res.Source("user.email") != "git" || res.Source("commit.sign") != "default" {
+		t.Fatalf("git provenance mismatch: %+v", res.Sources)
+	}
+
+	if err := Set(GlobalConfigPath(), "user.email", "global@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	res = Resolve(repoDir, repoDir)
+	if res.UserEmail != "global@example.com" || res.Source("user.email") != "global" {
+		t.Fatalf("global provenance mismatch: email=%q src=%q", res.UserEmail, res.Source("user.email"))
+	}
+
+	if err := Set(LocalConfigPath(repoDir), "user.email", "local@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	res = Resolve(repoDir, repoDir)
+	if res.UserEmail != "local@example.com" || res.Source("user.email") != "local" {
+		t.Fatalf("local provenance mismatch: email=%q src=%q", res.UserEmail, res.Source("user.email"))
+	}
+
+	// Unset local override -> falls back cleanly to global!
+	removed, err := Unset(LocalConfigPath(repoDir), "user.email")
+	if err != nil || !removed {
+		t.Fatalf("Unset local email: removed=%v err=%v", removed, err)
+	}
+	removedAgain, err := Unset(LocalConfigPath(repoDir), "user.email")
+	if err != nil || removedAgain {
+		t.Fatalf("second Unset should be no-op: removed=%v err=%v", removedAgain, err)
+	}
+	res = Resolve(repoDir, repoDir)
+	if res.UserEmail != "global@example.com" || res.Source("user.email") != "global" {
+		t.Fatalf("fallback after Unset failed: email=%q src=%q", res.UserEmail, res.Source("user.email"))
+	}
+
+	// Strict validators catch bad input immediately.
+	if err := ValidateName(""); err == nil {
+		t.Fatal("expected empty name to fail")
+	}
+	if err := ValidateName("bad\nname"); err == nil {
+		t.Fatal("expected multiline name to fail")
+	}
+	if err := ValidateEmail("not-an-email"); err == nil {
+		t.Fatal("expected invalid email to fail")
+	}
+	if err := ValidateEmail("a b@example.com"); err == nil {
+		t.Fatal("expected whitespace email to fail")
+	}
+	if err := ValidateEmail("ok@example.com"); err != nil {
+		t.Fatalf("valid email rejected: %v", err)
+	}
+	if err := ValidateSigningKey("/nonexistent/key.pub"); err == nil {
+		t.Fatal("expected missing signing key file to fail")
+	}
+	if err := ValidateSigningKey("ssh-ed25519"); err == nil {
+		t.Fatal("expected malformed inline key to fail")
+	}
+	if err := ValidateSigningKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"); err != nil {
+		t.Fatalf("valid inline key rejected: %v", err)
+	}
+	validFile := filepath.Join(home, "key.pub")
+	_ = os.WriteFile(validFile, []byte("ssh-ed25519 AAAAC3...\n"), 0o644)
+	if err := ValidateSigningKey(validFile); err != nil {
+		t.Fatalf("valid key file rejected: %v", err)
+	}
+	if err := ValidateFilePath("excludes", filepath.Join(home, "missing")); err == nil {
+		t.Fatal("expected missing file path to fail")
+	}
+	if err := ValidateFilePath("excludes", validFile); err != nil {
+		t.Fatalf("valid file path rejected: %v", err)
+	}
+}
