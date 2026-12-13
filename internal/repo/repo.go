@@ -566,6 +566,44 @@ func (r *Repo) getVerifiedCachedChunk(hash string) ([]byte, bool) {
 	return data, true
 }
 
+// ReadEntry returns the raw content bytes of a tracked regular file entry
+// (or LinkTarget bytes for a symlink), fetching chunks through the cache and
+// stores. Used by exporters and bridge tools.
+func (r *Repo) ReadEntry(ctx context.Context, e manifest.Entry) ([]byte, error) {
+	if e.IsSymlink() {
+		return []byte(e.LinkTarget), nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(e.Size))
+	for _, h := range e.Chunks {
+		data, err := r.fetchChunk(ctx, h)
+		if err != nil {
+			return nil, fmt.Errorf("repo: read entry %s: %w", e.Path, err)
+		}
+		buf.Write(data)
+	}
+	return buf.Bytes(), nil
+}
+
+// SaveCheckoutInfo persists r.Info to <r.Dir>/.furl/checkout.json and updates
+// the shared checkout registry.
+func (r *Repo) SaveCheckoutInfo() error {
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return err
+	}
+	return r.register()
+}
+
+// MaterializeHead updates checkout metadata to branch/snapHash and writes the
+// working tree to match snapHash under the checkout's active view.
+func (r *Repo) MaterializeHead(ctx context.Context, branch, snapHash string) error {
+	if err := r.setLocalRef(ctx, branch, snapHash); err != nil {
+		return err
+	}
+	r.Info.Branch = branch
+	return r.applySnapshot(ctx, snapHash, r.Info.View, r.Dir)
+}
+
 // fetchChunk resolves one chunk through the local cache, then the stores.
 func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if data, ok := r.getVerifiedCachedChunk(hash); ok {

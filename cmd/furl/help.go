@@ -429,6 +429,60 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl watch --interval 5s --cursor ~/.cache/furl-watch.json",
 		},
 	},
+	"import": {
+		Synopsis: "furl import git <git-dir> [flags]",
+		Summary:  "Import full commit history from an external VCS into the current furl repository.",
+		Examples: []string{
+			"furl import git ../my-git-repo",
+			"furl import git ../my-git-repo --resolve-lfs",
+			"furl import git ../my-git-repo --incremental",
+		},
+	},
+	"import git": {
+		Synopsis: "furl import git <git-dir> [flags]",
+		Summary:  "Import Git commits, branches, tags, multi-parent merges, modes, and symlinks into furl. Supports --resolve-lfs for Git LFS pointers and --incremental for ongoing mirroring.",
+		Examples: []string{
+			"furl import git ../my-git-repo",
+			"furl import git ../my-git-repo --resolve-lfs",
+			"furl import git ../my-git-repo --branch main --incremental",
+		},
+	},
+	"export": {
+		Synopsis: "furl export git <out-dir> [flags]",
+		Summary:  "Export furl history into an external VCS format.",
+		Examples: []string{
+			"furl export git ./exported-git",
+			"furl export git ./exported-git --max-file-size 50MiB",
+		},
+	},
+	"export git": {
+		Synopsis: "furl export git <out-dir> [flags]",
+		Summary:  "Export furl branches, tags, commit DAG, authors, modes, and symlinks into a Git repository via `git fast-import`.",
+		Examples: []string{
+			"furl export git ./exported-git",
+			"furl export git ./exported-git --max-file-size 50MiB",
+			"furl export git ./exported.git --bare",
+		},
+	},
+	"git": {
+		Synopsis: "furl git hooks [status|install|rm] [flags]",
+		Summary:  "Manage Git coexistence helpers when running furl alongside an existing Git repository.",
+		Examples: []string{
+			"furl git hooks status",
+			"furl git hooks install --push",
+			"furl git hooks rm -y",
+		},
+	},
+	"git hooks": {
+		Synopsis: "furl git hooks [status|install|rm] [flags]",
+		Summary:  "Install, inspect, or remove furl-managed Git coexistence hooks (post-commit mirroring + optional pre-push) and .git/info/exclude entry.",
+		Examples: []string{
+			"furl git hooks status",
+			"furl git hooks install",
+			"furl git hooks install --push",
+			"furl git hooks rm -y",
+		},
+	},
 }
 
 func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
