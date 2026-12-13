@@ -25,3 +25,6 @@
 *.tfstate
 *.tfstate.*
 crash.log
+
+# local AI agent worktrees & settings
+.claude/
