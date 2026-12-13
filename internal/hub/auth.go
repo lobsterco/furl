@@ -115,10 +115,15 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	flash := ""
+	switch r.URL.Query().Get("msg") {
+	case "password_reset":
+		flash = "Password updated. Please sign in."
+	}
 	s.render(w, r, "login.html", map[string]any{
 		"Title":         "Sign in · hub.furl.sh",
 		"Next":          safeNextPath(r.URL.Query().Get("next")),
-		"Flash":         r.URL.Query().Get("msg"),
+		"Flash":         flash,
 		"GitHubEnabled": s.githubEnabled(),
 		"InviteOnly":    s.cfg.InviteOnly,
 	})
@@ -215,7 +220,7 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 		"Invite":               invite,
 		"InviteOnly":           s.cfg.InviteOnly,
 		"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
-		"BootstrapOpen":        s.isBootstrapOpen(r.Context()) || (s.cfg.RequireVerifiedEmail && len(s.adminEmails) > 0),
+		"BootstrapOpen":        s.isBootstrapOpen(r.Context()),
 		"GitHubEnabled":        s.githubEnabled(),
 	})
 }
@@ -247,7 +252,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 			"Invite":               invite,
 			"InviteOnly":           s.cfg.InviteOnly,
 			"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
-			"BootstrapOpen":        s.isBootstrapOpen(r.Context()) || (s.cfg.RequireVerifiedEmail && len(s.adminEmails) > 0),
+			"BootstrapOpen":        s.isBootstrapOpen(r.Context()),
 			"GitHubEnabled":        s.githubEnabled(),
 		})
 	}
@@ -265,16 +270,13 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Admin-email invite bypass:
-	// - When email verification is required: any HUB_ADMIN_EMAILS address may
-	//   register without an invite as an UNVERIFIED non-admin user; is_admin is
-	//   granted ONLY after clicking the verification link proving inbox ownership.
-	// - When email verification is off (local dev): only the very first user
-	//   (atomic CountUsers==0 lock inside CreateUser) may bootstrap admin.
-	verifiedAdminBypass := s.cfg.RequireVerifiedEmail && invite == "" && s.isAdminEmail(email)
-	useImmediateBootstrap := !s.cfg.RequireVerifiedEmail && bootstrapOpen && invite == "" && s.isAdminEmail(email)
-
-	if s.cfg.InviteOnly && invite == "" && !verifiedAdminBypass && !useImmediateBootstrap {
+	// First-user bootstrap ONLY (atomically enforced via pg_advisory_xact_lock
+	// + CountUsers==0 inside CreateUser). Once any user exists, uninvited
+	// password registration is always blocked so unauthenticated callers can
+	// never squat an allowlisted admin email. When email verification is on,
+	// DeferAdmin keeps is_admin=false until the verification link is clicked.
+	useBootstrap := bootstrapOpen && invite == "" && s.isAdminEmail(email)
+	if s.cfg.InviteOnly && invite == "" && !useBootstrap {
 		renderErr(http.StatusForbidden, "hub.furl.sh is currently invite-only. Please enter a valid invite code.")
 		return
 	}
@@ -288,7 +290,8 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		Email:               email,
 		DisplayName:         displayName,
 		PasswordHash:        pwHash,
-		BootstrapFirstAdmin: useImmediateBootstrap,
+		BootstrapFirstAdmin: useBootstrap,
+		DeferAdmin:          s.cfg.RequireVerifiedEmail,
 		InviteCode:          invite,
 	})
 	if err != nil {
@@ -441,7 +444,7 @@ func (s *Server) handleMagicLoginRequest(w http.ResponseWriter, r *http.Request)
 	_ = r.ParseForm()
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
-		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && (!s.cfg.RequireVerifiedEmail || u.IsEmailVerified()) {
 			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "magic_login", 15*time.Minute); terr == nil && tok != "" {
 				if serr := s.sendMagicLoginEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
 					log.Printf("hub: send magic link to %s: %v", u.Email, serr)
@@ -510,10 +513,8 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	// Clicking a magic link proves inbox ownership -> mark email verified and
-	// promote to admin if the verified address matches HUB_ADMIN_EMAILS.
-	u, err := s.db.MarkEmailVerified(r.Context(), userID, email, s.isAdminEmail(email))
-	if err != nil {
+	u, err := s.db.GetUserByID(r.Context(), userID)
+	if err != nil || !strings.EqualFold(u.Email, email) || (s.cfg.RequireVerifiedEmail && !u.IsEmailVerified()) {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "magic_login.html", map[string]any{
 			"Title": "Sign in link · hub.furl.sh",
@@ -588,6 +589,25 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 	_ = r.ParseForm()
 	token := strings.TrimSpace(r.FormValue("token"))
 	pw := r.FormValue("password")
+	// Validate the reset token BEFORE running Argon2id so invalid tokens can
+	// never saturate the Argon2id semaphore.
+	if token == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · hub.furl.sh",
+			"Error": "Missing password reset token.",
+		})
+		return
+	}
+	tokenHash := HashToken(token)
+	if _, _, err := s.db.PeekEmailToken(r.Context(), tokenHash, "reset_password"); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · hub.furl.sh",
+			"Error": "This password reset link is invalid, expired, or has already been used.",
+		})
+		return
+	}
 	pwHash, err := HashPassword(pw)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -598,7 +618,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "reset_password")
+	userID, email, err := s.db.ConsumeEmailToken(r.Context(), tokenHash, "reset_password")
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
@@ -611,7 +631,7 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "could not update password", http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, "/login?msg=Password+updated.+Please+sign+in.", http.StatusSeeOther)
+	http.Redirect(w, r, "/login?msg=password_reset", http.StatusSeeOther)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

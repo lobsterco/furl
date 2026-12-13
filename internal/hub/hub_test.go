@@ -780,7 +780,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 		SecretKey:            []byte("email-auth-test-secret-key-32b!!"),
 		InviteOnly:           true,
 		RequireVerifiedEmail: true,
-		AdminEmails:          []string{"taylor@lobstercomputer.com"},
+		AdminEmails:          []string{"taylor@lobstercomputer.com", "fivetentaylor@gmail.com"},
 		Mailer:               mailer,
 	})
 	if err != nil {
@@ -826,6 +826,30 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 		t.Fatalf("unverified API login = %d, want 403", apiLogin.StatusCode)
 	}
 	_ = apiLogin.Body.Close()
+
+	// Unverified account must NOT receive a magic link (prevents blessing an unverified password).
+	unvMagic, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
+		strings.NewReader("email=taylor@lobstercomputer.com"))
+	if unvMagic.StatusCode != http.StatusOK || mailer.count() != 1 {
+		t.Fatalf("unverified magic request: status=%d mails=%d (want 200, 1)", unvMagic.StatusCode, mailer.count())
+	}
+	_ = unvMagic.Body.Close()
+
+	// After first user exists, another allowlisted admin email CANNOT be pre-registered without an invite!
+	squatResp, _ := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=squatter&email=fivetentaylor@gmail.com&password=evilpassword123"))
+	if squatResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("post-bootstrap admin email squatting = %d, want 403", squatResp.StatusCode)
+	}
+	_ = squatResp.Body.Close()
+
+	// Reflected arbitrary ?msg= must not be echoed on /login.
+	refResp, _ := noRedir.Get(ts.URL + "/login?msg=spoofed_banner_text")
+	refBody, _ := io.ReadAll(refResp.Body)
+	_ = refResp.Body.Close()
+	if strings.Contains(string(refBody), "spoofed_banner_text") {
+		t.Fatalf("unvalidated ?msg= was reflected in /login HTML")
+	}
 
 	// GET /verify-email must NOT consume token (protects against email link scanners).
 	verifyTok := extractTokenFromEmail(t, mailer.last().Text)

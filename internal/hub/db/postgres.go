@@ -126,7 +126,8 @@ type CreateUserParams struct {
 	GitHubID            *int64
 	GitHubLogin         string
 	IsAdmin             bool
-	BootstrapFirstAdmin bool   // when true, atomically verifies users table is empty and grants is_admin=true
+	BootstrapFirstAdmin bool   // when true, atomically verifies users table is empty (and grants is_admin unless DeferAdminUntilVerified)
+	DeferAdmin          bool   // when true with BootstrapFirstAdmin, keep is_admin=false until email verification completes
 	InviteCode          string // optional; atomically consumed inside the same tx when non-empty
 }
 
@@ -155,7 +156,9 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		if n > 0 {
 			return nil, ErrInvalidInvite
 		}
-		p.IsAdmin = true
+		if !p.DeferAdmin {
+			p.IsAdmin = true
+		}
 	}
 
 	var invitedBy *string
@@ -180,7 +183,7 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 	}
 
 	var verifiedAt *time.Time
-	if p.EmailVerified && strings.TrimSpace(p.Email) != "" {
+	if p.EmailVerified {
 		now := time.Now().UTC()
 		verifiedAt = &now
 	}
@@ -328,10 +331,10 @@ func (s *Store) UpdateUserPasswordAndInvalidateSessions(ctx context.Context, use
 	tag, err := tx.Exec(ctx, `
 		UPDATE users
 		SET password_hash = $2,
-		    email_verified_at = CASE WHEN lower(email) = lower($3) THEN coalesce(email_verified_at, now()) ELSE email_verified_at END,
-		    is_admin = CASE WHEN $4 AND lower(email) = lower($3) THEN TRUE ELSE is_admin END,
+		    email_verified_at = coalesce(email_verified_at, now()),
+		    is_admin = CASE WHEN $4 THEN TRUE ELSE is_admin END,
 		    updated_at = now()
-		WHERE id = $1
+		WHERE id = $1 AND lower(email) = lower($3)
 	`, userID, passwordHash, strings.TrimSpace(email), grantAdmin)
 	if err != nil {
 		return err
