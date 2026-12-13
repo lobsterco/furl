@@ -206,3 +206,126 @@ func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 		t.Fatalf("failed missing-key CAS probe leaked objects: %+v", leftovers3)
 	}
 }
+
+// TestResolveShortSnapshotHashAndRelativeRefs verifies that 4..63-char hex
+// snapshot prefixes (including 12-char `furl log` hashes, uppercase hex,
+// remote-only snapshots, and ambiguity errors) plus `~N`/`^` parent traversal
+// work consistently through resolveSnapshot and Reset.
+func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+
+	dir1 := t.TempDir()
+	r1, err := Init(dir1, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Close()
+
+	writeFile(t, dir1, "a.txt", []byte("v1\n"))
+	s1 := mustSnap(t, r1, "v1")
+	writeFile(t, dir1, "a.txt", []byte("v2\n"))
+	s2 := mustSnap(t, r1, "v2")
+	writeFile(t, dir1, "a.txt", []byte("v3\n"))
+	s3 := mustSnap(t, r1, "v3")
+	if err := r1.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 12-char short hash (exact `furl log` format) & uppercase hex resolve cleanly.
+	for _, query := range []string{s1[:12], strings.ToUpper(s1[:12]), s2[:8], s3[:64]} {
+		got, err := r1.resolveSnapshot(ctx, query)
+		if err != nil {
+			t.Fatalf("resolveSnapshot(%q) failed: %v", query, err)
+		}
+		want := s1
+		if strings.HasPrefix(s2, strings.ToLower(query)) {
+			want = s2
+		} else if strings.HasPrefix(s3, strings.ToLower(query)) {
+			want = s3
+		}
+		if got != want {
+			t.Fatalf("resolveSnapshot(%q) = %s, want %s", query, got, want)
+		}
+	}
+
+	// 2. Relative parent syntax: HEAD~1, HEAD^, HEAD~2, HEAD^^, main~1, <short>~1, remote/main~2.
+	relCases := []struct {
+		ref  string
+		want string
+	}{
+		{"HEAD~0", s3},
+		{"HEAD~1", s2},
+		{"HEAD~", s2},
+		{"HEAD^", s2},
+		{"HEAD~2", s1},
+		{"HEAD^^", s1},
+		{"HEAD~1^", s1},
+		{"main~1", s2},
+		{"remote/main~2", s1},
+		{s3[:12] + "~2", s1},
+	}
+	for _, tc := range relCases {
+		got, err := r1.resolveSnapshot(ctx, tc.ref)
+		if err != nil {
+			t.Fatalf("resolveSnapshot(%q) failed: %v", tc.ref, err)
+		}
+		if got != tc.want {
+			t.Fatalf("resolveSnapshot(%q) = %s, want %s", tc.ref, got, tc.want)
+		}
+	}
+
+	// Stepping past the root snapshot fails cleanly.
+	if _, err := r1.resolveSnapshot(ctx, "HEAD~99"); err == nil || !strings.Contains(err.Error(), "no parent") {
+		t.Fatalf("expected root overflow error for HEAD~99, got %v", err)
+	}
+
+	// 3. `Reset` accepts a 12-char short hash and `HEAD~1` directly!
+	if _, err := r1.Reset(ctx, s2[:12], false, false); err != nil {
+		t.Fatalf("Reset(s2[:12]): %v", err)
+	}
+	if r1.Info.Head != s2 {
+		t.Fatalf("Head after Reset(short) = %s, want %s", r1.Info.Head, s2)
+	}
+	if _, err := r1.Reset(ctx, "HEAD~1", false, false); err != nil {
+		t.Fatalf("Reset(HEAD~1): %v", err)
+	}
+	if r1.Info.Head != s1 {
+		t.Fatalf("Head after Reset(HEAD~1) = %s, want %s", r1.Info.Head, s1)
+	}
+
+	// 4. Remote-only short hash resolution (second client hasn't pulled s4 yet).
+	dir2 := t.TempDir()
+	r2, err := Clone(ctx, remoteURI, dir2, "", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	// Reset r1 back to s3, add s4, push to remote.
+	if _, err := r1.Reset(ctx, s3, false, false); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir1, "remote_only.txt", []byte("from r1\n"))
+	s4 := mustSnap(t, r1, "v4 remote only")
+	if err := r1.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gotRemote, err := r2.resolveSnapshot(ctx, s4[:12])
+	if err != nil || gotRemote != s4 {
+		t.Fatalf("remote-only short hash resolve(%q) = %q, err=%v (want %s)", s4[:12], gotRemote, err, s4)
+	}
+
+	// 5. Ambiguous short hash prefix returns a clear ambiguity error.
+	ambStore, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hA := strings.Repeat("a", 63) + "1"
+	hB := strings.Repeat("a", 63) + "2"
+	_, _ = ambStore.PutIfAbsent(ctx, "snapshots/"+hA+".json", strings.NewReader("{}"))
+	_, _ = ambStore.PutIfAbsent(ctx, "snapshots/"+hB+".json", strings.NewReader("{}"))
+	if _, matched, err := resolveSnapshotPrefix(ctx, ambStore, "aaaa", "aaaa"); !matched || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error for 'aaaa', got matched=%v err=%v", matched, err)
+	}
+}
