@@ -1,0 +1,248 @@
+// Command furl-hub runs the hub.furl.sh control plane, auth server,
+// direct-to-blob Remote Protocol API, and web UI.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lobsterco/furl/internal/hub"
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate":
+			if err := runMigrate(); err != nil {
+				log.Fatalf("furl-hub migrate: %v", err)
+			}
+			return
+		case "invite":
+			if err := runInvite(os.Args[2:]); err != nil {
+				log.Fatalf("furl-hub invite: %v", err)
+			}
+			return
+		case "help", "--help", "-h":
+			usage()
+			return
+		}
+	}
+	if err := runServe(); err != nil {
+		log.Fatalf("furl-hub: %v", err)
+	}
+}
+
+func usage() {
+	fmt.Print(`furl-hub — object-storage-native VCS Hub server
+
+usage:
+  furl-hub                         start the HTTP server (PORT, DATABASE_URL, HUB_STORAGE_URI)
+  furl-hub migrate                 apply Postgres schema migrations and exit
+  furl-hub invite create [flags]   generate an invite code from the CLI
+
+environment:
+  PORT                      HTTP listen port (default: 8080)
+  DATABASE_URL              Postgres connection URL (required)
+  HUB_STORAGE_URI           managed blob root: r2://bucket, s3://bucket, gs://bucket, or file:///dir
+  HUB_STORAGE_ENDPOINT      optional S3/R2 endpoint override (e.g. http://127.0.0.1:9000)
+  HUB_STORAGE_PATH_STYLE    "true" for path-style S3 endpoints (RustFS/MinIO)
+  HUB_BASE_URL              canonical external URL (e.g. https://hub.furl.sh or https://furl.dev)
+  HUB_TLS_CERT              optional TLS certificate PEM path for native HTTPS
+  HUB_TLS_KEY               optional TLS private key PEM path for native HTTPS
+  HUB_SECRET_KEY            HMAC signing secret (32+ chars recommended in prod)
+  HUB_INVITE_ONLY           require invite codes to register (default: true)
+  HUB_PRIVATE_ALPHA         require sign-in on all web pages (default: false)
+  HUB_GITHUB_CLIENT_ID      optional GitHub OAuth app client ID
+  HUB_GITHUB_CLIENT_SECRET  optional GitHub OAuth app client secret
+  HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
+  HUB_ADMIN_EMAIL           optional initial admin email
+  HUB_ADMIN_PASSWORD        optional initial admin password (min 8 chars)
+`)
+}
+
+func runMigrate() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	pg.Close()
+	fmt.Println("migrations applied")
+	return nil
+}
+
+func runInvite(args []string) error {
+	if len(args) == 0 || args[0] != "create" {
+		return fmt.Errorf("usage: furl-hub invite create [--uses N] [--note text]")
+	}
+	fs := flag.NewFlagSet("invite create", flag.ExitOnError)
+	uses := fs.Int("uses", 1, "maximum number of registrations for this invite")
+	note := fs.String("note", "", "optional label/note")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+	inv, err := pg.CreateInvite(ctx, db.Invite{
+		Note:    *note,
+		MaxUses: *uses,
+	})
+	if err != nil {
+		return err
+	}
+	base := strings.TrimRight(os.Getenv("HUB_BASE_URL"), "/")
+	if base != "" {
+		fmt.Printf("%s\n%s/invite/%s\n", inv.Code, base, inv.Code)
+	} else {
+		fmt.Println(inv.Code)
+	}
+	return nil
+}
+
+func openManagedStore(ctx context.Context) (store.Store, error) {
+	uri := strings.TrimSpace(os.Getenv("HUB_STORAGE_URI"))
+	endpoint := strings.TrimSpace(os.Getenv("HUB_STORAGE_ENDPOINT"))
+	pathStyle, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("HUB_STORAGE_PATH_STYLE")))
+	if uri == "" {
+		return nil, fmt.Errorf("HUB_STORAGE_URI is required (e.g. r2://bucket, s3://bucket, or file:///tmp/furl-hub)")
+	}
+	switch {
+	case strings.HasPrefix(uri, "r2://"):
+		st, err := store.NewR2(ctx, uri, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+	case strings.HasPrefix(uri, "s3://"):
+		st, err := store.NewS3(ctx, uri, endpoint, pathStyle)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+	case strings.HasPrefix(uri, "gs://"):
+		st, err := store.NewGCS(ctx, uri, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+	case strings.HasPrefix(uri, "file://"):
+		return store.NewLocalFS(strings.TrimPrefix(uri, "file://"))
+	default:
+		return store.NewLocalFS(uri)
+	}
+}
+
+func envBool(key string, def bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return def
+	}
+	return b
+}
+
+func runServe() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+
+	managedStore, err := openManagedStore(ctx)
+	if err != nil {
+		return err
+	}
+
+	srv, err := hub.New(hub.Config{
+		DB:                 pg,
+		ManagedStore:       managedStore,
+		BaseURL:            strings.TrimSpace(os.Getenv("HUB_BASE_URL")),
+		SecretKey:          []byte(os.Getenv("HUB_SECRET_KEY")),
+		InviteOnly:         envBool("HUB_INVITE_ONLY", true),
+		PrivateAlpha:       envBool("HUB_PRIVATE_ALPHA", false),
+		GitHubClientID:     strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
+		GitHubClientSecret: strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
+	})
+	if err != nil {
+		return err
+	}
+
+	if created, err := srv.EnsureBootstrapAdmin(ctx,
+		os.Getenv("HUB_ADMIN_HANDLE"),
+		os.Getenv("HUB_ADMIN_EMAIL"),
+		os.Getenv("HUB_ADMIN_PASSWORD"),
+	); err != nil {
+		return fmt.Errorf("bootstrap admin: %w", err)
+	} else if created {
+		log.Printf("furl-hub: bootstrapped initial admin @%s", os.Getenv("HUB_ADMIN_HANDLE"))
+	}
+
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	tlsCert := strings.TrimSpace(os.Getenv("HUB_TLS_CERT"))
+	tlsKey := strings.TrimSpace(os.Getenv("HUB_TLS_KEY"))
+	httpSrv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		displayURL := strings.TrimSpace(os.Getenv("HUB_BASE_URL"))
+		if displayURL == "" {
+			scheme := "http"
+			if tlsCert != "" && tlsKey != "" {
+				scheme = "https"
+			}
+			displayURL = fmt.Sprintf("%s://127.0.0.1:%s", scheme, port)
+		}
+		log.Printf("furl-hub listening on :%s → %s (tls=%v, invite_only=%v, private_alpha=%v)",
+			port, displayURL, tlsCert != "" && tlsKey != "", envBool("HUB_INVITE_ONLY", true), envBool("HUB_PRIVATE_ALPHA", false))
+		var err error
+		if tlsCert != "" && tlsKey != "" {
+			err = httpSrv.ListenAndServeTLS(tlsCert, tlsKey)
+		} else {
+			err = httpSrv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return httpSrv.Shutdown(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}

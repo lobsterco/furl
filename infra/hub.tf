@@ -1,0 +1,338 @@
+# Opt-in Terraform resources for hub.furl.sh:
+# - GCP Cloud SQL Postgres 17 (lean control plane only)
+# - Cloud Run v2 service `furl-hub` backed by Cloudflare R2 (direct-to-bucket presigned data plane)
+# - Cloud Run domain mapping + Cloudflare DNS records for hub.furl.sh
+#
+# Disabled by default (`enable_hub = false`) so existing furl.sh applies are untouched
+# until you explicitly enable the Hub stack and populate the Secret Manager versions.
+
+variable "enable_hub" {
+  description = "Provision Cloud SQL Postgres 17, Cloud Run furl-hub, and hub.furl.sh DNS."
+  type        = bool
+  default     = false
+}
+
+variable "hub_domain" {
+  description = "Subdomain served by furl-hub."
+  type        = string
+  default     = "hub.furl.sh"
+}
+
+variable "hub_initial_image" {
+  description = "Bootstrap container image for Cloud Run furl-hub."
+  type        = string
+  default     = "us-central1-docker.pkg.dev/lobsterco-furl/furl/furl-hub:latest"
+}
+
+variable "hub_r2_bucket" {
+  description = "Cloudflare R2 bucket name hosting managed Hub repositories (r2://<bucket>)."
+  type        = string
+  default     = "furl-hub-prod"
+}
+
+variable "hub_r2_account_id" {
+  description = "Cloudflare account ID for the Hub R2 bucket."
+  type        = string
+  default     = ""
+}
+
+variable "hub_sql_tier" {
+  description = "Cloud SQL machine tier for the lean Hub control plane."
+  type        = string
+  default     = "db-f1-micro"
+}
+
+variable "hub_private_alpha" {
+  description = "Require sign-in for all hub.furl.sh web pages during internal dogfooding."
+  type        = bool
+  default     = true
+}
+
+variable "enable_hub_dns_records" {
+  description = "Create Cloudflare DNS records from Cloud Run domain mapping status for hub.furl.sh."
+  type        = bool
+  default     = false
+}
+
+locals {
+  hub_apis = var.enable_hub ? toset([
+    "sqladmin.googleapis.com",
+    "secretmanager.googleapis.com",
+  ]) : toset([])
+
+  hub_secret_names = var.enable_hub ? toset([
+    "furl-hub-database-url",
+    "furl-hub-secret-key",
+    "furl-hub-r2-access-key-id",
+    "furl-hub-r2-secret-access-key",
+  ]) : toset([])
+
+  hub_domain_records = var.enable_hub && var.manage_cloudflare_dns && var.enable_hub_dns_records ? {
+    for idx, rec in google_cloud_run_domain_mapping.hub[0].status[0].resource_records :
+    "${rec.type}-${idx}" => rec
+  } : {}
+}
+
+resource "google_project_service" "hub_apis" {
+  for_each           = local.hub_apis
+  project            = var.project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+resource "google_service_account" "hub_runtime" {
+  count        = var.enable_hub ? 1 : 0
+  project      = var.project_id
+  account_id   = "furl-hub-runtime"
+  display_name = "furl-hub Cloud Run runtime"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "hub_cloudsql_client" {
+  count   = var.enable_hub ? 1 : 0
+  project = var.project_id
+  role    = "roles/cloudsql.client"
+  member  = "serviceAccount:${google_service_account.hub_runtime[0].email}"
+}
+
+resource "google_secret_manager_secret" "hub" {
+  for_each  = local.hub_secret_names
+  project   = var.project_id
+  secret_id = each.value
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.hub_apis]
+}
+
+resource "google_secret_manager_secret_iam_member" "hub_accessor" {
+  for_each  = local.hub_secret_names
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.hub[each.key].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.hub_runtime[0].email}"
+}
+
+resource "google_sql_database_instance" "hub" {
+  count               = var.enable_hub ? 1 : 0
+  project             = var.project_id
+  name                = "furl-hub-pg"
+  region              = var.region
+  database_version    = "POSTGRES_17"
+  deletion_protection = true
+
+  settings {
+    tier              = var.hub_sql_tier
+    edition           = "ENTERPRISE"
+    availability_type = "ZONAL"
+    disk_autoresize   = true
+    disk_size         = 10
+
+    backup_configuration {
+      enabled                        = true
+      point_in_time_recovery_enabled = true
+    }
+  }
+
+  depends_on = [google_project_service.hub_apis]
+}
+
+resource "google_sql_database" "hub" {
+  count    = var.enable_hub ? 1 : 0
+  project  = var.project_id
+  instance = google_sql_database_instance.hub[0].name
+  name     = "furl_hub"
+}
+
+resource "google_cloud_run_v2_service" "hub" {
+  count               = var.enable_hub ? 1 : 0
+  project             = var.project_id
+  name                = "furl-hub"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+
+  template {
+    service_account                  = google_service_account.hub_runtime[0].email
+    max_instance_request_concurrency = 80
+    timeout                          = "60s"
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 10
+    }
+
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = [google_sql_database_instance.hub[0].connection_name]
+      }
+    }
+
+    containers {
+      image = var.hub_initial_image
+
+      ports {
+        container_port = 8080
+      }
+
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
+      }
+
+      env {
+        name  = "HUB_BASE_URL"
+        value = "https://${var.hub_domain}"
+      }
+      env {
+        name  = "HUB_STORAGE_URI"
+        value = "r2://${var.hub_r2_bucket}"
+      }
+      env {
+        name  = "R2_ACCOUNT_ID"
+        value = var.hub_r2_account_id
+      }
+      env {
+        name  = "HUB_INVITE_ONLY"
+        value = "true"
+      }
+      env {
+        name  = "HUB_PRIVATE_ALPHA"
+        value = tostring(var.hub_private_alpha)
+      }
+      env {
+        name = "DATABASE_URL"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.hub["furl-hub-database-url"].secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "HUB_SECRET_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.hub["furl-hub-secret-key"].secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "R2_ACCESS_KEY_ID"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.hub["furl-hub-r2-access-key-id"].secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "R2_SECRET_ACCESS_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.hub["furl-hub-r2-secret-access-key"].secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "1Gi"
+        }
+        cpu_idle          = true
+        startup_cpu_boost = true
+      }
+
+      startup_probe {
+        http_get {
+          path = "/healthz"
+          port = 8080
+        }
+        period_seconds    = 2
+        timeout_seconds   = 2
+        failure_threshold = 10
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8080
+        }
+        period_seconds    = 30
+        timeout_seconds   = 2
+        failure_threshold = 3
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+      scaling,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.hub_apis,
+    google_project_iam_member.hub_cloudsql_client,
+    google_secret_manager_secret_iam_member.hub_accessor,
+    google_sql_database.hub,
+  ]
+}
+
+resource "google_cloud_run_v2_service_iam_member" "hub_public" {
+  count    = var.enable_hub ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.hub[0].name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+
+  depends_on = [google_org_policy_policy.allow_public_invoker]
+}
+
+resource "google_cloud_run_domain_mapping" "hub" {
+  count    = var.enable_hub ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = var.hub_domain
+
+  metadata {
+    namespace = var.project_id
+  }
+
+  spec {
+    route_name = google_cloud_run_v2_service.hub[0].name
+  }
+
+  depends_on = [google_cloud_run_v2_service.hub]
+}
+
+resource "cloudflare_dns_record" "cloud_run_hub" {
+  for_each = local.hub_domain_records
+  zone_id  = local.cf_zone_id
+  name     = var.hub_domain
+  type     = each.value.type
+  content  = each.value.rrdata
+  ttl      = var.cloudflare_proxied ? 1 : 300
+  proxied  = var.cloudflare_proxied
+  comment  = "Managed by furl/infra Terraform -> Cloud Run furl-hub"
+}
+
+output "hub_cloud_run_url" {
+  description = "Default Cloud Run HTTPS URL for furl-hub (when enable_hub = true)."
+  value       = var.enable_hub ? google_cloud_run_v2_service.hub[0].uri : ""
+}
+
+output "hub_cloudsql_connection_name" {
+  description = "Cloud SQL connection name for furl-hub Postgres 17 (when enable_hub = true)."
+  value       = var.enable_hub ? google_sql_database_instance.hub[0].connection_name : ""
+}

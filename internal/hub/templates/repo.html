@@ -1,0 +1,149 @@
+{{define "content"}}
+<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:14px;">
+  <div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h1 class="display mono" style="margin:0;font-size:26px;">
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a>
+      </h1>
+      <span class="pill">{{.Repo.Visibility}}</span>
+      <span class="pill {{if eq .Repo.StorageMode "byobs"}}pill-sky{{else}}pill-teal{{end}}">{{.Repo.StorageMode}}</span>
+    </div>
+    {{if .Repo.Description}}<p class="muted" style="margin:6px 0 0;font-size:14px;">{{.Repo.Description}}</p>{{end}}
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/star" style="margin:0;">
+      <button type="submit" class="btn btn-sm {{if .Starred}}btn-accent{{end}}">
+        {{if .Starred}}★ Starred{{else}}☆ Star{{end}} <span class="mono">{{.Repo.StarCount}}</span>
+      </button>
+    </form>
+  </div>
+</div>
+
+<div class="tabs">
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab {{if eq .ActiveTab "code"}}active{{end}}">Code &amp; Data</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{if .Browse.Branch}}{{pathEscape .Browse.Branch}}{{else}}{{pathEscape .Repo.DefaultBranch}}{{end}}" class="tab {{if eq .ActiveTab "commits"}}active{{end}}">Commits</a>
+  {{if .IsAdmin}}
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab {{if eq .ActiveTab "settings"}}active{{end}}">Settings &amp; Branches</a>
+  {{end}}
+</div>
+
+{{if .BrowseErr}}
+  <div class="alert alert-err">Storage read error: {{.BrowseErr}}</div>
+{{end}}
+
+{{if .Browse.Empty}}
+  <div class="card">
+    <h2 class="display" style="margin:0 0 8px;font-size:22px;">Empty repository — ready for your first push</h2>
+    <p class="muted" style="margin:0 0 16px;font-size:14px;">Push an existing local repo or initialize a brand-new workspace directly against this Hub:</p>
+
+    <div style="font-size:12px;font-weight:700;text-transform:uppercase;margin-bottom:6px;" class="muted">New repository</div>
+    <div class="cmd-box" style="margin-bottom:14px;">
+      <span>furl init {{.RemoteURI}} &amp;&amp; furl commit "initial commit" &amp;&amp; furl push</span>
+      <button type="button" class="btn btn-sm btn-accent" onclick="copyText('furl init {{.RemoteURI}} && furl commit &quot;initial commit&quot; && furl push', this)">Copy</button>
+    </div>
+
+    <div style="font-size:12px;font-weight:700;text-transform:uppercase;margin-bottom:6px;" class="muted">Attach to an existing furl repo</div>
+    <div class="cmd-box">
+      <span>furl remote add hub {{.RemoteURI}} --default &amp;&amp; furl push</span>
+      <button type="button" class="btn btn-sm btn-accent" onclick="copyText('furl remote add hub {{.RemoteURI}} --default && furl push', this)">Copy</button>
+    </div>
+  </div>
+{{else}}
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <select aria-label="Switch branch" style="width:auto;padding:6px 10px;font-weight:700;" class="mono" onchange="window.location='/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/' + encodeURIComponent(this.value)">
+        {{range .Browse.Branches}}
+          <option value="{{.Name}}" {{if eq .Name $.Browse.Branch}}selected{{end}}>{{.Name}}{{if .Protected}} 🔒{{end}}</option>
+        {{end}}
+      </select>
+      <span class="pill">{{len .Browse.Branches}} branch{{if ne (len .Browse.Branches) 1}}es{{end}}</span>
+      {{if not .Browse.Encrypted}}
+        <span class="pill">{{.Browse.TotalFiles}} files · {{formatBytes .Browse.TotalBytes}}</span>
+      {{end}}
+      {{range .HeadStatuses}}
+        <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
+      {{end}}
+    </div>
+
+    <div class="cmd-box" style="padding:6px 10px;font-size:12px;">
+      <span id="clone-cmd">furl clone {{.RemoteURI}}</span>
+      <button type="button" class="btn btn-sm btn-accent" onclick="copyText(document.getElementById('clone-cmd').textContent, this)">Copy</button>
+    </div>
+  </div>
+
+  {{if .Browse.Views}}
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;font-size:12.5px;">
+      <span class="muted" style="font-weight:700;">Sparse views:</span>
+      <button type="button" class="pill pill-yellow" style="cursor:pointer;" onclick="document.getElementById('clone-cmd').textContent='furl clone {{.RemoteURI}} --full'">--full</button>
+      {{range .Browse.Views}}
+        <button type="button" class="pill pill-sky" style="cursor:pointer;" onclick="document.getElementById('clone-cmd').textContent='furl clone {{$.RemoteURI}} --view {{.Name}}'">--view {{.Name}}</button>
+      {{end}}
+    </div>
+  {{end}}
+
+  {{if .Browse.Encrypted}}
+    <div class="card">
+      <h2 class="display" style="margin:0 0 6px;font-size:20px;">🔒 Zero-Knowledge Encrypted Repository</h2>
+      <p class="muted" style="margin:0;font-size:14px;">
+        Manifests and chunks in this repository are encrypted client-side with <code>age</code>/SSH keys (<code>XChaCha20-Poly1305</code>).
+        The Hub enforces branch protection and hosts packs blindly; clone locally with an authorized key to inspect files.
+      </p>
+    </div>
+  {{else}}
+    {{if .Browse.Snapshot}}
+      <div class="card-flat" style="margin-bottom:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:11px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-size:13px;">
+          <div>
+            <strong>{{.Browse.Snapshot.DisplayAuthor}}</strong>
+            <span class="muted" style="margin-left:6px;">{{.Browse.Snapshot.Message}}</span>
+            {{if .Browse.Snapshot.Signature}}<span class="pill pill-teal" style="margin-left:6px;">signed</span>{{end}}
+          </div>
+          <div class="mono muted" style="font-size:12px;">
+            <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Browse.Branch}}" style="text-decoration:underline;">{{shortHash .Browse.SnapshotHash}}</a>
+            · {{timeAgo .Browse.Snapshot.CreatedAt}}
+          </div>
+        </div>
+
+        {{if .Browse.Breadcrumbs}}
+          <div style="padding:9px 14px;border-bottom:1px solid rgba(20,33,61,0.12);font-size:13px;" class="mono">
+            <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/{{pathEscape .Browse.Branch}}" style="font-weight:700;text-decoration:underline;">{{.Repo.Name}}</a>
+            {{range .Browse.Breadcrumbs}}
+              / <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape $.Browse.Branch}}/{{pathSegments .Path}}" style="text-decoration:underline;">{{.Name}}</a>
+            {{end}}
+          </div>
+        {{end}}
+
+        <table class="tbl">
+          <tbody>
+            {{range .Browse.Entries}}
+              <tr>
+                <td class="mono" style="font-weight:600;">
+                  {{if eq .Kind "dir"}}
+                    📁 <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape $.Browse.Branch}}/{{pathSegments .Path}}" style="text-decoration:underline;">{{.Name}}</a>
+                  {{else}}
+                    📄 <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/blob/{{pathEscape $.Browse.Branch}}/{{pathSegments .Path}}" style="text-decoration:underline;">{{.Name}}</a>
+                  {{end}}
+                </td>
+                <td class="muted mono" style="text-align:right;font-size:12px;">
+                  {{if eq .Kind "dir"}}{{.Files}} files · {{end}}{{formatBytes .Size}}
+                </td>
+              </tr>
+            {{else}}
+              <tr><td class="muted">Empty directory.</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+
+    {{if .Browse.ReadmeContent}}
+      <div class="card-flat">
+        <div style="padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-weight:700;font-size:13px;" class="mono">
+          {{.Browse.ReadmeName}}
+        </div>
+        <pre style="margin:0;padding:18px;white-space:pre-wrap;font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;line-height:1.6;">{{.Browse.ReadmeContent}}</pre>
+      </div>
+    {{end}}
+  {{end}}
+{{end}}
+{{end}}

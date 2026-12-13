@@ -46,6 +46,18 @@ func NewLocalFS(root string) (*LocalFS, error) {
 // Root reports the absolute directory backing the store.
 func (s *LocalFS) Root() string { return s.root }
 
+// Sub returns a child LocalFS rooted at s.root/<prefix>.
+func (s *LocalFS) Sub(prefix string) (Store, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, err
+	}
+	clean := strings.Trim(prefix, "/")
+	if clean == "" {
+		return s, nil
+	}
+	return NewLocalFS(filepath.Join(s.root, filepath.FromSlash(clean)))
+}
+
 func (s *LocalFS) path(key string) string {
 	return filepath.Join(s.root, filepath.FromSlash(key))
 }

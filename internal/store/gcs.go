@@ -66,6 +66,26 @@ func NewGCS(ctx context.Context, uri, endpoint string) (*GCS, error) {
 	return &GCS{client: client, bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
 }
 
+// Bucket returns the GCS bucket name backing this store.
+func (g *GCS) Bucket() string { return g.bucket }
+
+// Sub derives a child GCS store scoped to an additional prefix while sharing
+// the parent's storage.Client.
+func (g *GCS) Sub(prefix string) (Store, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, err
+	}
+	clean := strings.Trim(prefix, "/")
+	if clean == "" {
+		return g, nil
+	}
+	next := clean
+	if g.prefix != "" {
+		next = g.prefix + "/" + clean
+	}
+	return &GCS{client: g.client, bucket: g.bucket, prefix: next}, nil
+}
+
 // Close releases the underlying client.
 func (g *GCS) Close() error { return g.client.Close() }
 

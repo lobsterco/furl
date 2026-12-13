@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -39,8 +40,10 @@ func New(st store.PluginStore, tmplFS embed.FS, staticFS fs.FS, latestRelease st
 	if !semverTagRE.MatchString(latestRelease) {
 		return nil, fmt.Errorf("server: invalid latestRelease %q (expected semver tag like v0.1.0)", latestRelease)
 	}
+	hubURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FURL_HUB_URL")), "/")
 	funcs := template.FuncMap{
-		"year": func() int { return time.Now().UTC().Year() },
+		"year":   func() int { return time.Now().UTC().Year() },
+		"hubURL": func() string { return hubURL },
 	}
 
 	pageFiles := []string{"home.html", "docs.html"}

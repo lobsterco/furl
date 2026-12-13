@@ -1,0 +1,23 @@
+{{define "content"}}
+<div style="max-width:440px;margin:28px auto;">
+  <div class="card">
+    <h1 class="display" style="margin:0 0 8px;font-size:26px;">Authorize furl CLI</h1>
+    {{if .Approved}}
+      <div class="alert alert-ok">CLI authorized as <strong>@{{.User.Handle}}</strong>! You can return to your terminal now.</div>
+      <a href="/" class="btn btn-primary" style="width:100%;">Back to Dashboard</a>
+    {{else}}
+      <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
+        Enter the code displayed by <code>furl login</code> to grant CLI access for <strong>@{{.User.Handle}}</strong>.
+      </p>
+      {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+      <form method="POST" action="/device">
+        <div class="form-row">
+          <label class="field-label" for="code">Device Code</label>
+          <input id="code" name="code" type="text" class="mono" value="{{.Code}}" placeholder="ABCD-EFGH" style="font-size:20px;letter-spacing:0.12em;text-align:center;text-transform:uppercase;" required autofocus />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;">Approve CLI Access</button>
+      </form>
+    {{end}}
+  </div>
+</div>
+{{end}}

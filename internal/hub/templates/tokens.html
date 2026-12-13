@@ -1,0 +1,61 @@
+{{define "content"}}
+<div style="max-width:760px;margin:0 auto;">
+  <div class="card" style="margin-bottom:20px;">
+    <h1 class="display" style="margin:0 0 6px;font-size:26px;">Personal Access Tokens</h1>
+    <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
+      Use tokens with <code>furl login {{.BaseURL}} --token &lt;tok&gt;</code> or <code>FURL_HUB_TOKEN</code> in CI/agents.
+    </p>
+
+    {{if .NewToken}}
+      <div class="alert alert-ok">
+        <div style="margin-bottom:6px;">Copy your new token now — it won't be shown again:</div>
+        <div class="cmd-box">
+          <span>{{.NewToken}}</span>
+          <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{.NewToken}}', this)">Copy</button>
+        </div>
+      </div>
+    {{end}}
+
+    <form method="POST" action="/settings/tokens" style="display:flex;gap:10px;margin-bottom:18px;">
+      <input name="name" type="text" placeholder="Token label (e.g. reef-ci or macbook)" required />
+      <button type="submit" class="btn btn-primary" style="flex-shrink:0;">Generate Token</button>
+    </form>
+
+    {{if .Tokens}}
+      <table class="tbl">
+        <thead>
+          <tr><th>Name</th><th>Prefix</th><th>Last Used</th><th></th></tr>
+        </thead>
+        <tbody>
+          {{range .Tokens}}
+            <tr>
+              <td style="font-weight:600;">{{.Name}}</td>
+              <td class="mono">{{.TokenPrefix}}…</td>
+              <td class="muted">{{if .LastUsedAt}}{{timeAgo .LastUsedAt}}{{else}}never{{end}}</td>
+              <td style="text-align:right;">
+                <form method="POST" action="/settings/tokens/{{.ID}}/revoke" style="margin:0;">
+                  <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
+                </form>
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p class="muted" style="font-size:13px;margin:0;">No active tokens.</p>
+    {{end}}
+  </div>
+
+  {{if .GitHubEnabled}}
+    <div class="card">
+      <h2 class="display" style="margin:0 0 8px;font-size:20px;">GitHub Account Link</h2>
+      {{if .User.GitHubLogin}}
+        <p style="margin:0;font-size:14px;">Linked to GitHub <strong>@{{.User.GitHubLogin}}</strong>.</p>
+      {{else}}
+        <p class="muted" style="margin:0 0 12px;font-size:13.5px;">Link your GitHub account for 1-click sign-in alongside your password.</p>
+        <a href="/auth/github" class="btn btn-dark btn-sm">Link GitHub Account</a>
+      {{end}}
+    </div>
+  {{end}}
+</div>
+{{end}}

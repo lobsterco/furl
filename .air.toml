@@ -1,0 +1,19 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+cmd = "CGO_ENABLED=0 mise exec -- go build -o ./tmp/furl-hub ./cmd/furl-hub"
+entrypoint = ["./tmp/furl-hub"]
+include_dir = ["cmd/furl-hub", "internal/hub", "internal/store", "internal/manifest", "internal/chunk", "internal/diff", "internal/crypto"]
+include_ext = ["go", "html", "sql", "css", "js"]
+exclude_regex = ["_test\\.go$"]
+delay = 300
+stop_on_error = true
+kill_delay = "500ms"
+send_interrupt = true
+
+[log]
+time = false
+
+[misc]
+clean_on_exit = true

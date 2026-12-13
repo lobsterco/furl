@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -21,9 +22,10 @@ import (
 
 // S3 is a Store backed by an S3-compatible bucket prefix.
 type S3 struct {
-	client *s3.Client
-	bucket string
-	prefix string
+	client  *s3.Client
+	presign *s3.PresignClient
+	bucket  string
+	prefix  string
 }
 
 // NewS3 builds an S3 store from a URI of the form s3://bucket/optional/prefix.
@@ -67,7 +69,7 @@ func NewS3(ctx context.Context, uri string, endpoint string, pathStyle bool) (*S
 		}
 		o.UsePathStyle = pathStyle
 	})
-	return &S3{client: client, bucket: bucket, prefix: prefix}, nil
+	return &S3{client: client, presign: s3.NewPresignClient(client), bucket: bucket, prefix: prefix}, nil
 }
 
 // NewR2 builds a Cloudflare R2 store from an r2://bucket/optional/prefix URI.
@@ -118,7 +120,7 @@ func NewR2(ctx context.Context, uri, endpoint string) (*S3, error) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
-	return &S3{client: client, bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
+	return &S3{client: client, presign: s3.NewPresignClient(client), bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
 }
 
 // normalizeR2Endpoint trims whitespace/trailing slashes and strips a redundant
@@ -167,6 +169,97 @@ func (s *S3) trim(k string) string {
 		return k
 	}
 	return strings.TrimPrefix(k, s.prefix+"/")
+}
+
+// Bucket returns the S3/R2 bucket name backing this store.
+func (s *S3) Bucket() string { return s.bucket }
+
+// Sub derives a child S3 store scoped to an additional key prefix while
+// sharing the parent's S3 and presign clients.
+func (s *S3) Sub(prefix string) (Store, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, err
+	}
+	clean := strings.Trim(prefix, "/")
+	if clean == "" {
+		return s, nil
+	}
+	next := clean
+	if s.prefix != "" {
+		next = s.prefix + "/" + clean
+	}
+	return &S3{
+		client:  s.client,
+		presign: s.presign,
+		bucket:  s.bucket,
+		prefix:  next,
+	}, nil
+}
+
+// PresignGet mints a short-lived presigned GET URL directly against S3/R2.
+func (s *S3) PresignGet(ctx context.Context, key string, ttl time.Duration) (PresignedRequest, error) {
+	if err := ValidateKey(key); err != nil {
+		return PresignedRequest{}, err
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	ps := s.presign
+	if ps == nil {
+		ps = s3.NewPresignClient(s.client)
+	}
+	req, err := ps.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(s.key(key)),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return PresignedRequest{}, err
+	}
+	return presignedFromAWS(req.URL, req.Method, req.SignedHeader), nil
+}
+
+// PresignPutIfAbsent mints a short-lived create-only presigned PUT URL directly
+// against S3/R2 (signing If-None-Match: * so existing immutable objects cannot
+// be overwritten).
+func (s *S3) PresignPutIfAbsent(ctx context.Context, key string, ttl time.Duration) (PresignedRequest, error) {
+	if err := ValidateKey(key); err != nil {
+		return PresignedRequest{}, err
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	ps := s.presign
+	if ps == nil {
+		ps = s3.NewPresignClient(s.client)
+	}
+	req, err := ps.PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(s.bucket),
+		Key:         aws.String(s.key(key)),
+		IfNoneMatch: aws.String("*"),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return PresignedRequest{}, err
+	}
+	return presignedFromAWS(req.URL, req.Method, req.SignedHeader), nil
+}
+
+func presignedFromAWS(rawURL, method string, signedHeader map[string][]string) PresignedRequest {
+	hdrs := make(map[string]string, len(signedHeader))
+	for k, vals := range signedHeader {
+		// Host is derived automatically by net/http from the URL; copying it
+		// verbatim is harmless or redundant so skip it.
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		if len(vals) > 0 {
+			hdrs[k] = strings.Join(vals, ",")
+		}
+	}
+	return PresignedRequest{
+		URL:     rawURL,
+		Method:  method,
+		Headers: hdrs,
+	}
 }
 
 // wrapBucket names the bucket on bucket-level failures so the message tells
