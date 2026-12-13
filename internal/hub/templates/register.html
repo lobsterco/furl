@@ -2,7 +2,11 @@
 <div style="max-width:460px;margin:24px auto;">
   <div class="card">
     <h1 class="display" style="margin:0 0 6px;font-size:26px;">Create your Hub account</h1>
-    {{if .InviteOnly}}
+    {{if .BootstrapOpen}}
+      <div class="alert alert-ok" style="font-size:13px;">
+        <strong>Initial setup:</strong> Register with an allowlisted admin email to bootstrap the first admin account (no invite code required).
+      </div>
+    {{else if .InviteOnly}}
       <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
         <span class="pill pill-yellow">Invite-Only Alpha</span> Enter your invite code to join.
       </p>
@@ -21,8 +25,8 @@
     <form method="POST" action="/register">
       {{if .InviteOnly}}
         <div class="form-row">
-          <label class="field-label" for="invite">Invite Code</label>
-          <input id="invite" name="invite" type="text" class="mono" value="{{.Invite}}" placeholder="inv_..." required />
+          <label class="field-label" for="invite">Invite Code{{if .BootstrapOpen}} (optional for bootstrap admin){{end}}</label>
+          <input id="invite" name="invite" type="text" class="mono" value="{{.Invite}}" placeholder="inv_..." {{if not .BootstrapOpen}}required{{end}} />
         </div>
       {{end}}
       <div class="form-row">

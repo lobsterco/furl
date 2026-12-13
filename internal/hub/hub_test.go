@@ -632,6 +632,104 @@ func TestHubSecurityHardening(t *testing.T) {
 	}
 }
 
+func TestHubAdminEmailsBootstrapAndAdminToggle(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "admin-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("admin-bootstrap-test-secret-32b!!"),
+		InviteOnly:   true,
+		AdminEmails:  []string{"fivetentaylor@gmail.com", "taylor@lobstercomputer.com"},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Non-allowlisted email cannot register without invite even when DB is empty.
+	r1, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=stranger&email=stranger@example.com&password=password1234"))
+	if err != nil || r1.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin bootstrap = (%v, %v), want 403", err, r1.StatusCode)
+	}
+	_ = r1.Body.Close()
+
+	// 2. Allowlisted email registers first user with NO invite and becomes admin!
+	r2, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=taylor&email=Taylor@LobsterComputer.com&password=mychosenpassword"))
+	if err != nil || r2.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin email bootstrap = (%v, %v), want 303", err, r2.StatusCode)
+	}
+	var adminCookie *http.Cookie
+	for _, c := range r2.Cookies() {
+		if c.Name == "furl_hub_session" {
+			adminCookie = c
+		}
+	}
+	_ = r2.Body.Close()
+	if adminCookie == nil {
+		t.Fatalf("expected session cookie after bootstrap signup")
+	}
+	taylor, err := pg.GetUserByHandle(ctx, "taylor")
+	if err != nil || !taylor.IsAdmin {
+		t.Fatalf("bootstrapped taylor = (%+v, %v), want IsAdmin=true", taylor, err)
+	}
+
+	// 3. After first user exists, unverified /register CANNOT spoof the second admin email without an invite!
+	r3, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
+		strings.NewReader("handle=spoofer&email=fivetentaylor@gmail.com&password=password1234"))
+	if err != nil || r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("post-bootstrap spoof attempt = (%v, %v), want 403", err, r3.StatusCode)
+	}
+	_ = r3.Body.Close()
+
+	// 4. Invite a teammate, then promote them to admin via /admin/users/{id}/admin!
+	inv, err := pg.CreateInvite(ctx, db.Invite{CreatedBy: taylor.ID, MaxUses: 1})
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	bobPW, _ := hub.HashPassword("bobpassword123")
+	bob, err := pg.CreateUser(ctx, db.CreateUserParams{Handle: "bob", Email: "bob@example.com", PasswordHash: bobPW, InviteCode: inv.Code})
+	if err != nil || bob.IsAdmin {
+		t.Fatalf("CreateUser bob = (%+v, %v), want IsAdmin=false", bob, err)
+	}
+
+	promoteReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/users/"+bob.ID+"/admin", strings.NewReader("is_admin=true"))
+	promoteReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	promoteReq.AddCookie(adminCookie)
+	pResp, err := noRedir.Do(promoteReq)
+	if err != nil || pResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("promote bob = (%v, %v), want 303", err, pResp.StatusCode)
+	}
+	_ = pResp.Body.Close()
+	bobReloaded, _ := pg.GetUserByID(ctx, bob.ID)
+	if !bobReloaded.IsAdmin {
+		t.Fatalf("expected bob to be promoted to admin")
+	}
+
+	// 5. Admin cannot demote themselves.
+	selfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/users/"+taylor.ID+"/admin", strings.NewReader("is_admin=false"))
+	selfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	selfReq.AddCookie(adminCookie)
+	sResp, err := noRedir.Do(selfReq)
+	if err != nil {
+		t.Fatalf("self demote: %v", err)
+	}
+	_ = sResp.Body.Close()
+	taylorReloaded, _ := pg.GetUserByID(ctx, taylor.ID)
+	if !taylorReloaded.IsAdmin {
+		t.Fatalf("admin should not be able to demote themselves")
+	}
+}
+
 func assertPageContains(t *testing.T, client *http.Client, u string, needles ...string) {
 	t.Helper()
 	resp, err := client.Get(u)

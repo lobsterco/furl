@@ -63,6 +63,7 @@ environment:
   HUB_SECRET_KEY            HMAC signing secret (32+ chars recommended in prod)
   HUB_INVITE_ONLY           require invite codes to register (default: true)
   HUB_PRIVATE_ALPHA         require sign-in on all web pages (default: false)
+  HUB_ADMIN_EMAILS          comma-separated bootstrap admin emails (first signup + verified GitHub OAuth)
   HUB_GITHUB_CLIENT_ID      optional GitHub OAuth app client ID
   HUB_GITHUB_CLIENT_SECRET  optional GitHub OAuth app client secret
   HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
@@ -176,6 +177,13 @@ func runServe() error {
 		return err
 	}
 
+	var adminEmails []string
+	for _, em := range strings.Split(os.Getenv("HUB_ADMIN_EMAILS"), ",") {
+		if trimmed := strings.TrimSpace(em); trimmed != "" {
+			adminEmails = append(adminEmails, trimmed)
+		}
+	}
+
 	srv, err := hub.New(hub.Config{
 		DB:                 pg,
 		ManagedStore:       managedStore,
@@ -183,6 +191,7 @@ func runServe() error {
 		SecretKey:          []byte(os.Getenv("HUB_SECRET_KEY")),
 		InviteOnly:         envBool("HUB_INVITE_ONLY", true),
 		PrivateAlpha:       envBool("HUB_PRIVATE_ALPHA", false),
+		AdminEmails:        adminEmails,
 		GitHubClientID:     strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
 		GitHubClientSecret: strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
 	})

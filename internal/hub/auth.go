@@ -159,6 +159,22 @@ func (s *Server) handleInviteRedirect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/register?invite="+url.QueryEscape(code), http.StatusSeeOther)
 }
 
+func (s *Server) isAdminEmail(email string) bool {
+	if len(s.adminEmails) == 0 {
+		return false
+	}
+	_, ok := s.adminEmails[strings.ToLower(strings.TrimSpace(email))]
+	return ok
+}
+
+func (s *Server) isBootstrapOpen(ctx context.Context) bool {
+	if len(s.adminEmails) == 0 {
+		return false
+	}
+	n, err := s.db.CountUsers(ctx)
+	return err == nil && n == 0
+}
+
 func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 	if u := userFromContext(r.Context()); u != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -169,6 +185,7 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 		"Title":         "Create account · hub.furl.sh",
 		"Invite":        invite,
 		"InviteOnly":    s.cfg.InviteOnly,
+		"BootstrapOpen": s.isBootstrapOpen(r.Context()),
 		"GitHubEnabled": s.githubEnabled(),
 	})
 }
@@ -187,6 +204,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 	displayName := strings.TrimSpace(r.FormValue("display_name"))
 	pw := r.FormValue("password")
 	invite := strings.TrimSpace(r.FormValue("invite"))
+	bootstrapOpen := s.isBootstrapOpen(r.Context())
 
 	renderErr := func(status int, msg string) {
 		w.WriteHeader(status)
@@ -198,6 +216,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 			"DisplayName":   displayName,
 			"Invite":        invite,
 			"InviteOnly":    s.cfg.InviteOnly,
+			"BootstrapOpen": s.isBootstrapOpen(r.Context()),
 			"GitHubEnabled": s.githubEnabled(),
 		})
 	}
@@ -206,7 +225,12 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		renderErr(http.StatusBadRequest, "Handle must be 2–39 letters, numbers, '-' or '_' and not a reserved word.")
 		return
 	}
-	if s.cfg.InviteOnly && invite == "" {
+	// First-user bootstrap: when the users table is empty and the supplied
+	// email is in HUB_ADMIN_EMAILS, allow creating the initial admin account
+	// without an invite code (atomically enforced inside CreateUser tx so
+	// unverified emails can never spoof admin after the first user exists).
+	useBootstrap := bootstrapOpen && invite == "" && s.isAdminEmail(email)
+	if s.cfg.InviteOnly && invite == "" && !useBootstrap {
 		renderErr(http.StatusForbidden, "hub.furl.sh is currently invite-only. Please enter a valid invite code.")
 		return
 	}
@@ -216,11 +240,12 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.db.CreateUser(r.Context(), db.CreateUserParams{
-		Handle:       handle,
-		Email:        email,
-		DisplayName:  displayName,
-		PasswordHash: pwHash,
-		InviteCode:   invite,
+		Handle:              handle,
+		Email:               email,
+		DisplayName:         displayName,
+		PasswordHash:        pwHash,
+		BootstrapFirstAdmin: useBootstrap,
+		InviteCode:          invite,
 	})
 	if err != nil {
 		switch {
@@ -376,8 +401,24 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fetch verified GitHub emails to match HUB_ADMIN_EMAILS securely.
+	verifiedEmails := fetchGitHubVerifiedEmails(r.Context(), client, tokResp.AccessToken)
+	ghIsAdmin := false
+	for _, em := range verifiedEmails {
+		if s.isAdminEmail(em) {
+			ghIsAdmin = true
+			if ghUser.Email == "" {
+				ghUser.Email = em
+			}
+			break
+		}
+	}
+
 	// 1. Already linked to an existing Hub user?
 	if u, err := s.db.GetUserByGitHubID(r.Context(), ghUser.ID); err == nil {
+		if ghIsAdmin && !u.IsAdmin {
+			_ = s.db.SetUserAdmin(r.Context(), u.ID, true)
+		}
 		if err := s.setSessionCookie(w, r, u.ID); err != nil {
 			http.Error(w, "session error", http.StatusInternalServerError)
 			return
@@ -392,17 +433,21 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "could not link GitHub account", http.StatusConflict)
 			return
 		}
+		if ghIsAdmin && !cur.IsAdmin {
+			_ = s.db.SetUserAdmin(r.Context(), cur.ID, true)
+		}
 		http.Redirect(w, r, "/settings/tokens", http.StatusSeeOther)
 		return
 	}
 
-	// 3. New user registration via GitHub (subject to invite-only gate).
-	if s.cfg.InviteOnly && strings.TrimSpace(st.Invite) == "" {
+	// 3. New user registration via GitHub (verified HUB_ADMIN_EMAILS bypass invite gate).
+	if s.cfg.InviteOnly && strings.TrimSpace(st.Invite) == "" && !ghIsAdmin {
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "register.html", map[string]any{
 			"Title":         "Invite required · hub.furl.sh",
 			"Error":         "hub.furl.sh is invite-only. Enter your invite code below, then click Continue with GitHub.",
 			"InviteOnly":    true,
+			"BootstrapOpen": s.isBootstrapOpen(r.Context()),
 			"GitHubEnabled": true,
 		})
 		return
@@ -419,6 +464,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		AvatarURL:   ghUser.AvatarURL,
 		GitHubID:    &ghID,
 		GitHubLogin: ghUser.Login,
+		IsAdmin:     ghIsAdmin,
 		InviteCode:  st.Invite,
 	})
 	if err != nil {
@@ -441,6 +487,37 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, safeNextPath(st.Next), http.StatusSeeOther)
+}
+
+func fetchGitHubVerifiedEmails(ctx context.Context, client *http.Client, accessToken string) []string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/emails", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var emails []struct {
+		Email    string `json:"email"`
+		Verified bool   `json:"verified"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&emails); err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range emails {
+		if e.Verified && strings.TrimSpace(e.Email) != "" {
+			out = append(out, strings.TrimSpace(e.Email))
+		}
+	}
+	return out
 }
 
 func sanitizeHandle(s string) string {

@@ -1,6 +1,9 @@
 {{define "content"}}
-<div style="max-width:860px;margin:0 auto;">
-  <div class="card">
+<div style="max-width:900px;margin:0 auto;">
+  {{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+
+  <div class="card" style="margin-bottom:22px;">
     <h1 class="display" style="margin:0 0 6px;font-size:26px;">Invite Codes (Admin)</h1>
     <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
       Generate single-use or multi-use invite links for teammates joining the private alpha.
@@ -48,6 +51,48 @@
           </tr>
         {{else}}
           <tr><td colspan="5" class="muted">No invites created yet.</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2 class="display" style="margin:0 0 6px;font-size:22px;">Users &amp; Admin Access</h2>
+    <p class="muted" style="margin:0 0 14px;font-size:13.5px;">
+      Grant or revoke Hub admin permissions for registered users.
+    </p>
+
+    <table class="tbl">
+      <thead>
+        <tr><th>Handle</th><th>Email</th><th>Role</th><th>Joined</th><th></th></tr>
+      </thead>
+      <tbody>
+        {{range .Users}}
+          <tr>
+            <td class="mono" style="font-weight:700;">@{{.Handle}}</td>
+            <td class="muted" style="font-size:12.5px;">{{if .Email}}{{.Email}}{{else}}—{{end}}</td>
+            <td>
+              {{if .IsAdmin}}<span class="pill pill-yellow">admin</span>{{else}}<span class="pill">member</span>{{end}}
+            </td>
+            <td class="muted" style="font-size:12px;">{{timeAgo .CreatedAt}}</td>
+            <td style="text-align:right;">
+              {{if ne .ID $.User.ID}}
+                <form method="POST" action="/admin/users/{{.ID}}/admin" style="display:inline;margin:0;">
+                  {{if .IsAdmin}}
+                    <input type="hidden" name="is_admin" value="false" />
+                    <button type="submit" class="btn btn-sm btn-danger">Remove Admin</button>
+                  {{else}}
+                    <input type="hidden" name="is_admin" value="true" />
+                    <button type="submit" class="btn btn-sm btn-accent">Make Admin</button>
+                  {{end}}
+                </form>
+              {{else}}
+                <span class="muted" style="font-size:12px;">you</span>
+              {{end}}
+            </td>
+          </tr>
+        {{else}}
+          <tr><td colspan="5" class="muted">No users registered yet.</td></tr>
         {{end}}
       </tbody>
     </table>

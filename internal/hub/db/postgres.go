@@ -117,15 +117,16 @@ func derefString(p *string) string {
 // --- Users & Invites ---
 
 type CreateUserParams struct {
-	Handle       string
-	Email        string
-	DisplayName  string
-	AvatarURL    string
-	PasswordHash string
-	GitHubID     *int64
-	GitHubLogin  string
-	IsAdmin      bool
-	InviteCode   string // optional; atomically consumed inside the same tx when non-empty
+	Handle              string
+	Email               string
+	DisplayName         string
+	AvatarURL           string
+	PasswordHash        string
+	GitHubID            *int64
+	GitHubLogin         string
+	IsAdmin             bool
+	BootstrapFirstAdmin bool   // when true, atomically verifies users table is empty and grants is_admin=true
+	InviteCode          string // optional; atomically consumed inside the same tx when non-empty
 }
 
 // CreateUser registers a user and (if InviteCode != "") atomically consumes
@@ -141,6 +142,20 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if p.BootstrapFirstAdmin {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(73829104)`); err != nil {
+			return nil, err
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			return nil, ErrInvalidInvite
+		}
+		p.IsAdmin = true
+	}
 
 	var invitedBy *string
 	if code := strings.TrimSpace(p.InviteCode); code != "" {
@@ -242,6 +257,34 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return n, nil
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+userColumns+` FROM users ORDER BY created_at ASC LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetUserAdmin(ctx context.Context, userID string, isAdmin bool) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET is_admin = $2, updated_at = now() WHERE id = $1`, userID, isAdmin)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) LinkGitHubAccount(ctx context.Context, userID string, ghID int64, ghLogin, avatarURL string) error {
