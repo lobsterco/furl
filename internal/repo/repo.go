@@ -386,6 +386,9 @@ func (r *Repo) ensureLocalRepoConfig(ctx context.Context) ([]byte, error) {
 		"compression": "zstd",
 		"encryption":  enc,
 	}
+	if r.Cfg != nil && r.Cfg.RequireSigned {
+		cfg["require_signed"] = true
+	}
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, err
