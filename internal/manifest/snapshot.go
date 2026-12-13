@@ -199,6 +199,60 @@ func ListBranches(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	return out, nil
 }
 
+// ReadTag loads a tag ref and its ETag.
+func ReadTag(ctx context.Context, st store.Store, tag string) (*Ref, string, error) {
+	if err := store.ValidateRefName(tag); err != nil {
+		return nil, "", err
+	}
+	rc, etag, err := st.Get(ctx, refKey("tags", tag))
+	if err != nil {
+		return nil, "", err
+	}
+	defer rc.Close()
+	var r Ref
+	if err := json.NewDecoder(rc).Decode(&r); err != nil {
+		return nil, "", fmt.Errorf("manifest: decode tag %s: %w", tag, err)
+	}
+	return &r, etag, nil
+}
+
+// WriteTag atomically updates a tag ref. An empty expectedETag creates the tag
+// only if absent.
+func WriteTag(ctx context.Context, st store.Store, tag string, r Ref, expectedETag string) (string, error) {
+	if err := store.ValidateRefName(tag); err != nil {
+		return "", err
+	}
+	plain, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	if expectedETag == "" {
+		return st.PutIfAbsent(ctx, refKey("tags", tag), bytes.NewReader(plain))
+	}
+	return st.CompareAndSwap(ctx, refKey("tags", tag), expectedETag, bytes.NewReader(plain))
+}
+
+// ListTags returns every tag ref in the store.
+func ListTags(ctx context.Context, st store.Store) (map[string]Ref, error) {
+	infos, err := st.List(ctx, "refs/tags/")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Ref, len(infos))
+	for _, info := range infos {
+		name := info.Key[len("refs/tags/"):]
+		ref, _, err := ReadTag(ctx, st, name)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		out[name] = *ref
+	}
+	return out, nil
+}
+
 // IsAncestor reports whether ancestor is reachable from descendant.
 func IsAncestor(ctx context.Context, st store.Store, ancestor, descendant string) (bool, error) {
 	return IsAncestorSealed(ctx, st, ancestor, descendant, nil)
