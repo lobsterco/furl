@@ -42,6 +42,34 @@ type scanResult struct {
 	knownChunks      map[string]struct{}
 }
 
+// IsIgnored reports whether a repo-relative path (file or directory) is ignored
+// by the active .furlignore, .gitignore, and global exclude rules.
+func (r *Repo) IsIgnored(relPath string) (bool, error) {
+	cfg := r.Config()
+	respectGit := r.Cfg.ShouldRespectGitignore() && cfg.RespectGitignore
+	ignore, err := manifest.LoadIgnoreTree(manifest.IgnoreOptions{
+		CheckoutDir:      r.Dir,
+		RepoRoot:         r.RepoRoot,
+		RespectGitignore: respectGit,
+		GlobalIgnoreFile: furlconfig.GlobalIgnorePath(),
+		GitExcludesFile:  cfg.GitExcludesFile,
+		GitRoot:          furlconfig.FindEnclosingGitRoot(r.RepoRoot),
+		GitCommonDir:     furlconfig.FindEnclosingGitCommonDir(r.RepoRoot),
+	})
+	if err != nil {
+		return false, err
+	}
+	rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "./")
+	rel = strings.TrimSuffix(rel, "/")
+	if rel == "" || rel == "." {
+		return false, nil
+	}
+	if fi, statErr := os.Lstat(joinRepo(r.Dir, rel)); statErr == nil && fi.IsDir() {
+		return ignore.MatchDir(rel), nil
+	}
+	return ignore.Match(rel), nil
+}
+
 // scan walks the working tree, reconciles it against the head manifest while
 // honouring the checkout's sparse scope, and (when w is non-nil) stages new
 // chunk data. When filterPaths is non-empty, only paths matching filterPaths

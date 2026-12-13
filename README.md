@@ -67,7 +67,7 @@ furl verify HEAD                               # verify SSHSIG commit signature
 furl watch --json                              # poll watermarked push events
 ```
 
-`furl config` inherits your Git `user.name`, `user.email`, SSH `user.signingkey`, and global excludes automatically, with overrides in `~/.config/furl/config.toml` and `.furl/local.toml`.
+`furl` inherits your Git `user.name`, `user.email`, SSH `user.signingkey`, and global excludes automatically. Use `furl identity`, `furl ignore`, and `furl remote` for validated updates, and `furl settings` for a read-only dump of all effective settings.
 
 ---
 

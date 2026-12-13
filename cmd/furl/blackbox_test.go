@@ -343,13 +343,12 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 
 	root := t.TempDir()
 	mustFurl(t, bin, root, env, "init")
-	mustFurl(t, bin, root, env, "config", "--global", "set", "user.name", "Taylor Dev")
-	mustFurl(t, bin, root, env, "config", "set", "user.email", "taylor@furl.sh")
-	mustFurl(t, bin, root, env, "config", "set", "user.signing_key", privPath)
+	mustFurl(t, bin, root, env, "identity", "set", "--global", "--name", "Taylor Dev")
+	mustFurl(t, bin, root, env, "identity", "set", "--email", "taylor@furl.sh", "--signing-key", privPath)
 
-	gotEmail := strings.Trim(mustFurl(t, bin, root, env, "config", "get", "user.email"), " \t\r\n")
-	if gotEmail != "taylor@furl.sh" {
-		t.Fatalf("config get user.email = %q", gotEmail)
+	idOut := mustFurl(t, bin, root, env, "identity")
+	if !strings.Contains(idOut, "taylor@furl.sh") || !strings.Contains(idOut, "(local)") {
+		t.Fatalf("identity output unexpected: %q", idOut)
 	}
 
 	// Create files in two subdirs + .furl/allowed_signers.
@@ -464,9 +463,16 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		{"key", "help", "help"},
 		{"help", "key", "help"},
 		{"key", "add", "help"},
-		{"config", "-h"},
-		{"config", "help"},
-		{"help", "config"},
+		{"identity", "-h"},
+		{"identity", "help"},
+		{"help", "identity"},
+		{"identity", "set", "-h"},
+		{"help", "identity", "set"},
+		{"ignore", "-h"},
+		{"ignore", "check", "-h"},
+		{"settings", "-h"},
+		{"settings", "help"},
+		{"help", "settings"},
 		{"shell-init", "-h"},
 	}
 	for _, args := range cases {
@@ -487,12 +493,12 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		}
 	}
 
-	// `config -h`, `config help`, and `help config` emit identical output including Keys.
-	cfgH := mustFurl(t, bin, dir, nil, "config", "-h")
-	cfgWord := mustFurl(t, bin, dir, nil, "config", "help")
-	cfgPrefix := mustFurl(t, bin, dir, nil, "help", "config")
-	if cfgH != cfgWord || cfgH != cfgPrefix || !strings.Contains(cfgH, "user.signing_key") || !strings.Contains(cfgH, "-global") {
-		t.Fatalf("config help outputs diverged or incomplete:\n-h=%q\nhelp=%q\nprefix=%q", cfgH, cfgWord, cfgPrefix)
+	// `settings -h`, `settings help`, and `help settings` emit identical output.
+	setH := mustFurl(t, bin, dir, nil, "settings", "-h")
+	setWord := mustFurl(t, bin, dir, nil, "settings", "help")
+	setPrefix := mustFurl(t, bin, dir, nil, "help", "settings")
+	if setH != setWord || setH != setPrefix || !strings.Contains(setH, "--json") {
+		t.Fatalf("settings help outputs diverged or incomplete:\n-h=%q\nhelp=%q\nprefix=%q", setH, setWord, setPrefix)
 	}
 
 	// `branch -h` and `key -h` must document `-json`.
@@ -557,15 +563,18 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 		{[]string{"clone", "-h"}, []string{"-b, --branch string"}},
 		{[]string{"commit", "-h"}, []string{"-m, --message string", "-k, --meta value", "-S, --sign"}},
 		{[]string{"log", "-h"}, []string{"-n, --limit int"}},
-		{[]string{"branch", "rm", "-h"}, []string{"-D, --delete-branch", "-f, --force"}},
+		{[]string{"branch", "rm", "-h"}, []string{"-D, --delete-branch", "-f, --force", "-y, --yes"}},
 		{[]string{"cd", "-h"}, []string{"-n, --new"}},
 		{[]string{"ls", "-h"}, []string{"-R, --recursive"}},
 		{[]string{"evict", "-h"}, []string{"-f, --force"}},
 		{[]string{"rm", "-h"}, []string{"-f, --force"}},
-		{[]string{"config", "-h"}, []string{"-g, --global"}},
+		{[]string{"identity", "set", "-h"}, []string{"-g, --global", "-S, --sign"}},
+		{[]string{"ignore", "set", "-h"}, []string{"-g, --global"}},
+		{[]string{"clean", "-h"}, []string{"-y, --yes"}},
 		{[]string{"key", "gen", "-h"}, []string{"-o, --out string"}},
 		{[]string{"key", "add", "-h"}, []string{"-l, --label string"}},
-		{[]string{"key", "rm", "-h"}, []string{"-f, --force"}},
+		{[]string{"key", "rm", "-h"}, []string{"-f, --force", "-y, --yes"}},
+		{[]string{"remote", "rm", "-h"}, []string{"-y, --yes"}},
 		{[]string{"branch", "new", "-h"}, []string{"furl branch new <name>"}},
 	}
 	for _, tc := range helpExpectations {
@@ -605,7 +614,11 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 		t.Fatalf("cd --new checkout missing a.txt: %v", err)
 	}
 	writeDemoFile(t, expDir, "a.txt", "dirty\n")
-	mustFurl(t, bin, repoDir, nil, "branch", "rm", "-f", "-D", "exp-long")
+	// Without -y in non-interactive test, destructive branch rm -f -D must refuse safely.
+	if _, _, err := runFurl(t, bin, repoDir, nil, "branch", "rm", "-f", "-D", "exp-long"); err == nil {
+		t.Fatal("expected non-interactive branch rm -f -D without -y to fail")
+	}
+	mustFurl(t, bin, repoDir, nil, "branch", "rm", "-f", "-D", "-y", "exp-long")
 
 	// branch new + push + clone -b
 	featDir := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "branch", "new", "feat-clone"))
@@ -631,13 +644,13 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 		t.Fatalf("rm -f did not remove local b.txt: err=%v", err)
 	}
 
-	// config -g path
-	cfgGlobal := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "config", "-g", "path"))
-	if !strings.HasSuffix(cfgGlobal, filepath.Join(".config", "furl", "config.toml")) {
-		t.Fatalf("config -g path = %q", cfgGlobal)
+	// settings --json includes global config file path cleanly
+	settingsJSON := mustFurl(t, bin, repoDir, nil, "settings", "--json")
+	if !strings.Contains(settingsJSON, "config.toml") {
+		t.Fatalf("settings --json missing global config path: %q", settingsJSON)
 	}
 
-	// key gen -o, init -e, key add -l, key rm -f
+	// key gen -o, init -e, key add -l, key rm -f -y
 	key1 := filepath.Join(tmp, "k1.txt")
 	key2 := filepath.Join(tmp, "k2.txt")
 	gen1 := mustFurl(t, bin, tmp, nil, "key", "gen", "-o", key1)
@@ -664,18 +677,26 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 	if !strings.Contains(keysOut, "teammate") {
 		t.Fatalf("key add -l did not record label: %s", keysOut)
 	}
-	mustFurl(t, bin, encDir, envKey, "key", "rm", "teammate")
-	// Removing the last remaining key succeeds only with -f.
-	if _, _, err := runFurl(t, bin, encDir, envKey, "key", "rm", "default"); err == nil {
-		t.Fatal("expected removing last key without -f to fail")
+	// key rm without -y in non-interactive mode must refuse safely.
+	if _, _, err := runFurl(t, bin, encDir, envKey, "key", "rm", "teammate"); err == nil {
+		t.Fatal("expected non-interactive key rm without -y to fail")
 	}
-	// List remaining key ID and force-remove with -f.
+	mustFurl(t, bin, encDir, envKey, "key", "rm", "-y", "teammate")
+	// List remaining key ID: removing the last remaining key fails with --force error
+	// BEFORE prompting (even without -y!), then force-remove by short ID PREFIX with -f -y!
 	remOut := mustFurl(t, bin, encDir, envKey, "key", "ls")
 	fields := strings.Fields(remOut)
-	if len(fields) == 0 {
+	if len(fields) == 0 || len(fields[0]) < 4 {
 		t.Fatalf("unexpected key ls output: %q", remOut)
 	}
-	mustFurl(t, bin, encDir, envKey, "key", "rm", "-f", fields[0])
+	if _, stderrOut, err := runFurl(t, bin, encDir, envKey, "key", "rm", fields[0][:4]); err == nil || !strings.Contains(stderrOut, "last remaining key") {
+		t.Fatalf("expected last-key error before confirmation prompt, err=%v stderr=%q", err, stderrOut)
+	}
+	mustFurl(t, bin, encDir, envKey, "key", "rm", "-f", "-y", fields[0][:4])
+	// Unencrypted repo reports "not encrypted" before prompting.
+	if _, stderrOut, err := runFurl(t, bin, repoDir, nil, "key", "rm", "anything"); err == nil || !strings.Contains(stderrOut, "not encrypted") {
+		t.Fatalf("expected not-encrypted error on unencrypted repo, err=%v stderr=%q", err, stderrOut)
+	}
 }
 
 // TestBlackBoxMultiRemoteCLI exercises the full `furl remote` CLI surface plus
@@ -688,13 +709,14 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 	r2URI := "file://" + filepath.Join(tmp, "r2")
 	r2NewURI := "file://" + filepath.Join(tmp, "r2-new")
 
-	// Help consistency for `remote` & subcommands.
+	// Help consistency for `remote` & subcommands (and verify `set-url` is dropped!).
 	for _, args := range [][]string{
 		{"remote", "-h"},
 		{"help", "remote"},
 		{"remote", "add", "-h"},
 		{"help", "remote", "add"},
-		{"remote", "set-url", "-h"},
+		{"remote", "set", "-h"},
+		{"help", "remote", "set"},
 		{"remote", "rename", "-h"},
 		{"remote", "rm", "-h"},
 		{"remote", "default", "-h"},
@@ -704,8 +726,14 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 			t.Fatalf("furl %v missing usage:\n%s", args, out)
 		}
 	}
+	if _, _, err := runFurl(t, bin, tmp, nil, "remote", "set-url", "origin", originURI); err == nil {
+		t.Fatal("expected dropped subcommand `remote set-url` to fail")
+	}
 	if !strings.Contains(mustFurl(t, bin, tmp, nil, "remote", "add", "-h"), "-d, --default") {
 		t.Fatal("remote add -h missing grouped -d, --default flag")
+	}
+	if !strings.Contains(mustFurl(t, bin, tmp, nil, "remote", "set", "-h"), "-d, --default") {
+		t.Fatal("remote set -h missing grouped -d, --default flag")
 	}
 
 	dir := filepath.Join(tmp, "repo")
@@ -717,9 +745,9 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 	mustFurl(t, bin, dir, nil, "commit", "v1")
 	mustFurl(t, bin, dir, nil, "push")
 
-	// remote add, ls, --json, set-url, rename, default
+	// remote add, ls, --json, set (URI + partial flag updates), rename, default
 	mustFurl(t, bin, dir, nil, "remote", "add", "r2", r2URI)
-	mustFurl(t, bin, dir, nil, "remote", "set-url", "r2", r2NewURI)
+	mustFurl(t, bin, dir, nil, "remote", "set", "r2", r2NewURI)
 	mustFurl(t, bin, dir, nil, "remote", "rename", "r2", "mirror")
 	lsOut := mustFurl(t, bin, dir, nil, "remote")
 	if !strings.Contains(lsOut, "* origin") || !strings.Contains(lsOut, "mirror") {
@@ -748,16 +776,24 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 		t.Fatalf("furl watch mirror --once --json = %q", watchOut)
 	}
 
-	// Edit & commit locally, diff against `mirror/main`, switch default to mirror, push, then remove origin.
+	// Edit & commit locally, diff against `mirror/main`, switch default via `remote set --default`, push, then remove origin with -y.
 	writeDemoFile(t, dir, "a.txt", "v2\n")
 	mustFurl(t, bin, dir, nil, "commit", "v2")
 	diffOut := mustFurl(t, bin, dir, nil, "diff", "mirror/main", "HEAD")
 	if !strings.Contains(diffOut, "a.txt") {
 		t.Fatalf("furl diff mirror/main HEAD missing a.txt:\n%s", diffOut)
 	}
-	mustFurl(t, bin, dir, nil, "remote", "default", "mirror")
+	mustFurl(t, bin, dir, nil, "remote", "set", "mirror", "--default")
 	mustFurl(t, bin, dir, nil, "push") // now pushes to mirror by default!
-	mustFurl(t, bin, dir, nil, "remote", "rm", "origin")
+	// `remote rm remote` must reject immediately as unknown remote (not alias to default).
+	if _, stderrOut, err := runFurl(t, bin, dir, nil, "remote", "rm", "remote"); err == nil || !strings.Contains(stderrOut, "unknown remote") {
+		t.Fatalf("expected unknown remote for `remote rm remote`, err=%v stderr=%q", err, stderrOut)
+	}
+	// remote rm without -y in non-interactive mode must refuse safely!
+	if _, _, err := runFurl(t, bin, dir, nil, "remote", "rm", "origin"); err == nil {
+		t.Fatal("expected non-interactive remote rm without -y to fail")
+	}
+	mustFurl(t, bin, dir, nil, "remote", "rm", "-y", "origin")
 
 	// Clone from mirror and pull from mirror cleanly.
 	cloneDir := filepath.Join(tmp, "clone")
@@ -769,5 +805,114 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 	pullOut := mustFurl(t, bin, cloneDir, nil, "pull", "origin")
 	if !strings.Contains(pullOut, "already up to date") {
 		t.Fatalf("furl pull origin = %q", pullOut)
+	}
+}
+
+// TestBlackBoxIdentityIgnoreSettingsAndYesConfirmations exercises the dedicated
+// validated `identity`, `ignore`, read-only `settings` interfaces (confirming
+// generic `config` is dropped), and `-y, --yes` confirmation guards on `clean`.
+func TestBlackBoxIdentityIgnoreSettingsAndYesConfirmations(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+	env := []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"FURL_AUTHOR=",
+		"FURL_AUTHOR_NAME=",
+		"FURL_AUTHOR_EMAIL=",
+		"FURL_SIGNING_KEY=",
+		"FURL_ALLOWED_SIGNERS=",
+		"FURL_COMMIT_SIGN=",
+	}
+
+	// Generic `furl config` is dropped cleanly.
+	if _, _, err := runFurl(t, bin, tmp, env, "config"); err == nil {
+		t.Fatal("expected dropped `furl config` command to fail")
+	}
+
+	repoDir := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+	mustFurl(t, bin, repoDir, env, "init")
+
+	// 1. `furl identity set` validates email & signing-key strictly.
+	if _, _, err := runFurl(t, bin, repoDir, env, "identity", "set", "--email", "not-an-email"); err == nil {
+		t.Fatal("expected invalid email to be rejected by identity set")
+	}
+	if _, _, err := runFurl(t, bin, repoDir, env, "identity", "set", "--signing-key", "/nonexistent/key.pub"); err == nil {
+		t.Fatal("expected missing signing key file to be rejected by identity set")
+	}
+	if _, _, err := runFurl(t, bin, repoDir, env, "identity", "set", "--sign", "--no-sign"); err == nil {
+		t.Fatal("expected conflicting --sign --no-sign to be rejected")
+	}
+
+	mustFurl(t, bin, repoDir, env, "identity", "set", "-g", "--name", "Global Name", "--email", "global@furl.sh")
+	mustFurl(t, bin, repoDir, env, "identity", "set", "--email", "repo@furl.sh", "--sign")
+	idOut := mustFurl(t, bin, repoDir, env, "identity")
+	if !strings.Contains(idOut, "Global Name") || !strings.Contains(idOut, "(global)") || !strings.Contains(idOut, "repo@furl.sh") || !strings.Contains(idOut, "(local)") {
+		t.Fatalf("unexpected identity output:\n%s", idOut)
+	}
+	// `identity unset --email` falls back cleanly to global!
+	mustFurl(t, bin, repoDir, env, "identity", "unset", "--email")
+	idAfterUnset := mustFurl(t, bin, repoDir, env, "identity")
+	if !strings.Contains(idAfterUnset, "global@furl.sh") {
+		t.Fatalf("identity did not fall back to global after unset:\n%s", idAfterUnset)
+	}
+
+	// 2. `furl ignore set` / `unset` / `check`
+	writeDemoFile(t, repoDir, ".gitignore", "build/\n*.tmp\n")
+	writeDemoFile(t, repoDir, ".furlignore", "!important.tmp\n")
+	checkOut := mustFurl(t, bin, repoDir, env, "ignore", "check", "build/out.o", "scratch.tmp", "important.tmp", "src/main.go")
+	if !strings.Contains(checkOut, "ignored  build/out.o") ||
+		!strings.Contains(checkOut, "ignored  scratch.tmp") ||
+		!strings.Contains(checkOut, "tracked  important.tmp") ||
+		!strings.Contains(checkOut, "tracked  src/main.go") {
+		t.Fatalf("unexpected ignore check output:\n%s", checkOut)
+	}
+	mustFurl(t, bin, repoDir, env, "ignore", "set", "--no-gitignore")
+	checkNoGit := mustFurl(t, bin, repoDir, env, "ignore", "check", "scratch.tmp")
+	if !strings.Contains(checkNoGit, "tracked  scratch.tmp") {
+		t.Fatalf("expected scratch.tmp tracked after --no-gitignore:\n%s", checkNoGit)
+	}
+	mustFurl(t, bin, repoDir, env, "ignore", "unset", "--gitignore")
+
+	// 3. `furl settings` is read-only and dumps unified repo + identity + ignore + files!
+	if _, _, err := runFurl(t, bin, repoDir, env, "settings", "set", "foo", "bar"); err == nil {
+		t.Fatal("expected read-only `furl settings` to reject positional args")
+	}
+	settingsOut := mustFurl(t, bin, repoDir, env, "settings")
+	for _, want := range []string{"Repository:", "Remotes:", "Identity:", "Ignore:", "Files:", "Global Name", "global@furl.sh"} {
+		if !strings.Contains(settingsOut, want) {
+			t.Fatalf("furl settings missing %q:\n%s", want, settingsOut)
+		}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(mustFurl(t, bin, repoDir, env, "settings", "--json")), &parsed); err != nil {
+		t.Fatalf("furl settings --json invalid JSON: %v", err)
+	}
+	for _, key := range []string{"repository", "identity", "ignore", "files"} {
+		if _, ok := parsed[key]; !ok {
+			t.Fatalf("furl settings --json missing key %q: %+v", key, parsed)
+		}
+	}
+
+	// 4. `furl clean` requires `-y/--yes` non-interactively when objects would be deleted.
+	mustFurl(t, bin, repoDir, env, "identity", "unset", "--sign")
+	writeDemoFile(t, repoDir, "a.txt", "cached-payload\n")
+	mustFurl(t, bin, repoDir, env, "commit", "c1")
+	writeDemoFile(t, repoDir, "a.txt", "dirty\n")
+	mustFurl(t, bin, repoDir, env, "restore", "a.txt") // populates local chunk cache
+	if _, _, err := runFurl(t, bin, repoDir, env, "clean", "--cache"); err == nil {
+		t.Fatal("expected non-interactive clean --cache with non-empty cache to fail without -y")
+	}
+	cleanYes := mustFurl(t, bin, repoDir, env, "clean", "--cache", "-y")
+	if !strings.Contains(cleanYes, "deleted") {
+		t.Fatalf("clean --cache -y unexpected output: %q", cleanYes)
+	}
+	// When 0 objects remain to delete, clean exits cleanly even without -y!
+	cleanZero := mustFurl(t, bin, repoDir, env, "clean", "--cache")
+	if !strings.Contains(cleanZero, "deleted 0 object(s)") {
+		t.Fatalf("clean --cache when empty unexpected output: %q", cleanZero)
 	}
 }

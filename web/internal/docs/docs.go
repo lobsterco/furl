@@ -156,7 +156,7 @@ furl key rm alice`,
 					Heading: "OpenSSH SSHSIG commit signing",
 					Body:    "Signs the canonical snapshot payload using your ssh-agent (1Password, Touch ID, YubiKey, or ~/.ssh/id_ed25519). Tracked .furl/allowed_signers (and Git's gpg.ssh.allowedSignersFile) verify trust.",
 					Lang:    "sh",
-					Code: `furl config --global set commit.sign true
+					Code: `furl identity set --global --sign
 furl commit -S "verified checkpoint"
 furl verify HEAD
 furl log --show-signature -n 5`,

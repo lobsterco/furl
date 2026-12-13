@@ -104,7 +104,7 @@ func (r *Repo) AddRemote(ctx context.Context, name string, rc workspace.RemoteCo
 	}
 	r.Cfg.Normalize()
 	if _, exists := r.Cfg.Remotes[name]; exists {
-		return fmt.Errorf("repo: remote %q already exists (use `furl remote set-url %s <uri>` to update it)", name, name)
+		return fmt.Errorf("repo: remote %q already exists (use `furl remote set %s <uri>` to update it)", name, name)
 	}
 	// Validate that the remote configuration opens cleanly before saving.
 	st, err := openRemoteConfig(ctx, rc)
@@ -133,6 +133,56 @@ func (r *Repo) AddRemote(ctx context.Context, name string, rc workspace.RemoteCo
 	if r.Cfg.DefaultRemote == name {
 		r.Remote = st
 		r.Content.remote = st
+	}
+	return nil
+}
+
+// RemoteUpdate specifies partial updates for `UpdateRemote`. Only non-nil
+// fields are modified.
+type RemoteUpdate struct {
+	URI        *string
+	Endpoint   *string
+	PathStyle  *bool
+	SetDefault bool
+}
+
+// UpdateRemote modifies one or more properties of an existing remote.
+func (r *Repo) UpdateRemote(ctx context.Context, name string, upd RemoteUpdate) error {
+	r.Cfg.Normalize()
+	cur, exists := r.Cfg.Remotes[name]
+	if !exists {
+		return fmt.Errorf("repo: unknown remote %q (run `furl remote` to list remotes)", name)
+	}
+	next := cur
+	changedConn := false
+	if upd.URI != nil {
+		next.URI = *upd.URI
+		changedConn = true
+	}
+	if upd.Endpoint != nil {
+		next.Endpoint = *upd.Endpoint
+		changedConn = true
+	}
+	if upd.PathStyle != nil {
+		next.PathStyle = *upd.PathStyle
+		changedConn = true
+	}
+	if !changedConn && !upd.SetDefault {
+		return fmt.Errorf("repo: remote set requires a URI or at least one flag (--endpoint, --path-style, --default)")
+	}
+	if changedConn {
+		next = resolveRemoteConfig(next)
+		if next.URI == "" {
+			return fmt.Errorf("repo: remote URI cannot be empty")
+		}
+		if err := r.SetRemoteURL(ctx, name, next); err != nil {
+			return err
+		}
+	}
+	if upd.SetDefault {
+		if err := r.SetDefaultRemote(ctx, name); err != nil {
+			return err
+		}
 	}
 	return nil
 }

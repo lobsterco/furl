@@ -144,9 +144,10 @@ func (r *Repo) KeyList(ctx context.Context) ([]furlcrypto.KeyFile, error) {
 	return loadKeyFiles(ctx, r.Content)
 }
 
-// KeyRemove deletes one authorized recipient key by ID or prefix. Refuses to
-// delete the last remaining key unless force is set.
-func (r *Repo) KeyRemove(ctx context.Context, idOrPrefix string, force bool) (*furlcrypto.KeyFile, error) {
+// ResolveKeyRemoval validates encryption, resolves idOrPrefix (exact ID, ID
+// prefix, or label), checks for ambiguity, and enforces the last-key guard
+// without mutating storage. Used by CLI confirmation prompts and KeyRemove.
+func (r *Repo) ResolveKeyRemoval(ctx context.Context, idOrPrefix string, force bool) (*furlcrypto.KeyFile, error) {
 	if r.Cipher == nil {
 		return nil, fmt.Errorf("repo: repository is not encrypted")
 	}
@@ -174,6 +175,16 @@ func (r *Repo) KeyRemove(ctx context.Context, idOrPrefix string, force bool) (*f
 		return nil, fmt.Errorf("repo: refusing to remove the last remaining key (pass --force to override)")
 	}
 	target := matches[0]
+	return &target, nil
+}
+
+// KeyRemove deletes one authorized recipient key by ID or prefix. Refuses to
+// delete the last remaining key unless force is set.
+func (r *Repo) KeyRemove(ctx context.Context, idOrPrefix string, force bool) (*furlcrypto.KeyFile, error) {
+	target, err := r.ResolveKeyRemoval(ctx, idOrPrefix, force)
+	if err != nil {
+		return nil, err
+	}
 	keyPath := "keys/" + target.ID + ".age"
 	if err := r.Local.Delete(ctx, keyPath); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
@@ -183,5 +194,5 @@ func (r *Repo) KeyRemove(ctx context.Context, idOrPrefix string, force bool) (*f
 			return nil, err
 		}
 	}
-	return &target, nil
+	return target, nil
 }

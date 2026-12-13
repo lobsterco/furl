@@ -74,15 +74,15 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"remote": {
-		Synopsis: "furl remote [ls|add|set-url|rename|rm|default] [flags]",
+		Synopsis: "furl remote [ls|add|set|rename|default|rm] [flags]",
 		Summary:  "List or manage named object-storage remotes (default: origin). Named remotes can be passed to `push`, `pull`, `watch`, `check`, `clean`, and `<remote>/<branch>` refs.",
 		Examples: []string{
 			"furl remote                                    # list configured remotes",
 			"furl remote add r2 r2://my-bucket/proj         # add a second remote",
+			"furl remote set origin s3://new-bucket/proj    # update a remote URI or flags",
 			"furl remote default r2                         # switch default remote",
-			"furl remote set-url origin s3://new-bucket/p   # update a remote URI",
 			"furl remote rename r2 public                   # rename a remote",
-			"furl remote rm public                          # remove a remote",
+			"furl remote rm public -y                       # remove a remote",
 		},
 	},
 	"remote add": {
@@ -94,11 +94,13 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl remote add s3 s3://my-bucket/proj --endpoint http://127.0.0.1:9000 --path-style",
 		},
 	},
-	"remote set-url": {
-		Synopsis: "furl remote set-url <name> <uri> [flags]",
-		Summary:  "Update the URI, endpoint, or path-style settings for an existing remote.",
+	"remote set": {
+		Synopsis: "furl remote set <name> [uri] [flags]",
+		Summary:  "Update the URI, endpoint, path-style, or default status of an existing remote.",
 		Examples: []string{
-			"furl remote set-url origin r2://new-bucket/proj",
+			"furl remote set origin r2://new-bucket/proj",
+			"furl remote set origin --endpoint https://custom.r2.endpoint --path-style",
+			"furl remote set mirror --default",
 		},
 	},
 	"remote rename": {
@@ -109,10 +111,11 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"remote rm": {
-		Synopsis: "furl remote rm <name>",
-		Summary:  "Remove a configured remote from .furl/repo.json (does not delete objects from the bucket).",
+		Synopsis: "furl remote rm <name> [-y|--yes]",
+		Summary:  "Remove a configured remote from .furl/repo.json (does not delete objects from the bucket). Prompts for confirmation unless -y/--yes is passed.",
 		Examples: []string{
 			"furl remote rm mirror",
+			"furl remote rm mirror -y",
 		},
 	},
 	"remote default": {
@@ -341,32 +344,80 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{"furl key add ~/.ssh/bob_ed25519.pub --label bob"},
 	},
 	"key rm": {
-		Synopsis: "furl key rm <id|label> [--force]",
-		Summary:  "Revoke a recipient key file from the repository (refuses removing the last key without --force).",
-		Examples: []string{"furl key rm bob"},
+		Synopsis: "furl key rm <id|label> [-f|--force] [-y|--yes]",
+		Summary:  "Revoke a recipient key file from the repository (prompts unless -y/--yes is passed; refuses removing the last key without -f/--force).",
+		Examples: []string{"furl key rm bob", "furl key rm bob -y"},
 	},
 	"verify": {
 		Synopsis: "furl verify [ref] [--json]",
 		Summary:  "Verify the OpenSSH SSHSIG signature on HEAD (or ref) against .furl/allowed_signers and configured allowed signers.",
 		Examples: []string{"furl verify", "furl verify HEAD --json", "furl verify main"},
 	},
-	"config": {
-		Synopsis: "furl config [list|get|set|path] [--global] [key] [value]",
-		Summary: `Inspect or update user (~/.config/furl/config.toml) and repo-local (.furl/local.toml) configuration. Automatically falls back to Git identity, signing key, and global excludes.
-
-Keys:
-  user.name                 author display name (falls back to Git user.name)
-  user.email                author email (falls back to Git user.email)
-  user.signing_key          SSH signing key path or public key (falls back to Git user.signingkey)
-  commit.sign               sign commits automatically (true/false)
-  sign.allowed_signers      path to OpenSSH allowed_signers file
-  core.respect_gitignore    honor .gitignore alongside .furlignore (true/false, default true)
-  core.excludes_file        global ignore file (falls back to Git core.excludesFile)`,
+	"identity": {
+		Synopsis: "furl identity [ls|set|unset] [flags]",
+		Summary:  "Inspect or update your author name, email, and OpenSSH commit-signing configuration. Automatically falls back to Git identity and SSH signing key unless overridden locally (.furl/local.toml) or globally (~/.config/furl/config.toml).",
 		Examples: []string{
-			"furl config list",
-			"furl config get user.email",
-			"furl config --global set commit.sign true",
-			"furl config set user.email work@company.com",
+			"furl identity                                                  # show effective identity & sources",
+			`furl identity set --name "Taylor" --email taylor@example.com   # set repo-local identity`,
+			"furl identity set -g --signing-key ~/.ssh/id_ed25519.pub -S    # enable global SSH commit signing",
+			"furl identity unset --email                                    # revert to global/Git email",
+		},
+	},
+	"identity set": {
+		Synopsis: "furl identity set [flags]",
+		Summary:  "Validate and update author identity or SSH commit-signing settings in .furl/local.toml (or ~/.config/furl/config.toml with -g/--global).",
+		Examples: []string{
+			`furl identity set --name "Taylor Sather" --email taylor@example.com`,
+			"furl identity set --global --signing-key ~/.ssh/id_ed25519.pub --sign",
+			"furl identity set --allowed-signers ~/.ssh/allowed_signers",
+		},
+	},
+	"identity unset": {
+		Synopsis: "furl identity unset [flags]",
+		Summary:  "Remove one or more author/signing overrides from .furl/local.toml (or ~/.config/furl/config.toml with -g/--global) so they fall back cleanly.",
+		Examples: []string{
+			"furl identity unset --email --signing-key",
+			"furl identity unset --global --sign",
+		},
+	},
+	"ignore": {
+		Synopsis: "furl ignore [ls|set|unset|check] [flags]",
+		Summary:  "Inspect or update .gitignore / global excludes behavior, or test whether specific paths are ignored by active .furlignore and .gitignore rules.",
+		Examples: []string{
+			"furl ignore                                # show effective ignore policy & sources",
+			"furl ignore check build/app.o src/main.go  # test whether paths are ignored",
+			"furl ignore set --no-gitignore             # ignore .gitignore in this repo",
+			"furl ignore set -g --excludes-file ~/.gitignore_global",
+		},
+	},
+	"ignore set": {
+		Synopsis: "furl ignore set [flags]",
+		Summary:  "Update .gitignore integration or the global excludes file path in .furl/local.toml (or ~/.config/furl/config.toml with -g/--global).",
+		Examples: []string{
+			"furl ignore set --no-gitignore",
+			"furl ignore set --global --excludes-file ~/.gitignore_global",
+		},
+	},
+	"ignore unset": {
+		Synopsis: "furl ignore unset [flags]",
+		Summary:  "Remove ignore overrides from .furl/local.toml (or ~/.config/furl/config.toml with -g/--global).",
+		Examples: []string{
+			"furl ignore unset --gitignore",
+		},
+	},
+	"ignore check": {
+		Synopsis: "furl ignore check <paths...> [--json]",
+		Summary:  "Report whether each path is ignored or tracked under the active .furlignore, .gitignore, and global exclude rules.",
+		Examples: []string{
+			"furl ignore check node_modules/pkg.js src/train.py",
+		},
+	},
+	"settings": {
+		Synopsis: "furl settings [--json]",
+		Summary:  "Read-only unified dump of all effective repository, remote, identity, and ignore settings (with provenance and config file paths). To change values, use `furl identity`, `furl remote`, `furl ignore`, or `furl key`.",
+		Examples: []string{
+			"furl settings",
+			"furl settings --json",
 		},
 	},
 	"watch": {
@@ -471,7 +522,7 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 
 func printCommandHelpTo(w io.Writer, name string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	if name == "branch" || name == "key" || name == "remote" {
+	if name == "branch" || name == "key" || name == "remote" || name == "identity" || name == "ignore" {
 		fs.Bool("json", false, "emit JSON")
 	}
 	printFlagSetUsage(w, name, fs)

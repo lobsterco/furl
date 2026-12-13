@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	furlconfig "github.com/lobsterco/furl/internal/config"
 	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/repo"
@@ -50,7 +49,7 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
 		}
 		target = append(target, "--help")
@@ -95,8 +94,12 @@ func run(args []string) error {
 		return handleHelpErr(cmdKey(rest))
 	case "verify":
 		return handleHelpErr(cmdVerify(normalizeSubcommandHelp(rest)))
-	case "config":
-		return handleHelpErr(cmdConfig(normalizeSubcommandHelp(rest)))
+	case "identity":
+		return handleHelpErr(cmdIdentity(rest))
+	case "ignore":
+		return handleHelpErr(cmdIgnore(rest))
+	case "settings":
+		return handleHelpErr(cmdSettings(normalizeSubcommandHelp(rest)))
 	case "watch":
 		return handleHelpErr(cmdWatch(normalizeSubcommandHelp(rest)))
 	case "branch":
@@ -126,7 +129,7 @@ usage: furl <command> [flags]
 Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
-  remote [ls|add|set-url|rename|rm|default] manage named object-storage remotes (default: origin)
+  remote [ls|add|set|rename|default|rm] manage named object-storage remotes (default: origin)
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
 
@@ -143,13 +146,15 @@ Current branch:
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
 
-Maintenance & Security:
-  check [--deep] [--remote]          verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
-  clean [--cache|--remote] [--dry-run] reclaim local cache or unreferenced objects older than 24h
+Identity, Security & Maintenance:
+  identity [ls|set|unset]            view or update author name, email, and SSH signing key
+  ignore [ls|set|unset|check]        view, update, or test .gitignore / .furlignore rules
+  settings [--json]                  read-only dump of all effective repo & user settings
   key [gen|add|ls|rm]                manage age / SSH recipient keys for encrypted repos
   verify [ref]                       verify SSH commit signature against allowed_signers
-  config [get|set|list] [--global]   view or update user/repo config (inherits Git identity)
-  watch [--since ID] [--once] [--json] poll watermarked push events from the remote
+  check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
+  clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
+  watch [remote] [--once] [--json]   poll watermarked push events from a remote
 
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
@@ -734,9 +739,10 @@ func cmdBranchSwitch(args []string) error {
 
 func cmdBranchRM(args []string) error {
 	fs := newFlagSet("branch rm")
-	var deleteBranch, force bool
+	var deleteBranch, force, yes bool
 	boolFlag(fs, &deleteBranch, "D", "delete-branch", false, "also delete the local branch ref")
 	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes")
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (required non-interactively with -D or -f)")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -749,6 +755,17 @@ func cmdBranchRM(args []string) error {
 		return err
 	}
 	defer r.Close()
+	if deleteBranch || force {
+		action := fmt.Sprintf("Discard uncommitted changes and remove checkout %q?", pos[0])
+		if deleteBranch && force {
+			action = fmt.Sprintf("Discard uncommitted changes and permanently delete branch %q?", pos[0])
+		} else if deleteBranch {
+			action = fmt.Sprintf("Permanently delete branch %q and its checkout?", pos[0])
+		}
+		if err := confirmAction(yes, action); err != nil {
+			return err
+		}
+	}
 	removed, err := r.Drop(context.Background(), pos[0], deleteBranch, force)
 	if err != nil {
 		return err
@@ -1073,8 +1090,8 @@ func cmdRemote(args []string) error {
 			return cmdRemoteList(rest)
 		case "add":
 			return cmdRemoteAdd(rest)
-		case "set-url":
-			return cmdRemoteSetURL(rest)
+		case "set":
+			return cmdRemoteSet(rest)
 		case "rename":
 			return cmdRemoteRename(rest)
 		case "rm", "remove":
@@ -1154,27 +1171,53 @@ func cmdRemoteAdd(args []string) error {
 	return nil
 }
 
-func cmdRemoteSetURL(args []string) error {
-	fs := newFlagSet("remote set-url")
+func cmdRemoteSet(args []string) error {
+	fs := newFlagSet("remote set")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
+	noPathStyle := fs.Bool("no-path-style", false, "disable path-style S3 addressing")
+	var setDefault bool
+	boolFlag(fs, &setDefault, "d", "default", false, "make this the default remote")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 2 {
-		return fmt.Errorf("remote set-url requires <name> <uri>")
+	if len(pos) < 1 || len(pos) > 2 {
+		return fmt.Errorf("remote set requires <name> [uri] [flags]")
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if visited["path-style"] && visited["no-path-style"] {
+		return fmt.Errorf("remote set: cannot pass both --path-style and --no-path-style")
+	}
+
+	upd := repo.RemoteUpdate{SetDefault: setDefault}
+	if len(pos) == 2 {
+		u := pos[1]
+		upd.URI = &u
+	}
+	if visited["endpoint"] {
+		ep := *endpoint
+		upd.Endpoint = &ep
+	}
+	if visited["path-style"] {
+		ps := *pathStyle
+		upd.PathStyle = &ps
+	} else if visited["no-path-style"] {
+		ps := !*noPathStyle
+		upd.PathStyle = &ps
+	}
+
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	rc := workspace.RemoteConfig{URI: pos[1], Endpoint: *endpoint, PathStyle: *pathStyle}
-	if err := r.SetRemoteURL(context.Background(), pos[0], rc); err != nil {
+	if err := r.UpdateRemote(context.Background(), pos[0], upd); err != nil {
 		return err
 	}
-	fmt.Printf("updated remote %s (%s)\n", pos[0], pos[1])
+	rc, _, _ := r.Cfg.LookupRemote(pos[0])
+	fmt.Printf("updated remote %s (%s)\n", pos[0], rc.URI)
 	return nil
 }
 
@@ -1201,6 +1244,8 @@ func cmdRemoteRename(args []string) error {
 
 func cmdRemoteRM(args []string) error {
 	fs := newFlagSet("remote rm")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1213,6 +1258,14 @@ func cmdRemoteRM(args []string) error {
 		return err
 	}
 	defer r.Close()
+	r.Cfg.Normalize()
+	rc, ok := r.Cfg.Remotes[pos[0]]
+	if !ok {
+		return fmt.Errorf("repo: unknown remote %q (run `furl remote` to list remotes)", pos[0])
+	}
+	if err := confirmAction(yes, fmt.Sprintf("Remove remote %q (%s)?", pos[0], rc.URI)); err != nil {
+		return err
+	}
 	if err := r.RemoveRemote(pos[0]); err != nil {
 		return err
 	}
@@ -1571,6 +1624,8 @@ func cmdClean(args []string) error {
 	cache := fs.Bool("cache", false, "clear the local read-through chunk cache (.furl/cache/)")
 	olderThan := fs.Duration("older-than", repo.DefaultCleanGrace, "safety grace window; objects newer than this are kept")
 	dryRun := fs.Bool("dry-run", false, "preview what would be removed without deleting anything")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -1592,13 +1647,41 @@ func cmdClean(args []string) error {
 	}
 	defer r.Close()
 
-	rep, err := r.Clean(context.Background(), repo.CleanOptions{
+	opts := repo.CleanOptions{
 		Remote:     *remote || remoteName != "",
 		RemoteName: remoteName,
 		Cache:      *cache,
 		OlderThan:  *olderThan,
 		DryRun:     *dryRun,
-	})
+	}
+	if !opts.DryRun && !yes {
+		previewOpts := opts
+		previewOpts.DryRun = true
+		preview, err := r.Clean(context.Background(), previewOpts)
+		if err != nil {
+			return err
+		}
+		if preview.DeletedObjects == 0 {
+			preview.DryRun = false
+			if *asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(preview)
+			}
+			fmt.Printf("clean %s: deleted 0 object(s) (0 B)", preview.Target)
+			if preview.SkippedGrace > 0 {
+				fmt.Printf(", skipped %d within grace window (%s)", preview.SkippedGrace, preview.OlderThan)
+			}
+			fmt.Println()
+			return nil
+		}
+		if err := confirmAction(yes, fmt.Sprintf("clean %s: permanently delete %d object(s) (%s)?",
+			preview.Target, preview.DeletedObjects, humanBytes(preview.FreedBytes))); err != nil {
+			return err
+		}
+	}
+
+	rep, err := r.Clean(context.Background(), opts)
 	if err != nil {
 		return err
 	}
@@ -1828,122 +1911,6 @@ func cmdVerify(args []string) error {
 	return nil
 }
 
-func cmdConfig(args []string) error {
-	fs := newFlagSet("config")
-	var global bool
-	boolFlag(fs, &global, "g", "global", false, "read or write ~/.config/furl/config.toml")
-	asJSON := fs.Bool("json", false, "emit JSON")
-	pos, err := parseArgs(fs, args)
-	if err != nil {
-		return err
-	}
-
-	wd, _ := os.Getwd()
-	repoRoot := ""
-	if r, oerr := repo.Open(wd); oerr == nil {
-		repoRoot = r.RepoRoot
-		_ = r.Close()
-	}
-
-	sub := "list"
-	var rest []string
-	if len(pos) > 0 {
-		switch pos[0] {
-		case "list", "ls", "get", "set", "path":
-			sub = pos[0]
-			rest = pos[1:]
-		default:
-			if len(pos) == 1 {
-				sub = "get"
-				rest = pos
-			} else if len(pos) == 2 {
-				sub = "set"
-				rest = pos
-			} else {
-				return fmt.Errorf("unexpected config arguments: %v", pos)
-			}
-		}
-	}
-
-	switch sub {
-	case "path":
-		if global || repoRoot == "" {
-			fmt.Println(furlconfig.GlobalConfigPath())
-		} else {
-			fmt.Println(furlconfig.LocalConfigPath(repoRoot))
-		}
-		return nil
-	case "list", "ls":
-		if global {
-			m, err := furlconfig.ReadFile(furlconfig.GlobalConfigPath())
-			if err != nil {
-				return err
-			}
-			if *asJSON {
-				enc := json.NewEncoder(os.Stdout)
-				enc.SetIndent("", "  ")
-				return enc.Encode(m)
-			}
-			keys := make([]string, 0, len(m))
-			for k := range m {
-				keys = append(keys, k)
-			}
-			sortStrings(keys)
-			for _, k := range keys {
-				fmt.Printf("%s = %s\n", k, m[k])
-			}
-			return nil
-		}
-		res := furlconfig.Resolve(wd, repoRoot)
-		if *asJSON {
-			m := map[string]string{}
-			for _, kv := range res.List() {
-				m[kv[0]] = kv[1]
-			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(m)
-		}
-		for _, kv := range res.List() {
-			if kv[1] != "" {
-				fmt.Printf("%s = %s\n", kv[0], kv[1])
-			}
-		}
-		return nil
-	case "get":
-		if len(rest) < 1 {
-			return fmt.Errorf("config get requires a key")
-		}
-		res := furlconfig.Resolve(wd, repoRoot)
-		v, err := res.Get(rest[0])
-		if err != nil {
-			return err
-		}
-		fmt.Println(v)
-		return nil
-	case "set":
-		if len(rest) < 2 {
-			return fmt.Errorf("config set requires <key> <value>")
-		}
-		target := ""
-		if global {
-			target = furlconfig.GlobalConfigPath()
-		} else {
-			if repoRoot == "" {
-				return fmt.Errorf("not inside a furl repository (pass --global to update %s)", furlconfig.GlobalConfigPath())
-			}
-			target = furlconfig.LocalConfigPath(repoRoot)
-		}
-		if err := furlconfig.Set(target, rest[0], rest[1]); err != nil {
-			return err
-		}
-		fmt.Printf("set %s in %s\n", rest[0], target)
-		return nil
-	default:
-		return fmt.Errorf("unknown config subcommand %q", sub)
-	}
-}
-
 func cmdKeyGen(args []string) error {
 	fs := newFlagSet("key gen")
 	var out string
@@ -2027,8 +1994,9 @@ func cmdKeyAdd(args []string) error {
 
 func cmdKeyRM(args []string) error {
 	fs := newFlagSet("key rm")
-	var force bool
+	var force, yes bool
 	boolFlag(fs, &force, "f", "force", false, "allow removing the last remaining key")
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2041,7 +2009,14 @@ func cmdKeyRM(args []string) error {
 		return err
 	}
 	defer r.Close()
-	removed, err := r.KeyRemove(context.Background(), pos[0], force)
+	target, err := r.ResolveKeyRemoval(context.Background(), pos[0], force)
+	if err != nil {
+		return err
+	}
+	if err := confirmAction(yes, fmt.Sprintf("Revoke recipient key %s (%s)?", target.ID, target.Recipient)); err != nil {
+		return err
+	}
+	removed, err := r.KeyRemove(context.Background(), target.ID, force)
 	if err != nil {
 		return err
 	}
