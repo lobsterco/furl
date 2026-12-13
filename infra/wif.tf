@@ -125,11 +125,13 @@ resource "google_service_account_iam_member" "tf_apply_wif_main" {
 resource "google_project_iam_member" "tf_apply_roles" {
   for_each = toset([
     "roles/artifactregistry.admin",
+    "roles/cloudsql.admin",
     "roles/iam.securityAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.workloadIdentityPoolAdmin",
     "roles/orgpolicy.policyViewer",
     "roles/run.admin",
+    "roles/secretmanager.admin",
     "roles/serviceusage.serviceUsageAdmin",
   ])
   project = var.project_id
