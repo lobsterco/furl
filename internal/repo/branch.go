@@ -96,12 +96,15 @@ func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) 
 	case "", "HEAD":
 		return r.Info.Head, nil
 	}
-	// Exact local branch always wins before relative suffix parsing so a branch
-	// literally containing '~' or '^' is never shadowed.
-	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
-		return obj.Snapshot, nil
-	}
 	if base, steps, ok := splitRelativeRef(trimmed); ok {
+		// Check exact local branch before relative traversal so a local branch
+		// literally containing '~' or '^' is never shadowed, while preserving
+		// the reserved `remote/<branch>` namespace.
+		if !strings.HasPrefix(trimmed, "remote/") {
+			if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
+				return obj.Snapshot, nil
+			}
+		}
 		cur, err := r.resolveDirectSnapshot(ctx, base)
 		if err != nil {
 			return "", err
@@ -216,6 +219,9 @@ func shortSnap(h string) string {
 func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
 	objs, err := st.List(ctx, "snapshots/"+prefix)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
 		return "", false, nil
 	}
 	seen := make(map[string]struct{}, len(objs))
@@ -265,6 +271,9 @@ func splitRelativeRef(s string) (base string, steps int, ok bool) {
 	for len(cur) > 0 {
 		if cur[len(cur)-1] == '^' {
 			steps++
+			if steps > 1_000_000 {
+				return "", 0, false
+			}
 			cur = cur[:len(cur)-1]
 			found = true
 			continue
