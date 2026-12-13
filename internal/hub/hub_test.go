@@ -569,6 +569,40 @@ func TestHubSecurityHardening(t *testing.T) {
 	}
 	_ = unsigResp.Body.Close()
 
+	// Whitespace branch name via API must be rejected with 400 (cannot brick ListBranches).
+	wsReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/taylor/sec/refs/branches/foo%20bar", strings.NewReader(`{"snapshot":"`+snap1+`"}`))
+	wsReq.Header.Set("Authorization", "Bearer "+adminTok)
+	wsReq.Header.Set("If-None-Match", "*")
+	wsResp, err := ts.Client().Do(wsReq)
+	if err != nil || wsResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("whitespace branch ref PUT = %v (err=%v), want 400", wsResp.StatusCode, err)
+	}
+	_ = wsResp.Body.Close()
+
+	// Web UI branch create must also enforce branch protection (require_signed on release/*).
+	sessPlain2, sessHash2 := hub.NewSessionToken()
+	_ = pg.CreateSession(ctx, sessHash2, admin.ID, "test2", rp.CreatedAt.Add(24*60*60*1e9))
+	noRedir2 := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	wbReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/sec/branches/create", strings.NewReader("name=release/v2&from=main"))
+	wbReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wbReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: sessPlain2})
+	wbResp, err := noRedir2.Do(wbReq)
+	if err != nil {
+		t.Fatalf("POST web branch create: %v", err)
+	}
+	_ = wbResp.Body.Close()
+	if !strings.Contains(wbResp.Header.Get("Location"), "err=") {
+		t.Fatalf("expected branch protection error redirect, got Location=%q", wbResp.Header.Get("Location"))
+	}
+	// Confirm release/v2 was NOT created in blob storage.
+	getRelReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/repos/taylor/sec/refs/branches/release/v2", nil)
+	getRelReq.Header.Set("Authorization", "Bearer "+adminTok)
+	getRelResp, err := ts.Client().Do(getRelReq)
+	if err != nil || getRelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("protected release/v2 should not exist, got status %v (err=%v)", getRelResp.StatusCode, err)
+	}
+	_ = getRelResp.Body.Close()
+
 	// #6: Cookie-authenticated cross-origin POST to /api/v1/repos must be rejected (CSRF).
 	sessPlain, sessHash := hub.NewSessionToken()
 	_ = pg.CreateSession(ctx, sessHash, admin.ID, "test", rp.CreatedAt.Add(24*60*60*1e9))

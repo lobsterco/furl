@@ -323,7 +323,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		Next   string `json:"next"`
 		Exp    int64  `json:"exp"`
 	}
-	if err := json.Unmarshal([]byte(rawPayload), &st); err != nil || (st.Exp > 0 && time.Now().UTC().Unix() > st.Exp) {
+	if err := json.Unmarshal([]byte(rawPayload), &st); err != nil || st.Exp <= 0 || time.Now().UTC().Unix() > st.Exp {
 		http.Error(w, "expired OAuth state", http.StatusBadRequest)
 		return
 	}

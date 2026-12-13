@@ -486,17 +486,31 @@ func (s *Server) handleAPIDeleteObject(w http.ResponseWriter, r *http.Request) {
 
 // --- Ref Read & Branch-Protected Atomic CAS ---
 
+func validateRefPath(refPath string) error {
+	if err := store.ValidateKey("refs/" + refPath); err != nil {
+		return err
+	}
+	switch {
+	case strings.HasPrefix(refPath, "branches/"):
+		return store.ValidateRefName(strings.TrimPrefix(refPath, "branches/"))
+	case strings.HasPrefix(refPath, "tags/"):
+		return store.ValidateRefName(strings.TrimPrefix(refPath, "tags/"))
+	default:
+		return nil
+	}
+}
+
 func (s *Server) handleAPIGetRef(w http.ResponseWriter, r *http.Request) {
 	rp, _, _, ok := s.lookupRepoAuth(w, r, "read")
 	if !ok {
 		return
 	}
 	refPath := strings.TrimPrefix(r.PathValue("ref"), "/")
-	key := "refs/" + refPath
-	if err := store.ValidateKey(key); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid ref key")
+	if err := validateRefPath(refPath); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid ref name")
 		return
 	}
+	key := "refs/" + refPath
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -526,11 +540,11 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refPath := strings.TrimPrefix(r.PathValue("ref"), "/")
-	key := "refs/" + refPath
-	if err := store.ValidateKey(key); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid ref key")
+	if err := validateRefPath(refPath); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid ref name")
 		return
 	}
+	key := "refs/" + refPath
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "read ref body failed")

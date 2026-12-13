@@ -488,7 +488,7 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 
 	const maxPreviewBytes = 512 << 10
 	ext := strings.ToLower(path.Ext(filePath))
-	isImage := ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".svg"
+	isImage := ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif"
 	var textPreview string
 	var truncated, isBinary bool
 
@@ -552,6 +552,11 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
 		return
 	}
+	locs, err := prepareEntryChunks(r.Context(), st, *entry)
+	if err != nil {
+		http.Error(w, "could not locate file chunks", http.StatusInternalServerError)
+		return
+	}
 	// Sandbox every /raw/ response so untrusted repository files can never run
 	// scripts same-origin against the authenticated Hub control plane.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
@@ -572,7 +577,7 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	}
-	if err := streamEntryBytes(r.Context(), st, *entry, w); err != nil {
+	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
 		log.Printf("hub: stream raw %s: %v", filePath, err)
 	}
 }
@@ -808,11 +813,21 @@ func (s *Server) handleRepoBranchCreate(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Source branch not found")), http.StatusSeeOther)
 		return
 	}
-	_, err = manifest.WriteRef(r.Context(), st, newBranch, manifest.Ref{
+	newRef := manifest.Ref{
 		Snapshot:  srcRef.Snapshot,
 		UpdatedAt: time.Now().UTC(),
 		UpdatedBy: u.Handle,
-	}, "")
+	}
+	newRefBytes, err := json.Marshal(newRef)
+	if err != nil {
+		http.Error(w, "encode ref failed", http.StatusInternalServerError)
+		return
+	}
+	if _, perr := s.enforceBranchProtection(r.Context(), rp, st, newBranch, newRefBytes, ""); perr != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(perr.Error())), http.StatusSeeOther)
+		return
+	}
+	_, err = manifest.WriteRef(r.Context(), st, newBranch, newRef, "")
 	if err != nil {
 		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(err.Error())), http.StatusSeeOther)
 		return
