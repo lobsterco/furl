@@ -87,7 +87,7 @@ variable "hub_cloudflare_proxied" {
 variable "enable_hub_resend" {
   description = "Bind furl-hub-resend-api-key into Cloud Run furl-hub (enable after adding a version to Secret Manager secret furl-hub-resend-api-key)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "hub_email_from" {
@@ -99,13 +99,13 @@ variable "hub_email_from" {
 variable "enable_hub_github_oauth" {
   description = "Bind GitHub OAuth credentials into Cloud Run furl-hub (enable after setting hub_github_client_id and adding a version to furl-hub-github-client-secret)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "hub_github_client_id" {
   description = "GitHub OAuth App Client ID for hub.furl.sh."
   type        = string
-  default     = ""
+  default     = "Ov23liLqzJT7ALm22lGA"
 }
 
 locals {
