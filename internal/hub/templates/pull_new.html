@@ -44,11 +44,54 @@
           <input id="title" name="title" type="text" value="{{.PRTitle}}" placeholder="Summarize your changes" required autofocus />
         </div>
         <div class="form-row">
-          <label class="field-label" for="body">Description (supports @username mentions)</label>
-          <textarea id="body" name="body" rows="6" placeholder="Describe what changed. Mention teammates with @handle to notify them by email.">{{.PRBody}}</textarea>
+          <label class="field-label" for="body">Description</label>
+          <div class="card-flat pr-composer" data-md-editor="pull-new">
+            <div class="pr-composer-head">
+              <div class="md-tab-group">
+                <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setNewPRTab(false)">Write</button>
+                <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setNewPRTab(true)">Preview</button>
+              </div>
+              <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code> supported</span>
+            </div>
+            <textarea id="body" name="body" rows="6" placeholder="## Summary&#10;&#10;- Describe what changed&#10;- Mention teammates with @handle to notify them by email.">{{.PRBody}}</textarea>
+            <div class="md-preview-pane md-body"></div>
+          </div>
         </div>
         <button type="submit" class="btn btn-primary">Open Pull Request →</button>
       </form>
+      <script>
+        function setNewPRTab(showPreview) {
+          var root = document.querySelector('[data-md-editor="pull-new"]');
+          if (!root) return;
+          var ta = root.querySelector('textarea');
+          var pane = root.querySelector('.md-preview-pane');
+          root.querySelector('[data-md-tab="write"]').classList.toggle('active', !showPreview);
+          root.querySelector('[data-md-tab="preview"]').classList.toggle('active', showPreview);
+          if (!showPreview) {
+            pane.style.display = 'none';
+            ta.style.display = 'block';
+            ta.focus();
+            return;
+          }
+          ta.style.display = 'none';
+          pane.style.display = 'block';
+          pane.innerHTML = '<p class="muted" style="margin:0;font-size:13px;">Rendering preview…</p>';
+          var params = new URLSearchParams();
+          params.set('body', ta.value);
+          fetch('/markdown/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params.toString()
+          }).then(function(r) {
+            if (!r.ok) throw new Error('preview failed');
+            return r.text();
+          }).then(function(html) {
+            pane.innerHTML = html;
+          }).catch(function() {
+            pane.innerHTML = '<p class="muted" style="margin:0;font-size:13px;">Could not render preview.</p>';
+          });
+        }
+      </script>
     {{end}}
   </div>
 </div>

@@ -1098,6 +1098,24 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 		}
 	}
 
+	// 2b. Edit PR #1 title & description: updates persisted cleanly and does NOT re-email existing @alice.
+	editReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/edit",
+		strings.NewReader("title=Add+training+script+v2&body=Updated+description+for+@alice"))
+	editReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	editReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	eResp, err := noRedir.Do(editReq)
+	if err != nil || eResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /pull/1/edit = (%v, %v), want 303", err, eResp.StatusCode)
+	}
+	_ = eResp.Body.Close()
+	if mailer.count() != 1 {
+		t.Fatalf("editing PR with existing @alice should not re-email; count=%d", mailer.count())
+	}
+	prEdited, _ := pg.GetPullRequestByNumber(ctx, rp.ID, 1)
+	if prEdited.Title != "Add training script v2" || prEdited.Body != "Updated description for @alice" {
+		t.Fatalf("edited PR = %+v", prEdited)
+	}
+
 	// 3. Alice comments mentioning @taylor with an XSS attempt -> taylor emailed, script escaped.
 	cmtReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments",
 		strings.NewReader("body="+url.QueryEscape("LGTM @taylor <script>alert(1)</script>")))
@@ -1118,6 +1136,56 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	_ = prResp2.Body.Close()
 	if strings.Contains(string(b2), "<script>alert(1)</script>") || !strings.Contains(string(b2), `<span class="mention">@taylor</span>`) {
 		t.Fatalf("comment XSS escaping or mention highlight failed")
+	}
+
+	// 3b. Markdown preview endpoint requires auth and renders safe Markdown + mentions.
+	unauthPrev, _ := ts.Client().Post(ts.URL+"/markdown/preview", "application/x-www-form-urlencoded", strings.NewReader("body=**hi**"))
+	if unauthPrev.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /markdown/preview = %d, want 401", unauthPrev.StatusCode)
+	}
+	_ = unauthPrev.Body.Close()
+	prevReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/markdown/preview",
+		strings.NewReader("body="+url.QueryEscape("**bold** @alice <script>x</script>")))
+	prevReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	prevReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	prevResp, err := ts.Client().Do(prevReq)
+	if err != nil || prevResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /markdown/preview = (%v, %v)", err, prevResp.StatusCode)
+	}
+	prevBody, _ := io.ReadAll(prevResp.Body)
+	_ = prevResp.Body.Close()
+	if !strings.Contains(string(prevBody), "<strong>bold</strong>") || !strings.Contains(string(prevBody), `<span class="mention">@alice</span>`) || strings.Contains(string(prevBody), "<script>") {
+		t.Fatalf("unexpected /markdown/preview output: %s", string(prevBody))
+	}
+
+	// 3c. Edit & delete Alice's comment.
+	cmts, _ := pg.ListPRComments(ctx, prEdited.ID)
+	if len(cmts) != 1 {
+		t.Fatalf("expected 1 comment, got %d", len(cmts))
+	}
+	cmtID := cmts[0].ID
+	ceReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments/"+cmtID+"/edit",
+		strings.NewReader("body="+url.QueryEscape("Edited **LGTM** @taylor")))
+	ceReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ceReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	ceResp, err := noRedir.Do(ceReq)
+	if err != nil || ceResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("edit comment = (%v, %v)", err, ceResp.StatusCode)
+	}
+	_ = ceResp.Body.Close()
+	if mailer.count() != 2 {
+		t.Fatalf("editing comment without new mentions should not re-email; count=%d", mailer.count())
+	}
+	cdReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments/"+cmtID+"/delete", nil)
+	cdReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	cdResp, err := noRedir.Do(cdReq)
+	if err != nil || cdResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("delete comment = (%v, %v)", err, cdResp.StatusCode)
+	}
+	_ = cdResp.Body.Close()
+	cmtsAfter, _ := pg.ListPRComments(ctx, prEdited.ID)
+	if len(cmtsAfter) != 0 {
+		t.Fatalf("expected 0 comments after delete, got %d", len(cmtsAfter))
 	}
 
 	// 4. Merge PR #1 into protected main with delete_branch=on!
@@ -1221,6 +1289,103 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	pr4, _ := pg.GetPullRequestByNumber(ctx, rp.ID, 4)
 	if pr4.State != "open" {
 		t.Fatalf("conflicting PR #4 should remain open, got %q", pr4.State)
+	}
+}
+
+func TestHubDevAuthModeAndProdGuard(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "dev-auth-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+
+	// 1. Production BaseURL and Cloud Run K_SERVICE both refuse DevAuth.
+	if _, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		BaseURL:      "https://hub.furl.sh",
+		DevAuth:      true,
+	}); err == nil {
+		t.Fatalf("expected hub.New to reject DevAuth for hub.furl.sh")
+	}
+	t.Run("cloud_run_k_service_guard", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "furl-hub")
+		if _, err := hub.New(hub.Config{
+			DB:           pg,
+			ManagedStore: blobRoot,
+			BaseURL:      "http://localhost:8080",
+			DevAuth:      true,
+		}); err == nil {
+			t.Fatalf("expected hub.New to reject DevAuth when K_SERVICE is set")
+		}
+	})
+
+	// 2. When DevAuth is false (default), /auth/dev-login is not registered (404).
+	prodSrv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("dev-auth-test-secret-key-32byte!"),
+	})
+	if err != nil {
+		t.Fatalf("hub.New prod: %v", err)
+	}
+	prodTS := httptest.NewServer(prodSrv)
+	t.Cleanup(prodTS.Close)
+	resp, err := prodTS.Client().Post(prodTS.URL+"/auth/dev-login", "application/x-www-form-urlencoded", strings.NewReader("handle=hacker"))
+	if err != nil {
+		t.Fatalf("POST /auth/dev-login (disabled): %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /auth/dev-login when disabled = %d, want 404 or 405", resp.StatusCode)
+	}
+	if _, err := pg.GetUserByHandle(ctx, "hacker"); err == nil {
+		t.Fatalf("dev-login must not create users when disabled")
+	}
+
+	// 3. When DevAuth is true, creating & switching dev users on the fly works cleanly.
+	devSrv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		BaseURL:      "https://hub.furl.dev",
+		SecretKey:    []byte("dev-auth-test-secret-key-32byte!"),
+		InviteOnly:   true,
+		DevAuth:      true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New dev: %v", err)
+	}
+	devTS := httptest.NewServer(devSrv)
+	t.Cleanup(devTS.Close)
+
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	createReq, _ := http.NewRequest(http.MethodPost, devTS.URL+"/auth/dev-login",
+		strings.NewReader("handle=alice&email=alice@example.test&is_admin=on&next=/new"))
+	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	createReq.Header.Set("Origin", devTS.URL)
+	dResp, err := noRedir.Do(createReq)
+	if err != nil || dResp.StatusCode != http.StatusSeeOther || dResp.Header.Get("Location") != "/new" {
+		t.Fatalf("dev-login create = (%v, %v, loc=%q)", err, dResp.StatusCode, dResp.Header.Get("Location"))
+	}
+	_ = dResp.Body.Close()
+	alice, err := pg.GetUserByHandle(ctx, "alice")
+	if err != nil || alice.Email != "alice@example.test" || !alice.IsAdmin || !alice.IsEmailVerified() {
+		t.Fatalf("dev-created alice = %+v, err=%v", alice, err)
+	}
+
+	// Blank handle mints a random verified dev-* user.
+	randReq, _ := http.NewRequest(http.MethodPost, devTS.URL+"/auth/dev-login", strings.NewReader("next=/"))
+	randReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	randReq.Header.Set("Origin", devTS.URL)
+	rResp, err := noRedir.Do(randReq)
+	if err != nil || rResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("dev-login random = (%v, %v)", err, rResp.StatusCode)
+	}
+	_ = rResp.Body.Close()
+	users, _ := pg.ListUsers(ctx)
+	if len(users) != 2 {
+		t.Fatalf("expected 2 dev users, got %d", len(users))
 	}
 }
 

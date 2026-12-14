@@ -75,7 +75,7 @@ func renderMentionsHTML(text string) template.HTML {
 	return template.HTML(highlighted)
 }
 
-func (s *Server) notifyPRParticipants(ctx context.Context, baseURL string, rp *db.Repo, pr *db.PullRequest, actor *db.User, text, reason, anchor string, includeAuthor bool) {
+func (s *Server) notifyPRParticipants(ctx context.Context, baseURL string, rp *db.Repo, pr *db.PullRequest, actor *db.User, text, reason, anchor string, includeAuthor bool, skipHandles map[string]struct{}) {
 	if s.mailer == nil || actor == nil {
 		return
 	}
@@ -85,6 +85,9 @@ func (s *Server) notifyPRParticipants(ctx context.Context, baseURL string, rp *d
 	}
 	targets := map[string]target{}
 	for _, handle := range extractMentions(text) {
+		if _, skip := skipHandles[handle]; skip {
+			continue
+		}
 		u, err := s.db.GetUserByHandle(ctx, handle)
 		if err != nil || u.ID == actor.ID {
 			continue
@@ -1053,7 +1056,7 @@ func (s *Server) handleRepoPullCreate(w http.ResponseWriter, r *http.Request) {
 		renderErr("Could not create pull request.")
 		return
 	}
-	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "opened a pull request", "", false)
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "opened a pull request", "", false, nil)
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
 
@@ -1092,12 +1095,14 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
+	canEdit := u != nil && (roleAtLeast(role, "write") || (pr.AuthorID != "" && pr.AuthorID == u.ID))
 	s.render(w, r, "pull_detail.html", map[string]any{
 		"Title":        fmt.Sprintf("#%d %s · %s/%s · furl hub", pr.Number, pr.Title, rp.OwnerHandle, rp.Name),
 		"Repo":         rp,
 		"Role":         role,
 		"IsAdmin":      role == "admin",
 		"CanWrite":     roleAtLeast(role, "write"),
+		"CanEdit":      canEdit,
 		"Starred":      starred,
 		"PR":           pr,
 		"Comments":     comments,
@@ -1108,6 +1113,60 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Error":        r.URL.Query().Get("err"),
 		"ActiveTab":    "pulls",
 	})
+}
+
+func (s *Server) handleRepoPullEdit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	if u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !roleAtLeast(role, "write") && (pr.AuthorID == "" || pr.AuthorID != u.ID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "request body too large or invalid form", http.StatusBadRequest)
+		return
+	}
+	title := strings.TrimSpace(r.FormValue("title"))
+	body := strings.TrimSpace(r.FormValue("body"))
+	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
+	if title == "" {
+		http.Redirect(w, r, prURL+"?err=Pull+request+title+cannot+be+empty", http.StatusSeeOther)
+		return
+	}
+	prevMentions := map[string]struct{}{}
+	for _, h := range extractMentions(pr.Body) {
+		prevMentions[h] = struct{}{}
+	}
+	if err := s.db.UpdatePullRequest(r.Context(), pr.ID, title, body); err != nil {
+		http.Redirect(w, r, prURL+"?err=Could+not+update+pull+request", http.StatusSeeOther)
+		return
+	}
+	pr.Title = title
+	pr.Body = body
+	// Only notify handles newly added in this edit so typo fixes never re-email.
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "mentioned you in an updated pull request", "", false, prevMentions)
+	http.Redirect(w, r, prURL+"?msg=Pull+request+updated", http.StatusSeeOther)
 }
 
 func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
@@ -1149,8 +1208,128 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, prURL+"?err=Could+not+save+comment", http.StatusSeeOther)
 		return
 	}
-	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "commented", "#comment-"+comment.ID, true)
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "commented", "#comment-"+comment.ID, true, nil)
 	http.Redirect(w, r, prURL+"#comment-"+comment.ID, http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoPullCommentEdit(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	if u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	commentID := r.PathValue("commentID")
+	comment, err := s.db.GetPRCommentByID(r.Context(), pr.ID, commentID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if role != "admin" && (comment.AuthorID == "" || comment.AuthorID != u.ID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "comment body too large or invalid form", http.StatusBadRequest)
+		return
+	}
+	body := strings.TrimSpace(r.FormValue("body"))
+	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
+	if body == "" {
+		http.Redirect(w, r, prURL+"?err=Comment+cannot+be+empty#comment-"+comment.ID, http.StatusSeeOther)
+		return
+	}
+	prevMentions := map[string]struct{}{}
+	for _, h := range extractMentions(comment.Body) {
+		prevMentions[h] = struct{}{}
+	}
+	if err := s.db.UpdatePRComment(r.Context(), pr.ID, comment.ID, body); err != nil {
+		http.Redirect(w, r, prURL+"?err=Could+not+update+comment#comment-"+comment.ID, http.StatusSeeOther)
+		return
+	}
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "mentioned you in an edited comment", "#comment-"+comment.ID, false, prevMentions)
+	http.Redirect(w, r, prURL+"#comment-"+comment.ID, http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoPullCommentDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
+	if !ok {
+		return
+	}
+	if u == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	commentID := r.PathValue("commentID")
+	comment, err := s.db.GetPRCommentByID(r.Context(), pr.ID, commentID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if role != "admin" && (comment.AuthorID == "" || comment.AuthorID != u.ID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
+	if err := s.db.DeletePRComment(r.Context(), pr.ID, comment.ID); err != nil {
+		http.Redirect(w, r, prURL+"?err=Could+not+delete+comment#conversation", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, prURL+"?msg=Comment+deleted#conversation", http.StatusSeeOther)
+}
+
+func (s *Server) handleMarkdownPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	if userFromContext(r.Context()) == nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "request body too large or invalid form", http.StatusBadRequest)
+		return
+	}
+	body := strings.TrimSpace(r.FormValue("body"))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if body == "" {
+		_, _ = io.WriteString(w, `<p class="muted" style="font-style:italic;margin:0;">Nothing to preview.</p>`)
+		return
+	}
+	_, _ = io.WriteString(w, string(renderMarkdownHTML(body)))
 }
 
 func (s *Server) handleRepoPullMerge(w http.ResponseWriter, r *http.Request) {
@@ -1353,7 +1532,7 @@ func (s *Server) handleAPICreatePull(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "could not create pull request")
 		return
 	}
-	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body.Body, "opened a pull request", "", false)
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body.Body, "opened a pull request", "", false, nil)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":          pr.ID,
 		"number":      pr.Number,

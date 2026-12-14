@@ -1197,6 +1197,25 @@ func (s *Store) SetPullRequestState(ctx context.Context, prID, expectedState, ne
 	return nil
 }
 
+func (s *Store) UpdatePullRequest(ctx context.Context, prID, title, body string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return ErrInvalidInput
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pull_requests
+		SET title = $2, body = $3, updated_at = now()
+		WHERE id = $1
+	`, prID, title, body)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) CreatePRComment(ctx context.Context, prID, authorID, body string) (*PRComment, error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
@@ -1247,4 +1266,50 @@ func (s *Store) ListPRComments(ctx context.Context, prID string) ([]PRComment, e
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetPRCommentByID(ctx context.Context, prID, commentID string) (*PRComment, error) {
+	var c PRComment
+	var authorID *string
+	err := s.pool.QueryRow(ctx, `
+		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body, c.created_at
+		FROM pr_comments c
+		LEFT JOIN users u ON u.id = c.author_id
+		WHERE c.pr_id = $1 AND c.id = $2
+	`, prID, commentID).Scan(&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body, &c.CreatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	c.AuthorID = derefString(authorID)
+	return &c, nil
+}
+
+func (s *Store) UpdatePRComment(ctx context.Context, prID, commentID, body string) error {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ErrInvalidInput
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pr_comments SET body = $3 WHERE pr_id = $1 AND id = $2
+	`, prID, commentID, body)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeletePRComment(ctx context.Context, prID, commentID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM pr_comments WHERE pr_id = $1 AND id = $2
+	`, prID, commentID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

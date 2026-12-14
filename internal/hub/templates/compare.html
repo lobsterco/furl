@@ -39,9 +39,10 @@
 
   <h2 class="display" style="margin:0 0 12px;font-size:20px;">Files Changed <span class="pill">{{.Compare.TotalChanged}}</span></h2>
   {{range .Compare.Files}}
-    <div class="card-flat" style="margin-bottom:14px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
+    <details class="card-flat diff-file" open style="margin-bottom:14px;">
+      <summary style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
         <div class="mono" style="font-weight:700;font-size:13.5px;">
+          <span class="chev">▶</span>
           <span class="pill {{if eq .Status "added"}}pill-teal{{else if eq .Status "deleted"}}pill-coral{{else}}pill-yellow{{end}}" style="margin-right:6px;">{{.Status}}</span>
           {{.Path}}
         </div>
@@ -49,8 +50,14 @@
           <span class="pill pill-sky">{{.Adapter}}</span>
           <span class="muted mono" style="font-size:12px;">{{.Summary}}</span>
         </div>
-      </div>
+      </summary>
       {{range .Sections}}
+        {{if .Title}}
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;font-weight:700;" class="mono">
+            <span>{{.Title}}</span>
+            {{if .Truncated}}<span class="pill pill-yellow">showing first {{len .Rows}} rows</span>{{end}}
+          </div>
+        {{end}}
         {{if eq .Kind "text"}}
           <div class="diff-pre">
             {{range .Hunks}}
@@ -59,14 +66,14 @@
             {{end}}
           </div>
         {{else if eq .Kind "kv"}}
-          <table class="tbl"><tbody>{{range .Items}}<tr><td class="mono">{{.Op}}</td><td class="mono" style="font-weight:700;">{{.Key}}</td><td class="mono muted">{{.OldValue}}</td><td class="mono">{{.Value}}</td></tr>{{end}}</tbody></table>
+          <table class="tbl"><thead><tr><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead><tbody>{{range .Items}}<tr class="{{kvOpClass .Op}}"><td class="mono">{{.Op}}</td><td class="mono" style="font-weight:700;">{{.Key}}</td><td class="mono muted">{{.OldValue}}</td><td class="mono">{{.Value}}</td></tr>{{end}}</tbody></table>
         {{else if eq .Kind "table"}}
-          <div style="overflow-x:auto;"><table class="tbl"><thead><tr>{{range .Columns}}<th>{{.}}</th>{{end}}</tr></thead><tbody>{{range .Rows}}<tr>{{range .}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}</tr>{{end}}</tbody></table></div>
+          <div class="diff-table-scroll"><table class="tbl"><thead><tr>{{range .Columns}}<th class="{{colClass .}}">{{.}}</th>{{end}}</tr></thead><tbody>{{range .Rows}}<tr class="{{rowClass .}}">{{range .}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}</tr>{{end}}</tbody></table></div>
         {{end}}
       {{else}}
         <div style="padding:12px 14px;font-size:13px;" class="muted mono">{{.Summary}}</div>
       {{end}}
-    </div>
+    </details>
   {{else}}
     <div class="card"><p class="muted" style="margin:0;">No file differences.</p></div>
   {{end}}
