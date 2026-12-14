@@ -96,8 +96,8 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 		{"README.md", []string{"Markdown", "Cosine Warmup", "Rendered"}},
 		{"src/train.py", []string{"Python", "code-ln", "warmup=5"}},
 		{"configs/hyperparams.json", []string{"JSON", "warmup_steps", "Formatted"}},
-		{"metrics/eval.csv", []string{"CSV", "Query in Browser with DuckDB-WASM", "data-format=\"csv\"", "0.051"}},
-		{"data/eval.parquet", []string{"Parquet", "Query in Browser with DuckDB-WASM", "data-format=\"parquet\"", "vision", "audio"}},
+		{"metrics/eval.csv", []string{"CSV", "0.051", "Server preview"}},
+		{"data/eval.parquet", []string{"Parquet", "vision", "audio", "Server preview"}},
 		{"state/runs.sqlite", []string{"SQLite", "checkpoints", "cosine-warmup-fp8", "Schema DDL"}},
 		{"figures/loss_curve.png", []string{"PNG", "480 × 260", "img-stage-light"}},
 		{"brand/mascot.svg", []string{"SVG", "SVG Source", "img-stage-check"}},
@@ -132,12 +132,38 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 		t.Fatalf("raw wav Content-Type = %q, want audio/wav", ct)
 	}
 
-	// Verify JSONL tabular viewer + DuckDB-WASM panel.
+	// Verify JSONL tabular viewer renders cleanly and DuckDB-WASM is hidden by default.
 	jsonlBody, _ := getPage("/taylor/viewer-edge/blob/main/events.jsonl")
-	for _, want := range []string{"JSONL", "read_json_auto", "data-format=\"jsonl\"", "merge"} {
+	for _, want := range []string{"JSONL", "merge", "Server preview"} {
 		if !strings.Contains(jsonlBody, want) {
 			t.Fatalf("JSONL blob missing %q", want)
 		}
+	}
+	if strings.Contains(jsonlBody, "Query in Browser with DuckDB-WASM") {
+		t.Fatalf("DuckDB-WASM panel must be hidden by default when EnableDuckDB=false")
+	}
+
+	// Verify DuckDB-WASM panel appears when explicitly enabled via Config.EnableDuckDB.
+	duckSrv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("blob-viewer-duckdb-secret-32b!!!"),
+		InviteOnly:   true,
+		EnableDuckDB: true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New(EnableDuckDB): %v", err)
+	}
+	duckTS := httptest.NewServer(duckSrv)
+	t.Cleanup(duckTS.Close)
+	duckResp, err := http.Get(duckTS.URL + "/taylor/ml-workbench/blob/" + ref + "/data/eval.parquet")
+	if err != nil {
+		t.Fatalf("GET parquet with EnableDuckDB: %v", err)
+	}
+	duckBytes, _ := io.ReadAll(duckResp.Body)
+	_ = duckResp.Body.Close()
+	if duckResp.StatusCode != http.StatusOK || !strings.Contains(string(duckBytes), "Query in Browser with DuckDB-WASM") {
+		t.Fatalf("expected DuckDB-WASM panel when EnableDuckDB=true (status=%d)", duckResp.StatusCode)
 	}
 
 	// Verify hostile notebook HTML/script payloads are strictly neutralized!

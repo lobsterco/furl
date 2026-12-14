@@ -418,6 +418,7 @@ func runServe() error {
 		GitHubClientID:       strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
 		GitHubClientSecret:   strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
 		DevAuth:              envBool("HUB_DEV_AUTH", false),
+		EnableDuckDB:         envBool("HUB_ENABLE_DUCKDB", false),
 	})
 	if err != nil {
 		return err
