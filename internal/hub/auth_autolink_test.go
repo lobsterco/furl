@@ -21,7 +21,7 @@ func TestTryAutoLinkGitHubByVerifiedEmail(t *testing.T) {
 		ManagedStore: blobRoot,
 		SecretKey:    []byte("autolink-test-secret-key-32bytes!"),
 		InviteOnly:   true,
-		AdminEmails:  []string{"fivetentaylor@gmail.com"},
+		AdminEmails:  []string{"alt-admin@example.org"},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -32,14 +32,14 @@ func TestTryAutoLinkGitHubByVerifiedEmail(t *testing.T) {
 	// 1. Existing verified user auto-links cleanly & gets promoted when ghIsAdmin=true.
 	verifiedUser, err := pg.CreateUser(ctx, db.CreateUserParams{
 		Handle:        "taylor",
-		Email:         "fivetentaylor@gmail.com",
+		Email:         "alt-admin@example.org",
 		EmailVerified: true,
 		PasswordHash:  pwHash,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser verified: %v", err)
 	}
-	linked, err := srv.tryAutoLinkGitHubByVerifiedEmail(ctx, 4242, "taylorsather", "https://avatars.example/t", []string{"fivetentaylor@gmail.com"}, true)
+	linked, err := srv.tryAutoLinkGitHubByVerifiedEmail(ctx, 4242, "taylorsather", "https://avatars.example/t", []string{"alt-admin@example.org"}, true)
 	if err != nil || linked == nil || linked.ID != verifiedUser.ID || !linked.IsAdmin {
 		t.Fatalf("auto-link verified = (%+v, %v), want linked admin %s", linked, err, verifiedUser.ID)
 	}
@@ -49,7 +49,7 @@ func TestTryAutoLinkGitHubByVerifiedEmail(t *testing.T) {
 	}
 
 	// 2. Different GitHub ID targeting the already-linked email must be rejected.
-	if u2, err := srv.tryAutoLinkGitHubByVerifiedEmail(ctx, 9999, "othergh", "", []string{"fivetentaylor@gmail.com"}, false); err == nil || u2 != nil {
+	if u2, err := srv.tryAutoLinkGitHubByVerifiedEmail(ctx, 9999, "othergh", "", []string{"alt-admin@example.org"}, false); err == nil || u2 != nil {
 		t.Fatalf("expected conflict for different GitHub ID, got (%+v, %v)", u2, err)
 	}
 
