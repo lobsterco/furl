@@ -47,6 +47,12 @@ type Config struct {
 	GitHubClientSecret   string
 	DevAuth              bool // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
 	EnableDuckDB         bool // experimental opt-in: show in-browser DuckDB-WASM SQL panel on tabular blobs (default false)
+	// WebhookURLValidator and WebhookHTTPClient are optional test hooks for
+	// exercising outbound webhooks against local httptest servers. When nil,
+	// production uses validateExternalHTTPSURL and newSafeHTTPClient (strict
+	// SSRF protection). Never set these in production wiring.
+	WebhookURLValidator func(string) error
+	WebhookHTTPClient   *http.Client
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -356,6 +362,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}", s.handleAPIGetPull)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/comments", s.handleAPIAddPullComment)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/merge", s.handleAPIMergePull)
 
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
 	s.mux.HandleFunc("POST /markdown/preview", s.handleMarkdownPreview)
@@ -400,6 +409,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators/{userID}/remove", s.handleRepoCollabRemove)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches", s.handleRepoBranchRuleAdd)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/webhooks/{deliveryID}/replay", s.handleRepoWebhookReplay)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/create", s.handleRepoBranchCreate)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/delete", s.handleRepoBranchDelete)
 }
@@ -882,6 +892,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	collabs, _ := s.db.ListCollaborators(r.Context(), rp.ID)
 	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	var branches []BrowseBranch
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
 		branches, _ = listRepoBranches(r.Context(), st, rules)
@@ -892,18 +903,19 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "repo_settings.html", map[string]any{
-		"Title":         fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
-		"Repo":          rp,
-		"Role":          role,
-		"IsAdmin":       true,
-		"Starred":       starred,
-		"Collaborators": collabs,
-		"BranchRules":   rules,
-		"Branches":      branches,
-		"OpenCount":     openPRs,
-		"Flash":         r.URL.Query().Get("msg"),
-		"Error":         r.URL.Query().Get("err"),
-		"ActiveTab":     "settings",
+		"Title":             fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
+		"Repo":              rp,
+		"Role":              role,
+		"IsAdmin":           true,
+		"Starred":           starred,
+		"Collaborators":     collabs,
+		"BranchRules":       rules,
+		"Branches":          branches,
+		"WebhookDeliveries": deliveries,
+		"OpenCount":         openPRs,
+		"Flash":             r.URL.Query().Get("msg"),
+		"Error":             r.URL.Query().Get("err"),
+		"ActiveTab":         "settings",
 	})
 }
 
@@ -931,7 +943,39 @@ func (s *Server) handleRepoSettingsSave(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	_ = s.db.UpdateRepoSettings(r.Context(), rp.ID, strings.TrimSpace(r.FormValue("description")), vis, defBranch, webhookURL)
+	if r.FormValue("clear_webhook_secret") == "on" {
+		_ = s.db.UpdateRepoWebhookSecret(r.Context(), rp.ID, "")
+	} else if secret := strings.TrimSpace(r.FormValue("webhook_secret")); secret != "" {
+		_ = s.db.UpdateRepoWebhookSecret(r.Context(), rp.ID, secret)
+	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Settings+saved", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoWebhookReplay(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	deliveryID := r.PathValue("deliveryID")
+	del, err := s.db.GetWebhookDelivery(r.Context(), rp.ID, deliveryID)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Webhook delivery not found")), http.StatusSeeOther)
+		return
+	}
+	rec, err := s.replayWebhook(r.Context(), rp, del)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Replay failed: "+err.Error())), http.StatusSeeOther)
+		return
+	}
+	msg := fmt.Sprintf("Replayed webhook delivery (%d)", rec.StatusCode)
+	if rec.ErrorText != "" {
+		msg = "Replayed webhook delivery: " + rec.ErrorText
+	}
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(msg)), http.StatusSeeOther)
 }
 
 func (s *Server) handleRepoCollabAdd(w http.ResponseWriter, r *http.Request) {

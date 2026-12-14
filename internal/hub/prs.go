@@ -5,6 +5,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -1109,6 +1110,109 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 	return headSnap, baseSnap, mergedSnap, nil
 }
 
+func (s *Server) emitMergePushEvent(ctx context.Context, st store.Store, branch, before, after, actorHandle string) {
+	author := actorHandle
+	msg := ""
+	if snap, err := manifest.ReadSnapshot(ctx, st, after); err == nil {
+		msg = snap.Message
+		if da := snap.DisplayAuthor(); da != "" {
+			author = da
+		}
+	}
+	_ = s.writeWebPushEvent(ctx, st, branch, before, after, author, msg)
+}
+
+func (s *Server) executePRMerge(ctx context.Context, rp *db.Repo, pr *db.PullRequest, actor *db.User, deleteHead bool) (headSnap, baseSnap, mergedSnap string, err error) {
+	headSnap, baseSnap, mergedSnap, err = s.mergePullRequestInStore(ctx, rp, pr, actor)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := s.db.MarkPullRequestMerged(ctx, pr.ID, headSnap, baseSnap, mergedSnap, actor.ID); err != nil {
+		return "", "", "", errors.New("pull request was already merged or closed")
+	}
+	if deleteHead && pr.HeadBranch != rp.DefaultBranch {
+		protected := false
+		if rules, rerr := s.db.ListBranchRules(ctx, rp.ID); rerr == nil {
+			for _, rule := range rules {
+				if matchBranchPattern(rule.Pattern, pr.HeadBranch) {
+					protected = true
+					break
+				}
+			}
+		} else {
+			protected = true
+		}
+		if !protected {
+			if st, serr := s.repoStoreFor(ctx, rp); serr == nil {
+				_ = st.Delete(ctx, "refs/branches/"+pr.HeadBranch)
+			}
+		}
+	}
+	if st, serr := s.repoStoreFor(ctx, rp); serr == nil {
+		s.emitMergePushEvent(ctx, st, pr.BaseBranch, baseSnap, mergedSnap, actor.Handle)
+	}
+	updated := pr
+	if got, gerr := s.db.GetPullRequestByNumber(ctx, rp.ID, pr.Number); gerr == nil {
+		updated = got
+	}
+	fields := pullRequestWebhookFields(updated)
+	fields["sender"] = actor.Handle
+	s.emitWebhook(rp, "pull_request", "merged", fields)
+	return headSnap, baseSnap, mergedSnap, nil
+}
+
+func pullRequestWebhookFields(pr *db.PullRequest) map[string]any {
+	if pr == nil {
+		return map[string]any{}
+	}
+	return map[string]any{
+		"number":      pr.Number,
+		"title":       pr.Title,
+		"body":        pr.Body,
+		"state":       pr.State,
+		"author":      pr.AuthorHandle,
+		"head_branch": pr.HeadBranch,
+		"base_branch": pr.BaseBranch,
+		"pull_request": map[string]any{
+			"id":              pr.ID,
+			"number":          pr.Number,
+			"title":           pr.Title,
+			"body":            pr.Body,
+			"state":           pr.State,
+			"author":          pr.AuthorHandle,
+			"head_branch":     pr.HeadBranch,
+			"base_branch":     pr.BaseBranch,
+			"head_snapshot":   pr.HeadSnapshot,
+			"base_snapshot":   pr.BaseSnapshot,
+			"merged_snapshot": pr.MergedSnapshot,
+			"merged_by":       pr.MergedBy,
+			"merged_at":       pr.MergedAt,
+			"created_at":      pr.CreatedAt,
+			"updated_at":      pr.UpdatedAt,
+		},
+	}
+}
+
+func commentWebhookFields(pr *db.PullRequest, c *db.PRComment, sender string) map[string]any {
+	fields := pullRequestWebhookFields(pr)
+	fields["sender"] = sender
+	if c != nil {
+		fields["comment"] = map[string]any{
+			"id":          c.ID,
+			"body":        c.Body,
+			"author":      c.AuthorHandle,
+			"file_path":   c.FilePath,
+			"anchor_kind": c.AnchorKind,
+			"side":        c.Side,
+			"line_start":  c.LineStart,
+			"line_end":    c.LineEnd,
+			"quote":       c.Quote,
+			"created_at":  c.CreatedAt,
+		}
+	}
+	return fields
+}
+
 // --- Pull Request Web Handlers ---
 
 func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
@@ -1276,6 +1380,9 @@ func (s *Server) handleRepoPullCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "opened a pull request", "", false, nil)
+	openedFields := pullRequestWebhookFields(pr)
+	openedFields["sender"] = u.Handle
+	s.emitWebhook(rp, "pull_request", "opened", openedFields)
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
 
@@ -1894,6 +2001,7 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 		anchor = "#" + commentAnchorFragment(*comment)
 	}
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "commented", anchor, true, nil)
+	s.emitWebhook(rp, "pull_request_comment", "created", commentWebhookFields(pr, comment, u.Handle))
 
 	redirectBase := prURL
 	retRaw := strings.TrimSpace(r.FormValue("return_to"))
@@ -2053,32 +2161,9 @@ func (s *Server) handleRepoPullMerge(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	deleteHead := r.FormValue("delete_branch") == "on"
 
-	headSnap, baseSnap, mergedSnap, err := s.mergePullRequestInStore(r.Context(), rp, pr, u)
-	if err != nil {
+	if _, _, _, err := s.executePRMerge(r.Context(), rp, pr, u, deleteHead); err != nil {
 		http.Redirect(w, r, prURL+"?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
 		return
-	}
-	if err := s.db.MarkPullRequestMerged(r.Context(), pr.ID, headSnap, baseSnap, mergedSnap, u.ID); err != nil {
-		http.Redirect(w, r, prURL+"?err=Pull+request+was+already+merged+or+closed", http.StatusSeeOther)
-		return
-	}
-	if deleteHead && pr.HeadBranch != rp.DefaultBranch {
-		protected := false
-		if rules, rerr := s.db.ListBranchRules(r.Context(), rp.ID); rerr == nil {
-			for _, rule := range rules {
-				if matchBranchPattern(rule.Pattern, pr.HeadBranch) {
-					protected = true
-					break
-				}
-			}
-		} else {
-			protected = true
-		}
-		if !protected {
-			if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
-				_ = st.Delete(r.Context(), "refs/branches/"+pr.HeadBranch)
-			}
-		}
 	}
 	http.Redirect(w, r, prURL+"?msg=Merged+into+"+url.QueryEscape(pr.BaseBranch), http.StatusSeeOther)
 }
@@ -2102,7 +2187,11 @@ func (s *Server) handleRepoPullClose(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_ = s.db.SetPullRequestState(r.Context(), pr.ID, "open", "closed")
+	if err := s.db.SetPullRequestState(r.Context(), pr.ID, "open", "closed"); err == nil {
+		pr.State = "closed"
+		fields := pullRequestWebhookFields(pr)
+		s.emitWebhook(rp, "pull_request", "closed", fields)
+	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
 
@@ -2125,7 +2214,11 @@ func (s *Server) handleRepoPullReopen(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_ = s.db.SetPullRequestState(r.Context(), pr.ID, "closed", "open")
+	if err := s.db.SetPullRequestState(r.Context(), pr.ID, "closed", "open"); err == nil {
+		pr.State = "open"
+		fields := pullRequestWebhookFields(pr)
+		s.emitWebhook(rp, "pull_request", "reopened", fields)
+	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
 
@@ -2227,6 +2320,9 @@ func (s *Server) handleAPICreatePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body.Body, "opened a pull request", "", false, nil)
+	openedFields := pullRequestWebhookFields(pr)
+	openedFields["sender"] = u.Handle
+	s.emitWebhook(rp, "pull_request", "opened", openedFields)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":          pr.ID,
 		"number":      pr.Number,
@@ -2256,4 +2352,153 @@ func (s *Server) handleAPIListPulls(w http.ResponseWriter, r *http.Request) {
 		prs = []db.PullRequest{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pulls": prs})
+}
+
+func (s *Server) handleAPIGetPull(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "read")
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "pull request not found")
+		} else {
+			writeJSONError(w, http.StatusInternalServerError, "could not load pull request")
+		}
+		return
+	}
+	comments, err := s.db.ListPRComments(r.Context(), pr.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list pull request comments")
+		return
+	}
+	if comments == nil {
+		comments = []db.PRComment{}
+	}
+	mergeStatus := ""
+	if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
+		baseOverride, headOverride := "", ""
+		if pr.State != "open" {
+			baseOverride = pr.BaseSnapshot
+			headOverride = pr.HeadSnapshot
+		}
+		if cmp, cerr := computeCompare(r.Context(), st, s.db, rp, pr.BaseBranch, pr.HeadBranch, baseOverride, headOverride); cerr == nil && cmp != nil {
+			mergeStatus = cmp.MergeStatus
+		}
+	}
+	url := fmt.Sprintf("%s/%s/%s/pull/%d", s.baseURL(r), rp.OwnerHandle, rp.Name, pr.Number)
+	writeJSON(w, http.StatusOK, struct {
+		*db.PullRequest
+		Comments    []db.PRComment `json:"comments"`
+		MergeStatus string         `json:"merge_status,omitempty"`
+		URL         string         `json:"url"`
+	}{
+		PullRequest: pr,
+		Comments:    comments,
+		MergeStatus: mergeStatus,
+		URL:         url,
+	})
+}
+
+func (s *Server) handleAPIAddPullComment(w http.ResponseWriter, r *http.Request) {
+	rp, u, _, ok := s.lookupRepoAuth(w, r, "read")
+	if !ok {
+		return
+	}
+	if u == nil {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	body.Body = strings.TrimSpace(body.Body)
+	if body.Body == "" {
+		writeJSONError(w, http.StatusBadRequest, "comment body is required")
+		return
+	}
+	comment, err := s.db.CreatePRComment(r.Context(), pr.ID, u.ID, body.Body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "could not add comment")
+		return
+	}
+	anchor := "#comment-" + comment.ID
+	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body.Body, "commented", anchor, true, nil)
+	s.emitWebhook(rp, "pull_request_comment", "created", commentWebhookFields(pr, comment, u.Handle))
+	writeJSON(w, http.StatusCreated, comment)
+}
+
+func (s *Server) handleAPIMergePull(w http.ResponseWriter, r *http.Request) {
+	rp, u, _, ok := s.lookupRepoAuth(w, r, "write")
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	if pr.State != "open" {
+		writeJSONError(w, http.StatusConflict, "pull request is not open")
+		return
+	}
+	var body struct {
+		DeleteBranch bool `json:"delete_branch"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+	}
+	headSnap, baseSnap, mergedSnap, err := s.executePRMerge(r.Context(), rp, pr, u, body.DeleteBranch)
+	if err != nil {
+		var conflict *mergeConflictError
+		switch {
+		case errors.As(err, &conflict):
+			writeJSONError(w, http.StatusConflict, err.Error())
+		case strings.Contains(err.Error(), "read-only"):
+			writeJSONError(w, http.StatusForbidden, err.Error())
+		default:
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"number":          pr.Number,
+		"state":           "merged",
+		"head_branch":     pr.HeadBranch,
+		"base_branch":     pr.BaseBranch,
+		"head_snapshot":   headSnap,
+		"base_snapshot":   baseSnap,
+		"merged_snapshot": mergedSnap,
+		"delete_branch":   body.DeleteBranch,
+		"url":             fmt.Sprintf("%s/%s/%s/pull/%d", s.baseURL(r), rp.OwnerHandle, rp.Name, pr.Number),
+	})
 }
