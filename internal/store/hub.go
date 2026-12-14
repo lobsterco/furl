@@ -74,6 +74,10 @@ func ParseHubURI(raw string) (HubRef, error) {
 // reads and writes directly against object storage (R2/S3/GCS) via short-lived
 // presigned URLs, while mutable refs go through the Hub for branch protection
 // and atomic CAS.
+//
+// Boundary contract (docs/07-hub-and-store-boundary.md): internal/repo talks
+// only to store.Store; all Hub HTTP / presigned-URL transport details (including
+// future small-object batching/inlining) stay encapsulated inside this backend.
 type Hub struct {
 	ref    HubRef
 	token  string
