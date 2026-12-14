@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/hub/seed"
 	"github.com/lobsterco/furl/internal/store"
 )
 
@@ -31,6 +33,11 @@ func main() {
 		case "invite":
 			if err := runInvite(os.Args[2:]); err != nil {
 				log.Fatalf("furl-hub invite: %v", err)
+			}
+			return
+		case "seed":
+			if err := runSeed(os.Args[2:]); err != nil {
+				log.Fatalf("furl-hub seed: %v", err)
 			}
 			return
 		case "help", "--help", "-h":
@@ -50,6 +57,8 @@ usage:
   furl-hub                         start the HTTP server (PORT, DATABASE_URL, HUB_STORAGE_URI)
   furl-hub migrate                 apply Postgres schema migrations and exit
   furl-hub invite create [flags]   generate an invite code from the CLI
+  furl-hub seed list               list available dev data seeds
+  furl-hub seed [run] <name...|all> load one or more idempotent dev seeds (recreates each seed's repos)
 
 environment:
   PORT                      HTTP listen port (default: 8080)
@@ -116,6 +125,164 @@ func runInvite(args []string) error {
 		fmt.Printf("%s\n%s/invite/%s\n", inv.Code, base, inv.Code)
 	} else {
 		fmt.Println(inv.Code)
+	}
+	return nil
+}
+
+func runSeed(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Print(`usage:
+  furl-hub seed list
+  furl-hub seed [run] <name...> [flags]
+  furl-hub seed [run] all [flags]
+
+flags:
+  --base-url URL     base Hub URL for printed links (default: HUB_BASE_URL or https://hub.furl.dev)
+  --admin HANDLE     primary owner/admin handle (default: HUB_ADMIN_HANDLE or taylor)
+  --allow-remote     allow seeding non-local DATABASE_URL / HUB_BASE_URL targets
+
+Run "furl-hub seed list" to inspect all registered dev scenarios.
+`)
+		return nil
+	}
+
+	if args[0] == "list" || args[0] == "ls" {
+		seeds := seed.List()
+		maxW := 0
+		for _, s := range seeds {
+			if len(s.Name) > maxW {
+				maxW = len(s.Name)
+			}
+		}
+		fmt.Println("Available furl-hub dev seeds:")
+		for _, s := range seeds {
+			tags := ""
+			if len(s.Tags) > 0 {
+				tags = " [" + strings.Join(s.Tags, ", ") + "]"
+			}
+			fmt.Printf("  %-*s  %s%s\n", maxW, s.Name, s.Summary, tags)
+		}
+		fmt.Println("\nRun one or more seeds with: just seed <name...>  (or `just seed all`)")
+		return nil
+	}
+
+	if args[0] == "run" {
+		args = args[1:]
+	}
+
+	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+	defaultBase := strings.TrimRight(os.Getenv("HUB_BASE_URL"), "/")
+	if defaultBase == "" {
+		defaultBase = "https://hub.furl.dev"
+	}
+	defaultAdmin := strings.TrimSpace(os.Getenv("HUB_ADMIN_HANDLE"))
+	if defaultAdmin == "" {
+		defaultAdmin = "taylor"
+	}
+	baseURL := fs.String("base-url", defaultBase, "Hub base URL for printed links")
+	adminHandle := fs.String("admin", defaultAdmin, "primary owner/admin handle")
+	allowRemote := fs.Bool("allow-remote", false, "allow running dev seeds against non-local Postgres or Hub hosts")
+
+	// Support flags either before or after seed names.
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && (a == "--base-url" || a == "-base-url" || a == "--admin" || a == "-admin") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	posArgs = append(posArgs, fs.Args()...)
+	if len(posArgs) == 0 {
+		return fmt.Errorf("specify at least one seed name or \"all\" (run `furl-hub seed list`)")
+	}
+
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		return fmt.Errorf("DATABASE_URL is required (try `./scripts/seed.sh %s` for local dev defaults)", strings.Join(posArgs, " "))
+	}
+	if !*allowRemote {
+		if err := verifyLocalSeedTarget(dbURL, *baseURL); err != nil {
+			return err
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	pg, err := db.Open(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+
+	managedStore, err := openManagedStore(ctx)
+	if err != nil {
+		return err
+	}
+
+	started := time.Now()
+	res, err := seed.Run(ctx, &seed.Env{
+		DB:                 pg,
+		ManagedStore:       managedStore,
+		BaseURL:            strings.TrimRight(*baseURL, "/"),
+		PrimaryAdminHandle: *adminHandle,
+	}, posArgs)
+	if err != nil {
+		return err
+	}
+
+	base := strings.TrimRight(*baseURL, "/")
+	fmt.Printf("\nSeeded %d scenario(s) in %s: %s\n", len(res.Seeds), time.Since(started).Round(time.Millisecond), strings.Join(res.Seeds, ", "))
+	fmt.Println("\nDev Personas (default password for newly created users: " + seed.DefaultDevPassword + "):")
+	for _, u := range res.Users {
+		role := "member"
+		if u.IsAdmin {
+			role = "admin"
+		}
+		status := "reused"
+		if u.Created {
+			status = "created"
+		}
+		fmt.Printf("  @%-10s %-24s (%s, %s)\n", u.Handle, u.Email, role, status)
+	}
+	fmt.Println("\nRepositories & Pull Requests:")
+	for _, rp := range res.Repos {
+		fmt.Printf("\n  %s/%s (%s) — %s/%s/%s\n", rp.Owner, rp.Name, rp.Visibility, base, rp.Owner, rp.Name)
+		fmt.Printf("    branches: %s\n", strings.Join(rp.Branches, ", "))
+		for _, pr := range rp.PRs {
+			note := ""
+			if pr.Summary != "" {
+				note = "  [" + pr.Summary + "]"
+			}
+			fmt.Printf("    PR #%-2d (%-6s) %s/%s/%s/pull/%d  — %s%s\n",
+				pr.Number, pr.State, base, pr.Owner, pr.Repo, pr.Number, pr.Title, note)
+		}
+	}
+	fmt.Println()
+	return nil
+}
+
+func verifyLocalSeedTarget(dbURL, baseURL string) error {
+	if u, err := url.Parse(dbURL); err == nil {
+		host := strings.ToLower(u.Hostname())
+		if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" && host != "postgres" {
+			return fmt.Errorf("refusing to seed non-local DATABASE_URL host %q (pass --allow-remote to override)", host)
+		}
+	}
+	if u, err := url.Parse(baseURL); err == nil {
+		host := strings.ToLower(u.Hostname())
+		if host == "hub.furl.sh" || host == "furl.sh" {
+			return fmt.Errorf("refusing to seed production host %q (pass --allow-remote to override)", host)
+		}
 	}
 	return nil
 }

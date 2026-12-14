@@ -109,6 +109,25 @@ fi
 echo "==> Running Postgres migrations..."
 CGO_ENABLED=0 mise exec -- go run ./cmd/furl-hub migrate
 
+# Optional auto-seed on dev boot via `--seed <name[,name2]|all>` or `FURL_DEV_SEED=...`.
+SEED_SPEC="${FURL_DEV_SEED:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --seed)
+      shift
+      SEED_SPEC="${1:-}"
+      ;;
+    --seed=*)
+      SEED_SPEC="${1#--seed=}"
+      ;;
+  esac
+  shift || true
+done
+if [ -n "$SEED_SPEC" ]; then
+  echo "==> Loading dev seed(s): $SEED_SPEC"
+  CGO_ENABLED=0 mise exec -- go run ./cmd/furl-hub seed "$SEED_SPEC"
+fi
+
 # Prepare local mkcert TLS certificates.
 USE_TLS=0
 HAS_HOST=0
