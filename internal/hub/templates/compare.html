@@ -5,7 +5,7 @@
     {{if .Compare}}<span class="pill">{{.Compare.BaseRef}}</span> … <span class="pill pill-sky">{{.Compare.HeadRef}}</span>{{end}}
   </h1>
   {{if and .CanWrite .Compare}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new?base={{pathEscape .Compare.BaseRef}}&head={{pathEscape .Compare.HeadRef}}" class="btn btn-primary btn-sm">Open Pull Request →</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new?base={{.Compare.BaseRef}}&head={{.Compare.HeadRef}}" class="btn btn-primary btn-sm">Open Pull Request →</a>
   {{end}}
 </div>
 

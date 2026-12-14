@@ -29,15 +29,19 @@ import (
 const (
 	maxDiffFiles        = 40
 	maxDiffFileBytes    = 8 << 20 // 8 MiB per file side on Cloud Run
+	maxDiffChunks       = 512
 	maxInlineImageBytes = 2 << 20
 	maxMentionEmails    = 10
+	maxMentionsParsed   = 30
+	maxPRFormBytes      = 128 << 10
 )
 
 // --- @Mention Parsing, Safe Rendering & Authorized Email Delivery ---
 
 var mentionTokenRE = regexp.MustCompile(`(^|[^a-zA-Z0-9_./-])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,38})\b`)
 
-// extractMentions returns unique lowercase handles referenced with @handle.
+// extractMentions returns up to maxMentionsParsed unique lowercase handles
+// referenced with @handle so crafted comments cannot trigger unbounded DB lookups.
 func extractMentions(text string) []string {
 	matches := mentionTokenRE.FindAllStringSubmatch(text, -1)
 	seen := map[string]struct{}{}
@@ -52,6 +56,9 @@ func extractMentions(text string) []string {
 		}
 		seen[h] = struct{}{}
 		out = append(out, h)
+		if len(out) >= maxMentionsParsed {
+			break
+		}
 	}
 	return out
 }
@@ -314,12 +321,12 @@ func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db
 	// Pre-locate all needed chunks once across the PR so we only scan pack indexes once.
 	neededChunks := map[string]struct{}{}
 	for _, ch := range changes[:limit] {
-		if ch.Old != nil && ch.Old.Size > 0 && ch.Old.Size <= maxDiffFileBytes {
+		if ch.Old != nil && ch.Old.Size > 0 && ch.Old.Size <= maxDiffFileBytes && len(ch.Old.Chunks) <= maxDiffChunks {
 			for _, h := range ch.Old.Chunks {
 				neededChunks[h] = struct{}{}
 			}
 		}
-		if ch.New != nil && ch.New.Size > 0 && ch.New.Size <= maxDiffFileBytes {
+		if ch.New != nil && ch.New.Size > 0 && ch.New.Size <= maxDiffFileBytes && len(ch.New.Chunks) <= maxDiffChunks {
 			for _, h := range ch.New.Chunks {
 				neededChunks[h] = struct{}{}
 			}
@@ -455,6 +462,9 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	}
 
 	adapterName := diff.Extract(ch.Path)
+	if adapterName == "text" && (!fileLooksTextual(oldPath) || !fileLooksTextual(newPath)) {
+		adapterName = "binary"
+	}
 	fn := hubBuiltinAdapter(adapterName)
 	scratchDir := filepath.Join(workDir, "scratch")
 	_ = os.MkdirAll(scratchDir, 0o700)
@@ -502,16 +512,43 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	return wf
 }
 
+func fileLooksTextual(p string) bool {
+	if p == "" {
+		return true
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, 8192)
+	n, _ := f.Read(buf)
+	for _, b := range buf[:n] {
+		if b == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, dstPath string) error {
+	if len(entry.Chunks) > maxDiffChunks {
+		return fmt.Errorf("file chunk count exceeds diff limit")
+	}
 	f, err := os.Create(dstPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	var written int64
 	for _, h := range entry.Chunks {
 		loc, ok := locs[h]
 		if !ok {
 			return fmt.Errorf("chunk %s missing", shortHash(h))
+		}
+		// Enforce byte limit on actual chunk lengths, never trusting client-supplied entry.Size.
+		if loc.RawLen < 0 || int64(loc.RawLen) > maxDiffFileBytes || written+int64(loc.RawLen) > maxDiffFileBytes {
+			return fmt.Errorf("file exceeds %d byte diff limit", maxDiffFileBytes)
 		}
 		raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
 			Hash:        h,
@@ -523,9 +560,14 @@ func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(raw); err != nil {
+		if written+int64(len(raw)) > maxDiffFileBytes {
+			return fmt.Errorf("file exceeds %d byte diff limit", maxDiffFileBytes)
+		}
+		n, err := f.Write(raw)
+		if err != nil {
 			return err
 		}
+		written += int64(n)
 	}
 	return nil
 }
@@ -552,6 +594,35 @@ func entriesEqual(a, b *manifest.Entry) bool {
 		a.Size == b.Size &&
 		a.FileHash == b.FileHash &&
 		a.LinkTarget == b.LinkTarget
+}
+
+// findPathCollisions detects file<->directory collisions in a merged entry map
+// (e.g., regular file "foo" coexisting with "foo/bar.txt").
+func findPathCollisions(byPath map[string]manifest.Entry) []string {
+	colliding := map[string]struct{}{}
+	for p := range byPath {
+		cur := p
+		for {
+			slash := strings.LastIndexByte(cur, '/')
+			if slash <= 0 {
+				break
+			}
+			cur = cur[:slash]
+			if _, exists := byPath[cur]; exists {
+				colliding[cur] = struct{}{}
+				colliding[p] = struct{}{}
+			}
+		}
+	}
+	if len(colliding) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(colliding))
+	for p := range colliding {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func findThreeWayConflicts(ctx context.Context, st store.Store, lcaHash, baseHash, headHash string) ([]string, error) {
@@ -591,13 +662,36 @@ func findThreeWayConflicts(ctx context.Context, st store.Store, lcaHash, baseHas
 	for _, bc := range baseChanges {
 		baseByPath[bc.Path] = bc
 	}
-	var conflicts []string
+	conflictSet := map[string]struct{}{}
 	for _, hc := range headChanges {
 		if bc, both := baseByPath[hc.Path]; both {
 			if !entriesEqual(bc.New, hc.New) {
-				conflicts = append(conflicts, hc.Path)
+				conflictSet[hc.Path] = struct{}{}
 			}
 		}
+	}
+	// Check for file<->directory collisions in the tentative merged tree.
+	baseEntries, err := manifest.Entries(ctx, st, baseM)
+	if err != nil {
+		return nil, err
+	}
+	merged := make(map[string]manifest.Entry, len(baseEntries)+len(headChanges))
+	for _, e := range baseEntries {
+		merged[e.Path] = e
+	}
+	for _, hc := range headChanges {
+		if hc.Kind == manifest.ChangeDeleted || hc.New == nil {
+			delete(merged, hc.Path)
+		} else {
+			merged[hc.Path] = *hc.New
+		}
+	}
+	for _, cp := range findPathCollisions(merged) {
+		conflictSet[cp] = struct{}{}
+	}
+	conflicts := make([]string, 0, len(conflictSet))
+	for p := range conflictSet {
+		conflicts = append(conflicts, p)
 	}
 	sort.Strings(conflicts)
 	return conflicts, nil
@@ -634,8 +728,10 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 	if err != nil {
 		return "", "", "", errors.New("could not verify branch protection rules")
 	}
+	requireSigned := false
 	for _, rule := range rules {
 		if matchBranchPattern(rule.Pattern, pr.BaseBranch) && rule.RequireSigned {
+			requireSigned = true
 			hs, serr := manifest.ReadSnapshot(ctx, st, headSnap)
 			if serr != nil {
 				return "", "", "", errors.New("cannot inspect head snapshot for signature")
@@ -670,6 +766,10 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 	}
 
 	// Case 3: Manifest-only 3-way merge for non-overlapping changes (0 blob copies!).
+	// Refuse creating an unsigned server-side merge commit when the base branch requires signatures.
+	if requireSigned {
+		return "", "", "", fmt.Errorf("base branch %q requires signed commits; merge %q locally with `furl merge %s && furl commit -S` so this PR can fast-forward", pr.BaseBranch, pr.BaseBranch, pr.BaseBranch)
+	}
 	lcaHash, err := manifest.FindLCA(ctx, st, baseSnap, headSnap)
 	if err != nil || lcaHash == "" {
 		return "", "", "", errors.New("branches do not share a common ancestor; merge locally with `furl merge`")
@@ -736,6 +836,9 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		} else {
 			byPath[hc.Path] = *hc.New
 		}
+	}
+	if collisions := findPathCollisions(byPath); len(collisions) > 0 {
+		return "", "", "", &mergeConflictError{Paths: collisions}
 	}
 	mergedEntries := make([]manifest.Entry, 0, len(byPath))
 	for _, e := range byPath {
@@ -865,7 +968,11 @@ func (s *Server) handleRepoPullCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = r.ParseForm()
+	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "request body too large or invalid form", http.StatusBadRequest)
+		return
+	}
 	base := strings.TrimSpace(r.FormValue("base_branch"))
 	head := strings.TrimSpace(r.FormValue("head_branch"))
 	title := strings.TrimSpace(r.FormValue("title"))
@@ -1022,7 +1129,11 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_ = r.ParseForm()
+	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "comment body too large or invalid form", http.StatusBadRequest)
+		return
+	}
 	body := strings.TrimSpace(r.FormValue("body"))
 	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
 	if body == "" {
