@@ -106,6 +106,34 @@ if [ "$bucket_ok" -ne 1 ]; then
   exit 1
 fi
 
+# Parse optional `--seed <name[,name2]|all>` flag early (fail fast on missing value);
+# actual seeding runs after HUB_BASE_URL is resolved so printed links match the active port.
+SEED_SPEC="${FURL_DEV_SEED:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --seed)
+      shift
+      if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+        echo "error: --seed requires a seed name or 'all' (run 'just seed-list')" >&2
+        exit 1
+      fi
+      SEED_SPEC="$1"
+      ;;
+    --seed=*)
+      SEED_SPEC="${1#--seed=}"
+      if [ -z "$SEED_SPEC" ]; then
+        echo "error: --seed= requires a seed name or 'all' (run 'just seed-list')" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "error: unknown option '$1' (supported: --seed <name|all>)" >&2
+      exit 1
+      ;;
+  esac
+  shift || true
+done
+
 echo "==> Running Postgres migrations..."
 CGO_ENABLED=0 mise exec -- go run ./cmd/furl-hub migrate
 
@@ -199,6 +227,11 @@ else
   export HUB_BASE_URL="http://${HUB_HOST}:${HUB_PORT}"
   export HUB_MARKETING_URL="http://${WEB_HOST}:${WEB_PORT}"
   WEB_URL="http://${WEB_HOST}:${WEB_PORT}"
+fi
+
+if [ -n "$SEED_SPEC" ]; then
+  echo "==> Loading dev seed(s): $SEED_SPEC"
+  CGO_ENABLED=0 mise exec -- go run ./cmd/furl-hub seed "$SEED_SPEC"
 fi
 
 echo ""
