@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/hub/seed"
@@ -210,7 +211,13 @@ Run "furl-hub seed list" to inspect all registered dev scenarios.
 		return fmt.Errorf("DATABASE_URL is required (try `./scripts/seed.sh %s` for local dev defaults)", strings.Join(posArgs, " "))
 	}
 	if !*allowRemote {
-		if err := verifyLocalSeedTarget(dbURL, *baseURL); err != nil {
+		if err := verifyLocalSeedTarget(
+			dbURL,
+			*baseURL,
+			os.Getenv("HUB_STORAGE_URI"),
+			os.Getenv("HUB_STORAGE_ENDPOINT"),
+			os.Getenv("K_SERVICE"),
+		); err != nil {
 			return err
 		}
 	}
@@ -271,17 +278,54 @@ Run "furl-hub seed list" to inspect all registered dev scenarios.
 	return nil
 }
 
-func verifyLocalSeedTarget(dbURL, baseURL string) error {
-	if u, err := url.Parse(dbURL); err == nil {
-		host := strings.ToLower(u.Hostname())
-		if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" && host != "postgres" {
-			return fmt.Errorf("refusing to seed non-local DATABASE_URL host %q (pass --allow-remote to override)", host)
+func isAllowedLocalHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch h {
+	case "localhost", "127.0.0.1", "::1", "postgres", "rustfs", "minio":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyLocalSeedTarget(dbURL, baseURL, storageURI, storageEndpoint, kService string) error {
+	if strings.TrimSpace(kService) != "" {
+		return fmt.Errorf("refusing to seed inside Cloud Run service %q (pass --allow-remote to override)", kService)
+	}
+	pgCfg, err := pgxpool.ParseConfig(strings.TrimSpace(dbURL))
+	if err != nil {
+		return fmt.Errorf("refusing to seed unparseable DATABASE_URL (pass --allow-remote to override): %w", err)
+	}
+	if !isAllowedLocalHost(pgCfg.ConnConfig.Host) {
+		return fmt.Errorf("refusing to seed non-local DATABASE_URL host %q (pass --allow-remote to override)", pgCfg.ConnConfig.Host)
+	}
+	for _, fb := range pgCfg.ConnConfig.Fallbacks {
+		if !isAllowedLocalHost(fb.Host) {
+			return fmt.Errorf("refusing to seed non-local DATABASE_URL fallback host %q (pass --allow-remote to override)", fb.Host)
 		}
 	}
-	if u, err := url.Parse(baseURL); err == nil {
-		host := strings.ToLower(u.Hostname())
-		if host == "hub.furl.sh" || host == "furl.sh" {
+
+	rawBase := strings.TrimSpace(baseURL)
+	if rawBase != "" {
+		u, err := url.Parse(rawBase)
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			return fmt.Errorf("refusing to seed malformed HUB_BASE_URL %q (pass --allow-remote to override)", rawBase)
+		}
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if host == "furl.sh" || strings.HasSuffix(host, ".furl.sh") {
 			return fmt.Errorf("refusing to seed production host %q (pass --allow-remote to override)", host)
+		}
+	}
+
+	uri := strings.TrimSpace(storageURI)
+	if strings.HasPrefix(uri, "s3://") || strings.HasPrefix(uri, "r2://") || strings.HasPrefix(uri, "gs://") {
+		ep := strings.TrimSpace(storageEndpoint)
+		if ep == "" {
+			return fmt.Errorf("refusing to seed cloud storage URI %q without a local HUB_STORAGE_ENDPOINT (pass --allow-remote to override)", uri)
+		}
+		eu, err := url.Parse(ep)
+		if err != nil || !isAllowedLocalHost(eu.Hostname()) {
+			return fmt.Errorf("refusing to seed non-local HUB_STORAGE_ENDPOINT %q (pass --allow-remote to override)", ep)
 		}
 	}
 	return nil

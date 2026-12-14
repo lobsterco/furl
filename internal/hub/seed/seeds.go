@@ -199,9 +199,10 @@ func seedMultiformatPR(ctx context.Context, env *Env) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	owner := team.Owner.Handle
 	prMerged, err := rb.OpenPR(ctx, team.Alice,
 		"Bootstrap v1 baseline datasets, checkpoints, and sparse views",
-		"Seeds the BF16 baseline across all 13 artifact formats plus `.furl/views/code.view` and `.furl/views/datasets.view`.\n\ncc @taylor @bob",
+		fmt.Sprintf("Seeds the BF16 baseline across all 13 artifact formats plus `.furl/views/code.view` and `.furl/views/datasets.view`.\n\ncc @%s @bob", owner),
 		"feat/v1-baseline-datasets", "main", "merged historical baseline",
 	)
 	if err != nil {
@@ -246,7 +247,7 @@ func seedMultiformatPR(ctx context.Context, env *Env) (*Result, error) {
 	}
 	prMega, err := rb.OpenPR(ctx, team.Alice,
 		"FP8 cosine schedule + multimodal eval suite (all 13+ semantic diff formats)",
-		"## Summary\n\nUpgrades our BF16 baseline (from #1) to an **FP8 cosine warmup** schedule, cutting validation loss from `0.71` → `0.41` and WER from `8.4%` → `5.1%`.\n\n### Formats Exercised in This Diff\n- [x] **Code & Markdown:** `src/train.py`, `README.md`\n- [x] **JSON & CSV (column-union):** `configs/hyperparams.json`, `metrics/eval.csv`\n- [x] **Parquet & SQLite:** `data/eval.parquet`, `state/runs.sqlite`\n- [x] **Visual & Audio:** `figures/loss_curve.png`, `brand/mascot.svg`, `audio/chime.wav`\n- [x] **Notebooks & ML Tensors:** `notebooks/experiment.ipynb`, `weights/model.safetensors`, `tensors/embeddings.npz`\n- [x] **Archives & PDF:** `dist/bundle.zip`, `releases/artifact.tar.gz`, `paper/report.pdf`\n\nRelated: supersedes optimizer tweaks in #3 and unblocks sparse kernel benchmarks in #4.\n\ncc @taylor @bob @carol",
+		fmt.Sprintf("## Summary\n\nUpgrades our BF16 baseline (from #1) to an **FP8 cosine warmup** schedule, cutting validation loss from `0.71` → `0.41` and WER from `8.4%%` → `5.1%%`.\n\n### Formats Exercised in This Diff\n- [x] **Code & Markdown:** `src/train.py`, `README.md`\n- [x] **JSON & CSV (column-union):** `configs/hyperparams.json`, `metrics/eval.csv`\n- [x] **Parquet & SQLite:** `data/eval.parquet`, `state/runs.sqlite`\n- [x] **Visual & Audio:** `figures/loss_curve.png`, `brand/mascot.svg`, `audio/chime.wav`\n- [x] **Notebooks & ML Tensors:** `notebooks/experiment.ipynb`, `weights/model.safetensors`, `tensors/embeddings.npz`\n- [x] **Archives & PDF:** `dist/bundle.zip`, `releases/artifact.tar.gz`, `paper/report.pdf`\n\nRelated: supersedes optimizer tweaks in #3 and unblocks sparse kernel benchmarks in #4.\n\ncc @%s @bob @carol", owner),
 		"feat/fp8-cosine-multimodal", "main", "open — 13+ format semantic diff showcase",
 	)
 	if err != nil {
@@ -285,7 +286,7 @@ func seedMultiformatPR(ctx context.Context, env *Env) (*Result, error) {
 	}
 	prConflict, err := rb.OpenPR(ctx, team.Bob,
 		"Retune batch_size=128 and indigo loss curve palette (conflicts with main)",
-		"Intentionally touches `CHANGELOG.md` and `configs/conflict_target.json` from before `main` added them, so you can exercise Hub's conflict detection banner.\n\nWait on #2 before rebasing this branch. @alice @taylor",
+		fmt.Sprintf("Intentionally touches `CHANGELOG.md` and `configs/conflict_target.json` from before `main` added them, so you can exercise Hub's conflict detection banner.\n\nWait on #2 before rebasing this branch. @alice @%s", owner),
 		"exp/palette-and-batch-sweep", "main", "open — merge conflict against main",
 	)
 	if err != nil {
@@ -314,7 +315,7 @@ func seedMultiformatPR(ctx context.Context, env *Env) (*Result, error) {
 		rb.SetStatus(ctx, sWIP, "ci/cuda-bench", "failure", "NotImplementedError on seq_len=4100", "https://ci.furl.dev/runs/209", team.CIBot),
 		rb.SetStatus(ctx, sWIP, "ci/eval-suite", "pending", "Waiting for H100 runner...", "https://ci.furl.dev/runs/210", team.CIBot),
 		rb.Comment(ctx, prMega, team.Bob, "Awesome gains @alice! The Safetensors diff clearly shows `layers.0.mlp.down_proj` moving to `F8_E4M3` and the SQLite diff caught the new `checkpoints` table automatically. Once this lands I'll rebase #3 and #4."),
-		rb.Comment(ctx, prMega, team.Carol, "Checked the `data/eval.parquet` schema diff and `metrics/eval.csv` column-union table — `wer` dropped across every split. LGTM from eval side! @taylor ready to merge whenever you are."),
+		rb.Comment(ctx, prMega, team.Carol, fmt.Sprintf("Checked the `data/eval.parquet` schema diff and `metrics/eval.csv` column-union table — `wer` dropped across every split. LGTM from eval side! @%s ready to merge whenever you are.", owner)),
 		rb.Comment(ctx, prConflict, team.Alice, "@bob heads up: `main` also created `configs/conflict_target.json` — let's merge #2 first, then resolve this conflict locally with `furl merge main`."),
 		rb.Comment(ctx, prWIP, team.Alice, "Marking this blocked on `ci/cuda-bench` — ping @bob once padding works."),
 		rb.ProtectBranch(ctx, "main", true, false, false),
@@ -339,15 +340,16 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 		return nil, err
 	}
 
+	owner := team.Owner.Handle
 	coreRB, err := env.RecreateRepo(ctx, team.Owner, "furl-core",
-		"Core query planner & manifest schema (paired with taylor/furl-studio for cross-repo PR references)",
+		fmt.Sprintf("Core query planner & manifest schema (paired with %s/furl-studio for cross-repo PR references)", owner),
 		"public",
 	)
 	if err != nil {
 		return nil, err
 	}
 	studioRB, err := env.RecreateRepo(ctx, team.Owner, "furl-studio",
-		"Web & desktop studio frontend depending on taylor/furl-core PRs",
+		fmt.Sprintf("Web & desktop studio frontend depending on %s/furl-core PRs", owner),
 		"public",
 	)
 	if err != nil {
@@ -383,7 +385,7 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 	}
 	prCore1, err := coreRB.OpenPR(ctx, team.Alice,
 		"[Stack 1/3] Add mime & tags columns to manifest index schema",
-		"Base PR of the 3-PR query planner stack.\n\n- Next in stack: #2 (`feat/query-planner`)\n- Frontend consumer: `taylor/furl-studio#1`\n- Replaces closed prototype #4\n\ncc @bob @taylor",
+		fmt.Sprintf("Base PR of the 3-PR query planner stack.\n\n- Next in stack: #2 (`feat/query-planner`)\n- Frontend consumer: `%s/furl-studio#1`\n- Replaces closed prototype #4\n\ncc @bob @%s", owner, owner),
 		"feat/schema-v2", "main", "open — stack 1/3 (base: main)",
 	)
 	if err != nil {
@@ -415,7 +417,7 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 	}
 	prCore3, err := coreRB.OpenPR(ctx, team.Alice,
 		"[Stack 3/3] Expose POST /api/v2/query for furl-studio",
-		"Depends on #1 and #2.\n\nUnblocks the interactive filter bar in `taylor/furl-studio#1` and saved searches in `taylor/furl-studio#2`.\n\ncc @taylor @bob",
+		fmt.Sprintf("Depends on #1 and #2.\n\nUnblocks the interactive filter bar in `%s/furl-studio#1` and saved searches in `%s/furl-studio#2`.\n\ncc @%s @bob", owner, owner, owner),
 		"feat/query-http-api", "feat/query-planner", "open — stack 3/3 (base: feat/query-planner)",
 	)
 	if err != nil {
@@ -442,9 +444,9 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 		coreRB.SetStatus(ctx, cL3, "ci/core", "pending", "Integration suite running...", "https://ci.furl.dev/core/3", team.CIBot),
 		coreRB.ClosePR(ctx, prCore4),
 		coreRB.Comment(ctx, prCore4, team.Bob, "Superseded by #1 — closing this prototype. Thanks for the feedback @alice!"),
-		coreRB.Comment(ctx, prCore1, team.Carol, "Reviewed the schema columns — looks great for `taylor/furl-studio#1`. @taylor good to merge #1 first so #2 can retarget `main`."),
+		coreRB.Comment(ctx, prCore1, team.Carol, fmt.Sprintf("Reviewed the schema columns — looks great for `%s/furl-studio#1`. @%s good to merge #1 first so #2 can retarget `main`.", owner, owner)),
 		coreRB.Comment(ctx, prCore2, team.Alice, "Nice pruning helper @bob! Let's merge right after #1 lands."),
-		coreRB.Comment(ctx, prCore3, team.Bob, "Confirmed contract matches `taylor/furl-studio#1` payload."),
+		coreRB.Comment(ctx, prCore3, team.Bob, fmt.Sprintf("Confirmed contract matches `%s/furl-studio#1` payload.", owner)),
 		coreRB.ProtectBranch(ctx, "main", true, false, false),
 	); err != nil {
 		return nil, err
@@ -466,8 +468,8 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 		return nil, err
 	}
 	prStudio1, err := studioRB.OpenPR(ctx, team.Carol,
-		"Add MIME & tag filter bar backed by taylor/furl-core#3",
-		"Consumes the new query API from `taylor/furl-core#1`, `taylor/furl-core#2`, and `taylor/furl-core#3`.\n\nFollow-up saved views live in #2.\n\ncc @alice @taylor",
+		fmt.Sprintf("Add MIME & tag filter bar backed by %s/furl-core#3", owner),
+		fmt.Sprintf("Consumes the new query API from `%s/furl-core#1`, `%s/furl-core#2`, and `%s/furl-core#3`.\n\nFollow-up saved views live in #2.\n\ncc @alice @%s", owner, owner, owner, owner),
 		"feat/mime-filter-bar", "main", "open — cross-repo consumer of furl-core#3",
 	)
 	if err != nil {
@@ -489,7 +491,7 @@ func seedCrossPRGraph(ctx context.Context, env *Env) (*Result, error) {
 	}
 	if err := firstErr(
 		studioRB.SetStatus(ctx, sF1, "ci/web", "success", "Typecheck + Vitest passed", "https://ci.furl.dev/studio/1", team.CIBot),
-		studioRB.Comment(ctx, prStudio1, team.Alice, "Verified locally against `taylor/furl-core#3` — super snappy! @taylor"),
+		studioRB.Comment(ctx, prStudio1, team.Alice, fmt.Sprintf("Verified locally against `%s/furl-core#3` — super snappy! @%s", owner, owner)),
 		coreRB.Star(ctx, team.Alice),
 		studioRB.Star(ctx, team.Bob),
 	); err != nil {
@@ -566,7 +568,7 @@ func seedBranchProtection(ctx context.Context, env *Env) (*Result, error) {
 	}
 	pr1, err := rb.OpenPR(ctx, team.Bob,
 		"Add on-call runbook via PR (since main blocks direct pushes)",
-		"Created on `exp/unsigned-runbook` because `main` has `require_pr=true`. Ready for `@alice` or `@taylor` to review and merge.\n\nTry also: `release/*` requires `furl commit -S`!",
+		fmt.Sprintf("Created on `exp/unsigned-runbook` because `main` has `require_pr=true`. Ready for `@alice` or `@%s` to review and merge.\n\nTry also: `release/*` requires `furl commit -S`!", team.Owner.Handle),
 		"exp/unsigned-runbook", "main", "open — tests require_pr web merge",
 	)
 	if err != nil {
@@ -658,7 +660,7 @@ func seedLargeTree(ctx context.Context, env *Env) (*Result, error) {
 	}
 	prRef, err := rb.OpenPR(ctx, team.Bob,
 		"Roll out OpenTelemetry instrumentation across all 5 services (+5, ~7, -3 files)",
-		"Wide cross-directory PR touching `services/*`, `web/components/`, `datasets/vision/`, and pruning superseded RFCs/stages.\n\nGreat for testing file-tree navigation, collapsible diffs, and sparse views (`furl clone ... --view dev`).\n\ncc @alice @taylor",
+		fmt.Sprintf("Wide cross-directory PR touching `services/*`, `web/components/`, `datasets/vision/`, and pruning superseded RFCs/stages.\n\nGreat for testing file-tree navigation, collapsible diffs, and sparse views (`furl clone ... --view dev`).\n\ncc @alice @%s", team.Owner.Handle),
 		"feat/otel-telemetry-sweep", "main", "open — wide multi-directory refactor",
 	)
 	if err != nil {

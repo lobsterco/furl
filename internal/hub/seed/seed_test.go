@@ -128,9 +128,11 @@ func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
 		"dist/bundle.zip",
 		"releases/artifact.tar.gz",
 		"paper/report.pdf",
-		"F8_E4M3",     // Safetensors semantic adapter output
-		"checkpoints", // SQLite semantic adapter output
-		"category",    // Parquet semantic adapter output
+		"F8_E4M3",                                  // Safetensors semantic adapter output
+		"checkpoints",                              // SQLite semantic adapter output
+		"category",                                 // Parquet semantic adapter output
+		"Furl Multimodal Training Report v2 - FP8", // PDF /Title metadata intact
+		"-39 percent relative",                     // PDF escaped parentheses text intact
 	} {
 		if !strings.Contains(megaHTML, want) {
 			t.Fatalf("ml-workbench PR #2 HTML missing expected format/check %q", want)

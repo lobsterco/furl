@@ -453,6 +453,11 @@ func makeNotebookBytes(pngBytes, wavBytes []byte, v2 bool) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+func escapePDFText(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `(`, `\(`, `)`, `\)`)
+	return r.Replace(s)
+}
+
 func makePDFBytes(v2 bool) []byte {
 	title := "Furl Multimodal Training Report Draft"
 	producer := "furl-seed-v1"
@@ -475,7 +480,7 @@ func makePDFBytes(v2 bool) []byte {
 	}
 	imgCount := 1
 	if v2 {
-		title = "Furl Multimodal Training Report v2 (FP8)"
+		title = "Furl Multimodal Training Report v2 - FP8"
 		producer = "furl-seed-v2"
 		pages = [][]string{
 			{
@@ -527,7 +532,7 @@ func makePDFBytes(v2 bool) []byte {
 		var rawStream bytes.Buffer
 		rawStream.WriteString("BT /F1 12 Tf 50 740 Td\n")
 		for _, l := range pageLines {
-			fmt.Fprintf(&rawStream, "(%s) Tj 0 -18 Td\n", l)
+			fmt.Fprintf(&rawStream, "(%s) Tj 0 -18 Td\n", escapePDFText(l))
 		}
 		rawStream.WriteString("ET\n")
 

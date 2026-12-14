@@ -115,13 +115,17 @@ type Team struct {
 
 // EnsureTeam creates (or reuses) the 5 standard local dev personas.
 func (e *Env) EnsureTeam(ctx context.Context) (*Team, error) {
+	ownerDisplay := e.PrimaryAdminHandle
+	if ownerDisplay == "taylor" {
+		ownerDisplay = "Taylor Sather"
+	}
 	specs := []struct {
 		handle      string
 		email       string
 		displayName string
 		isAdmin     bool
 	}{
-		{e.PrimaryAdminHandle, e.PrimaryAdminHandle + "@furl.dev", "Taylor Sather", true},
+		{e.PrimaryAdminHandle, e.PrimaryAdminHandle + "@furl.dev", ownerDisplay, true},
 		{"alice", "alice@example.com", "Alice Chen", false},
 		{"bob", "bob@example.com", "Bob Kowalski", false},
 		{"carol", "carol@example.com", "Carol Okafor", false},
