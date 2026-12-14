@@ -141,6 +141,20 @@ func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(megaHTML, "/notebooks/experiment.ipynb\"") && strings.Contains(megaHTML, `<img src="/taylor/ml-workbench/raw/`) {
+		// Verify no <img> tag ever points at the raw .ipynb JSON file!
+		if strings.Contains(megaHTML, `notebooks/experiment.ipynb" style="max-width`) {
+			t.Fatalf("PR #2 rendered a broken <img> pointing directly at raw notebooks/experiment.ipynb")
+		}
+	}
+	if !strings.Contains(megaHTML, `<audio controls src="`) {
+		t.Fatalf("PR #2 missing <audio controls> players for KindAudio sections")
+	}
+	cmpHTML := getHTML("/taylor/ml-workbench/compare/main...feat%2Ffp8-cosine-multimodal")
+	if !strings.Contains(cmpHTML, `<audio controls src="`) || !strings.Contains(cmpHTML, `Pixel Diff`) {
+		t.Fatalf("compare page missing audio or image diff rendering")
+	}
+
 	// 3b. Verify cross-repo PR references & stacked PR list render cleanly.
 	corePulls := getHTML("/taylor/furl-core/pulls")
 	if !strings.Contains(corePulls, "[Stack 1/3]") || !strings.Contains(corePulls, "[Stack 3/3]") {

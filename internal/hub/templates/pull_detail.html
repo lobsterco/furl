@@ -451,6 +451,13 @@
               {{if $sec.DiffImgData}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Pixel Diff</div><img src="{{$sec.DiffImgData}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
             </div>
           </div>
+        {{else if eq $sec.Kind "audio"}}
+          <div style="padding:16px;background:var(--cream);">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;">
+              {{if $sec.OldAudioURL}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Before</div><audio controls src="{{$sec.OldAudioURL}}" style="width:100%;"></audio></div>{{end}}
+              {{if $sec.NewAudioURL}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">After</div><audio controls src="{{$sec.NewAudioURL}}" style="width:100%;"></audio></div>{{end}}
+            </div>
+          </div>
         {{else if eq $sec.Kind "markdown"}}
           <div class="md-body" style="padding:14px 16px;font-size:13.5px;">{{renderMarkdown $sec.Body}}</div>
         {{end}}
