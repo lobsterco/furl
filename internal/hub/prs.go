@@ -815,7 +815,7 @@ func entriesEqual(a, b *manifest.Entry) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Kind == b.Kind &&
+	return a.NormalizedKind() == b.NormalizedKind() &&
 		a.Mode == b.Mode &&
 		a.Size == b.Size &&
 		a.FileHash == b.FileHash &&

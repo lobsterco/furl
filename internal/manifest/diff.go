@@ -177,7 +177,7 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 }
 
 func differs(a, b Entry) bool {
-	return a.Kind != b.Kind ||
+	return a.NormalizedKind() != b.NormalizedKind() ||
 		a.Mode != b.Mode ||
 		a.FileHash != b.FileHash ||
 		a.LinkTarget != b.LinkTarget ||

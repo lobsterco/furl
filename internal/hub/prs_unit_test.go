@@ -31,6 +31,14 @@ func TestFindPathCollisions(t *testing.T) {
 	}
 }
 
+func TestEntriesEqualEmptyAndExplicitFileKind(t *testing.T) {
+	a := &manifest.Entry{Path: "a.txt", Kind: "", Mode: 0o644, Size: 5, FileHash: "deadbeef"}
+	b := &manifest.Entry{Path: "a.txt", Kind: "file", Mode: 0o644, Size: 5, FileHash: "deadbeef"}
+	if !entriesEqual(a, b) {
+		t.Fatal("entriesEqual must treat Kind:\"\" and Kind:\"file\" as equal")
+	}
+}
+
 func TestExtractMentionsCapAndEmailExclusion(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString("email user@example.com should be ignored ")

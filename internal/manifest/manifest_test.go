@@ -374,3 +374,41 @@ func TestIgnoreTreeGitignoreFurlignoreAndPruning(t *testing.T) {
 		t.Fatal(".furl/local.toml must be ignored")
 	}
 }
+
+func TestNormalizedKindEquivalence(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyKind := Entry{Path: "a.txt", Kind: "", Mode: 0o644, Size: 3, FileHash: "abc"}
+	fileKind := Entry{Path: "a.txt", Kind: "file", Mode: 0o644, Size: 3, FileHash: "abc"}
+	symKind := Entry{Path: "a.txt", Kind: "symlink", Mode: 0o777, Size: 3, FileHash: "abc", LinkTarget: "b.txt"}
+
+	if emptyKind.NormalizedKind() != "file" || fileKind.NormalizedKind() != "file" || symKind.NormalizedKind() != "symlink" {
+		t.Fatalf("unexpected NormalizedKind values: %q %q %q", emptyKind.NormalizedKind(), fileKind.NormalizedKind(), symKind.NormalizedKind())
+	}
+	b1, err := Build([]Entry{emptyKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := PersistAll(ctx, st, b1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := Build([]Entry{fileKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := PersistAll(ctx, st, b2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := DiffManifests(ctx, st, &b1.Root, &b2.Root, h1, h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("DiffManifests(Kind:\"\" vs Kind:\"file\") reported changes: %+v", changes)
+	}
+}
