@@ -206,6 +206,7 @@ func runServe() error {
 		Mailer:               mailer,
 		GitHubClientID:       strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
 		GitHubClientSecret:   strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
+		DevAuth:              envBool("HUB_DEV_AUTH", false),
 	})
 	if err != nil {
 		return err

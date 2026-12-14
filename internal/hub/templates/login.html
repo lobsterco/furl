@@ -1,5 +1,44 @@
 {{define "content"}}
-<div style="max-width:440px;margin:24px auto;">
+<div style="max-width:460px;margin:24px auto;">
+  {{if .DevAuth}}
+    <div class="card" style="margin-bottom:18px;background:var(--cream-dark);border-color:var(--navy);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <strong class="display" style="font-size:17px;">Dev Quick Sign-In</strong>
+        <span class="pill pill-yellow">DEV ONLY</span>
+      </div>
+
+      {{if .DevUsers}}
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">One-click existing local accounts:</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;">
+          {{range .DevUsers}}
+            <form method="POST" action="/auth/dev-login" style="margin:0;">
+              <input type="hidden" name="next" value="{{$.Next}}" />
+              <input type="hidden" name="handle" value="{{.Handle}}" />
+              <button type="submit" class="btn btn-sm {{if .IsAdmin}}btn-accent{{end}}" style="padding:5px 10px;font-size:12px;">
+                @{{.Handle}}{{if .IsAdmin}} ★{{end}}
+              </button>
+            </form>
+          {{end}}
+        </div>
+      {{end}}
+
+      <form method="POST" action="/auth/dev-login" style="border-top:1px dashed rgba(20,33,61,0.22);padding-top:12px;">
+        <input type="hidden" name="next" value="{{.Next}}" />
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">Or create / sign into any dev account on the fly (leave blank for random):</div>
+        <div class="grid-2" style="gap:8px;margin-bottom:10px;">
+          <input name="handle" type="text" placeholder="handle (e.g. alice)" class="mono" style="font-size:13px;" />
+          <input name="email" type="email" placeholder="email (auto @furl.dev)" class="mono" style="font-size:13px;" />
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" name="is_admin" style="width:auto;" /> Make admin
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">Instant Dev Sign-In →</button>
+        </div>
+      </form>
+    </div>
+  {{end}}
+
   <div class="card">
     <h1 class="display" style="margin:0 0 6px;font-size:26px;">Sign in to hub.furl.sh</h1>
     <p class="muted" style="margin:0 0 18px;font-size:13.5px;">Use a password, a one-time email magic link{{if .GitHubEnabled}}, or GitHub{{end}}.</p>
@@ -25,7 +64,7 @@
       <input type="hidden" name="next" value="{{.Next}}" />
       <div class="form-row">
         <label class="field-label" for="username">Username or Email</label>
-        <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required autofocus />
+        <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required {{if not .DevAuth}}autofocus{{end}} />
       </div>
       <div class="form-row">
         <div style="display:flex;justify-content:space-between;align-items:baseline;">

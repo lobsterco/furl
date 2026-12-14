@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,6 +111,29 @@ func (s *Server) verifySameOrigin(r *http.Request) bool {
 
 // --- Web Auth Handlers ---
 
+func (s *Server) loginTemplateData(ctx context.Context, next, flash, errMsg, username, needsVerify string) map[string]any {
+	data := map[string]any{
+		"Title":            "Sign in · furl hub",
+		"Next":             next,
+		"Flash":            flash,
+		"Error":            errMsg,
+		"Username":         username,
+		"NeedsVerifyEmail": needsVerify,
+		"GitHubEnabled":    s.githubEnabled(),
+		"InviteOnly":       s.cfg.InviteOnly,
+		"DevAuth":          s.cfg.DevAuth,
+	}
+	if s.cfg.DevAuth {
+		if users, err := s.db.ListUsers(ctx); err == nil {
+			if len(users) > 12 {
+				users = users[:12]
+			}
+			data["DevUsers"] = users
+		}
+	}
+	return data
+}
+
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	if u := userFromContext(r.Context()); u != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -120,13 +144,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	case "password_reset":
 		flash = "Password updated. Please sign in."
 	}
-	s.render(w, r, "login.html", map[string]any{
-		"Title":         "Sign in · furl hub",
-		"Next":          safeNextPath(r.URL.Query().Get("next")),
-		"Flash":         flash,
-		"GitHubEnabled": s.githubEnabled(),
-		"InviteOnly":    s.cfg.InviteOnly,
-	})
+	s.render(w, r, "login.html", s.loginTemplateData(r.Context(), safeNextPath(r.URL.Query().Get("next")), flash, "", "", ""))
 }
 
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
@@ -145,29 +163,95 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	u, err := s.db.GetUserByLogin(r.Context(), login)
 	if err != nil || !VerifyPassword(pw, u.PasswordHash) {
 		w.WriteHeader(http.StatusUnauthorized)
-		s.render(w, r, "login.html", map[string]any{
-			"Title":         "Sign in · furl hub",
-			"Error":         "Invalid username/email or password.",
-			"Username":      login,
-			"Next":          next,
-			"GitHubEnabled": s.githubEnabled(),
-			"InviteOnly":    s.cfg.InviteOnly,
-		})
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Invalid username/email or password.", login, ""))
 		return
 	}
 	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
 		w.WriteHeader(http.StatusForbidden)
-		s.render(w, r, "login.html", map[string]any{
-			"Title":            "Sign in · furl hub",
-			"Error":            "Please verify your email address before signing in. Check your inbox or request a new verification link below.",
-			"NeedsVerifyEmail": u.Email,
-			"Username":         login,
-			"Next":             next,
-			"GitHubEnabled":    s.githubEnabled(),
-			"InviteOnly":       s.cfg.InviteOnly,
-		})
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Please verify your email address before signing in. Check your inbox or request a new verification link below.", login, u.Email))
 		return
 	}
+	if err := s.setSessionCookie(w, r, u.ID); err != nil {
+		http.Error(w, "session error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+// handleDevLogin is ONLY registered when Config.DevAuth is true (local `just dev`).
+// It lets developers switch into an existing account or mint a fresh verified
+// account with any handle/email in one click.
+func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.DevAuth {
+		http.NotFound(w, r)
+		return
+	}
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	next := safeNextPath(r.FormValue("next"))
+	handle := strings.ToLower(strings.TrimSpace(r.FormValue("handle")))
+	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
+	makeAdmin := r.FormValue("is_admin") == "on" || r.FormValue("is_admin") == "true"
+
+	if handle == "" {
+		if email != "" {
+			local, _, _ := strings.Cut(email, "@")
+			handle = sanitizeHandle(local)
+		}
+		if handle == "" {
+			var b [3]byte
+			_, _ = rand.Read(b[:])
+			handle = fmt.Sprintf("dev-%x", b)
+		}
+	}
+	if err := db.ValidateHandle(handle); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Handle must be 2–39 lowercase letters, numbers, underscores, or hyphens.", "", ""))
+		return
+	}
+	if email == "" {
+		email = handle + "@furl.dev"
+	}
+	if !isValidEmail(email) {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Please enter a valid email address (or leave blank to auto-generate).", "", ""))
+		return
+	}
+
+	// If account already exists by handle or email, sign straight in.
+	var u *db.User
+	if existing, err := s.db.GetUserByHandle(r.Context(), handle); err == nil {
+		u = existing
+	} else if existing, err := s.db.GetUserByEmail(r.Context(), email); err == nil {
+		u = existing
+	} else {
+		pwHash, err := HashPassword("dev-quick-login-" + handle)
+		if err != nil {
+			http.Error(w, "password hash error", http.StatusInternalServerError)
+			return
+		}
+		created, err := s.db.CreateUser(r.Context(), db.CreateUserParams{
+			Handle:        handle,
+			Email:         email,
+			EmailVerified: true,
+			DisplayName:   handle,
+			PasswordHash:  pwHash,
+			IsAdmin:       makeAdmin,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Could not create dev user: "+err.Error(), "", ""))
+			return
+		}
+		u = created
+	}
+
 	if err := s.setSessionCookie(w, r, u.ID); err != nil {
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return

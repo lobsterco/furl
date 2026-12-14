@@ -46,6 +46,7 @@ type Config struct {
 	Mailer               Mailer
 	GitHubClientID       string
 	GitHubClientSecret   string
+	DevAuth              bool // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -67,6 +68,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DB == nil {
 		return nil, errors.New("hub: Config.DB is required")
 	}
+	if cfg.DevAuth {
+		baseLower := strings.ToLower(strings.TrimSpace(cfg.BaseURL))
+		if os.Getenv("K_SERVICE") != "" || strings.Contains(baseLower, "furl.sh") {
+			return nil, errors.New("hub: DevAuth cannot be enabled in production")
+		}
+	}
 	secret := cfg.SecretKey
 	if len(secret) < 16 {
 		secret = make([]byte, 32)
@@ -85,6 +92,7 @@ func New(cfg Config) (*Server, error) {
 		"pathEscape":     url.PathEscape,
 		"pathSegments":   escapePathSegments,
 		"renderMentions": renderMentionsHTML,
+		"renderMarkdown": renderMarkdownHTML,
 		"lineClass": func(line string) string {
 			if strings.HasPrefix(line, "+") {
 				return "diff-add"
@@ -93,6 +101,42 @@ func New(cfg Config) (*Server, error) {
 				return "diff-del"
 			}
 			return "diff-ctx"
+		},
+		"rowClass": func(row []string) string {
+			if len(row) == 0 {
+				return ""
+			}
+			switch row[0] {
+			case "+":
+				return "diff-row-add"
+			case "-":
+				return "diff-row-del"
+			case "~":
+				return "diff-row-mod"
+			default:
+				return ""
+			}
+		},
+		"kvOpClass": func(op string) string {
+			switch strings.ToLower(op) {
+			case "add", "+":
+				return "diff-row-add"
+			case "del", "delete", "remove", "-":
+				return "diff-row-del"
+			case "mod", "change", "update", "~":
+				return "diff-row-mod"
+			default:
+				return ""
+			}
+		},
+		"colClass": func(col string) string {
+			if strings.HasPrefix(col, "+ ") {
+				return "diff-col-add"
+			}
+			if strings.HasPrefix(col, "- ") {
+				return "diff-col-del"
+			}
+			return ""
 		},
 		"metaValue": func(m map[string]string, k string) string {
 			if m == nil {
@@ -265,6 +309,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /logout", s.handleLogout)
 	s.mux.HandleFunc("GET /auth/github", s.handleGitHubStart)
 	s.mux.HandleFunc("GET /auth/github/callback", s.handleGitHubCallback)
+	if s.cfg.DevAuth {
+		s.mux.HandleFunc("POST /auth/dev-login", s.handleDevLogin)
+	}
 	s.mux.HandleFunc("GET /device", s.handleDevicePage)
 	s.mux.HandleFunc("POST /device", s.handleDeviceApprove)
 
@@ -291,6 +338,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
 
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
+	s.mux.HandleFunc("POST /markdown/preview", s.handleMarkdownPreview)
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /new", s.handleNewRepoPage)
 	s.mux.HandleFunc("POST /new", s.handleNewRepoSubmit)
@@ -314,7 +362,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{owner}/{repo}/pulls/new", s.handleRepoPullNewPage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pulls", s.handleRepoPullCreate)
 	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}", s.handleRepoPullDetail)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/edit", s.handleRepoPullEdit)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments", s.handleRepoPullComment)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments/{commentID}/edit", s.handleRepoPullCommentEdit)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments/{commentID}/delete", s.handleRepoPullCommentDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/merge", s.handleRepoPullMerge)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/close", s.handleRepoPullClose)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/reopen", s.handleRepoPullReopen)
