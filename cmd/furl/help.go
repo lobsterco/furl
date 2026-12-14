@@ -66,11 +66,12 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"clone": {
 		Synopsis: "furl clone <remote> [dir] [flags]",
-		Summary:  "Clone a remote repository. Applies .furl/views/default.view automatically unless --full, --view, or --only is given.",
+		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Applies .furl/views/default.view automatically unless --full, --view, or --only is given.",
 		Examples: []string{
-			"furl clone r2://my-bucket/proj ./proj",
-			"furl clone gs://my-bucket/proj ./proj --full",
-			"furl clone s3://my-bucket/proj ./proj --view code --branch exp-1",
+			"furl clone https://hub.furl.sh/org/ml-workbench",
+			"furl clone r2://my-bucket/proj --view code",
+			"furl clone gs://my-bucket/proj ./custom-dir --full",
+			"furl clone s3://my-bucket/proj . --branch exp-1",
 		},
 	},
 	"remote": {
