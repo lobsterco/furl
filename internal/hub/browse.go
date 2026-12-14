@@ -33,6 +33,14 @@ type BrowseBranch struct {
 	Protected bool
 }
 
+type BrowseTag struct {
+	Name      string
+	Snapshot  string
+	ShortHash string
+	UpdatedAt time.Time
+	UpdatedBy string
+}
+
 type BrowseEntry struct {
 	Name  string
 	Path  string
@@ -49,8 +57,26 @@ type BrowseCommit struct {
 	Author    string
 	CreatedAt time.Time
 	Signed    bool
+	Tags      []string
 	Meta      map[string]string
 	Statuses  []db.CommitStatus
+}
+
+// Subject returns the first line of the commit message.
+func (c BrowseCommit) Subject() string {
+	msg := strings.ReplaceAll(c.Message, "\r\n", "\n")
+	subj, _, _ := strings.Cut(strings.TrimSpace(msg), "\n")
+	return subj
+}
+
+// Body returns the extended commit message after the first line (trimmed), or "".
+func (c BrowseCommit) Body() string {
+	msg := strings.ReplaceAll(c.Message, "\r\n", "\n")
+	_, rest, ok := strings.Cut(strings.TrimSpace(msg), "\n")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }
 
 type BrowseView struct {
@@ -65,6 +91,7 @@ type RepoBrowseState struct {
 	Snapshot      *manifest.Snapshot
 	SnapshotHash  string
 	Branches      []BrowseBranch
+	Tags          []BrowseTag
 	Entries       []BrowseEntry
 	TotalFiles    int
 	TotalBytes    int64
@@ -133,6 +160,33 @@ func listRepoBranches(ctx context.Context, st store.Store, rules []db.BranchRule
 	return out, nil
 }
 
+func listRepoTags(ctx context.Context, st store.Store) ([]BrowseTag, map[string][]string, error) {
+	refs, err := manifest.ListTags(ctx, st)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	out := make([]BrowseTag, 0, len(refs))
+	bySnap := make(map[string][]string, len(refs))
+	for name, ref := range refs {
+		out = append(out, BrowseTag{
+			Name:      name,
+			Snapshot:  ref.Snapshot,
+			ShortHash: shortHash(ref.Snapshot),
+			UpdatedAt: ref.UpdatedAt,
+			UpdatedBy: ref.UpdatedBy,
+		})
+		bySnap[ref.Snapshot] = append(bySnap[ref.Snapshot], name)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	for k := range bySnap {
+		sort.Strings(bySnap[k])
+	}
+	return out, bySnap, nil
+}
+
 func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, dirPath string, rules []db.BranchRule) (*RepoBrowseState, error) {
 	state := &RepoBrowseState{
 		DirPath: strings.Trim(dirPath, "/"),
@@ -145,7 +199,9 @@ func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, 
 		return nil, err
 	}
 	state.Branches = branches
-	if len(branches) == 0 {
+	tags, _, _ := listRepoTags(ctx, st)
+	state.Tags = tags
+	if len(branches) == 0 && len(tags) == 0 {
 		state.Empty = true
 		return state, nil
 	}
@@ -162,8 +218,16 @@ func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, 
 		}
 	}
 	if snapHash == "" {
+		for _, tg := range tags {
+			if tg.Name == branch {
+				snapHash = tg.Snapshot
+				break
+			}
+		}
+	}
+	if snapHash == "" {
 		// Fall back to first available branch if default doesn't exist yet.
-		if reqRef == "" {
+		if reqRef == "" && len(branches) > 0 {
 			branch = branches[0].Name
 			snapHash = branches[0].Snapshot
 		} else {
@@ -318,6 +382,7 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 	metaKeysSet := map[string]struct{}{}
 	var out []BrowseCommit
 
+	_, tagsBySnap, _ := listRepoTags(ctx, st)
 	for cur != "" && len(out) < limit {
 		if _, dup := seen[cur]; dup {
 			break
@@ -339,6 +404,7 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 			Author:    snap.DisplayAuthor(),
 			CreatedAt: snap.CreatedAt,
 			Signed:    snap.Signature != nil,
+			Tags:      tagsBySnap[cur],
 			Meta:      snap.Meta,
 			Statuses:  statuses,
 		})
@@ -357,10 +423,11 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 }
 
 func findEntryAtRef(ctx context.Context, st store.Store, branch, filePath string) (*manifest.Entry, string, error) {
-	ref, _, err := manifest.ReadRef(ctx, st, branch)
 	snapHash := branch
-	if err == nil {
+	if ref, _, err := manifest.ReadRef(ctx, st, branch); err == nil {
 		snapHash = ref.Snapshot
+	} else if tg, _, terr := manifest.ReadTag(ctx, st, branch); terr == nil {
+		snapHash = tg.Snapshot
 	}
 	snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
 	if err != nil {

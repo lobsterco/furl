@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -222,7 +223,47 @@ type PRComment struct {
 	AuthorID     string
 	AuthorHandle string
 	Body         string
+	SnapshotHash string // immutable snapshot pinned when comment was written (empty for general comments)
+	FilePath     string // non-empty for inline diff comments
+	AnchorKind   string // "" | "line" | "row"
+	Side         string // "" | "old" | "new"
+	LineStart    int
+	LineEnd      int
+	Quote        string // optional code/row excerpt for display in Conversation timeline
 	CreatedAt    time.Time
+}
+
+// IsInline reports whether this comment is anchored to a file/selection in the diff.
+func (c PRComment) IsInline() bool {
+	return c.FilePath != ""
+}
+
+// AnchorLabel returns a concise human-readable range badge such as "L12–15", "old L8", or "Row 3".
+func (c PRComment) AnchorLabel() string {
+	switch c.AnchorKind {
+	case "row":
+		if c.LineEnd > c.LineStart && c.LineStart > 0 {
+			return fmt.Sprintf("Rows %d–%d", c.LineStart, c.LineEnd)
+		}
+		if c.LineStart > 0 {
+			return fmt.Sprintf("Row %d", c.LineStart)
+		}
+		return "Table"
+	case "line":
+		prefix := "L"
+		if c.Side == "old" {
+			prefix = "old L"
+		}
+		if c.LineEnd > c.LineStart && c.LineStart > 0 {
+			return fmt.Sprintf("%s%d–%d", prefix, c.LineStart, c.LineEnd)
+		}
+		if c.LineStart > 0 {
+			return fmt.Sprintf("%s%d", prefix, c.LineStart)
+		}
+		return "File"
+	default:
+		return ""
+	}
 }
 
 type SharedDiff struct {

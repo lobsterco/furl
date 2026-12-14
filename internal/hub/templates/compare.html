@@ -1,20 +1,13 @@
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
-  <h1 class="display mono" style="margin:0;font-size:24px;">
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · Compare
+{{template "repo_header" .}}
+
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+  <div class="display mono" style="font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span>Compare</span>
     {{if .Compare}}<span class="pill">{{.Compare.BaseRef}}</span> … <span class="pill pill-sky">{{.Compare.HeadRef}}</span>{{end}}
-  </h1>
+  </div>
   {{if and .CanWrite .Compare}}
     <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new?base={{.Compare.BaseRef}}&head={{.Compare.HeadRef}}" class="btn btn-primary btn-sm">Open Pull Request →</a>
-  {{end}}
-</div>
-
-<div class="tabs">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab active">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
-  {{if .IsAdmin}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab">Settings &amp; Branches</a>
   {{end}}
 </div>
 
@@ -25,7 +18,7 @@
 {{else}}
   {{if .Compare.MetricDeltas}}
     <div class="card-flat" style="margin-bottom:18px;">
-      <div style="padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-weight:700;font-size:13px;">Commit Metadata / Metrics</div>
+      <div style="padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-weight:700;font-size:13px;">Commit Metadata (<code>-k</code>)</div>
       <table class="tbl">
         <thead><tr><th>Key</th><th>Base</th><th>Head</th></tr></thead>
         <tbody>

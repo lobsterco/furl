@@ -1,32 +1,5 @@
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;margin-bottom:14px;">
-  <div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      <h1 class="display mono" style="margin:0;font-size:26px;">
-        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a>
-      </h1>
-      <span class="pill">{{.Repo.Visibility}}</span>
-      <span class="pill {{if eq .Repo.StorageMode "byobs"}}pill-sky{{else}}pill-teal{{end}}">{{.Repo.StorageMode}}</span>
-    </div>
-    {{if .Repo.Description}}<p class="muted" style="margin:6px 0 0;font-size:14px;">{{.Repo.Description}}</p>{{end}}
-  </div>
-  <div style="display:flex;align-items:center;gap:8px;">
-    <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/star" style="margin:0;">
-      <button type="submit" class="btn btn-sm {{if .Starred}}btn-accent{{end}}">
-        {{if .Starred}}★ Starred{{else}}☆ Star{{end}} <span class="mono">{{.Repo.StarCount}}</span>
-      </button>
-    </form>
-  </div>
-</div>
-
-<div class="tabs">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab {{if eq .ActiveTab "code"}}active{{end}}">Code &amp; Data</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab {{if eq .ActiveTab "pulls"}}active{{end}}">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{if .Browse.Branch}}{{pathEscape .Browse.Branch}}{{else}}{{pathEscape .Repo.DefaultBranch}}{{end}}" class="tab {{if eq .ActiveTab "commits"}}active{{end}}">Commits</a>
-  {{if .IsAdmin}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab {{if eq .ActiveTab "settings"}}active{{end}}">Settings &amp; Branches</a>
-  {{end}}
-</div>
+{{template "repo_header" .}}
 
 {{if .BrowseErr}}
   <div class="alert alert-err">Storage read error: {{.BrowseErr}}</div>
@@ -52,12 +25,18 @@
 {{else}}
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      <select aria-label="Switch branch" style="width:auto;padding:6px 10px;font-weight:700;" class="mono" onchange="window.location='/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/' + encodeURIComponent(this.value)">
+      <select aria-label="Switch branch or tag" style="width:auto;padding:6px 10px;font-weight:700;" class="mono" onchange="window.location='/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/' + encodeURIComponent(this.value)">
         {{range .Browse.Branches}}
           <option value="{{.Name}}" {{if eq .Name $.Browse.Branch}}selected{{end}}>{{.Name}}{{if .Protected}} 🔒{{end}}</option>
         {{end}}
+        {{range .Browse.Tags}}
+          <option value="{{.Name}}" {{if eq .Name $.Browse.Branch}}selected{{end}}>🏷 {{.Name}}</option>
+        {{end}}
       </select>
       <span class="pill">{{len .Browse.Branches}} branch{{if ne (len .Browse.Branches) 1}}es{{end}}</span>
+      {{if .Browse.Tags}}
+        <span class="pill pill-sky">{{len .Browse.Tags}} tag{{if ne (len .Browse.Tags) 1}}s{{end}}</span>
+      {{end}}
       {{if not .Browse.Encrypted}}
         <span class="pill">{{.Browse.TotalFiles}} files · {{formatBytes .Browse.TotalBytes}}</span>
       {{end}}

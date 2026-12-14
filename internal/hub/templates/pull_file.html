@@ -1,0 +1,456 @@
+{{define "content"}}
+{{template "repo_header" .}}
+
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <a href="{{.PRBackURL}}" class="btn btn-sm">← PR #{{.PR.Number}}</a>
+    <span class="muted mono" style="font-size:13px;">{{.PR.Title}}</span>
+  </div>
+  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    {{if .ActiveDiffSnap}}
+      <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink('{{.PermalinkPath}}', this)">Permalink</button>
+      {{if ne .File.Status "deleted"}}
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/raw/{{.ActiveDiffSnap}}/{{pathSegments .File.Path}}" class="btn btn-sm">Raw</a>
+      {{end}}
+    {{end}}
+  </div>
+</div>
+
+{{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
+{{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+
+<div class="card-flat" style="margin-bottom:24px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 16px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
+    <div class="mono" style="font-weight:700;font-size:14.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="pill {{if eq .File.Status "added"}}pill-teal{{else if eq .File.Status "deleted"}}pill-coral{{else}}pill-yellow{{end}}">{{.File.Status}}</span>
+      <span>{{.File.Path}}</span>
+      {{if .ActiveDiffSnap}}
+        <span class="pill" style="font-size:11px;">{{shortHash .ActiveDiffSnap}}</span>
+      {{end}}
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <span class="pill pill-sky">{{.File.Adapter}}</span>
+      <span class="muted mono" style="font-size:12px;">{{.File.Summary}}</span>
+    </div>
+  </div>
+
+  <div style="padding:7px 16px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;" class="muted">
+    <span>Full file view — click or drag any lines/rows (or Shift+click) to comment or copy a permalink.</span>
+    <a href="{{.PRBackURL}}#diff-{{.File.Slug}}" style="text-decoration:underline;font-weight:600;color:var(--navy);">View in PR diff →</a>
+  </div>
+
+  {{range $sec := .File.Sections}}
+    {{if $sec.Title}}
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 16px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;font-weight:700;" class="mono">
+        <span>{{$sec.Title}}</span>
+        {{if $sec.Truncated}}<span class="pill pill-yellow">showing first {{len $sec.Rows}} rows</span>{{end}}
+      </div>
+    {{end}}
+
+    {{if eq $sec.Kind "text"}}
+      <div style="overflow-x:auto;">
+        {{template "diff_text_table" (diffTableData $.File $sec.TextHunks (ne $.User nil))}}
+      </div>
+    {{else if eq $sec.Kind "kv"}}
+      <table class="tbl">
+        <thead><tr><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
+        <tbody>
+          {{range $sec.Items}}
+            <tr class="{{kvOpClass .Op}}">
+              <td class="mono">{{.Op}}</td>
+              <td class="mono" style="font-weight:700;">{{.Key}}</td>
+              <td class="mono muted">{{.OldValue}}</td>
+              <td class="mono">{{.Value}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else if eq $sec.Kind "table"}}
+      <div style="overflow-x:auto;">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th style="width:44px;text-align:center;">#</th>
+              {{range $sec.Columns}}<th class="{{colClass .}}">{{.}}</th>{{end}}
+            </tr>
+          </thead>
+          <tbody>
+            {{range $row := $sec.TableRows}}
+              <tr id="{{$row.AnchorID}}" class="{{$row.RowClass}}" data-diff-row="1" data-file-slug="{{$.File.Slug}}" data-file-path="{{$.File.Path}}" data-row-num="{{$row.RowNum}}" data-row-quote="{{$row.Quote}}" onmousedown="startDiffRowDrag(this, event)" onmouseenter="extendDiffRowDrag(this)">
+                <td class="mono muted" style="font-size:11px;white-space:nowrap;text-align:center;">{{$row.RowNum}}</td>
+                {{range $row.Cells}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}
+              </tr>
+              {{$rowCmts := inlineCommentsAt $.File $row.AnchorKey}}
+              {{if $rowCmts}}
+                <tr class="diff-inline-row"><td colspan="99" class="diff-inline-thread">
+                  {{range $c := $rowCmts}}
+                    <div class="card-flat" style="margin-bottom:8px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
+                        <div>
+                          <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
+                          <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>
+                          · {{timeAgo $c.CreatedAt}}
+                        </div>
+                        <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in PR conversation</a>
+                      </div>
+                      <div class="md-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                    </div>
+                  {{end}}
+                </td></tr>
+              {{end}}
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{else if eq $sec.Kind "image"}}
+      <div style="padding:16px;background:var(--cream);">
+        {{if $sec.DiffPct}}<div style="margin-bottom:10px;"><span class="pill pill-yellow">{{$sec.DiffPct}}</span></div>{{end}}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;">
+          {{if $sec.OldImgURL}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Before</div><img src="{{$sec.OldImgURL}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
+          {{if $sec.NewImgURL}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">After</div><img src="{{$sec.NewImgURL}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
+          {{if $sec.DiffImgData}}<div><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Pixel Diff</div><img src="{{$sec.DiffImgData}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
+        </div>
+      </div>
+    {{else if eq $sec.Kind "markdown"}}
+      <div class="md-body" style="padding:18px 20px;font-size:14.5px;">{{renderMarkdown $sec.Body}}</div>
+    {{end}}
+  {{else}}
+    <div style="padding:16px;" class="muted mono">{{.File.Summary}}</div>
+  {{end}}
+</div>
+
+{{if .User}}
+  <template id="inline-cmt-template">
+    <tr class="diff-inline-composer-row"><td colspan="99" class="diff-inline-thread">
+      <div class="card-flat pr-composer" data-md-editor="inline-active">
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;">
+          <input type="hidden" name="snapshot_hash" value="{{.ActiveDiffSnap}}" />
+          <input type="hidden" name="file_path" value="" />
+          <input type="hidden" name="anchor_kind" value="" />
+          <input type="hidden" name="side" value="" />
+          <input type="hidden" name="line_start" value="" />
+          <input type="hidden" name="line_end" value="" />
+          <input type="hidden" name="quote" value="" />
+          <input type="hidden" name="return_to" value="{{.CurrentPath}}" />
+          <div class="pr-composer-head">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div class="md-tab-group">
+                <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('inline-active', false)">Write</button>
+                <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('inline-active', true)">Preview</button>
+              </div>
+              <span class="pill pill-sky inline-target-label" style="font-size:11px;"></span>
+            </div>
+            <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
+          </div>
+          <textarea name="body" rows="3" placeholder="Comment on this selection..." required></textarea>
+          <div class="md-preview-pane md-body"></div>
+          <div class="pr-composer-foot">
+            <button type="button" class="btn btn-sm" onclick="closeInlineComposer()">Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">Add review comment</button>
+          </div>
+        </form>
+      </div>
+    </td></tr>
+  </template>
+{{end}}
+
+<script>
+  var PR_PERMALINK_BASE = "{{.PermalinkPath}}";
+  var PR_CAN_COMMENT = {{if .User}}true{{else}}false{{end}};
+  var diffSel = null;
+  var isDraggingDiff = false;
+
+  function copyPermalink(pathAndHash, btn) {
+    var full = window.location.origin + pathAndHash;
+    if (btn) copyText(full, btn);
+    else if (navigator.clipboard) navigator.clipboard.writeText(full);
+  }
+
+  function clearDiffSelection() {
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row').forEach(function(el) { el.remove(); });
+    closeInlineComposer();
+    diffSel = null;
+    if (window.location.hash && window.location.hash.indexOf('#diff-') === 0 && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }
+
+  function closeInlineComposer() {
+    document.querySelectorAll('.diff-inline-composer-row').forEach(function(el) { el.remove(); });
+  }
+
+  function lineNumForSide(tr, side) {
+    if (!tr) return 0;
+    return parseInt(side === 'old' ? tr.dataset.oldNum : tr.dataset.newNum, 10) || 0;
+  }
+
+  function resolveSideAndNum(tr, colSide) {
+    if (!tr) return null;
+    var oldN = parseInt(tr.dataset.oldNum, 10) || 0;
+    var newN = parseInt(tr.dataset.newNum, 10) || 0;
+    if (colSide === 'old' && oldN > 0) return { side: 'old', num: oldN };
+    if (colSide === 'new' && newN > 0) return { side: 'new', num: newN };
+    if (newN > 0) return { side: 'new', num: newN };
+    if (oldN > 0) return { side: 'old', num: oldN };
+    return null;
+  }
+
+  function startDiffLineDrag(tr, ev) {
+    if (!tr || (ev && ev.button !== 0)) return;
+    if (ev) ev.preventDefault();
+    var slug = tr.dataset.fileSlug, path = tr.dataset.filePath;
+    if (!slug) return;
+    var colSide = (ev && ev.target && ev.target.dataset && ev.target.dataset.colSide) ? ev.target.dataset.colSide : (tr.dataset.side || 'new');
+    if (ev && ev.shiftKey && diffSel && diffSel.kind === 'line' && diffSel.slug === slug) {
+      var nSame = lineNumForSide(tr, diffSel.side);
+      if (nSame > 0) {
+        applyLineSelection(slug, path, diffSel.side, diffSel.anchor, Math.min(diffSel.anchor, nSame), Math.max(diffSel.anchor, nSame), true, true);
+        return;
+      }
+    }
+    var resolved = resolveSideAndNum(tr, colSide);
+    if (!resolved) return;
+    isDraggingDiff = true;
+    applyLineSelection(slug, path, resolved.side, resolved.num, resolved.num, resolved.num, false, false);
+  }
+
+  function extendDiffLineDrag(tr) {
+    if (!isDraggingDiff || !tr || !diffSel || diffSel.kind !== 'line') return;
+    var n = lineNumForSide(tr, diffSel.side);
+    if (n <= 0) return;
+    applyLineSelection(diffSel.slug, diffSel.path, diffSel.side, diffSel.anchor, Math.min(diffSel.anchor, n), Math.max(diffSel.anchor, n), false, false);
+  }
+
+  function startDiffRowDrag(tr, ev) {
+    if (!tr || (ev && ev.button !== 0)) return;
+    if (ev) ev.preventDefault();
+    var slug = tr.dataset.fileSlug, path = tr.dataset.filePath, num = parseInt(tr.dataset.rowNum, 10) || 0;
+    if (!slug || !num) return;
+    if (ev && ev.shiftKey && diffSel && diffSel.kind === 'row' && diffSel.slug === slug) {
+      applyRowSelection(slug, path, diffSel.anchor, Math.min(diffSel.anchor, num), Math.max(diffSel.anchor, num), true, true);
+      return;
+    }
+    isDraggingDiff = true;
+    applyRowSelection(slug, path, num, num, num, false, false);
+  }
+
+  function extendDiffRowDrag(tr) {
+    if (!isDraggingDiff || !tr || !diffSel || diffSel.kind !== 'row') return;
+    var num = parseInt(tr.dataset.rowNum, 10) || 0;
+    if (!num) return;
+    applyRowSelection(diffSel.slug, diffSel.path, diffSel.anchor, Math.min(diffSel.anchor, num), Math.max(diffSel.anchor, num), false, false);
+  }
+
+  window.addEventListener('mouseup', function() {
+    if (!isDraggingDiff) return;
+    isDraggingDiff = false;
+    if (!diffSel) return;
+    if (diffSel.kind === 'line') {
+      applyLineSelection(diffSel.slug, diffSel.path, diffSel.side, diffSel.anchor, diffSel.start, diffSel.end, true, true);
+    } else if (diffSel.kind === 'row') {
+      applyRowSelection(diffSel.slug, diffSel.path, diffSel.anchor, diffSel.start, diffSel.end, true, true);
+    }
+  });
+
+  function applyLineSelection(slug, path, side, anchor, start, end, showBar, updateHash) {
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row').forEach(function(el) { el.remove(); });
+    if (showBar) closeInlineComposer();
+    diffSel = { kind: 'line', slug: slug, path: path, side: side, anchor: anchor, start: start, end: end };
+    var lastRow = null, quoted = [];
+    document.querySelectorAll('tr[data-diff-line="1"]').forEach(function(row) {
+      var n = lineNumForSide(row, side);
+      if (n >= start && n <= end) {
+        row.classList.add('diff-line-selected');
+        lastRow = row;
+        quoted.push(row.dataset.lineText || '');
+      }
+    });
+    if (!lastRow) return;
+    var prefix = side === 'old' ? 'L' : 'R';
+    var frag = 'diff-' + slug + '-' + prefix + start + (end > start ? '-' + prefix + end : '');
+    if (updateHash && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + frag);
+    }
+    if (!showBar) return;
+    var label = (side === 'old' ? 'old L' : 'L') + start + (end > start ? '–' + end : '');
+    insertSelectionBar(lastRow, 3, path + ' · ' + label, frag, function() {
+      openInlineComposerAfter(lastRow, { filePath: path, anchorKind: 'line', side: side, lineStart: start, lineEnd: end, quote: quoted.join('\n'), label: path + ' · ' + label });
+    }, '+ Comment on ' + label);
+  }
+
+  function applyRowSelection(slug, path, anchor, start, end, showBar, updateHash) {
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row').forEach(function(el) { el.remove(); });
+    if (showBar) closeInlineComposer();
+    diffSel = { kind: 'row', slug: slug, path: path, side: '', anchor: anchor, start: start, end: end };
+    var lastRow = null, quoted = [];
+    document.querySelectorAll('tr[data-diff-row="1"]').forEach(function(row) {
+      var n = parseInt(row.dataset.rowNum, 10) || 0;
+      if (n >= start && n <= end) {
+        row.classList.add('diff-row-selected');
+        lastRow = row;
+        quoted.push(row.dataset.rowQuote || '');
+      }
+    });
+    if (!lastRow) return;
+    var frag = 'diff-' + slug + '-row-' + start + (end > start ? '-' + end : '');
+    if (updateHash && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + frag);
+    }
+    if (!showBar) return;
+    var label = (end > start ? 'Rows ' + start + '–' + end : 'Row ' + start);
+    insertSelectionBar(lastRow, 99, path + ' · ' + label, frag, function() {
+      openInlineComposerAfter(lastRow, { filePath: path, anchorKind: 'row', side: '', lineStart: start, lineEnd: end, quote: quoted.join('\n'), label: path + ' · ' + label });
+    }, '+ Comment on ' + label);
+  }
+
+  function insertSelectionBar(lastRow, colSpan, titleText, frag, onComment, commentLabel) {
+    var barRow = document.createElement('tr');
+    barRow.className = 'diff-sel-bar-row';
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    var bar = document.createElement('div');
+    bar.className = 'diff-sel-bar';
+    var left = document.createElement('span');
+    left.className = 'mono';
+    left.textContent = titleText;
+    var actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '6px';
+    actions.style.alignItems = 'center';
+    if (PR_CAN_COMMENT) {
+      var cmtBtn = document.createElement('button');
+      cmtBtn.type = 'button';
+      cmtBtn.className = 'btn btn-primary btn-sm';
+      cmtBtn.textContent = commentLabel;
+      cmtBtn.onclick = onComment;
+      actions.appendChild(cmtBtn);
+    }
+    var linkBtn = document.createElement('button');
+    linkBtn.type = 'button';
+    linkBtn.className = 'btn btn-sm';
+    linkBtn.textContent = 'Copy permalink';
+    linkBtn.onclick = function() { copyPermalink(PR_PERMALINK_BASE + '#' + frag, linkBtn); };
+    actions.appendChild(linkBtn);
+    var clrBtn = document.createElement('button');
+    clrBtn.type = 'button';
+    clrBtn.className = 'btn btn-sm';
+    clrBtn.textContent = '×';
+    clrBtn.title = 'Clear selection';
+    clrBtn.onclick = clearDiffSelection;
+    actions.appendChild(clrBtn);
+    bar.appendChild(left);
+    bar.appendChild(actions);
+    td.appendChild(bar);
+    barRow.appendChild(td);
+    lastRow.insertAdjacentElement('afterend', barRow);
+  }
+
+  function openInlineComposerAfter(targetRow, opts) {
+    closeInlineComposer();
+    var tpl = document.getElementById('inline-cmt-template');
+    if (!tpl || !targetRow) return;
+    var frag = tpl.content.cloneNode(true);
+    var row = frag.querySelector('tr');
+    var form = row.querySelector('form');
+    form.querySelector('input[name="file_path"]').value = opts.filePath || '';
+    form.querySelector('input[name="anchor_kind"]').value = opts.anchorKind || 'line';
+    form.querySelector('input[name="side"]').value = opts.side || '';
+    form.querySelector('input[name="line_start"]').value = String(opts.lineStart || 0);
+    form.querySelector('input[name="line_end"]').value = String(opts.lineEnd || 0);
+    form.querySelector('input[name="quote"]').value = opts.quote || '';
+    row.querySelector('.inline-target-label').textContent = opts.label || opts.filePath;
+    var insertAfter = targetRow;
+    if (insertAfter.nextElementSibling && insertAfter.nextElementSibling.classList.contains('diff-sel-bar-row')) {
+      insertAfter = insertAfter.nextElementSibling;
+    }
+    insertAfter.insertAdjacentElement('afterend', row);
+    var ta = row.querySelector('textarea');
+    if (ta) ta.focus();
+  }
+
+  function setMarkdownTab(editorKey, showPreview) {
+    var root = document.querySelector('[data-md-editor="' + editorKey + '"]');
+    if (!root) return;
+    var ta = root.querySelector('textarea');
+    var pane = root.querySelector('.md-preview-pane');
+    var wBtn = root.querySelector('[data-md-tab="write"]');
+    var pBtn = root.querySelector('[data-md-tab="preview"]');
+    if (wBtn) wBtn.classList.toggle('active', !showPreview);
+    if (pBtn) pBtn.classList.toggle('active', showPreview);
+    if (!showPreview) {
+      if (pane) pane.style.display = 'none';
+      if (ta) { ta.style.display = 'block'; ta.focus(); }
+      return;
+    }
+    if (ta) ta.style.display = 'none';
+    if (pane) {
+      pane.style.display = 'block';
+      pane.innerHTML = '<p class="muted" style="margin:0;font-size:13px;">Rendering preview…</p>';
+      var params = new URLSearchParams();
+      params.set('body', ta ? ta.value : '');
+      fetch('/markdown/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString()
+      }).then(function(r) {
+        if (!r.ok) throw new Error('preview failed');
+        return r.text();
+      }).then(function(html) {
+        pane.innerHTML = html;
+      }).catch(function() {
+        pane.innerHTML = '<p class="muted" style="margin:0;font-size:13px;">Could not render preview.</p>';
+      });
+    }
+  }
+
+  (function() {
+    var hash = (window.location.hash || '').replace(/^#/, '');
+    var mLine = hash.match(/^diff-([0-9a-f]{8})-([LR])(\d+)(?:-[LR](\d+))?$/);
+    if (mLine) {
+      var slug = mLine[1], side = mLine[2] === 'L' ? 'old' : 'new';
+      var a = parseInt(mLine[3], 10), b = mLine[4] ? parseInt(mLine[4], 10) : a;
+      var s = Math.min(a, b), e = Math.max(a, b);
+      var target = null;
+      document.querySelectorAll('tr[data-diff-line="1"]').forEach(function(row) {
+        if (!target && lineNumForSide(row, side) === s) target = row;
+      });
+      if (target) {
+        applyLineSelection(slug, target.dataset.filePath, side, s, s, e, true, false);
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    } else {
+      var mRow = hash.match(/^diff-([0-9a-f]{8})-row-(\d+)(?:-(\d+))?$/);
+      if (mRow) {
+        var rSlug = mRow[1];
+        var rA = parseInt(mRow[2], 10), rB = mRow[3] ? parseInt(mRow[3], 10) : rA;
+        var rS = Math.min(rA, rB), rE = Math.max(rA, rB);
+        var rEl = document.getElementById('diff-' + rSlug + '-row-' + rS);
+        if (rEl) {
+          applyRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, true, false);
+          rEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    }
+
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && diffSel) {
+        clearDiffSelection();
+        return;
+      }
+      if (e.key !== 'y' || e.metaKey || e.ctrlKey || e.altKey) return;
+      var tag = (e.target && e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+      if (PR_PERMALINK_BASE && window.history && window.history.replaceState) {
+        e.preventDefault();
+        window.history.replaceState(null, '', PR_PERMALINK_BASE + window.location.hash);
+      }
+    });
+  })();
+</script>
+{{end}}

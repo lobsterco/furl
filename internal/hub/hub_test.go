@@ -1188,6 +1188,115 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 		t.Fatalf("expected 0 comments after delete, got %d", len(cmtsAfter))
 	}
 
+	// 3d. Stable commit-pinned PR URL (/pull/1/commits/{hash}) & inline selection comments (code line + CSV row).
+	pinURL := ts.URL + "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot
+	pinReq, _ := http.NewRequest(http.MethodGet, pinURL, nil)
+	pinReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	pinResp, err := ts.Client().Do(pinReq)
+	if err != nil || pinResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET pinned commit PR = (%v, %v)", err, pinResp.StatusCode)
+	}
+	pinHTML, _ := io.ReadAll(pinResp.Body)
+	_ = pinResp.Body.Close()
+	if !strings.Contains(string(pinHTML), "All commits") || !strings.Contains(string(pinHTML), "active-commit") || !strings.Contains(string(pinHTML), "train.py") {
+		t.Fatalf("pinned PR page missing expected commit filter/diff")
+	}
+	bogusPinReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1/commits/deadbeef00000000", nil)
+	bogusPinReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	bogusPinResp, _ := ts.Client().Do(bogusPinReq)
+	_ = bogusPinResp.Body.Close()
+	if bogusPinResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bogus pinned snapshot = %d, want 404", bogusPinResp.StatusCode)
+	}
+
+	inlineForm := url.Values{
+		"body":          {"Nice script! <script>bad()</script>"},
+		"snapshot_hash": {prEdited.HeadSnapshot},
+		"file_path":     {"train.py"},
+		"anchor_kind":   {"line"},
+		"side":          {"new"},
+		"line_start":    {"1"},
+		"line_end":      {"1"},
+		"quote":         {"+print('hello reef')"},
+	}
+	inReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments", strings.NewReader(inlineForm.Encode()))
+	inReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	inReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	inResp, err := noRedir.Do(inReq)
+	if err != nil || inResp.StatusCode != http.StatusSeeOther || !strings.Contains(inResp.Header.Get("Location"), "#diff-") {
+		t.Fatalf("inline comment redirect = (%v, %v, loc=%q)", err, inResp.StatusCode, inResp.Header.Get("Location"))
+	}
+	_ = inResp.Body.Close()
+
+	pinReq2, _ := http.NewRequest(http.MethodGet, pinURL+"?scope=all", nil)
+	pinReq2.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	pinResp2, _ := ts.Client().Do(pinReq2)
+	pinHTML2Bytes, _ := io.ReadAll(pinResp2.Body)
+	_ = pinResp2.Body.Close()
+	pinHTML2 := string(pinHTML2Bytes)
+	for _, want := range []string{"Nice script!", "train.py · L1", "in conversation", "diff-quote-box", "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot} {
+		if !strings.Contains(pinHTML2, want) {
+			t.Fatalf("PR page with inline comment missing %q", want)
+		}
+	}
+	if strings.Contains(pinHTML2, "<script>bad()</script>") {
+		t.Fatalf("inline comment XSS not escaped")
+	}
+
+	// 3e. Dedicated full-screen PR file page (/pull/1/file/<path> and commit-pinned /commits/<snap>/file/<path>).
+	fullReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1/file/train.py", nil)
+	fullReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	fullResp, err := ts.Client().Do(fullReq)
+	if err != nil || fullResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /pull/1/file/train.py = (%v, %v)", err, fullResp.StatusCode)
+	}
+	fullHTML, _ := io.ReadAll(fullResp.Body)
+	_ = fullResp.Body.Close()
+	for _, want := range []string{"diff-code-tbl", "hello reef", "Nice script!", "PR #1", "Full file view", prEdited.HeadSnapshot} {
+		if !strings.Contains(string(fullHTML), want) {
+			t.Fatalf("/pull/1/file/train.py missing %q", want)
+		}
+	}
+	pinFileReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1/commits/"+prEdited.HeadSnapshot+"/file/train.py?scope=all", nil)
+	pinFileReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	pinFileResp, err := ts.Client().Do(pinFileReq)
+	if err != nil || pinFileResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET commit-pinned /file/train.py = (%v, %v)", err, pinFileResp.StatusCode)
+	}
+	_ = pinFileResp.Body.Close()
+
+	missFullReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1/file/nope.py", nil)
+	missFullReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	missFullResp, _ := ts.Client().Do(missFullReq)
+	_ = missFullResp.Body.Close()
+	if missFullResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing /file/nope.py = %d, want 404", missFullResp.StatusCode)
+	}
+
+	// 3f. Tags (`refs/tags/*`) resolve in /tree/<tag>, /commits/<tag>, and display as pills on PRs & Commits.
+	tagPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/taylor/reef/refs/tags/v0.1.0",
+		strings.NewReader(`{"snapshot":"`+prEdited.HeadSnapshot+`","updated_by":"taylor"}`))
+	tagPut.Header.Set("Authorization", "Bearer "+tTok)
+	tagPut.Header.Set("If-None-Match", "*")
+	tagResp, err := ts.Client().Do(tagPut)
+	if err != nil || (tagResp.StatusCode != http.StatusOK && tagResp.StatusCode != http.StatusCreated) {
+		t.Fatalf("PUT tag v0.1.0 = (%v, %v)", err, tagResp.StatusCode)
+	}
+	_ = tagResp.Body.Close()
+	for _, path := range []string{"/taylor/reef/pull/1", "/taylor/reef/tree/v0.1.0", "/taylor/reef/commits/v0.1.0"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+		resp, err := ts.Client().Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = (%v, %v)", path, err, resp.StatusCode)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !strings.Contains(string(body), "v0.1.0") {
+			t.Fatalf("GET %s missing tag v0.1.0", path)
+		}
+	}
+
 	// 4. Merge PR #1 into protected main with delete_branch=on!
 	mReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/merge", strings.NewReader("delete_branch=on"))
 	mReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
