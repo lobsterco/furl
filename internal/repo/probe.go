@@ -99,12 +99,13 @@ func probeHubStore(ctx context.Context, rc workspace.RemoteConfig, st store.Stor
 	return rep
 }
 
-// ProbeRemoteStore runs the 5-step live compatibility probe against st:
+// ProbeRemoteStore runs the 6-step live compatibility probe against st:
 //  1. auth & bucket access (missing key returns ErrNotFound, not ErrNoBucket/ErrPermissionDenied)
 //  2. create-once (PutIfAbsent succeeds once, duplicate returns ErrAlreadyExists)
 //  3. CAS update (CompareAndSwap with valid ETag succeeds, stale ETag & missing key return ErrPreconditionFailed)
 //  4. range read (GetRange returns exact middle byte slice)
-//  5. cleanup (Delete removes probe object cleanly, deferred even on partial failure)
+//  5. offset list (ListAfter excludes startAfter key and returns the next key)
+//  6. cleanup (Delete removes both probe objects cleanly, deferred even on partial failure)
 func ProbeRemoteStore(ctx context.Context, uri string, st store.Store) *ProbeReport {
 	started := time.Now()
 	rep := &ProbeReport{URI: uri}
@@ -112,17 +113,23 @@ func ProbeRemoteStore(ctx context.Context, uri string, st store.Store) *ProbeRep
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	tag := hex.EncodeToString(rnd[:])
-	probeKey := ".furl-probe-" + tag
+	probePrefix := ".furl-probe-" + tag
+	probeKey := probePrefix + "-a"
+	probeKey2 := probePrefix + "-b"
 	missingKey := ".furl-probe-missing-" + tag
 
 	created := false
+	created2 := false
 	createdMissing := false
 	defer func() {
-		if created || createdMissing {
+		if created || created2 || createdMissing {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if created {
 				_ = st.Delete(cleanCtx, probeKey)
+			}
+			if created2 {
+				_ = st.Delete(cleanCtx, probeKey2)
 			}
 			if createdMissing {
 				_ = st.Delete(cleanCtx, missingKey)
@@ -231,17 +238,57 @@ func ProbeRemoteStore(ctx context.Context, uri string, st store.Store) *ProbeRep
 		return rep
 	}
 
-	// 5. Delete cleanup.
+	// 5. Offset list (ListAfter uses exclusive StartAfter / StartOffset semantics).
+	t0 = time.Now()
+	payload3 := []byte("furl-probe-listing-target")
+	_, err = st.PutIfAbsent(ctx, probeKey2, bytes.NewReader(payload3))
+	if err == nil {
+		created2 = true
+		listPrefix := ".furl-probe-" + tag
+		var listed []store.ObjectInfo
+		listed, err = st.ListAfter(ctx, listPrefix, probeKey)
+		if err == nil {
+			var gotSelf, gotSecond bool
+			var keys []string
+			for _, obj := range listed {
+				keys = append(keys, obj.Key)
+				if obj.Key == probeKey {
+					gotSelf = true
+				}
+				if obj.Key == probeKey2 {
+					gotSecond = true
+				}
+			}
+			if gotSelf || !gotSecond {
+				err = fmt.Errorf("ListAfter(%q, %q) = %v, want %q without %q", listPrefix, probeKey, keys, probeKey2, probeKey)
+			}
+		}
+	}
+	if !record("offset list (StartAfter)", t0, "exclusive cursor verified", err) {
+		rep.DurationMS = time.Since(started).Milliseconds()
+		return rep
+	}
+
+	// 6. Delete cleanup.
 	t0 = time.Now()
 	err = st.Delete(ctx, probeKey)
 	if err == nil {
 		created = false
-		checkRC, _, gerr := st.Get(ctx, probeKey)
-		if checkRC != nil {
-			_ = checkRC.Close()
+		err = st.Delete(ctx, probeKey2)
+		if err == nil {
+			created2 = false
 		}
-		if !errors.Is(gerr, store.ErrNotFound) {
-			err = fmt.Errorf("probe object still readable after Delete: %v", gerr)
+	}
+	if err == nil {
+		for _, key := range []string{probeKey, probeKey2} {
+			checkRC, _, gerr := st.Get(ctx, key)
+			if checkRC != nil {
+				_ = checkRC.Close()
+			}
+			if !errors.Is(gerr, store.ErrNotFound) {
+				err = fmt.Errorf("probe object %s still readable after Delete: %v", key, gerr)
+				break
+			}
 		}
 	}
 	if !record("cleanup (Delete)", t0, "0 leftover objects", err) {

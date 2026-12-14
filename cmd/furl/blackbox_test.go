@@ -814,6 +814,109 @@ func TestBlackBoxMultiRemoteCLI(t *testing.T) {
 	}
 }
 
+// TestBlackBoxWatchBranchFilterAndExec verifies `furl watch --branch` filtering,
+// `--exec` FURL_EVENT_* environment variables, hook output isolation under
+// `--json`, and --once failure reporting.
+func TestBlackBoxWatchBranchFilterAndExec(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	remoteDir := filepath.Join(tmp, "remote")
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, repoDir, nil, "init", "file://"+remoteDir)
+
+	writeDemoFile(t, repoDir, "a.txt", "v1\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "-m", "main one")
+	mustFurl(t, bin, repoDir, nil, "push")
+
+	expDir := strings.TrimSpace(mustFurl(t, bin, repoDir, nil, "branch", "new", "exp/one"))
+	writeDemoFile(t, expDir, "exp.txt", "exp\n")
+	mustFurl(t, bin, expDir, nil, "commit", "-m", "exp one")
+	mustFurl(t, bin, expDir, nil, "push")
+
+	hookFile := filepath.Join(tmp, "hook.env")
+	hookCmd := "env | grep '^FURL_EVENT_' > '" + hookFile + "'; echo hook-noise"
+	out, errOut, err := runFurl(t, bin, repoDir, nil,
+		"watch", "--branch", "exp/*", "--once", "--json", "--exec", hookCmd)
+	if err != nil {
+		t.Fatalf("watch --branch exp/* --exec failed: %v\nstdout=%s\nstderr=%s", err, out, errOut)
+	}
+	if strings.Contains(out, "hook-noise") {
+		t.Fatalf("hook stdout leaked into --json stdout:\n%s", out)
+	}
+	if !strings.Contains(errOut, "hook-noise") {
+		t.Fatalf("expected hook stdout routed to stderr when --json is set, stderr=%q", errOut)
+	}
+	var ev repo.Event
+	if jerr := json.Unmarshal([]byte(strings.TrimSpace(out)), &ev); jerr != nil {
+		t.Fatalf("watch --json output is not valid JSON: %v\n%s", jerr, out)
+	}
+	if ev.Branch != "exp/one" || ev.Message != "exp one" {
+		t.Fatalf("unexpected filtered event: %+v", ev)
+	}
+
+	envRaw, err := os.ReadFile(hookFile)
+	if err != nil {
+		t.Fatalf("hook env file missing: %v", err)
+	}
+	envMap := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(envRaw)), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	for _, key := range []string{
+		"FURL_EVENT_ID", "FURL_EVENT_TYPE", "FURL_EVENT_BRANCH", "FURL_EVENT_BEFORE",
+		"FURL_EVENT_AFTER", "FURL_EVENT_AUTHOR", "FURL_EVENT_MESSAGE",
+		"FURL_EVENT_TIMESTAMP", "FURL_EVENT_JSON",
+	} {
+		if _, ok := envMap[key]; !ok {
+			t.Fatalf("hook env missing %s; got %v", key, envMap)
+		}
+	}
+	if envMap["FURL_EVENT_ID"] != ev.ID || envMap["FURL_EVENT_TYPE"] != "push" ||
+		envMap["FURL_EVENT_BRANCH"] != "exp/one" || envMap["FURL_EVENT_MESSAGE"] != "exp one" ||
+		envMap["FURL_EVENT_AFTER"] != ev.After {
+		t.Fatalf("unexpected hook env values: %v", envMap)
+	}
+	var envJSON repo.Event
+	if jerr := json.Unmarshal([]byte(envMap["FURL_EVENT_JSON"]), &envJSON); jerr != nil {
+		t.Fatalf("FURL_EVENT_JSON invalid: %v (%q)", jerr, envMap["FURL_EVENT_JSON"])
+	}
+	if envJSON.ID != ev.ID || envJSON.Branch != "exp/one" {
+		t.Fatalf("FURL_EVENT_JSON mismatch: %+v vs %+v", envJSON, ev)
+	}
+
+	// Cursor advanced past skipped main event: re-poll yields no events.
+	againOut, againErr, err := runFurl(t, bin, repoDir, nil, "watch", "--once", "--json")
+	if err != nil || strings.TrimSpace(againOut) != "" {
+		t.Fatalf("expected no events on second watch poll, err=%v stdout=%q stderr=%q", err, againOut, againErr)
+	}
+
+	// A failing hook in --once mode returns an error while stdout stays valid JSON.
+	writeDemoFile(t, repoDir, "a.txt", "v2\n")
+	mustFurl(t, bin, repoDir, nil, "commit", "-m", "main two")
+	mustFurl(t, bin, repoDir, nil, "push")
+	failOut, failErr, err := runFurl(t, bin, repoDir, nil,
+		"watch", "--branch", "main", "--once", "--json", "--exec", "echo hook-fail >&2; exit 7")
+	if err == nil {
+		t.Fatalf("expected --once hook failure to return an error; stdout=%q stderr=%q", failOut, failErr)
+	}
+	var failEv repo.Event
+	if jerr := json.Unmarshal([]byte(strings.TrimSpace(failOut)), &failEv); jerr != nil {
+		t.Fatalf("failed-hook --json stdout is not valid JSON: %v\n%s", jerr, failOut)
+	}
+	if failEv.Branch != "main" || failEv.Message != "main two" {
+		t.Fatalf("unexpected failed-hook event: %+v", failEv)
+	}
+	if !strings.Contains(failErr, "warning: watch hook failed") || !strings.Contains(failErr, "hook-fail") {
+		t.Fatalf("expected clear hook failure warning on stderr, got %q", failErr)
+	}
+}
+
 // TestBlackBoxIdentityIgnoreSettingsAndYesConfirmations exercises the dedicated
 // validated `identity`, `ignore`, read-only `settings` interfaces (confirming
 // generic `config` is dropped), and `-y, --yes` confirmation guards on `clean`.
@@ -1060,8 +1163,8 @@ func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
 		t.Fatalf("probe --json invalid JSON: %v\n%s", err, jsonOut)
 	}
-	if !rep.Compatible || len(rep.Checks) != 5 {
-		t.Fatalf("expected compatible 5-check JSON probe report, got %+v", rep)
+	if !rep.Compatible || len(rep.Checks) != 6 {
+		t.Fatalf("expected compatible 6-check JSON probe report, got %+v", rep)
 	}
 
 	// Failing probe exits non-zero AND emits valid JSON with compatible=false when --json is set.
