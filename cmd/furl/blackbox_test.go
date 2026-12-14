@@ -1302,3 +1302,61 @@ func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
 		t.Fatalf("unexpected colored protected-branch push hint:\n%s", pushHint)
 	}
 }
+
+func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
+	cases := []struct {
+		remote string
+		want   string
+	}{
+		{"https://hub.furl.sh/taylor/ml-workbench", "ml-workbench"},
+		{"https://hub.furl.dev:24100/taylor/ml-workbench/", "ml-workbench"},
+		{"https://hub.furl.sh/taylor/ml-workbench.furl", "ml-workbench"},
+		{"hub://hub.furl.sh/taylor/demo-repo", "demo-repo"},
+		{"r2://my-bucket/projects/atlas/", "atlas"},
+		{"r2://my-bucket", "my-bucket"},
+		{"s3://bucket-name/a/b/dataset.furl", "dataset"},
+		{"gs://gcs-bucket/vision", "vision"},
+		{"file:///tmp/remotes/my-repo", "my-repo"},
+		{"/tmp/remotes/local-repo/", "local-repo"},
+	}
+	for _, tc := range cases {
+		got, err := defaultCloneDir(tc.remote)
+		if err != nil || got != tc.want {
+			t.Fatalf("defaultCloneDir(%q) = (%q, %v), want (%q, nil)", tc.remote, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "/", ".", "..", "file:///", "https://hub.furl.sh/only-owner"} {
+		if got, err := defaultCloneDir(bad); err == nil {
+			t.Fatalf("expected defaultCloneDir(%q) to fail, got %q", bad, got)
+		}
+	}
+
+	// End-to-end compiled binary: `furl clone <remote> --full` without [dir]
+	// MUST create ./ml-workbench/ and leave the parent cwd untouched!
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	remoteDir := filepath.Join(tmp, "remotes", "ml-workbench")
+	srcDir := filepath.Join(tmp, "src")
+	_ = os.MkdirAll(srcDir, 0o755)
+	mustFurl(t, bin, srcDir, nil, "init", "file://"+remoteDir)
+	writeDemoFile(t, srcDir, "README.md", "# ML Workbench\n")
+	mustFurl(t, bin, srcDir, nil, "commit", "init")
+	mustFurl(t, bin, srcDir, nil, "push")
+
+	parentDir := filepath.Join(tmp, "workspace")
+	_ = os.MkdirAll(parentDir, 0o755)
+	out := mustFurl(t, bin, parentDir, nil, "clone", "file://"+remoteDir, "--full")
+	if !strings.Contains(out, filepath.Join(parentDir, "ml-workbench")) {
+		t.Fatalf("unexpected clone output: %q", out)
+	}
+	// Files must live inside parentDir/ml-workbench, NOT dumped into parentDir!
+	if _, err := os.Stat(filepath.Join(parentDir, "ml-workbench", "README.md")); err != nil {
+		t.Fatalf("expected README.md inside ml-workbench/: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(parentDir, "README.md")); !os.IsNotExist(err) {
+		t.Fatalf("clone leaked README.md into current directory! err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(parentDir, ".furl")); !os.IsNotExist(err) {
+		t.Fatalf("clone leaked .furl/ into current directory! err=%v", err)
+	}
+}
