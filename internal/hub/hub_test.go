@@ -664,7 +664,7 @@ func TestHubAdminEmailsBootstrapAndAdminToggle(t *testing.T) {
 		ManagedStore: blobRoot,
 		SecretKey:    []byte("admin-bootstrap-test-secret-32b!!"),
 		InviteOnly:   true,
-		AdminEmails:  []string{"fivetentaylor@gmail.com", "taylor@lobstercomputer.com"},
+		AdminEmails:  []string{"alt-admin@example.org", "admin@example.com"},
 	})
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
@@ -684,7 +684,7 @@ func TestHubAdminEmailsBootstrapAndAdminToggle(t *testing.T) {
 
 	// 2. Allowlisted email registers first user with NO invite and becomes admin!
 	r2, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
-		strings.NewReader("handle=taylor&email=Taylor@LobsterComputer.com&password=mychosenpassword"))
+		strings.NewReader("handle=taylor&email=Admin@Example.com&password=mychosenpassword"))
 	if err != nil || r2.StatusCode != http.StatusSeeOther {
 		t.Fatalf("admin email bootstrap = (%v, %v), want 303", err, r2.StatusCode)
 	}
@@ -705,7 +705,7 @@ func TestHubAdminEmailsBootstrapAndAdminToggle(t *testing.T) {
 
 	// 3. After first user exists, unverified /register CANNOT spoof the second admin email without an invite!
 	r3, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
-		strings.NewReader("handle=spoofer&email=fivetentaylor@gmail.com&password=password1234"))
+		strings.NewReader("handle=spoofer&email=alt-admin@example.org&password=password1234"))
 	if err != nil || r3.StatusCode != http.StatusForbidden {
 		t.Fatalf("post-bootstrap spoof attempt = (%v, %v), want 403", err, r3.StatusCode)
 	}
@@ -798,7 +798,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 		SecretKey:            []byte("email-auth-test-secret-key-32b!!"),
 		InviteOnly:           true,
 		RequireVerifiedEmail: true,
-		AdminEmails:          []string{"taylor@lobstercomputer.com", "fivetentaylor@gmail.com"},
+		AdminEmails:          []string{"admin@example.com", "alt-admin@example.org"},
 		Mailer:               mailer,
 	})
 	if err != nil {
@@ -812,7 +812,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 	// 1. Register allowlisted admin email when RequireVerifiedEmail=true:
 	//    allowed without invite, starts unverified + non-admin until email link clicked.
 	regResp, err := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
-		strings.NewReader("handle=taylor&email=taylor@lobstercomputer.com&password=initialpass123"))
+		strings.NewReader("handle=taylor&email=admin@example.com&password=initialpass123"))
 	if err != nil || regResp.StatusCode != http.StatusOK {
 		t.Fatalf("register = (%v, %v), want 200 Check your inbox", err, regResp.StatusCode)
 	}
@@ -847,7 +847,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 
 	// Unverified account must NOT receive a magic link (prevents blessing an unverified password).
 	unvMagic, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
-		strings.NewReader("email=taylor@lobstercomputer.com"))
+		strings.NewReader("email=admin@example.com"))
 	if unvMagic.StatusCode != http.StatusOK || mailer.count() != 1 {
 		t.Fatalf("unverified magic request: status=%d mails=%d (want 200, 1)", unvMagic.StatusCode, mailer.count())
 	}
@@ -855,7 +855,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 
 	// After first user exists, another allowlisted admin email CANNOT be pre-registered without an invite!
 	squatResp, _ := noRedir.Post(ts.URL+"/register", "application/x-www-form-urlencoded",
-		strings.NewReader("handle=squatter&email=fivetentaylor@gmail.com&password=evilpassword123"))
+		strings.NewReader("handle=squatter&email=alt-admin@example.org&password=evilpassword123"))
 	if squatResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("post-bootstrap admin email squatting = %d, want 403", squatResp.StatusCode)
 	}
@@ -928,7 +928,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 	_ = enumResp.Body.Close()
 
 	magicReq, _ := noRedir.Post(ts.URL+"/auth/magic/request", "application/x-www-form-urlencoded",
-		strings.NewReader("email=taylor@lobstercomputer.com"))
+		strings.NewReader("email=admin@example.com"))
 	if magicReq.StatusCode != http.StatusOK || mailer.count() != 3 {
 		t.Fatalf("valid email magic request: status=%d mails=%d", magicReq.StatusCode, mailer.count())
 	}
@@ -955,7 +955,7 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 
 	// 4. Forgot / Reset Password invalidates old sessions and activates new password.
 	fpResp, _ := noRedir.Post(ts.URL+"/forgot-password", "application/x-www-form-urlencoded",
-		strings.NewReader("email=taylor@lobstercomputer.com"))
+		strings.NewReader("email=admin@example.com"))
 	if fpResp.StatusCode != http.StatusOK || mailer.count() != 4 {
 		t.Fatalf("forgot password: status=%d mails=%d", fpResp.StatusCode, mailer.count())
 	}
