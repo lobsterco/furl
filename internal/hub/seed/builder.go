@@ -302,6 +302,7 @@ func (rb *RepoBuilder) Commit(ctx context.Context, branch string, author *db.Use
 		}
 		entries = append(entries, manifest.Entry{
 			Path:     p,
+			Kind:     "file",
 			Mode:     mode,
 			Size:     sz,
 			FileHash: chunk.Hex(fileHash),

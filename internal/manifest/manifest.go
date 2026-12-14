@@ -42,6 +42,15 @@ type Entry struct {
 // IsSymlink reports whether the entry is a symbolic link.
 func (e Entry) IsSymlink() bool { return e.Kind == "symlink" }
 
+// NormalizedKind returns the canonical entry kind ("file" when Kind is empty,
+// matching the omitempty JSON contract in docs/03-manifest-and-snapshots.md).
+func (e Entry) NormalizedKind() string {
+	if e.Kind == "" {
+		return "file"
+	}
+	return e.Kind
+}
+
 // PageRef points at one leaf of a multi-page manifest.
 type PageRef struct {
 	FirstPath  string `json:"first_path"`
