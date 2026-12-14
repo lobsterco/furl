@@ -1217,25 +1217,35 @@ func (s *Store) UpdatePullRequest(ctx context.Context, prID, title, body string)
 }
 
 func (s *Store) CreatePRComment(ctx context.Context, prID, authorID, body string) (*PRComment, error) {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return nil, ErrInvalidInput
-	}
-	c := PRComment{
-		ID:       NewID("prc"),
+	return s.CreatePRCommentAnchored(ctx, PRComment{
 		PRID:     prID,
 		AuthorID: authorID,
 		Body:     body,
+	})
+}
+
+func (s *Store) CreatePRCommentAnchored(ctx context.Context, c PRComment) (*PRComment, error) {
+	c.Body = strings.TrimSpace(c.Body)
+	if c.Body == "" {
+		return nil, ErrInvalidInput
+	}
+	if c.ID == "" {
+		c.ID = NewID("prc")
 	}
 	if err := s.pool.QueryRow(ctx, `
-		INSERT INTO pr_comments (id, pr_id, author_id, body)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO pr_comments (
+			id, pr_id, author_id, body,
+			snapshot_hash, file_path, anchor_kind, side, line_start, line_end, quote
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING created_at
-	`, c.ID, c.PRID, nullString(c.AuthorID), c.Body).Scan(&c.CreatedAt); err != nil {
+	`, c.ID, c.PRID, nullString(c.AuthorID), c.Body,
+		c.SnapshotHash, c.FilePath, c.AnchorKind, c.Side, c.LineStart, c.LineEnd, c.Quote,
+	).Scan(&c.CreatedAt); err != nil {
 		return nil, mapPGError(err)
 	}
-	if authorID != "" {
-		if u, err := s.GetUserByID(ctx, authorID); err == nil {
+	if c.AuthorID != "" {
+		if u, err := s.GetUserByID(ctx, c.AuthorID); err == nil {
 			c.AuthorHandle = u.Handle
 		}
 	}
@@ -1244,7 +1254,9 @@ func (s *Store) CreatePRComment(ctx context.Context, prID, authorID, body string
 
 func (s *Store) ListPRComments(ctx context.Context, prID string) ([]PRComment, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body, c.created_at
+		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body,
+		       c.snapshot_hash, c.file_path, c.anchor_kind, c.side, c.line_start, c.line_end, c.quote,
+		       c.created_at
 		FROM pr_comments c
 		LEFT JOIN users u ON u.id = c.author_id
 		WHERE c.pr_id = $1
@@ -1259,7 +1271,11 @@ func (s *Store) ListPRComments(ctx context.Context, prID string) ([]PRComment, e
 	for rows.Next() {
 		var c PRComment
 		var authorID *string
-		if err := rows.Scan(&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body, &c.CreatedAt); err != nil {
+		if err := rows.Scan(
+			&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body,
+			&c.SnapshotHash, &c.FilePath, &c.AnchorKind, &c.Side, &c.LineStart, &c.LineEnd, &c.Quote,
+			&c.CreatedAt,
+		); err != nil {
 			return nil, err
 		}
 		c.AuthorID = derefString(authorID)
@@ -1272,11 +1288,17 @@ func (s *Store) GetPRCommentByID(ctx context.Context, prID, commentID string) (*
 	var c PRComment
 	var authorID *string
 	err := s.pool.QueryRow(ctx, `
-		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body, c.created_at
+		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body,
+		       c.snapshot_hash, c.file_path, c.anchor_kind, c.side, c.line_start, c.line_end, c.quote,
+		       c.created_at
 		FROM pr_comments c
 		LEFT JOIN users u ON u.id = c.author_id
 		WHERE c.pr_id = $1 AND c.id = $2
-	`, prID, commentID).Scan(&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body, &c.CreatedAt)
+	`, prID, commentID).Scan(
+		&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body,
+		&c.SnapshotHash, &c.FilePath, &c.AnchorKind, &c.Side, &c.LineStart, &c.LineEnd, &c.Quote,
+		&c.CreatedAt,
+	)
 	if err != nil {
 		return nil, mapPGError(err)
 	}

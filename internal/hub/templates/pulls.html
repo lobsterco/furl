@@ -1,27 +1,16 @@
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
-  <h1 class="display mono" style="margin:0;font-size:26px;">
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · Pull Requests
-  </h1>
+{{template "repo_header" .}}
+
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=open" class="btn btn-sm {{if eq .State "open"}}btn-accent{{end}}">Open ({{.OpenCount}})</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=merged" class="btn btn-sm {{if eq .State "merged"}}btn-accent{{end}}">Merged ({{.MergedCount}})</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=closed" class="btn btn-sm {{if eq .State "closed"}}btn-accent{{end}}">Closed ({{.ClosedCount}})</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=all" class="btn btn-sm {{if eq .State "all"}}btn-accent{{end}}">All</a>
+  </div>
   {{if .CanWrite}}
     <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new" class="btn btn-primary btn-sm">+ New Pull Request</a>
   {{end}}
-</div>
-
-<div class="tabs">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab active">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
-  {{if .IsAdmin}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab">Settings &amp; Branches</a>
-  {{end}}
-</div>
-
-<div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=open" class="btn btn-sm {{if eq .State "open"}}btn-accent{{end}}">Open ({{.OpenCount}})</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=merged" class="btn btn-sm {{if eq .State "merged"}}btn-accent{{end}}">Merged ({{.MergedCount}})</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=closed" class="btn btn-sm {{if eq .State "closed"}}btn-accent{{end}}">Closed ({{.ClosedCount}})</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=all" class="btn btn-sm {{if eq .State "all"}}btn-accent{{end}}">All</a>
 </div>
 
 <div class="card-flat">

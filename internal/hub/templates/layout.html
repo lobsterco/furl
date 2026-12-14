@@ -306,6 +306,201 @@
       border-color: #B92C12;
       box-shadow: 2px 2px 0 #B92C12;
     }
+    .diff-code-tbl {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 12.5px;
+      line-height: 1.42;
+      background: #fff;
+    }
+    .diff-code-tbl td { padding: 0; vertical-align: top; }
+    .diff-code-tbl tr[data-diff-line="1"] { cursor: pointer; }
+    .diff-code-tbl tr[data-diff-line="1"]:hover td.diff-code-cell { filter: brightness(0.97); }
+    .diff-code-tbl tr.diff-add td.diff-code-cell { background: #DCFCE7; color: #14532D; }
+    .diff-code-tbl tr.diff-add td.diff-ln { background: #BBF7D0; color: #166534; }
+    .diff-code-tbl tr.diff-del td.diff-code-cell { background: #FFE4E6; color: #881337; }
+    .diff-code-tbl tr.diff-del td.diff-ln { background: #FECDD3; color: #9F1239; }
+    .diff-code-tbl tr.diff-ctx td.diff-ln { background: var(--cream); color: rgba(20,33,61,0.52); }
+    .diff-code-tbl tr.diff-line-selected td.diff-code-cell,
+    .diff-code-tbl tr.diff-line-selected td.diff-ln,
+    tr.diff-row-selected td {
+      background: rgba(255, 209, 102, 0.52) !important;
+      color: var(--navy) !important;
+    }
+    .diff-ln {
+      width: 42px; min-width: 42px; padding: 1px 8px !important;
+      text-align: right; user-select: none;
+      border-right: 1px solid rgba(20,33,61,0.1);
+      font-size: 11.5px;
+    }
+    .diff-code-tbl tr[data-diff-line="1"]:hover td.diff-ln { font-weight: 700; }
+    .diff-code-cell {
+      padding: 1px 12px !important;
+      white-space: pre;
+      user-select: none;
+    }
+    tr[data-diff-row="1"] { cursor: pointer; user-select: none; }
+    .diff-sel-bar {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 8px;
+      padding: 8px 14px; background: var(--yellow);
+      border-top: 1.5px solid var(--navy); border-bottom: 1.5px solid var(--navy);
+      font-family: "Plus Jakarta Sans", sans-serif; font-size: 12.5px; font-weight: 700;
+    }
+    .diff-inline-thread {
+      padding: 10px 14px; background: var(--cream);
+      border-top: 1.5px solid rgba(20,33,61,0.18);
+      border-bottom: 1.5px solid rgba(20,33,61,0.18);
+      font-family: "Plus Jakarta Sans", sans-serif;
+    }
+    .diff-quote-box {
+      margin: 0 0 10px; padding: 8px 12px; border-radius: 8px;
+      background: #0F1A30; color: #FBF7EF;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 12px; line-height: 1.45; overflow-x: auto; white-space: pre;
+    }
+    .pr-rail-row.active-commit {
+      background: rgba(255, 209, 102, 0.32);
+      border-left: 3px solid var(--navy);
+    }
+    /* Custom Furl-styled Dropdown (enhances every <select> consistently) */
+    .fselect-wrap {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+    }
+    .fselect-native {
+      position: absolute !important;
+      width: 1px !important;
+      height: 1px !important;
+      opacity: 0 !important;
+      pointer-events: none !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+    }
+    .fselect-btn {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      border: 2px solid var(--navy);
+      background: #fff;
+      color: var(--navy);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.1s ease, box-shadow 0.1s ease;
+    }
+    .fselect-btn:hover {
+      background: var(--cream);
+    }
+    .fselect-btn:focus-visible,
+    .fselect-btn[aria-expanded="true"] {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--yellow);
+    }
+    .fselect-btn .fselect-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .fselect-btn .fselect-chev {
+      flex-shrink: 0;
+      width: 14px;
+      height: 14px;
+      transition: transform 0.14s ease;
+    }
+    .fselect-btn[aria-expanded="true"] .fselect-chev {
+      transform: rotate(180deg);
+    }
+    .fselect-menu {
+      position: fixed;
+      z-index: 120;
+      background: #fff;
+      border: 2px solid var(--navy);
+      border-radius: 12px;
+      box-shadow: 4px 4px 0 var(--navy);
+      padding: 5px;
+      max-height: 260px;
+      overflow-y: auto;
+      display: none;
+    }
+    .fselect-menu.open { display: block; }
+    .fselect-opt {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1.5px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--navy);
+      font: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+    }
+    .fselect-opt:hover,
+    .fselect-opt.is-focused {
+      background: var(--cream-dark);
+      outline: none;
+    }
+    .fselect-opt.is-selected {
+      background: var(--yellow);
+      border-color: var(--navy);
+      font-weight: 700;
+    }
+    .fselect-opt .fselect-check {
+      flex-shrink: 0;
+      font-weight: 800;
+      font-size: 13px;
+      color: var(--navy);
+    }
+    .commit-info-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; padding: 0; border-radius: 999px;
+      border: 1.5px solid var(--navy); background: var(--cream); color: var(--navy);
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 800; line-height: 1;
+      cursor: pointer; flex-shrink: 0;
+      transition: background 0.1s ease, transform 0.1s ease;
+    }
+    .commit-info-btn:hover { background: var(--yellow); transform: translateY(-1px); }
+    dialog.fmodal {
+      padding: 0; border: 2px solid var(--navy); border-radius: 14px;
+      box-shadow: 6px 6px 0 var(--navy); background: #fff; color: var(--navy);
+      width: min(620px, calc(100vw - 32px)); max-height: 82vh;
+      overflow: hidden;
+    }
+    dialog.fmodal::backdrop {
+      background: rgba(20, 33, 61, 0.42);
+      backdrop-filter: blur(2px);
+    }
+    .fmodal-head {
+      padding: 14px 18px; background: var(--cream-dark);
+      border-bottom: 2px solid var(--navy);
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+    }
+    .fmodal-body {
+      padding: 16px 18px; overflow-y: auto; max-height: calc(82vh - 126px);
+    }
+    .fmodal-foot {
+      padding: 11px 18px; background: var(--cream);
+      border-top: 1.5px solid rgba(20,33,61,0.16);
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    }
     .pr-rail-row {
       padding: 8px 12px;
       border-bottom: 1px solid rgba(20,33,61,0.1);
@@ -405,6 +600,207 @@
         u.searchParams.delete('err');
         window.history.replaceState(null, '', u.pathname + (u.search ? u.search : '') + u.hash);
       }
+    })();
+    (function() {
+      var activeMenu = null;
+      var activeBtn = null;
+
+      function closeAllSelects() {
+        if (activeMenu) {
+          activeMenu.classList.remove('open');
+          if (activeMenu.parentNode === document.body) {
+            document.body.removeChild(activeMenu);
+          }
+          activeMenu = null;
+        }
+        if (activeBtn) {
+          activeBtn.setAttribute('aria-expanded', 'false');
+          activeBtn = null;
+        }
+      }
+
+      function positionMenu(btn, menu) {
+        var r = btn.getBoundingClientRect();
+        var minW = Math.max(r.width, 150);
+        menu.style.minWidth = minW + 'px';
+        menu.style.maxWidth = Math.min(window.innerWidth - 16, Math.max(minW, 320)) + 'px';
+        menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - minW - 8)) + 'px';
+        var spaceBelow = window.innerHeight - r.bottom - 12;
+        var menuH = Math.min(260, menu.scrollHeight || 160);
+        if (spaceBelow < menuH && r.top > menuH + 12) {
+          menu.style.top = (r.top - menuH - 6) + 'px';
+        } else {
+          menu.style.top = (r.bottom + 6) + 'px';
+        }
+      }
+
+      function enhanceSelect(sel) {
+        if (sel.dataset.fselectInit) return;
+        sel.dataset.fselectInit = '1';
+
+        var wrap = document.createElement('div');
+        wrap.className = 'fselect-wrap';
+        var explicitWidth = sel.style.width;
+        if (explicitWidth && explicitWidth !== 'auto') {
+          wrap.style.width = explicitWidth;
+        } else if (explicitWidth === 'auto') {
+          wrap.style.width = 'auto';
+        } else {
+          wrap.style.width = '100%';
+        }
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fselect-btn' + (sel.classList.contains('mono') ? ' mono' : '');
+        if (sel.style.padding) btn.style.padding = sel.style.padding;
+        if (sel.style.fontWeight) btn.style.fontWeight = sel.style.fontWeight;
+        btn.setAttribute('aria-haspopup', 'listbox');
+        btn.setAttribute('aria-expanded', 'false');
+        if (sel.getAttribute('aria-label')) {
+          btn.setAttribute('aria-label', sel.getAttribute('aria-label'));
+        }
+
+        var labelSpan = document.createElement('span');
+        labelSpan.className = 'fselect-label';
+        var chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        chev.setAttribute('viewBox', '0 0 16 16');
+        chev.setAttribute('fill', 'none');
+        chev.setAttribute('aria-hidden', 'true');
+        chev.classList.add('fselect-chev');
+        var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M4 6l4 4 4-4');
+        path.setAttribute('stroke', 'currentColor');
+        path.setAttribute('stroke-width', '2.2');
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        chev.appendChild(path);
+
+        btn.appendChild(labelSpan);
+        btn.appendChild(chev);
+
+        var menu = document.createElement('div');
+        menu.className = 'fselect-menu' + (sel.classList.contains('mono') ? ' mono' : '');
+        menu.setAttribute('role', 'listbox');
+
+        function syncLabel() {
+          var opt = sel.options[sel.selectedIndex];
+          labelSpan.textContent = opt ? opt.textContent : '';
+        }
+
+        function buildOptions() {
+          menu.innerHTML = '';
+          for (var i = 0; i < sel.options.length; i++) {
+            (function(idx) {
+              var opt = sel.options[idx];
+              var item = document.createElement('button');
+              item.type = 'button';
+              item.className = 'fselect-opt' + (idx === sel.selectedIndex ? ' is-selected' : '');
+              item.setAttribute('role', 'option');
+              item.setAttribute('aria-selected', idx === sel.selectedIndex ? 'true' : 'false');
+              item.dataset.idx = String(idx);
+              var txt = document.createElement('span');
+              txt.textContent = opt.textContent;
+              item.appendChild(txt);
+              if (idx === sel.selectedIndex) {
+                var chk = document.createElement('span');
+                chk.className = 'fselect-check';
+                chk.textContent = '✓';
+                item.appendChild(chk);
+              }
+              item.addEventListener('click', function(e) {
+                e.stopPropagation();
+                var changed = sel.selectedIndex !== idx;
+                sel.selectedIndex = idx;
+                syncLabel();
+                closeAllSelects();
+                btn.focus();
+                if (changed) {
+                  sel.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              });
+              menu.appendChild(item);
+            })(i);
+          }
+        }
+
+        function openMenu() {
+          if (activeBtn === btn) {
+            closeAllSelects();
+            return;
+          }
+          closeAllSelects();
+          buildOptions();
+          document.body.appendChild(menu);
+          menu.classList.add('open');
+          positionMenu(btn, menu);
+          btn.setAttribute('aria-expanded', 'true');
+          activeMenu = menu;
+          activeBtn = btn;
+          var cur = menu.querySelector('.fselect-opt.is-selected') || menu.querySelector('.fselect-opt');
+          if (cur) cur.scrollIntoView({ block: 'nearest' });
+        }
+
+        btn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          openMenu();
+        });
+
+        btn.addEventListener('keydown', function(e) {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+            if (activeBtn !== btn) {
+              e.preventDefault();
+              openMenu();
+              var first = menu.querySelector('.fselect-opt.is-selected') || menu.querySelector('.fselect-opt');
+              if (first) first.focus();
+            }
+          }
+        });
+
+        menu.addEventListener('keydown', function(e) {
+          var opts = Array.prototype.slice.call(menu.querySelectorAll('.fselect-opt'));
+          var curIdx = opts.indexOf(document.activeElement);
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            closeAllSelects();
+            btn.focus();
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            var next = opts[(curIdx + 1) % opts.length];
+            if (next) next.focus();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            var prev = opts[(curIdx - 1 + opts.length) % opts.length];
+            if (prev) prev.focus();
+          }
+        });
+
+        if (sel.id) {
+          document.querySelectorAll('label[for="' + sel.id + '"]').forEach(function(lbl) {
+            lbl.addEventListener('click', function(e) {
+              e.preventDefault();
+              btn.focus();
+              openMenu();
+            });
+          });
+        }
+
+        sel.parentNode.insertBefore(wrap, sel);
+        wrap.appendChild(sel);
+        wrap.appendChild(btn);
+        sel.classList.add('fselect-native');
+        sel.tabIndex = -1;
+        syncLabel();
+      }
+
+      document.addEventListener('click', closeAllSelects);
+      window.addEventListener('resize', closeAllSelects);
+      window.addEventListener('scroll', function(e) {
+        if (activeMenu && e.target !== activeMenu && !activeMenu.contains(e.target)) {
+          closeAllSelects();
+        }
+      }, true);
+
+      document.querySelectorAll('select').forEach(enhanceSelect);
     })();
   </script>
 </body>

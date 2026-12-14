@@ -73,6 +73,42 @@ func TestTextAddedAndDeleted(t *testing.T) {
 	}
 }
 
+func TestTextAdapterWithContextFullFile(t *testing.T) {
+	dir := t.TempDir()
+	var oldLines, newLines []string
+	for i := 1; i <= 20; i++ {
+		line := fmt.Sprintf("line %02d", i)
+		oldLines = append(oldLines, line)
+		if i == 10 {
+			newLines = append(newLines, "line 10 MODIFIED")
+		} else {
+			newLines = append(newLines, line)
+		}
+	}
+	old := write(t, dir, "old.txt", strings.Join(oldLines, "\n")+"\n")
+	nw := write(t, dir, "new.txt", strings.Join(newLines, "\n")+"\n")
+
+	compact, err := TextAdapter(context.Background(), old, nw, "a.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := TextAdapterWithContext(context.Background(), old, nw, "a.txt", dir, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compact.Sections) != 1 || len(full.Sections) != 1 {
+		t.Fatalf("expected 1 text section each")
+	}
+	if len(compact.Sections[0].Hunks[0].Lines) >= 15 {
+		t.Fatalf("compact diff should only show 3 context lines around line 10, got %d lines", len(compact.Sections[0].Hunks[0].Lines))
+	}
+	// Full file diff should have 19 context + 1 deleted + 1 added = 21 lines starting at 1,1.
+	fh := full.Sections[0].Hunks[0]
+	if fh.OldStart != 1 || fh.NewStart != 1 || len(fh.Lines) != 21 {
+		t.Fatalf("full file hunk = start(%d,%d) lines=%d, want (1,1) 21", fh.OldStart, fh.NewStart, len(fh.Lines))
+	}
+}
+
 func TestIPYNBNoiseSuppression(t *testing.T) {
 	dir := t.TempDir()
 	nb := func(exec int, src string) string {

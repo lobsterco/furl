@@ -30,8 +30,15 @@ func readText(path string) ([]string, error) {
 	return lines, nil
 }
 
-// TextAdapter renders a unified line diff.
+// TextAdapter renders a unified line diff with 3 lines of context.
 func TextAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*FileDiff, error) {
+	return TextAdapterWithContext(ctx, oldPath, newPath, path, scratch, 3)
+}
+
+// TextAdapterWithContext renders a unified line diff with the requested number
+// of context lines. Passing contextLines < 0 returns a single full-file hunk
+// containing every line of the file alongside its diff markers.
+func TextAdapterWithContext(ctx context.Context, oldPath, newPath, path, scratch string, contextLines int) (*FileDiff, error) {
 	oldLines, err := readText(oldPath)
 	if err != nil {
 		return nil, err
@@ -52,7 +59,7 @@ func TextAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*
 
 	fd := NewFileDiff("text", path, status, summary)
 	ops := diffLines(oldLines, newLines)
-	hunks := buildHunks(ops, 3)
+	hunks := buildHunks(ops, contextLines)
 	if len(hunks) > 0 {
 		fd.AddSection(Section{Kind: KindText, Hunks: hunks})
 	}
@@ -169,7 +176,14 @@ func countOps(ops []lineOp) (added, removed int) {
 }
 
 // buildHunks groups ops into unified hunks with context lines.
+// When context < 0, all ops are returned in a single full-file hunk.
 func buildHunks(ops []lineOp, context int) []TextHunk {
+	if context < 0 {
+		if len(ops) == 0 {
+			return nil
+		}
+		return []TextHunk{makeHunk(ops, 0, len(ops))}
+	}
 	var changed []int
 	for i, op := range ops {
 		if op.kind != ' ' {

@@ -84,15 +84,32 @@ func New(cfg Config) (*Server, error) {
 		marketingURL = "https://furl.sh"
 	}
 	funcs := template.FuncMap{
-		"year":           func() int { return time.Now().UTC().Year() },
-		"marketingURL":   func() string { return marketingURL },
-		"formatBytes":    formatBytes,
-		"shortHash":      shortHash,
-		"timeAgo":        timeAgo,
-		"pathEscape":     url.PathEscape,
-		"pathSegments":   escapePathSegments,
-		"renderMentions": renderMentionsHTML,
-		"renderMarkdown": renderMarkdownHTML,
+		"year":             func() int { return time.Now().UTC().Year() },
+		"marketingURL":     func() string { return marketingURL },
+		"formatBytes":      formatBytes,
+		"shortHash":        shortHash,
+		"timeAgo":          timeAgo,
+		"pathEscape":       url.PathEscape,
+		"pathSegments":     escapePathSegments,
+		"renderMentions":   renderMentionsHTML,
+		"renderMarkdown":   renderMarkdownHTML,
+		"join":             strings.Join,
+		"commentPermalink": commentDiffPermalink,
+		"inlineCommentsAt": func(f WebDiffFile, key string) []db.PRComment {
+			if f.InlineComments == nil {
+				return nil
+			}
+			return f.InlineComments[key]
+		},
+		"inlineCommentsForLine": inlineCommentsForLine,
+		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, canComment bool, prBackURL string) map[string]any {
+			return map[string]any{
+				"File":       f,
+				"Hunks":      hunks,
+				"CanComment": canComment,
+				"PRBackURL":  prBackURL,
+			}
+		},
 		"lineClass": func(line string) string {
 			if strings.HasPrefix(line, "+") {
 				return "diff-add"
@@ -162,6 +179,7 @@ func New(cfg Config) (*Server, error) {
 		"pulls.html",
 		"pull_new.html",
 		"pull_detail.html",
+		"pull_file.html",
 		"compare.html",
 		"repo_settings.html",
 		"tokens.html",
@@ -169,11 +187,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	pages := make(map[string]*template.Template, len(pageFiles))
 	for _, pf := range pageFiles {
-		t, err := template.New("layout.html").Funcs(funcs).ParseFS(
-			templatesFS,
-			"templates/layout.html",
-			"templates/"+pf,
-		)
+		files := []string{"templates/layout.html", "templates/repo_header.html", "templates/" + pf}
+		if pf == "pull_detail.html" || pf == "pull_file.html" {
+			files = append(files, "templates/diff_text_table.html")
+		}
+		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templatesFS, files...)
 		if err != nil {
 			return nil, fmt.Errorf("hub: parse template %s: %w", pf, err)
 		}
@@ -362,6 +380,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{owner}/{repo}/pulls/new", s.handleRepoPullNewPage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pulls", s.handleRepoPullCreate)
 	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}", s.handleRepoPullDetail)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}/commits/{snapshot}", s.handleRepoPullDetail)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}/commits/{snapshot}/file/{path...}", s.handleRepoPullFilePage)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}/file/{path...}", s.handleRepoPullFilePage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/edit", s.handleRepoPullEdit)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments", s.handleRepoPullComment)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments/{commentID}/edit", s.handleRepoPullCommentEdit)
@@ -757,12 +778,16 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 	var commits []BrowseCommit
 	var metaKeys []string
 	var branches []BrowseBranch
+	var tags []BrowseTag
 	if err == nil {
 		rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
 		branches, _ = listRepoBranches(r.Context(), st, rules)
+		tags, _, _ = listRepoTags(r.Context(), st)
 		snapHash := ref
 		if rf, _, rerr := manifest.ReadRef(r.Context(), st, ref); rerr == nil {
 			snapHash = rf.Snapshot
+		} else if tg, _, terr := manifest.ReadTag(r.Context(), st, ref); terr == nil {
+			snapHash = tg.Snapshot
 		}
 		if snapHash != "" {
 			commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp.ID, snapHash, 50)
@@ -781,6 +806,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		"Starred":   starred,
 		"Branch":    ref,
 		"Branches":  branches,
+		"Tags":      tags,
 		"Commits":   commits,
 		"MetaKeys":  metaKeys,
 		"OpenCount": openPRs,

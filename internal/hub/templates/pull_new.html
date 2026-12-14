@@ -1,17 +1,9 @@
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
-  <h1 class="display mono" style="margin:0;font-size:26px;">
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · New Pull Request
-  </h1>
-</div>
+{{template "repo_header" .}}
 
-<div class="tabs">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab active">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
-  {{if .IsAdmin}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab">Settings &amp; Branches</a>
-  {{end}}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+  <h1 class="display" style="margin:0;font-size:22px;">New Pull Request</h1>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="btn btn-sm">← All Pull Requests</a>
 </div>
 
 <div style="max-width:720px;">

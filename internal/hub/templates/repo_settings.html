@@ -1,14 +1,5 @@
 {{define "content"}}
-<h1 class="display mono" style="margin:0 0 14px;font-size:26px;">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · Settings
-</h1>
-
-<div class="tabs">
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
-  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab active">Settings &amp; Branches</a>
-</div>
+{{template "repo_header" .}}
 
 {{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
 {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
