@@ -1,14 +1,98 @@
 {{define "content"}}
-<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
-  <div class="mono" style="font-size:15px;">
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/{{pathEscape .Ref}}" style="font-weight:700;text-decoration:underline;">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a>
+{{template "repo_header" .}}
+
+<style>
+  .blob-toolbar {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 10px; padding: 12px 16px;
+    background: var(--cream); border-bottom: 2px solid var(--navy);
+  }
+  .blob-meta-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px;
+    background: #fff; border-bottom: 2px solid var(--navy);
+  }
+  .blob-kv {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border: 1.5px solid var(--navy); border-radius: 999px;
+    background: var(--cream); font-size: 12px;
+  }
+  .blob-kv-k { font-weight: 700; color: var(--muted); }
+  .blob-kv-v { font-family: var(--mono); font-weight: 700; }
+  .blob-table-wrap { overflow-x: auto; max-height: 68vh; overflow-y: auto; }
+  .blob-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .blob-table th {
+    position: sticky; top: 0; z-index: 2; text-align: left;
+    padding: 8px 12px; background: var(--cream);
+    border-bottom: 2px solid var(--navy); font-weight: 800; white-space: nowrap;
+  }
+  .blob-table td {
+    padding: 6px 12px; border-bottom: 1px solid rgba(20,33,61,.12);
+    vertical-align: top; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .blob-table tr:hover td { background: rgba(255,209,102,.14); }
+  .blob-col-type { display: block; font-size: 10.5px; font-weight: 600; color: var(--muted); font-family: var(--mono); }
+  .code-lines { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
+  .code-lines td { padding: 0 12px; vertical-align: top; }
+  .code-ln {
+    width: 1%; min-width: 46px; text-align: right; user-select: none;
+    color: var(--muted); background: var(--cream); border-right: 1.5px solid rgba(20,33,61,.16);
+    padding-right: 10px !important;
+  }
+  .code-src { white-space: pre; }
+  .duckdb-panel {
+    border-bottom: 2px solid var(--navy); background: #fffdf8; padding: 14px 16px;
+  }
+  .duckdb-sql {
+    width: 100%; min-height: 76px; font-family: var(--mono); font-size: 13px;
+    padding: 10px 12px; border: 2px solid var(--navy); border-radius: 10px;
+    background: #fff; color: var(--navy); resize: vertical;
+  }
+  .duckdb-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+  .duckdb-chip {
+    border: 1.5px solid var(--navy); background: var(--cream); color: var(--navy);
+    border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  .duckdb-chip:hover { background: var(--yellow); }
+  .nb-cell { border-bottom: 2px solid rgba(20,33,61,.15); padding: 14px 16px; }
+  .nb-cell:last-child { border-bottom: none; }
+  .nb-badge { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
+  .nb-out { margin-top: 10px; padding: 10px 12px; border-left: 3px solid var(--teal); background: var(--cream); border-radius: 0 8px 8px 0; }
+  .img-stage { padding: 24px; text-align: center; transition: background .15s; }
+  .img-stage-light { background: var(--cream); }
+  .img-stage-dark { background: #14213D; }
+  .img-stage-check {
+    background-color: #fff;
+    background-image: linear-gradient(45deg, #e5e7eb 25%, transparent 25%), linear-gradient(-45deg, #e5e7eb 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e5e7eb 75%), linear-gradient(-45deg, transparent 75%, #e5e7eb 75%);
+    background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  }
+  .blob-tabs { display: inline-flex; border: 2px solid var(--navy); border-radius: 8px; overflow: hidden; }
+  .blob-tab-btn { border: none; background: #fff; color: var(--navy); padding: 4px 11px; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .blob-tab-btn.active { background: var(--navy); color: #fff; }
+</style>
+
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+  <div class="mono" style="font-size:14.5px;display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/tree/{{pathEscape .Ref}}" style="font-weight:700;text-decoration:underline;">{{.Repo.Name}}</a>
     <span class="pill" style="margin:0 4px;">{{.Ref}}</span>
-    {{range .Breadcrumbs}} / {{.Name}}{{end}}
+    {{range $i, $bc := .Breadcrumbs}}
+      <span class="muted">/</span>
+      {{if eq (add $i 1) (len $.Breadcrumbs)}}
+        <strong>{{$bc.Name}}</strong>
+      {{else}}
+        <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape $.Ref}}/{{pathSegments $bc.Path}}" style="text-decoration:underline;">{{$bc.Name}}</a>
+      {{end}}
+    {{end}}
   </div>
-  <div style="display:flex;gap:8px;align-items:center;">
-    <span class="pill">{{formatBytes .Entry.Size}}</span>
-    <span class="pill">{{len .Entry.Chunks}} chunk{{if ne (len .Entry.Chunks) 1}}s{{end}}</span>
-    <a href="{{.RawURL}}" class="btn btn-sm btn-accent">Raw / Download</a>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <span class="pill pill-sky">{{.View.FormatName}}</span>
+    {{if ne .View.Kind "encrypted"}}
+      <span class="pill">{{formatBytes .Entry.Size}}</span>
+      <span class="pill">{{len .Entry.Chunks}} chunk{{if ne (len .Entry.Chunks) 1}}s{{end}}</span>
+      {{if .Snapshot}}
+        <a href="{{.PermalinkURL}}" class="btn btn-sm" title="Snapshot-pinned immutable permalink">Permalink ({{shortHash .Snapshot}})</a>
+      {{end}}
+      <a href="{{.RawURL}}" class="btn btn-sm btn-accent">Raw / Download</a>
+    {{end}}
   </div>
 </div>
 
@@ -18,25 +102,520 @@
 </div>
 
 <div class="card-flat">
-  {{if .IsImage}}
-    <div style="padding:24px;text-align:center;background:var(--cream);">
-      <img src="{{.RawURL}}" alt="{{.Entry.Path}}" style="max-width:100%;max-height:70vh;border:2px solid var(--navy);border-radius:10px;" />
+  <div class="blob-toolbar">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <strong style="font-size:13.5px;">{{.View.FormatName}}</strong>
+      {{if .View.Summary}}<span class="muted" style="font-size:12.5px;">{{.View.Summary}}</span>{{end}}
     </div>
-  {{else if .Entry.IsSymlink}}
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      {{if eq .View.Kind "markdown"}}
+        <div class="blob-tabs">
+          <button type="button" class="blob-tab-btn active" onclick="switchBlobPane('md-rendered','md-raw',this)">Rendered</button>
+          <button type="button" class="blob-tab-btn" onclick="switchBlobPane('md-raw','md-rendered',this)">Raw</button>
+        </div>
+      {{else if and (eq .View.Kind "json") .View.PrettyJSON}}
+        <div class="blob-tabs">
+          <button type="button" class="blob-tab-btn active" onclick="switchBlobPane('json-pretty','json-raw',this)">Formatted</button>
+          <button type="button" class="blob-tab-btn" onclick="switchBlobPane('json-raw','json-pretty',this)">Raw</button>
+        </div>
+      {{else if eq .View.Kind "image"}}
+        <div class="blob-tabs">
+          <button type="button" class="blob-tab-btn active" onclick="setImgStage('img-stage-light',this)">Light</button>
+          <button type="button" class="blob-tab-btn" onclick="setImgStage('img-stage-check',this)">Grid</button>
+          <button type="button" class="blob-tab-btn" onclick="setImgStage('img-stage-dark',this)">Dark</button>
+        </div>
+        {{if .View.IsSVG}}
+          <div class="blob-tabs">
+            <button type="button" class="blob-tab-btn active" onclick="switchBlobPane('svg-preview','svg-source',this)">Preview</button>
+            <button type="button" class="blob-tab-btn" onclick="switchBlobPane('svg-source','svg-preview',this)">SVG Source</button>
+          </div>
+        {{end}}
+      {{end}}
+    </div>
+  </div>
+
+  {{if .View.Warning}}
+    <div style="padding:10px 16px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12.5px;font-weight:700;">
+      {{.View.Warning}}
+    </div>
+  {{end}}
+
+  {{if eq .View.Kind "tabular"}}
+    {{if .View.DuckDBEnabled}}
+      <div class="duckdb-panel" id="duckdb-panel"
+           data-raw-url="{{.SnapshotRawURL}}"
+           data-file-name="{{.View.DuckDBFileName}}"
+           data-format="{{.View.DuckDBFormat}}">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong style="font-size:13px;">Query in Browser with DuckDB-WASM</strong>
+            <span class="pill pill-teal" style="font-size:11px;">100% client-side SQL</span>
+            {{if .Snapshot}}<span class="muted mono" style="font-size:11.5px;">pinned @ {{shortHash .Snapshot}}</span>{{end}}
+          </div>
+          <span id="duckdb-status" class="muted" style="font-size:12px;">Click Run SQL to load DuckDB-WASM on demand</span>
+        </div>
+        <textarea id="duckdb-sql" class="duckdb-sql" spellcheck="false" aria-label="DuckDB SQL query">{{.View.DefaultSQL}}</textarea>
+        <div class="duckdb-presets">
+          <button type="button" class="duckdb-chip" onclick="setDuckPreset('select')">SELECT * LIMIT 100</button>
+          <button type="button" class="duckdb-chip" onclick="setDuckPreset('describe')">DESCRIBE Schema</button>
+          <button type="button" class="duckdb-chip" onclick="setDuckPreset('summarize')">SUMMARIZE Stats</button>
+          <button type="button" class="duckdb-chip" onclick="setDuckPreset('count')">COUNT(*)</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="duckdb-run-btn" class="btn btn-primary btn-sm" onclick="runDuckDBQuery()">Run SQL (⌘/Ctrl+Enter)</button>
+          <button type="button" id="duckdb-csv-btn" class="btn btn-sm" style="display:none;" onclick="exportDuckDBCSV()">Download CSV</button>
+        </div>
+        <div id="duckdb-error" class="alert alert-err" style="display:none;margin-top:10px;margin-bottom:0;"></div>
+        <div id="duckdb-results" class="blob-table-wrap" style="display:none;margin-top:12px;border:2px solid var(--navy);border-radius:10px;background:#fff;"></div>
+      </div>
+    {{end}}
+
+    {{if .View.Columns}}
+      <div style="padding:8px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.16);font-size:12px;" class="muted">
+        Server preview — showing {{len .View.Rows}}{{if .View.RowCountExact}} of {{.View.TotalRows}}{{end}} row(s)
+        {{if .View.SampleTruncated}} (use DuckDB-WASM above or <code>furl fetch {{.Entry.Path}}</code> for full dataset){{end}}
+      </div>
+      <div class="blob-table-wrap">
+        <table class="blob-table">
+          <thead>
+            <tr>
+              {{range .View.Columns}}
+                <th>{{.Name}}{{if .Type}}<span class="blob-col-type">{{.Type}}</span>{{end}}</th>
+              {{end}}
+            </tr>
+          </thead>
+          <tbody>
+            {{range .View.Rows}}
+              <tr>{{range .}}<td class="mono" title="{{.}}">{{.}}</td>{{end}}</tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+
+  {{else if eq .View.Kind "sqlite"}}
+    {{if .View.SQLiteTables}}
+      {{range $ti, $tbl := .View.SQLiteTables}}
+        <div style="border-bottom:2px solid var(--navy);">
+          <div style="padding:10px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.15);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong class="mono" style="font-size:13.5px;">{{$tbl.Name}}</strong>
+              <span class="pill">{{$tbl.RowCount}} row{{if ne $tbl.RowCount 1}}s{{end}}</span>
+              <span class="pill">{{len $tbl.Columns}} col{{if ne (len $tbl.Columns) 1}}s{{end}}</span>
+            </div>
+            {{if $tbl.Truncated}}<span class="muted" style="font-size:12px;">Showing first {{len $tbl.Rows}} rows</span>{{end}}
+          </div>
+          {{if $tbl.DDL}}
+            <details style="padding:8px 16px;border-bottom:1px solid rgba(20,33,61,.12);background:#fffdf8;">
+              <summary style="cursor:pointer;font-size:12px;font-weight:700;" class="muted">Schema DDL</summary>
+              <pre class="code" style="margin:8px 0 0;font-size:12px;">{{$tbl.DDL}}</pre>
+            </details>
+          {{end}}
+          {{if $tbl.Columns}}
+            <div class="blob-table-wrap" style="max-height:42vh;">
+              <table class="blob-table">
+                <thead><tr>{{range $tbl.Columns}}<th>{{.}}</th>{{end}}</tr></thead>
+                <tbody>
+                  {{range $tbl.Rows}}
+                    <tr>{{range .}}<td class="mono" title="{{.}}">{{.}}</td>{{end}}</tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+          {{end}}
+        </div>
+      {{end}}
+    {{else}}
+      <div style="padding:20px;" class="muted">No user tables found in this SQLite database.</div>
+    {{end}}
+
+  {{else if eq .View.Kind "tensors"}}
+    {{if .View.TensorMeta}}
+      <div class="blob-meta-bar">
+        {{range .View.TensorMeta}}
+          <span class="blob-kv"><span class="blob-kv-k">{{.Key}}</span><span class="blob-kv-v">{{.Value}}</span></span>
+        {{end}}
+      </div>
+    {{end}}
+    {{if .View.Tensors}}
+      <div class="blob-table-wrap">
+        <table class="blob-table">
+          <thead>
+            <tr>
+              <th>Tensor / Array</th>
+              <th>DType</th>
+              <th>Shape</th>
+              <th style="text-align:right;">Parameters</th>
+              <th style="text-align:right;">Bytes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .View.Tensors}}
+              <tr>
+                <td class="mono" style="font-weight:700;">{{.Name}}</td>
+                <td><span class="pill pill-teal mono" style="font-size:11px;">{{.DType}}</span></td>
+                <td class="mono">{{.Shape}}</td>
+                <td class="mono" style="text-align:right;">{{formatParams .Params}}</td>
+                <td class="mono" style="text-align:right;">{{formatBytes .Bytes}}</td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+
+  {{else if eq .View.Kind "notebook"}}
+    {{range .View.Cells}}
+      <div class="nb-cell">
+        {{if eq .CellType "markdown"}}
+          <div class="nb-badge">Markdown [{{.Index}}]</div>
+          <div class="md-body">{{.Markdown}}</div>
+        {{else}}
+          <div class="nb-badge">In [{{if .ExecCount}}{{.ExecCount}}{{else}} {{end}}]:</div>
+          <pre class="code" style="margin:0;border:1.5px solid rgba(20,33,61,.2);border-radius:8px;">{{.Source}}</pre>
+          {{range .Outputs}}
+            <div class="nb-out">
+              {{if eq .Kind "image"}}
+                <img src="{{.ImageURI}}" alt="Notebook output image" style="max-width:100%;border:1.5px solid var(--navy);border-radius:8px;" />
+              {{else if eq .Kind "audio"}}
+                <audio controls src="{{.AudioURI}}" style="width:100%;max-width:460px;"></audio>
+              {{else if eq .Kind "json"}}
+                <pre class="code" style="margin:0;background:#fff;border:1.5px solid rgba(20,33,61,.15);border-radius:6px;">{{.PrettyJSON}}</pre>
+              {{else if eq .Kind "error"}}
+                <pre class="code" style="margin:0;color:#b91c1c;background:#fef2f2;">{{.Text}}</pre>
+              {{else}}
+                <pre class="code" style="margin:0;background:transparent;">{{.Text}}</pre>
+              {{end}}
+            </div>
+          {{end}}
+        {{end}}
+      </div>
+    {{end}}
+
+  {{else if eq .View.Kind "image"}}
+    <div id="svg-preview">
+      <div id="img-stage" class="img-stage img-stage-light">
+        <img src="{{.RawURL}}" alt="{{.Entry.Path}}" style="max-width:100%;max-height:70vh;border:2px solid var(--navy);border-radius:10px;background:transparent;" />
+      </div>
+    </div>
+    {{if .View.IsSVG}}
+      <div id="svg-source" style="display:none;">
+        <pre class="code">{{.View.TextPreview}}</pre>
+      </div>
+    {{end}}
+
+  {{else if eq .View.Kind "audio"}}
+    {{if .View.AudioMeta}}
+      <div class="blob-meta-bar">
+        {{range .View.AudioMeta}}
+          <span class="blob-kv"><span class="blob-kv-k">{{.Key}}</span><span class="blob-kv-v">{{.Value}}</span></span>
+        {{end}}
+      </div>
+    {{end}}
+    <div style="padding:28px;text-align:center;background:var(--cream);">
+      {{if .View.AudioReady}}
+        <audio controls src="{{.RawURL}}" style="width:100%;max-width:540px;"></audio>
+      {{else}}
+        <p class="muted">Audio file exceeds 64 MiB browser streaming cap — run <code>furl fetch {{.Entry.Path}}</code>.</p>
+      {{end}}
+    </div>
+
+  {{else if eq .View.Kind "pdf"}}
+    {{if .View.PDFMeta}}
+      <div class="blob-meta-bar">
+        {{range .View.PDFMeta}}
+          <span class="blob-kv"><span class="blob-kv-k">{{.Key}}</span><span class="blob-kv-v">{{.Value}}</span></span>
+        {{end}}
+      </div>
+    {{end}}
+    {{if .View.PDFText}}
+      <div style="padding:16px 20px;">
+        <div class="muted" style="font-size:12px;font-weight:700;text-transform:uppercase;margin-bottom:8px;">Extracted PDF Text</div>
+        <pre class="code" style="margin:0;white-space:pre-wrap;">{{.View.PDFText}}</pre>
+      </div>
+    {{else}}
+      <div style="padding:24px;text-align:center;" class="muted">
+        No embedded text stream extracted — <a href="{{.RawURL}}" style="text-decoration:underline;font-weight:700;">download PDF</a> to inspect visually.
+      </div>
+    {{end}}
+
+  {{else if eq .View.Kind "archive"}}
+    {{if .View.ArchiveTruncated}}
+      <div style="padding:8px 16px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12px;font-weight:700;">
+        Showing first {{len .View.ArchiveEntries}} of {{.View.ArchiveTotalFiles}} entries.
+      </div>
+    {{end}}
+    <div class="blob-table-wrap">
+      <table class="blob-table">
+        <thead>
+          <tr>
+            <th>Entry Path</th>
+            <th style="text-align:right;">Uncompressed</th>
+            <th style="text-align:right;">Compressed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .View.ArchiveEntries}}
+            <tr>
+              <td class="mono">{{.Name}}{{if .IsDir}} <span class="muted">(dir)</span>{{end}}</td>
+              <td class="mono" style="text-align:right;">{{formatBytes .Size}}</td>
+              <td class="mono" style="text-align:right;">{{if .HasCompressed}}{{formatBytes .CompressedSize}}{{else}}—{{end}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+
+  {{else if eq .View.Kind "markdown"}}
+    {{if .View.Truncated}}
+      <div style="padding:8px 16px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12px;font-weight:700;">
+        Showing first 512 KiB of {{formatBytes .Entry.Size}}.
+      </div>
+    {{end}}
+    <div id="md-rendered" class="md-body" style="padding:20px 24px;">{{.View.RenderedHTML}}</div>
+    <div id="md-raw" style="display:none;"><pre class="code">{{.View.TextPreview}}</pre></div>
+
+  {{else if eq .View.Kind "json"}}
+    {{if .View.PrettyJSON}}
+      <div id="json-pretty"><pre class="code">{{.View.PrettyJSON}}</pre></div>
+      <div id="json-raw" style="display:none;"><pre class="code">{{.View.TextPreview}}</pre></div>
+    {{else}}
+      <pre class="code">{{.View.TextPreview}}</pre>
+    {{end}}
+
+  {{else if eq .View.Kind "encrypted"}}
+    <div style="padding:28px;text-align:center;">
+      <span class="pill pill-yellow" style="margin-bottom:10px;">Zero-knowledge encrypted repository</span>
+      <p style="font-weight:700;margin:8px 0;">Server-side file preview is unavailable because Hub does not hold decryption keys.</p>
+      <p class="muted" style="margin:0 auto 14px;max-width:520px;font-size:13px;">
+        Clone or fetch this file locally with your age/SSH recipient key using <code>furl clone {{.RemoteURI}}</code> and <code>furl fetch {{.Entry.Path}}</code>.
+      </p>
+    </div>
+
+  {{else if eq .View.Kind "symlink"}}
     <div style="padding:20px;" class="mono">symlink → {{.Entry.LinkTarget}}</div>
-  {{else if .IsBinary}}
+
+  {{else if eq .View.Kind "code"}}
+    {{if .View.Truncated}}
+      <div style="padding:8px 16px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12px;font-weight:700;">
+        Showing first 512 KiB of {{formatBytes .Entry.Size}} — click Raw / Download or run <code>furl fetch {{.Entry.Path}}</code> for the full file.
+      </div>
+    {{end}}
+    <div style="overflow-x:auto;">
+      <table class="code-lines">
+        <tbody>
+          {{range $idx, $line := .View.Lines}}
+            <tr><td class="code-ln">{{add $idx 1}}</td><td class="code-src">{{$line}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+
+  {{else}}
     <div style="padding:24px;text-align:center;">
       <p style="font-weight:700;margin:0 0 8px;">Binary blob ({{formatBytes .Entry.Size}})</p>
       <p class="muted" style="margin:0 0 14px;font-size:13px;">BLAKE3 Merkle digest: <code>{{.Entry.FileHash}}</code></p>
       <a href="{{.RawURL}}" class="btn btn-primary btn-sm">Download file</a>
     </div>
-  {{else}}
-    {{if .Truncated}}
-      <div style="padding:8px 14px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12px;font-weight:700;">
-        Showing first 512 KB of {{formatBytes .Entry.Size}} — click Raw / Download or run <code>furl fetch {{.Entry.Path}}</code> for the full file.
-      </div>
-    {{end}}
-    <pre class="code">{{.TextPreview}}</pre>
   {{end}}
 </div>
+
+<script>
+  function switchBlobPane(showId, hideId, btn) {
+    var s = document.getElementById(showId);
+    var h = document.getElementById(hideId);
+    if (s) s.style.display = '';
+    if (h) h.style.display = 'none';
+    if (btn && btn.parentElement) {
+      Array.prototype.forEach.call(btn.parentElement.querySelectorAll('.blob-tab-btn'), function(b) {
+        b.classList.remove('active');
+      });
+      btn.classList.add('active');
+    }
+  }
+
+  function setImgStage(cls, btn) {
+    var st = document.getElementById('img-stage');
+    if (st) st.className = 'img-stage ' + cls;
+    if (btn && btn.parentElement) {
+      Array.prototype.forEach.call(btn.parentElement.querySelectorAll('.blob-tab-btn'), function(b) {
+        b.classList.remove('active');
+      });
+      btn.classList.add('active');
+    }
+  }
+
+  // Lazy-loaded in-browser DuckDB-WASM SQL engine for Parquet, CSV, TSV, and JSONL.
+  var _duckState = { db: null, conn: null, initPromise: null, lastCols: [], lastRows: [] };
+
+  function setDuckPreset(kind) {
+    var panel = document.getElementById('duckdb-panel');
+    var ta = document.getElementById('duckdb-sql');
+    if (!panel || !ta) return;
+    var name = panel.dataset.fileName || 'data';
+    var fmt = panel.dataset.format || 'parquet';
+    var qName = "'" + name.replace(/'/g, "''") + "'";
+    var tbl = fmt === 'jsonl' ? ('read_json_auto(' + qName + ')') : qName;
+    if (kind === 'select') ta.value = 'SELECT *\nFROM ' + tbl + '\nLIMIT 100;';
+    else if (kind === 'describe') ta.value = 'DESCRIBE SELECT * FROM ' + tbl + ';';
+    else if (kind === 'summarize') ta.value = 'SUMMARIZE SELECT * FROM ' + tbl + ';';
+    else if (kind === 'count') ta.value = 'SELECT COUNT(*) AS row_count\nFROM ' + tbl + ';';
+    runDuckDBQuery();
+  }
+
+  function ensureDuckDB() {
+    if (_duckState.conn) return Promise.resolve(_duckState.conn);
+    if (_duckState.initPromise) return _duckState.initPromise;
+
+    _duckState.initPromise = (async function() {
+      var panel = document.getElementById('duckdb-panel');
+      var status = document.getElementById('duckdb-status');
+      var rawURL = panel.dataset.rawUrl;
+      var fileName = panel.dataset.fileName;
+
+      var worker = null;
+      var workerURL = null;
+      try {
+        status.textContent = 'Downloading DuckDB-WASM engine...';
+        var duckdb = await import('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm');
+        var bundles = duckdb.getJsDelivrBundles();
+        var bundle = await duckdb.selectBundle(bundles);
+        var workerBlob = new Blob(['importScripts("' + bundle.mainWorker + '");'], { type: 'text/javascript' });
+        workerURL = URL.createObjectURL(workerBlob);
+        worker = new Worker(workerURL);
+        var logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
+        var db = new duckdb.AsyncDuckDB(logger, worker);
+        await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+        status.textContent = 'Fetching ' + fileName + '...';
+        var resp = await fetch(rawURL, { credentials: 'same-origin' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status + ' fetching ' + fileName);
+        var buf = new Uint8Array(await resp.arrayBuffer());
+        await db.registerFileBuffer(fileName, buf);
+
+        var conn = await db.connect();
+        _duckState.db = db;
+        _duckState.conn = conn;
+        return conn;
+      } catch (err) {
+        if (worker) {
+          try { worker.terminate(); } catch (_) {}
+        }
+        _duckState.initPromise = null;
+        throw err;
+      } finally {
+        if (workerURL) URL.revokeObjectURL(workerURL);
+      }
+    })();
+    return _duckState.initPromise;
+  }
+
+  async function runDuckDBQuery() {
+    var status = document.getElementById('duckdb-status');
+    var errBox = document.getElementById('duckdb-error');
+    var resBox = document.getElementById('duckdb-results');
+    var btn = document.getElementById('duckdb-run-btn');
+    var csvBtn = document.getElementById('duckdb-csv-btn');
+    var sqlText = (document.getElementById('duckdb-sql') || {}).value || '';
+    if (!sqlText.trim()) return;
+
+    errBox.style.display = 'none';
+    btn.disabled = true;
+    try {
+      var conn = await ensureDuckDB();
+      status.textContent = 'Running query...';
+      var t0 = performance.now();
+      var table = await conn.query(sqlText);
+      var elapsed = Math.round(performance.now() - t0);
+
+      var fields = table.schema.fields.map(function(f) { return { name: f.name, type: String(f.type) }; });
+      var rows = [];
+      var maxRender = 500;
+      var total = table.numRows;
+      var limit = Math.min(total, maxRender);
+      for (var r = 0; r < limit; r++) {
+        var rowObj = table.get(r);
+        var vals = [];
+        for (var c = 0; c < fields.length; c++) {
+          var v = rowObj[fields[c].name];
+          vals.push(v === null || v === undefined ? 'NULL' : String(v));
+        }
+        rows.push(vals);
+      }
+      _duckState.lastCols = fields.map(function(f) { return f.name; });
+      _duckState.lastRows = rows;
+
+      // Render DOM safely with textContent (zero innerHTML XSS).
+      resBox.textContent = '';
+      var tblEl = document.createElement('table');
+      tblEl.className = 'blob-table';
+      var thead = document.createElement('thead');
+      var htr = document.createElement('tr');
+      fields.forEach(function(f) {
+        var th = document.createElement('th');
+        th.textContent = f.name;
+        var sp = document.createElement('span');
+        sp.className = 'blob-col-type';
+        sp.textContent = f.type;
+        th.appendChild(sp);
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+      tblEl.appendChild(thead);
+
+      var tbody = document.createElement('tbody');
+      rows.forEach(function(vals) {
+        var tr = document.createElement('tr');
+        vals.forEach(function(val) {
+          var td = document.createElement('td');
+          td.className = 'mono';
+          td.textContent = val;
+          td.title = val;
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      tblEl.appendChild(tbody);
+      resBox.appendChild(tblEl);
+      resBox.style.display = 'block';
+      csvBtn.style.display = rows.length > 0 ? '' : 'none';
+      status.textContent = total + ' row(s) in ' + elapsed + 'ms' + (total > maxRender ? ' (showing first ' + maxRender + ')' : '');
+    } catch (e) {
+      errBox.textContent = 'DuckDB error: ' + (e && e.message ? e.message : String(e));
+      errBox.style.display = 'block';
+      status.textContent = 'Query failed';
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function exportDuckDBCSV() {
+    if (!_duckState.lastCols.length) return;
+    function esc(s) {
+      var str = String(s);
+      return /[",\n\r]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+    }
+    var lines = [_duckState.lastCols.map(esc).join(',')];
+    _duckState.lastRows.forEach(function(r) { lines.push(r.map(esc).join(',')); });
+    var blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    var dlURL = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = dlURL;
+    a.download = 'query-results.csv';
+    a.click();
+    setTimeout(function() { URL.revokeObjectURL(dlURL); }, 1000);
+  }
+
+  (function() {
+    var ta = document.getElementById('duckdb-sql');
+    if (ta) {
+      ta.addEventListener('keydown', function(e) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          runDuckDBQuery();
+        }
+      });
+    }
+  })();
+</script>
 {{end}}

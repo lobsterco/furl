@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
@@ -87,6 +86,8 @@ func New(cfg Config) (*Server, error) {
 		"year":             func() int { return time.Now().UTC().Year() },
 		"marketingURL":     func() string { return marketingURL },
 		"formatBytes":      formatBytes,
+		"formatParams":     formatParamCount,
+		"add":              func(a, b int) int { return a + b },
 		"shortHash":        shortHash,
 		"timeAgo":          timeAgo,
 		"pathEscape":       url.PathEscape,
@@ -663,53 +664,69 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if isRepoEncrypted(r.Context(), st) {
+		starred := false
+		if u != nil {
+			starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+		}
+		openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
+		s.render(w, r, "blob.html", map[string]any{
+			"Title":       fmt.Sprintf("%s · %s/%s · furl hub", filePath, rp.OwnerHandle, rp.Name),
+			"Repo":        rp,
+			"Role":        role,
+			"IsAdmin":     role == "admin",
+			"Starred":     starred,
+			"OpenCount":   openCnt,
+			"Ref":         ref,
+			"Entry":       &manifest.Entry{Path: filePath},
+			"Breadcrumbs": buildBreadcrumbs(filePath),
+			"View": &BlobView{
+				Kind:       "encrypted",
+				FormatName: "Encrypted",
+				Summary:    "Zero-knowledge client-side encrypted repository",
+			},
+			"RemoteURI": fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+			"ActiveTab": "code",
+		})
+		return
+	}
 	entry, snapHash, err := findEntryAtRef(r.Context(), st, ref, filePath)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	const maxPreviewBytes = 512 << 10
-	ext := strings.ToLower(path.Ext(filePath))
-	isImage := ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif"
-	var textPreview string
-	var truncated, isBinary bool
-
-	if !isImage && !entry.IsSymlink() {
-		raw, rerr := readEntryBytes(r.Context(), st, *entry, maxPreviewBytes+1)
-		if rerr == nil {
-			if int64(len(raw)) > maxPreviewBytes {
-				raw = raw[:maxPreviewBytes]
-				truncated = true
-			}
-			if !bytes.ContainsRune(raw, 0) && utf8.Valid(raw) {
-				textPreview = string(raw)
-			} else {
-				isBinary = true
-			}
-		}
-	}
+	view := buildBlobView(r.Context(), st, *entry, filePath)
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
+	openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
+	rawURL := fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(ref), escapePathSegments(filePath))
+	pinnedRef := ref
+	if snapHash != "" {
+		pinnedRef = snapHash
+	}
+	snapshotRawURL := fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(pinnedRef), escapePathSegments(filePath))
+	permalinkURL := fmt.Sprintf("/%s/%s/blob/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(pinnedRef), escapePathSegments(filePath))
+
 	s.render(w, r, "blob.html", map[string]any{
-		"Title":       fmt.Sprintf("%s · %s/%s · furl hub", filePath, rp.OwnerHandle, rp.Name),
-		"Repo":        rp,
-		"Role":        role,
-		"IsAdmin":     role == "admin",
-		"Starred":     starred,
-		"Ref":         ref,
-		"Snapshot":    snapHash,
-		"Entry":       entry,
-		"Breadcrumbs": buildBreadcrumbs(filePath),
-		"IsImage":     isImage,
-		"IsBinary":    isBinary,
-		"Truncated":   truncated,
-		"TextPreview": textPreview,
-		"RawURL":      fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(ref), escapePathSegments(filePath)),
-		"RemoteURI":   fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
-		"ActiveTab":   "code",
+		"Title":          fmt.Sprintf("%s · %s/%s · furl hub", filePath, rp.OwnerHandle, rp.Name),
+		"Repo":           rp,
+		"Role":           role,
+		"IsAdmin":        role == "admin",
+		"Starred":        starred,
+		"OpenCount":      openCnt,
+		"Ref":            ref,
+		"Snapshot":       snapHash,
+		"Entry":          entry,
+		"Breadcrumbs":    buildBreadcrumbs(filePath),
+		"View":           view,
+		"RawURL":         rawURL,
+		"SnapshotRawURL": snapshotRawURL,
+		"PermalinkURL":   permalinkURL,
+		"RemoteURI":      fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+		"ActiveTab":      "code",
 	})
 }
 
@@ -723,6 +740,10 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if isRepoEncrypted(r.Context(), st) {
+		http.Error(w, "repository is client-side encrypted; Hub cannot decrypt blobs — use `furl clone` or `furl fetch` locally", http.StatusForbidden)
 		return
 	}
 	entry, _, err := findEntryAtRef(r.Context(), st, ref, filePath)
@@ -755,6 +776,18 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/webp")
 	case ".gif":
 		w.Header().Set("Content-Type", "image/gif")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case ".wav":
+		w.Header().Set("Content-Type", "audio/wav")
+	case ".mp3":
+		w.Header().Set("Content-Type", "audio/mpeg")
+	case ".ogg":
+		w.Header().Set("Content-Type", "audio/ogg")
+	case ".flac":
+		w.Header().Set("Content-Type", "audio/flac")
+	case ".m4a":
+		w.Header().Set("Content-Type", "audio/mp4")
 	default:
 		safeName := sanitizeAttachmentName(path.Base(filePath))
 		w.Header().Set("Content-Type", "application/octet-stream")

@@ -1,0 +1,190 @@
+package hub_test
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lobsterco/furl/internal/hub"
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/hub/seed"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "blob-viewers"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+
+	env := &seed.Env{
+		DB:                 pg,
+		ManagedStore:       blobRoot,
+		BaseURL:            "https://hub.furl.dev",
+		PrimaryAdminHandle: "taylor",
+		Now:                time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC),
+	}
+	if _, err := seed.Run(ctx, env, []string{"multiformat-pr"}); err != nil {
+		t.Fatalf("seed multiformat-pr: %v", err)
+	}
+
+	// Add a second tiny repo with JSONL + hostile XSS notebook cell to verify
+	// JSONL tabular viewer and strict HTML sanitization.
+	team, err := env.EnsureTeam(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraRB, err := env.RecreateRepo(ctx, team.Owner, "viewer-edge", "JSONL + XSS edge cases", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostileNB := `{
+  "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+  "cells": [
+    {"cell_type": "markdown", "metadata": {}, "source": ["# Safe <script>alert(1)</script> Heading"]},
+    {"cell_type": "code", "execution_count": 1, "metadata": {}, "source": ["print(1)"], "outputs": [
+      {"output_type": "display_data", "data": {"text/html": "<script>alert('xss')</script><img src=x onerror=alert(2)>", "text/plain": ["safe fallback"]}}
+    ]}
+  ]
+}`
+	_, err = extraRB.Commit(ctx, "main", team.Owner, "add jsonl and hostile notebook", nil, seed.FileTree{}.
+		SetString("events.jsonl", "{\"id\":1,\"kind\":\"push\",\"ok\":true}\n{\"id\":2,\"kind\":\"merge\",\"ok\":true}\n").
+		SetString("hostile.ipynb", hostileNB))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("blob-viewer-test-secret-key-32b!"),
+		InviteOnly:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	getPage := func(p string) (string, http.Header) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200\n%s", p, resp.StatusCode, string(body))
+		}
+		return string(body), resp.Header
+	}
+
+	ref := url.PathEscape("feat/fp8-cosine-multimodal")
+	cases := []struct {
+		file  string
+		wants []string
+	}{
+		{"README.md", []string{"Markdown", "Cosine Warmup", "Rendered"}},
+		{"src/train.py", []string{"Python", "code-ln", "warmup=5"}},
+		{"configs/hyperparams.json", []string{"JSON", "warmup_steps", "Formatted"}},
+		{"metrics/eval.csv", []string{"CSV", "Query in Browser with DuckDB-WASM", "data-format=\"csv\"", "0.051"}},
+		{"data/eval.parquet", []string{"Parquet", "Query in Browser with DuckDB-WASM", "data-format=\"parquet\"", "vision", "audio"}},
+		{"state/runs.sqlite", []string{"SQLite", "checkpoints", "cosine-warmup-fp8", "Schema DDL"}},
+		{"figures/loss_curve.png", []string{"PNG", "480 × 260", "img-stage-light"}},
+		{"brand/mascot.svg", []string{"SVG", "SVG Source", "img-stage-check"}},
+		{"audio/chime.wav", []string{"WAV Audio", "16000 Hz", "<audio controls"}},
+		{"notebooks/experiment.ipynb", []string{"Jupyter Notebook", "Speech + Vision Ablation", "data:image/png;base64,", "data:audio/wav;base64,", "cosine_decay"}},
+		{"weights/model.safetensors", []string{"Safetensors", "header-only byte-range inspect", "F8_E4M3", "layers.0.mlp.down_proj", "post-train-fp8"}},
+		{"tensors/embeddings.npz", []string{"NumPy NPZ", "vecs", "norms", "[2048, 1024]"}},
+		{"dist/bundle.zip", []string{"ZIP Archive", "checksums.txt", "bin/eval.sh"}},
+		{"releases/artifact.tar.gz", []string{"tar.gz Archive", "manifest.txt", "metrics.json"}},
+		{"paper/report.pdf", []string{"PDF", "Furl Multimodal Training Report v2 - FP8", "-39 percent relative"}},
+	}
+
+	for _, tc := range cases {
+		body, _ := getPage("/taylor/ml-workbench/blob/" + ref + "/" + tc.file)
+		for _, want := range tc.wants {
+			if !strings.Contains(body, want) {
+				t.Fatalf("blob %s missing %q", tc.file, want)
+			}
+		}
+	}
+
+	// Verify /raw/ Content-Types + strict sandbox CSP for SVG & WAV!
+	_, svgHdr := getPage("/taylor/ml-workbench/raw/" + ref + "/brand/mascot.svg")
+	if ct := svgHdr.Get("Content-Type"); ct != "image/svg+xml" {
+		t.Fatalf("raw svg Content-Type = %q, want image/svg+xml", ct)
+	}
+	if csp := svgHdr.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("raw svg missing sandbox CSP: %q", csp)
+	}
+	_, wavHdr := getPage("/taylor/ml-workbench/raw/" + ref + "/audio/chime.wav")
+	if ct := wavHdr.Get("Content-Type"); ct != "audio/wav" {
+		t.Fatalf("raw wav Content-Type = %q, want audio/wav", ct)
+	}
+
+	// Verify JSONL tabular viewer + DuckDB-WASM panel.
+	jsonlBody, _ := getPage("/taylor/viewer-edge/blob/main/events.jsonl")
+	for _, want := range []string{"JSONL", "read_json_auto", "data-format=\"jsonl\"", "merge"} {
+		if !strings.Contains(jsonlBody, want) {
+			t.Fatalf("JSONL blob missing %q", want)
+		}
+	}
+
+	// Verify hostile notebook HTML/script payloads are strictly neutralized!
+	nbBody, _ := getPage("/taylor/viewer-edge/blob/main/hostile.ipynb")
+	if strings.Contains(nbBody, "<script>alert(") || strings.Contains(nbBody, "onerror=alert") {
+		t.Fatalf("XSS payload leaked unescaped into hostile.ipynb HTML!")
+	}
+	if !strings.Contains(nbBody, "safe fallback") {
+		t.Fatalf("expected safe text/plain fallback in hostile.ipynb")
+	}
+
+	// Verify truncated multi-byte UTF-8 file (>512 KiB with 3-byte runes) is NOT
+	// misclassified as Binary when sliced at the 512 KiB boundary!
+	bigUTF8 := strings.Repeat("🚀αβγ", (600<<10)/10)
+	_, err = extraRB.Commit(ctx, "utf8-trunc", team.Owner, "add >512KiB multibyte UTF-8 text", nil, seed.FileTree{}.
+		SetString("notes.txt", bigUTF8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	utf8Body, _ := getPage("/taylor/viewer-edge/blob/utf8-trunc/notes.txt")
+	if strings.Contains(utf8Body, "Binary blob") {
+		t.Fatalf("truncated multi-byte UTF-8 file was misclassified as Binary")
+	}
+	if !strings.Contains(utf8Body, "Showing first 512 KiB") {
+		t.Fatalf("expected truncation banner on >512 KiB UTF-8 file")
+	}
+
+	// Verify encrypted repository renders explicit zero-knowledge notice on /blob/
+	// and returns 403 Forbidden on /raw/ instead of an opaque 404!
+	encRB, err := env.RecreateRepo(ctx, team.Owner, "encrypted-vault", "Zero-knowledge encrypted repo", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = encRB.Store.Delete(ctx, "config.json")
+	if _, err := encRB.Store.PutIfAbsent(ctx, "config.json", strings.NewReader(`{"format_version":1,"encryption":{"mode":"age","version":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	encBlobBody, _ := getPage("/taylor/encrypted-vault/blob/main/secret.parquet")
+	if !strings.Contains(encBlobBody, "Zero-knowledge encrypted repository") {
+		t.Fatalf("expected explicit zero-knowledge encrypted notice on /blob/, got:\n%s", encBlobBody)
+	}
+	encRawResp, err := http.Get(ts.URL + "/taylor/encrypted-vault/raw/main/secret.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = encRawResp.Body.Close()
+	if encRawResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET encrypted /raw/ = %d, want 403", encRawResp.StatusCode)
+	}
+}
