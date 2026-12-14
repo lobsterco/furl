@@ -137,9 +137,19 @@ func (b *brokenMissingCASStore) CompareAndSwap(ctx context.Context, key, expecte
 	return b.Store.PutIfAbsent(ctx, key, r)
 }
 
-// TestProbeRemoteCompatibleAndIncompatible verifies ProbeRemote passes all 5
+type brokenListAfterStore struct {
+	store.Store
+}
+
+func (b *brokenListAfterStore) ListAfter(ctx context.Context, prefix, startAfter string) ([]store.ObjectInfo, error) {
+	// Simulate an endpoint that ignores StartAfter and returns every key
+	// matching the prefix, including the startAfter key itself.
+	return b.Store.List(ctx, prefix)
+}
+
+// TestProbeRemoteCompatibleAndIncompatible verifies ProbeRemote passes all 6
 // checks on LocalFS and RustFS (leaving 0 objects behind) and catches a broken
-// S3 endpoint that silently ignores If-Match!
+// S3 endpoint that silently ignores If-Match or StartAfter!
 func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 	ctx := context.Background()
 
@@ -153,8 +163,8 @@ func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.Compatible || len(rep.Checks) != 5 {
-		t.Fatalf("expected compatible 5-check probe on %s, got %+v", p.URI, rep)
+	if !rep.Compatible || len(rep.Checks) != 6 {
+		t.Fatalf("expected compatible 6-check probe on %s, got %+v", p.URI, rep)
 	}
 	for _, c := range rep.Checks {
 		if !c.OK {
@@ -204,6 +214,29 @@ func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 	leftovers3, _ := local3.List(ctx, ".furl-probe-")
 	if len(leftovers3) != 0 {
 		t.Fatalf("failed missing-key CAS probe leaked objects: %+v", leftovers3)
+	}
+
+	// 4. Broken ListAfter store (ignores StartAfter) MUST fail the offset list check and clean up!
+	local4, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRep4 := ProbeRemoteStore(ctx, "s3://broken-listafter/test", &brokenListAfterStore{Store: local4})
+	if badRep4.Compatible {
+		t.Fatalf("expected broken ListAfter store to fail probe, got %+v", badRep4)
+	}
+	foundListFail := false
+	for _, c := range badRep4.Checks {
+		if strings.Contains(c.Name, "offset list") && !c.OK {
+			foundListFail = true
+		}
+	}
+	if !foundListFail {
+		t.Fatalf("expected offset list check failure in report: %+v", badRep4.Checks)
+	}
+	leftovers4, _ := local4.List(ctx, ".furl-probe-")
+	if len(leftovers4) != 0 {
+		t.Fatalf("failed ListAfter probe leaked objects: %+v", leftovers4)
 	}
 }
 
