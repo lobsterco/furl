@@ -85,12 +85,14 @@
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
     <span class="pill pill-sky">{{.View.FormatName}}</span>
-    <span class="pill">{{formatBytes .Entry.Size}}</span>
-    <span class="pill">{{len .Entry.Chunks}} chunk{{if ne (len .Entry.Chunks) 1}}s{{end}}</span>
-    {{if .Snapshot}}
-      <a href="{{.PermalinkURL}}" class="btn btn-sm" title="Snapshot-pinned immutable permalink">Permalink ({{shortHash .Snapshot}})</a>
+    {{if ne .View.Kind "encrypted"}}
+      <span class="pill">{{formatBytes .Entry.Size}}</span>
+      <span class="pill">{{len .Entry.Chunks}} chunk{{if ne (len .Entry.Chunks) 1}}s{{end}}</span>
+      {{if .Snapshot}}
+        <a href="{{.PermalinkURL}}" class="btn btn-sm" title="Snapshot-pinned immutable permalink">Permalink ({{shortHash .Snapshot}})</a>
+      {{end}}
+      <a href="{{.RawURL}}" class="btn btn-sm btn-accent">Raw / Download</a>
     {{end}}
-    <a href="{{.RawURL}}" class="btn btn-sm btn-accent">Raw / Download</a>
   </div>
 </div>
 
@@ -381,6 +383,15 @@
       <pre class="code">{{.View.TextPreview}}</pre>
     {{end}}
 
+  {{else if eq .View.Kind "encrypted"}}
+    <div style="padding:28px;text-align:center;">
+      <span class="pill pill-yellow" style="margin-bottom:10px;">Zero-knowledge encrypted repository</span>
+      <p style="font-weight:700;margin:8px 0;">Server-side file preview is unavailable because Hub does not hold decryption keys.</p>
+      <p class="muted" style="margin:0 auto 14px;max-width:520px;font-size:13px;">
+        Clone or fetch this file locally with your age/SSH recipient key using <code>furl clone {{.RemoteURI}}</code> and <code>furl fetch {{.Entry.Path}}</code>.
+      </p>
+    </div>
+
   {{else if eq .View.Kind "symlink"}}
     <div style="padding:20px;" class="mono">symlink → {{.Entry.LinkTarget}}</div>
 
@@ -435,7 +446,7 @@
   }
 
   // Lazy-loaded in-browser DuckDB-WASM SQL engine for Parquet, CSV, TSV, and JSONL.
-  var _duckState = { db: null, conn: null, lastCols: [], lastRows: [] };
+  var _duckState = { db: null, conn: null, initPromise: null, lastCols: [], lastRows: [] };
 
   function setDuckPreset(kind) {
     var panel = document.getElementById('duckdb-panel');
@@ -452,35 +463,51 @@
     runDuckDBQuery();
   }
 
-  async function ensureDuckDB() {
-    if (_duckState.conn) return _duckState.conn;
-    var panel = document.getElementById('duckdb-panel');
-    var status = document.getElementById('duckdb-status');
-    var rawURL = panel.dataset.rawUrl;
-    var fileName = panel.dataset.fileName;
+  function ensureDuckDB() {
+    if (_duckState.conn) return Promise.resolve(_duckState.conn);
+    if (_duckState.initPromise) return _duckState.initPromise;
 
-    status.textContent = 'Downloading DuckDB-WASM engine...';
-    var duckdb = await import('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm');
-    var bundles = duckdb.getJsDelivrBundles();
-    var bundle = await duckdb.selectBundle(bundles);
-    var workerBlob = new Blob(['importScripts("' + bundle.mainWorker + '");'], { type: 'text/javascript' });
-    var workerURL = URL.createObjectURL(workerBlob);
-    var worker = new Worker(workerURL);
-    var logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
-    var db = new duckdb.AsyncDuckDB(logger, worker);
-    await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-    URL.revokeObjectURL(workerURL);
+    _duckState.initPromise = (async function() {
+      var panel = document.getElementById('duckdb-panel');
+      var status = document.getElementById('duckdb-status');
+      var rawURL = panel.dataset.rawUrl;
+      var fileName = panel.dataset.fileName;
 
-    status.textContent = 'Fetching ' + fileName + '...';
-    var resp = await fetch(rawURL, { credentials: 'same-origin' });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' fetching ' + fileName);
-    var buf = new Uint8Array(await resp.arrayBuffer());
-    await db.registerFileBuffer(fileName, buf);
+      var worker = null;
+      var workerURL = null;
+      try {
+        status.textContent = 'Downloading DuckDB-WASM engine...';
+        var duckdb = await import('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm');
+        var bundles = duckdb.getJsDelivrBundles();
+        var bundle = await duckdb.selectBundle(bundles);
+        var workerBlob = new Blob(['importScripts("' + bundle.mainWorker + '");'], { type: 'text/javascript' });
+        workerURL = URL.createObjectURL(workerBlob);
+        worker = new Worker(workerURL);
+        var logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
+        var db = new duckdb.AsyncDuckDB(logger, worker);
+        await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
-    var conn = await db.connect();
-    _duckState.db = db;
-    _duckState.conn = conn;
-    return conn;
+        status.textContent = 'Fetching ' + fileName + '...';
+        var resp = await fetch(rawURL, { credentials: 'same-origin' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status + ' fetching ' + fileName);
+        var buf = new Uint8Array(await resp.arrayBuffer());
+        await db.registerFileBuffer(fileName, buf);
+
+        var conn = await db.connect();
+        _duckState.db = db;
+        _duckState.conn = conn;
+        return conn;
+      } catch (err) {
+        if (worker) {
+          try { worker.terminate(); } catch (_) {}
+        }
+        _duckState.initPromise = null;
+        throw err;
+      } finally {
+        if (workerURL) URL.revokeObjectURL(workerURL);
+      }
+    })();
+    return _duckState.initPromise;
   }
 
   async function runDuckDBQuery() {
@@ -571,11 +598,12 @@
     var lines = [_duckState.lastCols.map(esc).join(',')];
     _duckState.lastRows.forEach(function(r) { lines.push(r.map(esc).join(',')); });
     var blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    var dlURL = URL.createObjectURL(blob);
     var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = dlURL;
     a.download = 'query-results.csv';
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(function() { URL.revokeObjectURL(dlURL); }, 1000);
   }
 
   (function() {

@@ -148,4 +148,43 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 	if !strings.Contains(nbBody, "safe fallback") {
 		t.Fatalf("expected safe text/plain fallback in hostile.ipynb")
 	}
+
+	// Verify truncated multi-byte UTF-8 file (>512 KiB with 3-byte runes) is NOT
+	// misclassified as Binary when sliced at the 512 KiB boundary!
+	bigUTF8 := strings.Repeat("🚀αβγ", (600<<10)/10)
+	_, err = extraRB.Commit(ctx, "utf8-trunc", team.Owner, "add >512KiB multibyte UTF-8 text", nil, seed.FileTree{}.
+		SetString("notes.txt", bigUTF8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	utf8Body, _ := getPage("/taylor/viewer-edge/blob/utf8-trunc/notes.txt")
+	if strings.Contains(utf8Body, "Binary blob") {
+		t.Fatalf("truncated multi-byte UTF-8 file was misclassified as Binary")
+	}
+	if !strings.Contains(utf8Body, "Showing first 512 KiB") {
+		t.Fatalf("expected truncation banner on >512 KiB UTF-8 file")
+	}
+
+	// Verify encrypted repository renders explicit zero-knowledge notice on /blob/
+	// and returns 403 Forbidden on /raw/ instead of an opaque 404!
+	encRB, err := env.RecreateRepo(ctx, team.Owner, "encrypted-vault", "Zero-knowledge encrypted repo", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = encRB.Store.Delete(ctx, "config.json")
+	if _, err := encRB.Store.PutIfAbsent(ctx, "config.json", strings.NewReader(`{"format_version":1,"encryption":{"mode":"age","version":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	encBlobBody, _ := getPage("/taylor/encrypted-vault/blob/main/secret.parquet")
+	if !strings.Contains(encBlobBody, "Zero-knowledge encrypted repository") {
+		t.Fatalf("expected explicit zero-knowledge encrypted notice on /blob/, got:\n%s", encBlobBody)
+	}
+	encRawResp, err := http.Get(ts.URL + "/taylor/encrypted-vault/raw/main/secret.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = encRawResp.Body.Close()
+	if encRawResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET encrypted /raw/ = %d, want 403", encRawResp.StatusCode)
+	}
 }

@@ -664,6 +664,32 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if isRepoEncrypted(r.Context(), st) {
+		starred := false
+		if u != nil {
+			starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
+		}
+		openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
+		s.render(w, r, "blob.html", map[string]any{
+			"Title":       fmt.Sprintf("%s · %s/%s · furl hub", filePath, rp.OwnerHandle, rp.Name),
+			"Repo":        rp,
+			"Role":        role,
+			"IsAdmin":     role == "admin",
+			"Starred":     starred,
+			"OpenCount":   openCnt,
+			"Ref":         ref,
+			"Entry":       &manifest.Entry{Path: filePath},
+			"Breadcrumbs": buildBreadcrumbs(filePath),
+			"View": &BlobView{
+				Kind:       "encrypted",
+				FormatName: "Encrypted",
+				Summary:    "Zero-knowledge client-side encrypted repository",
+			},
+			"RemoteURI": fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+			"ActiveTab": "code",
+		})
+		return
+	}
 	entry, snapHash, err := findEntryAtRef(r.Context(), st, ref, filePath)
 	if err != nil {
 		http.NotFound(w, r)
@@ -714,6 +740,10 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if isRepoEncrypted(r.Context(), st) {
+		http.Error(w, "repository is client-side encrypted; Hub cannot decrypt blobs — use `furl clone` or `furl fetch` locally", http.StatusForbidden)
 		return
 	}
 	entry, _, err := findEntryAtRef(r.Context(), st, ref, filePath)

@@ -22,6 +22,8 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -39,13 +41,18 @@ import (
 )
 
 const (
-	blobMaxTextBytes       = 512 << 10
-	blobMaxStructuredBytes = 16 << 20
-	blobMaxSafetensorsHdr  = 4 << 20
-	blobMaxDuckDBBytes     = 64 << 20
-	blobMaxSampleRows      = 100
-	blobMaxSQLiteRows      = 50
-	blobMaxArchiveEntries  = 500
+	blobMaxTextBytes         = 512 << 10
+	blobMaxStructuredBytes   = 16 << 20
+	blobMaxSafetensorsHdr    = 4 << 20
+	blobMaxDuckDBBytes       = 64 << 20
+	blobMaxSampleRows        = 100
+	blobMaxSQLiteRows        = 50
+	blobMaxSQLiteTables      = 50
+	blobMaxArchiveEntries    = 500
+	blobMaxArchiveDecompress = 64 << 20
+	blobMaxPDFDecompress     = 16 << 20
+	blobMaxPDFStreams        = 64
+	blobMaxPDFTextBytes      = 256 << 10
 )
 
 // BlobView holds the server-inspected presentation payload rendered by blob.html.
@@ -209,32 +216,81 @@ func buildBlobView(ctx context.Context, st store.Store, entry manifest.Entry, fi
 
 // readEntryPrefix reads at most maxBytes from entry without locating chunk
 // indexes past the prefix window — critical for header-only reads on multi-GB
-// Safetensors checkpoints.
+// Safetensors checkpoints and defending against untrusted manifest sizes.
 func readEntryPrefix(ctx context.Context, st store.Store, entry manifest.Entry, maxBytes int64) ([]byte, bool, error) {
 	if entry.Size == 0 || len(entry.Chunks) == 0 {
 		return nil, false, nil
 	}
-	if maxBytes <= 0 || entry.Size <= maxBytes {
-		b, err := readEntryBytes(ctx, st, entry, 0)
-		return b, false, err
-	}
-	// Each FastCDC chunk is at least DefaultMinBytes (16 KiB) except the tail,
-	// so bounding the chunk list avoids scanning huge chunk lists on 40 GB files.
-	maxChunks := int(maxBytes/chunk.DefaultMinBytes) + 4
-	if maxChunks > len(entry.Chunks) {
-		maxChunks = len(entry.Chunks)
-	}
 	subEntry := entry
-	subEntry.Chunks = entry.Chunks[:maxChunks]
-	b, err := readEntryBytes(ctx, st, subEntry, maxBytes+1)
-	if err != nil {
-		return nil, false, err
+	if maxBytes > 0 {
+		// Each FastCDC chunk is at least DefaultMinBytes (16 KiB) except the tail,
+		// so bounding the chunk list avoids scanning huge chunk lists on 40 GB files.
+		maxChunks := int(maxBytes/chunk.DefaultMinBytes) + 4
+		if maxChunks < len(subEntry.Chunks) {
+			subEntry.Chunks = subEntry.Chunks[:maxChunks]
+		}
+		b, err := readEntryBytes(ctx, st, subEntry, maxBytes+1)
+		if err != nil {
+			return nil, false, err
+		}
+		truncated := int64(len(b)) > maxBytes || entry.Size > maxBytes
+		if int64(len(b)) > maxBytes {
+			b = b[:maxBytes]
+		}
+		return b, truncated, nil
 	}
-	truncated := int64(len(b)) > maxBytes || entry.Size > maxBytes
-	if int64(len(b)) > maxBytes {
-		b = b[:maxBytes]
+	b, err := readEntryBytes(ctx, st, entry, 0)
+	return b, false, err
+}
+
+// trimIncompleteUTF8 strips up to 3 trailing bytes of a split multi-byte UTF-8
+// rune when a preview was truncated at an arbitrary byte boundary.
+func trimIncompleteUTF8(raw []byte, truncated bool) []byte {
+	if !truncated || len(raw) == 0 {
+		return raw
 	}
-	return b, truncated, nil
+	for i := 0; i < 3 && len(raw) > 0; i++ {
+		if utf8.Valid(raw) {
+			return raw
+		}
+		// Only trim if the last byte looks like an incomplete UTF-8 sequence.
+		last := raw[len(raw)-1]
+		if last&0x80 == 0 {
+			break
+		}
+		raw = raw[:len(raw)-1]
+	}
+	return raw
+}
+
+func checkedMulInt64(a, b int64) (int64, bool) {
+	if a < 0 || b < 0 {
+		return 0, false
+	}
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64, false
+	}
+	return a * b, true
+}
+
+func checkedAddInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }
 
 // --- 1. Tabular (Parquet, CSV, TSV, JSONL) + DuckDB-WASM ---
@@ -483,14 +539,24 @@ func buildSQLiteView(ctx context.Context, st store.Store, entry manifest.Entry) 
 		return v
 	}
 
-	sdb, err := sql.Open("sqlite", "file:"+tmpPath+"?mode=ro")
+	sqliteURI := "file:" + url.PathEscape(tmpPath) + "?mode=ro&immutable=1"
+	sdb, err := sql.Open("sqlite", sqliteURI)
 	if err != nil {
 		v.Warning = fmt.Sprintf("SQLite open error: %v", err)
 		return v
 	}
 	defer func() { _ = sdb.Close() }()
+	_, _ = sdb.ExecContext(ctx, `PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;`)
 
-	trows, err := sdb.QueryContext(ctx, `SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`)
+	trows, err := sdb.QueryContext(ctx, `
+		SELECT name, COALESCE(sql, '')
+		FROM sqlite_master
+		WHERE type = 'table'
+		  AND name NOT LIKE 'sqlite_%'
+		  AND UPPER(COALESCE(sql, '')) NOT LIKE 'CREATE VIRTUAL TABLE%'
+		ORDER BY name ASC
+		LIMIT ?
+	`, blobMaxSQLiteTables+1)
 	if err != nil {
 		v.Warning = fmt.Sprintf("Not a valid SQLite database: %v", err)
 		return v
@@ -507,6 +573,10 @@ func buildSQLiteView(ctx context.Context, st store.Store, entry manifest.Entry) 
 		if err := trows.Scan(&m.name, &m.ddl); err == nil {
 			metas = append(metas, m)
 		}
+	}
+	if len(metas) > blobMaxSQLiteTables {
+		metas = metas[:blobMaxSQLiteTables]
+		v.Warning = fmt.Sprintf("Showing first %d tables — download or `furl fetch` to inspect the full SQLite database.", blobMaxSQLiteTables)
 	}
 
 	var totalRows int64
@@ -607,14 +677,18 @@ func buildSafetensorsView(ctx context.Context, st store.Store, entry manifest.En
 		}
 		shapeParts := make([]string, len(info.Shape))
 		for i, dim := range info.Shape {
-			params *= dim
+			if p, ok := checkedMulInt64(params, dim); ok {
+				params = p
+			} else {
+				params = 0
+			}
 			shapeParts[i] = strconv.FormatInt(dim, 10)
 		}
 		var nbytes int64
-		if len(info.DataOffsets) == 2 && info.DataOffsets[1] >= info.DataOffsets[0] {
+		if len(info.DataOffsets) == 2 && info.DataOffsets[0] >= 0 && info.DataOffsets[1] >= info.DataOffsets[0] {
 			nbytes = info.DataOffsets[1] - info.DataOffsets[0]
 		}
-		v.TotalParams += params
+		v.TotalParams = checkedAddInt64(v.TotalParams, params)
 		v.Tensors = append(v.Tensors, TensorRow{
 			Name:   name,
 			DType:  info.DType,
@@ -638,22 +712,22 @@ func parseNPYHeader(raw []byte) (dtype, shape string, params int64, ok bool) {
 		return "", "", 0, false
 	}
 	major := raw[6]
-	var hdrLen int
-	var hdrStart int
+	var hdrLen uint64
+	var hdrStart uint64
 	switch major {
 	case 1:
-		hdrLen = int(binary.LittleEndian.Uint16(raw[8:10]))
+		hdrLen = uint64(binary.LittleEndian.Uint16(raw[8:10]))
 		hdrStart = 10
 	case 2, 3:
 		if len(raw) < 12 {
 			return "", "", 0, false
 		}
-		hdrLen = int(binary.LittleEndian.Uint32(raw[8:12]))
+		hdrLen = uint64(binary.LittleEndian.Uint32(raw[8:12]))
 		hdrStart = 12
 	default:
 		return "", "", 0, false
 	}
-	if hdrStart+hdrLen > len(raw) {
+	if hdrStart > uint64(len(raw)) || hdrLen > uint64(len(raw))-hdrStart {
 		return "", "", 0, false
 	}
 	dict := string(raw[hdrStart : hdrStart+hdrLen])
@@ -676,7 +750,11 @@ func parseNPYHeader(raw []byte) (dtype, shape string, params int64, ok bool) {
 				}
 				dims = append(dims, p)
 				if n, err := strconv.ParseInt(p, 10, 64); err == nil {
-					params *= n
+					if mul, ok := checkedMulInt64(params, n); ok {
+						params = mul
+					} else {
+						params = 0
+					}
 				}
 			}
 			shape = "[" + strings.Join(dims, ", ") + "]"
@@ -704,7 +782,13 @@ func buildNPZView(ctx context.Context, st store.Store, entry manifest.Entry) *Bl
 		v.Warning = fmt.Sprintf("Invalid NPZ zip archive: %v", err)
 		return v
 	}
-	for _, f := range zr.File {
+	totalFiles := len(zr.File)
+	files := zr.File
+	if len(files) > blobMaxArchiveEntries {
+		files = files[:blobMaxArchiveEntries]
+		v.Warning = fmt.Sprintf("Showing first %d of %d arrays in NPZ archive.", blobMaxArchiveEntries, totalFiles)
+	}
+	for _, f := range files {
 		rc, oerr := f.Open()
 		if oerr != nil {
 			continue
@@ -716,17 +800,17 @@ func buildNPZView(ctx context.Context, st store.Store, entry manifest.Entry) *Bl
 			dtype = "raw"
 			shape = "—"
 		}
-		v.TotalParams += params
+		v.TotalParams = checkedAddInt64(v.TotalParams, params)
 		v.Tensors = append(v.Tensors, TensorRow{
 			Name:   strings.TrimSuffix(f.Name, ".npy"),
 			DType:  dtype,
 			Shape:  shape,
 			Params: params,
-			Bytes:  int64(f.UncompressedSize64),
+			Bytes:  clampUint64ToInt64(f.UncompressedSize64),
 		})
 	}
 	sort.Slice(v.Tensors, func(i, j int) bool { return v.Tensors[i].Name < v.Tensors[j].Name })
-	v.TotalTensors = len(v.Tensors)
+	v.TotalTensors = totalFiles
 	v.Summary = fmt.Sprintf("%d array(s) · %s elements", v.TotalTensors, formatParamCount(v.TotalParams))
 	return v
 }
@@ -922,9 +1006,12 @@ func buildImageView(ctx context.Context, st store.Store, entry manifest.Entry, e
 	}
 	if ext == ".svg" {
 		v.Summary = fmt.Sprintf("Vector SVG (%s)", formatBytes(entry.Size))
-		if raw, trunc, err := readEntryPrefix(ctx, st, entry, blobMaxTextBytes); err == nil && utf8.Valid(raw) {
-			v.TextPreview = string(raw)
-			v.Truncated = trunc
+		if raw, trunc, err := readEntryPrefix(ctx, st, entry, blobMaxTextBytes); err == nil {
+			raw = trimIncompleteUTF8(raw, trunc)
+			if utf8.Valid(raw) {
+				v.TextPreview = string(raw)
+				v.Truncated = trunc
+			}
 		}
 		return v
 	}
@@ -1009,20 +1096,38 @@ func unescapeHubPDFStr(s string) string {
 
 func extractHubPDFText(raw []byte) string {
 	var chunks []string
-	// Extract text directly from uncompressed content or FlateDecode streams.
+	totalText := 0
+	// Extract text directly from uncompressed content or FlateDecode streams,
+	// with strict cumulative decompression, stream-count, and output-size budgets
+	// to defend against multi-stream zlib bombs.
 	scan := func(b []byte) {
 		for _, m := range hubPDFTextOpRE.FindAllSubmatch(b, 500) {
 			if len(m) == 2 {
 				txt := strings.TrimSpace(unescapeHubPDFStr(string(m[1])))
-				if txt != "" {
-					chunks = append(chunks, txt)
+				if txt == "" {
+					continue
+				}
+				if totalText+len(txt)+1 > blobMaxPDFTextBytes {
+					rem := blobMaxPDFTextBytes - totalText
+					if rem > 0 {
+						chunks = append(chunks, string(trimIncompleteUTF8([]byte(txt[:rem]), true)))
+						totalText = blobMaxPDFTextBytes
+					}
+					return
+				}
+				chunks = append(chunks, txt)
+				totalText += len(txt) + 1
+				if len(chunks) >= 500 {
+					return
 				}
 			}
 		}
 	}
 	scan(raw)
 	pos := 0
-	for {
+	var decompressedTotal int64
+	streamsChecked := 0
+	for len(chunks) < 500 && totalText < blobMaxPDFTextBytes && streamsChecked < blobMaxPDFStreams && decompressedTotal < blobMaxPDFDecompress {
 		idx := bytes.Index(raw[pos:], []byte("stream"))
 		if idx < 0 {
 			break
@@ -1038,17 +1143,22 @@ func extractHubPDFText(raw []byte) string {
 		if endRel < 0 {
 			break
 		}
+		streamsChecked++
 		streamBytes := raw[start : start+endRel]
+		remaining := blobMaxPDFDecompress - decompressedTotal
+		perStreamCap := int64(2 << 20)
+		if remaining < perStreamCap {
+			perStreamCap = remaining
+		}
 		if zr, err := zlib.NewReader(bytes.NewReader(streamBytes)); err == nil {
-			if dec, derr := io.ReadAll(io.LimitReader(zr, 2<<20)); derr == nil {
+			dec, derr := io.ReadAll(io.LimitReader(zr, perStreamCap))
+			decompressedTotal += int64(len(dec))
+			if derr == nil && len(dec) > 0 {
 				scan(dec)
 			}
 			_ = zr.Close()
 		}
 		pos = start + endRel + len("endstream")
-		if len(chunks) >= 500 {
-			break
-		}
 	}
 	return strings.Join(chunks, "\n")
 }
@@ -1115,12 +1225,14 @@ func buildZipView(ctx context.Context, st store.Store, entry manifest.Entry) *Bl
 	}
 	v.ArchiveTotalFiles = len(zr.File)
 	for _, f := range zr.File {
-		v.ArchiveTotalBytes += int64(f.UncompressedSize64)
+		uncomp := clampUint64ToInt64(f.UncompressedSize64)
+		comp := clampUint64ToInt64(f.CompressedSize64)
+		v.ArchiveTotalBytes = checkedAddInt64(v.ArchiveTotalBytes, uncomp)
 		if len(v.ArchiveEntries) < blobMaxArchiveEntries {
 			v.ArchiveEntries = append(v.ArchiveEntries, ArchiveEntryView{
 				Name:           f.Name,
-				Size:           int64(f.UncompressedSize64),
-				CompressedSize: int64(f.CompressedSize64),
+				Size:           uncomp,
+				CompressedSize: comp,
 				HasCompressed:  true,
 				IsDir:          f.FileInfo().IsDir(),
 			})
@@ -1153,30 +1265,47 @@ func buildTarGzView(ctx context.Context, st store.Store, entry manifest.Entry) *
 		return v
 	}
 	defer func() { _ = gr.Close() }()
-	tr := tar.NewReader(gr)
+
+	// Bound total decompressed bytes so crafted gzip bombs cannot DoS Hub.
+	lr := &io.LimitedReader{R: gr, N: blobMaxArchiveDecompress}
+	tr := tar.NewReader(lr)
 	for {
 		hdr, terr := tr.Next()
 		if terr == io.EOF {
 			break
 		}
 		if terr != nil {
-			v.Warning = fmt.Sprintf("Archive read warning: %v", terr)
+			if lr.N <= 0 {
+				v.ArchiveTruncated = true
+				v.Warning = fmt.Sprintf("Archive exceeds %s uncompressed preview budget — showing entries discovered so far.", formatBytes(blobMaxArchiveDecompress))
+			} else {
+				v.Warning = fmt.Sprintf("Archive read warning: %v", terr)
+			}
 			break
 		}
-		v.ArchiveTotalFiles++
-		v.ArchiveTotalBytes += hdr.Size
-		if len(v.ArchiveEntries) < blobMaxArchiveEntries {
-			v.ArchiveEntries = append(v.ArchiveEntries, ArchiveEntryView{
-				Name:  hdr.Name,
-				Size:  hdr.Size,
-				IsDir: hdr.Typeflag == tar.TypeDir,
-			})
-		} else {
+		if len(v.ArchiveEntries) >= blobMaxArchiveEntries {
 			v.ArchiveTruncated = true
+			v.Warning = fmt.Sprintf("Showing first %d entries (archive contains additional entries).", blobMaxArchiveEntries)
+			break
 		}
+		sz := hdr.Size
+		if sz < 0 {
+			sz = 0
+		}
+		v.ArchiveTotalFiles++
+		v.ArchiveTotalBytes = checkedAddInt64(v.ArchiveTotalBytes, sz)
+		v.ArchiveEntries = append(v.ArchiveEntries, ArchiveEntryView{
+			Name:  hdr.Name,
+			Size:  sz,
+			IsDir: hdr.Typeflag == tar.TypeDir,
+		})
 	}
 	sort.Slice(v.ArchiveEntries, func(i, j int) bool { return v.ArchiveEntries[i].Name < v.ArchiveEntries[j].Name })
-	v.Summary = fmt.Sprintf("%d entries · %s uncompressed", v.ArchiveTotalFiles, formatBytes(v.ArchiveTotalBytes))
+	if v.ArchiveTruncated {
+		v.Summary = fmt.Sprintf("%d+ entries · %s+ uncompressed (truncated)", v.ArchiveTotalFiles, formatBytes(v.ArchiveTotalBytes))
+	} else {
+		v.Summary = fmt.Sprintf("%d entries · %s uncompressed", v.ArchiveTotalFiles, formatBytes(v.ArchiveTotalBytes))
+	}
 	return v
 }
 
@@ -1184,7 +1313,11 @@ func buildTarGzView(ctx context.Context, st store.Store, entry manifest.Entry) *
 
 func buildMarkdownView(ctx context.Context, st store.Store, entry manifest.Entry) *BlobView {
 	raw, truncated, err := readEntryPrefix(ctx, st, entry, blobMaxTextBytes)
-	if err != nil || bytes.ContainsRune(raw, 0) || !utf8.Valid(raw) {
+	if err != nil {
+		return &BlobView{Kind: "binary", FormatName: "Binary"}
+	}
+	raw = trimIncompleteUTF8(raw, truncated)
+	if bytes.ContainsRune(raw, 0) || !utf8.Valid(raw) {
 		return &BlobView{Kind: "binary", FormatName: "Binary"}
 	}
 	text := string(raw)
@@ -1203,7 +1336,11 @@ func buildMarkdownView(ctx context.Context, st store.Store, entry manifest.Entry
 
 func buildJSONView(ctx context.Context, st store.Store, entry manifest.Entry) *BlobView {
 	raw, truncated, err := readEntryPrefix(ctx, st, entry, blobMaxTextBytes)
-	if err != nil || bytes.ContainsRune(raw, 0) || !utf8.Valid(raw) {
+	if err != nil {
+		return &BlobView{Kind: "binary", FormatName: "Binary"}
+	}
+	raw = trimIncompleteUTF8(raw, truncated)
+	if bytes.ContainsRune(raw, 0) || !utf8.Valid(raw) {
 		return &BlobView{Kind: "binary", FormatName: "Binary"}
 	}
 	text := string(raw)
@@ -1240,6 +1377,7 @@ func buildTextOrBinaryView(ctx context.Context, st store.Store, entry manifest.E
 	if err != nil {
 		return &BlobView{Kind: "binary", FormatName: "Binary", Warning: "Could not read file preview."}
 	}
+	raw = trimIncompleteUTF8(raw, truncated)
 	if bytes.ContainsRune(raw, 0) || !utf8.Valid(raw) {
 		return &BlobView{
 			Kind:       "binary",
