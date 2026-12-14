@@ -131,6 +131,23 @@
       margin: 0; padding: 16px; overflow-x: auto; background: #0F1A30; color: #FBF7EF;
       font-size: 12.5px; line-height: 1.55;
     }
+    .mention {
+      display: inline-block; padding: 0 6px; border-radius: 6px;
+      background: var(--yellow); color: var(--navy); font-weight: 700;
+      font-family: "JetBrains Mono", monospace; font-size: 0.92em;
+    }
+    .diff-pre {
+      margin: 0; padding: 0; overflow-x: auto; font-size: 12.5px; line-height: 1.5;
+      font-family: "JetBrains Mono", ui-monospace, monospace; background: #fff;
+    }
+    .diff-hunk-hdr {
+      padding: 4px 12px; background: var(--sky); color: var(--navy); font-weight: 700;
+      border-top: 1px solid rgba(20,33,61,0.15); border-bottom: 1px solid rgba(20,33,61,0.15);
+    }
+    .diff-line { padding: 1px 12px; white-space: pre; display: block; }
+    .diff-add { background: #DCFCE7; color: #14532D; }
+    .diff-del { background: #FFE4E6; color: #881337; }
+    .diff-ctx { color: var(--navy); }
   </style>
 </head>
 <body>

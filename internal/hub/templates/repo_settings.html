@@ -5,6 +5,7 @@
 
 <div class="tabs">
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab active">Settings &amp; Branches</a>
 </div>

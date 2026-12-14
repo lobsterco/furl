@@ -77,13 +77,23 @@ func New(cfg Config) (*Server, error) {
 		marketingURL = "https://furl.sh"
 	}
 	funcs := template.FuncMap{
-		"year":         func() int { return time.Now().UTC().Year() },
-		"marketingURL": func() string { return marketingURL },
-		"formatBytes":  formatBytes,
-		"shortHash":    shortHash,
-		"timeAgo":      timeAgo,
-		"pathEscape":   url.PathEscape,
-		"pathSegments": escapePathSegments,
+		"year":           func() int { return time.Now().UTC().Year() },
+		"marketingURL":   func() string { return marketingURL },
+		"formatBytes":    formatBytes,
+		"shortHash":      shortHash,
+		"timeAgo":        timeAgo,
+		"pathEscape":     url.PathEscape,
+		"pathSegments":   escapePathSegments,
+		"renderMentions": renderMentionsHTML,
+		"lineClass": func(line string) string {
+			if strings.HasPrefix(line, "+") {
+				return "diff-add"
+			}
+			if strings.HasPrefix(line, "-") {
+				return "diff-del"
+			}
+			return "diff-ctx"
+		},
 		"metaValue": func(m map[string]string, k string) string {
 			if m == nil {
 				return ""
@@ -105,6 +115,10 @@ func New(cfg Config) (*Server, error) {
 		"repo.html",
 		"blob.html",
 		"commits.html",
+		"pulls.html",
+		"pull_new.html",
+		"pull_detail.html",
+		"compare.html",
 		"repo_settings.html",
 		"tokens.html",
 		"admin_invites.html",
@@ -273,6 +287,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/refs/{ref...}", s.handleAPIPutRef)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIPostStatus)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
 
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
@@ -294,6 +310,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{owner}/{repo}/raw/{ref}/{path...}", s.handleRepoRaw)
 	s.mux.HandleFunc("GET /{owner}/{repo}/commits/{ref}", s.handleRepoCommits)
 	s.mux.HandleFunc("GET /{owner}/{repo}/commits", s.handleRepoCommits)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pulls", s.handleRepoPullsList)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pulls/new", s.handleRepoPullNewPage)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pulls", s.handleRepoPullCreate)
+	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}", s.handleRepoPullDetail)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments", s.handleRepoPullComment)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/merge", s.handleRepoPullMerge)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/close", s.handleRepoPullClose)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/reopen", s.handleRepoPullReopen)
+	s.mux.HandleFunc("GET /{owner}/{repo}/compare/{spec...}", s.handleRepoCompare)
 	s.mux.HandleFunc("POST /{owner}/{repo}/star", s.handleRepoStar)
 	s.mux.HandleFunc("GET /{owner}/{repo}/settings", s.handleRepoSettingsPage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings", s.handleRepoSettingsSave)
@@ -537,6 +562,7 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 	if browse != nil && browse.SnapshotHash != "" {
 		headStatuses, _ = s.db.ListCommitStatuses(r.Context(), rp.ID, browse.SnapshotHash)
 	}
+	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "repo.html", map[string]any{
 		"Title":        fmt.Sprintf("%s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":         rp,
@@ -547,6 +573,7 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		"Browse":       browse,
 		"BrowseErr":    browseErr,
 		"HeadStatuses": headStatuses,
+		"OpenCount":    openPRs,
 		"RemoteURI":    fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
 		"ActiveTab":    "code",
 	})
@@ -694,6 +721,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
+	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "commits.html", map[string]any{
 		"Title":     fmt.Sprintf("Commits · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":      rp,
@@ -704,6 +732,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		"Branches":  branches,
 		"Commits":   commits,
 		"MetaKeys":  metaKeys,
+		"OpenCount": openPRs,
 		"ActiveTab": "commits",
 	})
 }
@@ -750,6 +779,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
+	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "repo_settings.html", map[string]any{
 		"Title":         fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":          rp,
@@ -759,6 +789,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		"Collaborators": collabs,
 		"BranchRules":   rules,
 		"Branches":      branches,
+		"OpenCount":     openPRs,
 		"Flash":         r.URL.Query().Get("msg"),
 		"Error":         r.URL.Query().Get("err"),
 		"ActiveTab":     "settings",
