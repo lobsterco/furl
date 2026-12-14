@@ -21,6 +21,7 @@
 
 <div class="tabs">
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab {{if eq .ActiveTab "code"}}active{{end}}">Code &amp; Data</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab {{if eq .ActiveTab "pulls"}}active{{end}}">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{if .Browse.Branch}}{{pathEscape .Browse.Branch}}{{else}}{{pathEscape .Repo.DefaultBranch}}{{end}}" class="tab {{if eq .ActiveTab "commits"}}active{{end}}">Commits</a>
   {{if .IsAdmin}}
     <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab {{if eq .ActiveTab "settings"}}active{{end}}">Settings &amp; Branches</a>

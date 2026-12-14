@@ -1,0 +1,55 @@
+{{define "content"}}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
+  <h1 class="display mono" style="margin:0;font-size:26px;">
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}">{{.Repo.OwnerHandle}}/{{.Repo.Name}}</a> · New Pull Request
+  </h1>
+</div>
+
+<div class="tabs">
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}" class="tab">Code &amp; Data</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab active">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{pathEscape .Repo.DefaultBranch}}" class="tab">Commits</a>
+  {{if .IsAdmin}}
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab">Settings &amp; Branches</a>
+  {{end}}
+</div>
+
+<div style="max-width:720px;">
+  <div class="card">
+    {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+    {{if lt (len .Branches) 2}}
+      <p class="muted" style="margin:0;">Push a feature branch (e.g. <code>furl branch new feat-1 &amp;&amp; furl push</code>) before opening a pull request.</p>
+    {{else}}
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls">
+        <div class="grid-2">
+          <div class="form-row">
+            <label class="field-label" for="base_branch">Base Branch (merge into)</label>
+            <select id="base_branch" name="base_branch" class="mono">
+              {{range .Branches}}
+                <option value="{{.Name}}" {{if eq .Name $.Base}}selected{{end}}>{{.Name}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="head_branch">Compare Branch (changes from)</label>
+            <select id="head_branch" name="head_branch" class="mono">
+              {{range .Branches}}
+                <option value="{{.Name}}" {{if eq .Name $.Head}}selected{{end}}>{{.Name}}</option>
+              {{end}}
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="title">Title</label>
+          <input id="title" name="title" type="text" value="{{.PRTitle}}" placeholder="Summarize your changes" required autofocus />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="body">Description (supports @username mentions)</label>
+          <textarea id="body" name="body" rows="6" placeholder="Describe what changed. Mention teammates with @handle to notify them by email.">{{.PRBody}}</textarea>
+        </div>
+        <button type="submit" class="btn btn-primary">Open Pull Request →</button>
+      </form>
+    {{end}}
+  </div>
+</div>
+{{end}}

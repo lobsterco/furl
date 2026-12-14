@@ -1030,3 +1030,221 @@ func (s *Store) ListCommitStatuses(ctx context.Context, repoID, snapshotHash str
 	}
 	return out, rows.Err()
 }
+
+// --- Pull Requests & Comments ---
+
+const prSelect = `
+	SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id, coalesce(u.handle, 'deleted'),
+	       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
+	       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at
+	FROM pull_requests p
+	LEFT JOIN users u ON u.id = p.author_id
+`
+
+func scanPR(row pgx.Row) (*PullRequest, error) {
+	var (
+		pr       PullRequest
+		authorID *string
+		mergedBy *string
+	)
+	err := row.Scan(
+		&pr.ID, &pr.RepoID, &pr.Number, &pr.Title, &pr.Body, &authorID, &pr.AuthorHandle,
+		&pr.HeadBranch, &pr.BaseBranch, &pr.HeadSnapshot, &pr.BaseSnapshot,
+		&pr.State, &pr.MergedSnapshot, &mergedBy, &pr.MergedAt, &pr.CreatedAt, &pr.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	pr.AuthorID = derefString(authorID)
+	pr.MergedBy = derefString(mergedBy)
+	return &pr, nil
+}
+
+// CreatePullRequest allocates the next sequential per-repo PR number atomically
+// and inserts the new open pull request.
+func (s *Store) CreatePullRequest(ctx context.Context, pr PullRequest) (*PullRequest, error) {
+	pr.Title = strings.TrimSpace(pr.Title)
+	pr.HeadBranch = strings.TrimSpace(pr.HeadBranch)
+	pr.BaseBranch = strings.TrimSpace(pr.BaseBranch)
+	if pr.Title == "" || pr.HeadBranch == "" || pr.BaseBranch == "" || pr.HeadBranch == pr.BaseBranch {
+		return nil, ErrInvalidInput
+	}
+	if pr.ID == "" {
+		pr.ID = NewID("pr")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize PR numbering per repository via row lock on repos.
+	var lockedID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM repos WHERE id = $1 FOR UPDATE`, pr.RepoID).Scan(&lockedID); err != nil {
+		return nil, mapPGError(err)
+	}
+	var nextNum int
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(number), 0) + 1 FROM pull_requests WHERE repo_id = $1`, pr.RepoID).Scan(&nextNum); err != nil {
+		return nil, err
+	}
+	pr.Number = nextNum
+	pr.State = "open"
+
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO pull_requests (
+			id, repo_id, number, title, body, author_id,
+			head_branch, base_branch, head_snapshot, base_snapshot, state
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'open')
+		RETURNING created_at, updated_at
+	`, pr.ID, pr.RepoID, pr.Number, pr.Title, pr.Body, nullString(pr.AuthorID),
+		pr.HeadBranch, pr.BaseBranch, pr.HeadSnapshot, pr.BaseSnapshot).Scan(&pr.CreatedAt, &pr.UpdatedAt); err != nil {
+		return nil, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetPullRequestByNumber(ctx, pr.RepoID, pr.Number)
+}
+
+func (s *Store) GetPullRequestByNumber(ctx context.Context, repoID string, number int) (*PullRequest, error) {
+	return scanPR(s.pool.QueryRow(ctx, prSelect+` WHERE p.repo_id = $1 AND p.number = $2`, repoID, number))
+}
+
+func (s *Store) ListPullRequests(ctx context.Context, repoID, state string) ([]PullRequest, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if state == "" || state == "all" {
+		rows, err = s.pool.Query(ctx, prSelect+` WHERE p.repo_id = $1 ORDER BY p.number DESC LIMIT 200`, repoID)
+	} else {
+		rows, err = s.pool.Query(ctx, prSelect+` WHERE p.repo_id = $1 AND p.state = $2 ORDER BY p.number DESC LIMIT 200`, repoID, state)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PullRequest
+	for rows.Next() {
+		pr, err := scanPR(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *pr)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountPullRequestsByState(ctx context.Context, repoID string) (openCount, mergedCount, closedCount int, err error) {
+	rows, err := s.pool.Query(ctx, `SELECT state, count(*) FROM pull_requests WHERE repo_id = $1 GROUP BY state`, repoID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return 0, 0, 0, err
+		}
+		switch st {
+		case "open":
+			openCount = cnt
+		case "merged":
+			mergedCount = cnt
+		case "closed":
+			closedCount = cnt
+		}
+	}
+	return openCount, mergedCount, closedCount, rows.Err()
+}
+
+func (s *Store) MarkPullRequestMerged(ctx context.Context, prID, headSnap, baseSnap, mergedSnap, mergedByUserID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pull_requests
+		SET state = 'merged',
+		    head_snapshot = $2,
+		    base_snapshot = $3,
+		    merged_snapshot = $4,
+		    merged_by = $5,
+		    merged_at = now(),
+		    updated_at = now()
+		WHERE id = $1 AND state = 'open'
+	`, prID, headSnap, baseSnap, mergedSnap, nullString(mergedByUserID))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) SetPullRequestState(ctx context.Context, prID, expectedState, newState string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE pull_requests
+		SET state = $3, updated_at = now()
+		WHERE id = $1 AND state = $2
+	`, prID, expectedState, newState)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) CreatePRComment(ctx context.Context, prID, authorID, body string) (*PRComment, error) {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return nil, ErrInvalidInput
+	}
+	c := PRComment{
+		ID:       NewID("prc"),
+		PRID:     prID,
+		AuthorID: authorID,
+		Body:     body,
+	}
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO pr_comments (id, pr_id, author_id, body)
+		VALUES ($1, $2, $3, $4)
+		RETURNING created_at
+	`, c.ID, c.PRID, nullString(c.AuthorID), c.Body).Scan(&c.CreatedAt); err != nil {
+		return nil, mapPGError(err)
+	}
+	if authorID != "" {
+		if u, err := s.GetUserByID(ctx, authorID); err == nil {
+			c.AuthorHandle = u.Handle
+		}
+	}
+	return &c, nil
+}
+
+func (s *Store) ListPRComments(ctx context.Context, prID string) ([]PRComment, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body, c.created_at
+		FROM pr_comments c
+		LEFT JOIN users u ON u.id = c.author_id
+		WHERE c.pr_id = $1
+		ORDER BY c.created_at ASC
+		LIMIT 500
+	`, prID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRComment
+	for rows.Next() {
+		var c PRComment
+		var authorID *string
+		if err := rows.Scan(&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		c.AuthorID = derefString(authorID)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

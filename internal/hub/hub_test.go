@@ -993,6 +993,237 @@ func TestHubEmailVerificationMagicLinkPasswordResetAndInvites(t *testing.T) {
 	_ = goodPw.Body.Close()
 }
 
+func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "pr-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	mailer := &captureMailer{}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("pr-e2e-test-secret-key-32-bytes!"),
+		InviteOnly:   true,
+		Mailer:       mailer,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	pwHash, _ := hub.HashPassword("password1234")
+	taylor, _ := pg.CreateUser(ctx, db.CreateUserParams{Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true})
+	alice, _ := pg.CreateUser(ctx, db.CreateUserParams{Handle: "alice", Email: "alice@example.com", EmailVerified: true, PasswordHash: pwHash})
+	_, _ = pg.CreateUser(ctx, db.CreateUserParams{Handle: "outsider", Email: "outsider@example.com", EmailVerified: true, PasswordHash: pwHash})
+
+	rp, err := pg.CreateRepo(ctx, db.Repo{OwnerID: taylor.ID, Name: "reef", Visibility: "private", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	_ = pg.UpsertCollaborator(ctx, rp.ID, alice.ID, "write")
+	_, _ = pg.UpsertBranchRule(ctx, db.BranchRule{RepoID: rp.ID, Pattern: "main", RequirePR: true, AllowForcePush: false})
+
+	tTok, tPre, tHash := hub.NewAPIToken()
+	_, _ = pg.CreateAPIToken(ctx, db.APIToken{UserID: taylor.ID, Name: "cli", TokenPrefix: tPre, TokenHash: tHash})
+	tSess, tSessHash := hub.NewSessionToken()
+	_ = pg.CreateSession(ctx, tSessHash, taylor.ID, "test", rp.CreatedAt.Add(24*60*60*1e9))
+	aSess, aSessHash := hub.NewSessionToken()
+	_ = pg.CreateSession(ctx, aSessHash, alice.ID, "test", rp.CreatedAt.Add(24*60*60*1e9))
+
+	// Push initial commit on main, then feature branch feat-model.
+	t.Setenv("FURL_HUB_TOKEN", tTok)
+	remoteURI := ts.URL + "/taylor/reef"
+	dir := filepath.Join(t.TempDir(), "reef")
+	r, err := repo.Init(dir, remoteURI, "", false)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Reef\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "metrics.csv"), []byte("step,loss\n1,0.50\n"), 0o644)
+	if _, err := r.Commit(ctx, "initial", map[string]string{"val_loss": "0.50"}, false); err != nil {
+		t.Fatalf("Commit main: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push main: %v", err)
+	}
+
+	// Fork feat-model, modify CSV + add train.py, push.
+	if _, err := r.Fork(ctx, "feat-model", "HEAD", "", true, view.FullSpec()); err != nil {
+		t.Fatalf("Fork feat-model: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "metrics.csv"), []byte("step,loss\n1,0.50\n2,0.35\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('hello reef')\n"), 0o644)
+	if _, err := r.Commit(ctx, "improve loss", map[string]string{"val_loss": "0.35"}, false); err != nil {
+		t.Fatalf("Commit feat-model: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push feat-model: %v", err)
+	}
+
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Open PR #1 mentioning @alice (collaborator) and @outsider (NO access to private repo).
+	createReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pulls",
+		strings.NewReader("base_branch=main&head_branch=feat-model&title=Add+training+script&body=Please+review+@alice+and+@outsider"))
+	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	createReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	cResp, err := noRedir.Do(createReq)
+	if err != nil || cResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /pulls = (%v, %v), want 303", err, cResp.StatusCode)
+	}
+	_ = cResp.Body.Close()
+
+	// Verify ONLY @alice got an email (private repo must never notify @outsider!).
+	if mailer.count() != 1 || mailer.last().To != "alice@example.com" {
+		t.Fatalf("expected exactly 1 mention email to alice@example.com, got count=%d last=%+v", mailer.count(), mailer.last())
+	}
+
+	// 2. Render PR #1 detail: verify semantic diff, -k metric delta, mention badge, and fast-forward status.
+	prReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1", nil)
+	prReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	prResp, err := ts.Client().Do(prReq)
+	if err != nil || prResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /pull/1 = (%v, %v)", err, prResp.StatusCode)
+	}
+	prHTMLBytes, _ := io.ReadAll(prResp.Body)
+	_ = prResp.Body.Close()
+	prHTML := string(prHTMLBytes)
+	for _, want := range []string{"Add training script", "train.py", "metrics.csv", "0.35", `<span class="mention">@alice</span>`, "Ready to merge (fast-forward)"} {
+		if !strings.Contains(prHTML, want) {
+			t.Fatalf("GET /pull/1 missing %q", want)
+		}
+	}
+
+	// 3. Alice comments mentioning @taylor with an XSS attempt -> taylor emailed, script escaped.
+	cmtReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments",
+		strings.NewReader("body="+url.QueryEscape("LGTM @taylor <script>alert(1)</script>")))
+	cmtReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cmtReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	cmtResp, err := noRedir.Do(cmtReq)
+	if err != nil || cmtResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST comment = (%v, %v), want 303", err, cmtResp.StatusCode)
+	}
+	_ = cmtResp.Body.Close()
+	if mailer.count() != 2 || mailer.last().To != "taylor@example.com" {
+		t.Fatalf("expected comment mention email to taylor@example.com, got count=%d last=%+v", mailer.count(), mailer.last())
+	}
+	prReq2, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1", nil)
+	prReq2.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	prResp2, _ := ts.Client().Do(prReq2)
+	b2, _ := io.ReadAll(prResp2.Body)
+	_ = prResp2.Body.Close()
+	if strings.Contains(string(b2), "<script>alert(1)</script>") || !strings.Contains(string(b2), `<span class="mention">@taylor</span>`) {
+		t.Fatalf("comment XSS escaping or mention highlight failed")
+	}
+
+	// 4. Merge PR #1 into protected main with delete_branch=on!
+	mReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/merge", strings.NewReader("delete_branch=on"))
+	mReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	mResp, err := noRedir.Do(mReq)
+	if err != nil || mResp.StatusCode != http.StatusSeeOther || !strings.Contains(mResp.Header.Get("Location"), "msg=Merged") {
+		t.Fatalf("merge PR #1 failed: err=%v status=%v loc=%q", err, mResp.StatusCode, mResp.Header.Get("Location"))
+	}
+	_ = mResp.Body.Close()
+	pr1, _ := pg.GetPullRequestByNumber(ctx, rp.ID, 1)
+	if pr1.State != "merged" || pr1.MergedSnapshot == "" {
+		t.Fatalf("PR #1 state after merge = %+v", pr1)
+	}
+
+	// 5. Diverged manifest-only 3-way merge (feat-a adds a.txt, feat-b adds b.txt) + conflict test!
+	cloneA := filepath.Join(t.TempDir(), "a")
+	rA, err := repo.Clone(ctx, remoteURI, cloneA, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatalf("Clone A: %v", err)
+	}
+	defer func() { _ = rA.Close() }()
+	_, _ = rA.Fork(ctx, "feat-a", "HEAD", "", true, view.FullSpec())
+	_ = os.WriteFile(filepath.Join(cloneA, "a.txt"), []byte("from a\n"), 0o644)
+	_, _ = rA.Commit(ctx, "add a.txt", nil, false)
+	if err := rA.Push(ctx); err != nil {
+		t.Fatalf("Push feat-a: %v", err)
+	}
+
+	cloneB := filepath.Join(t.TempDir(), "b")
+	rB, err := repo.Clone(ctx, remoteURI, cloneB, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatalf("Clone B: %v", err)
+	}
+	defer func() { _ = rB.Close() }()
+	_, _ = rB.Fork(ctx, "feat-b", "HEAD", "", true, view.FullSpec())
+	_ = os.WriteFile(filepath.Join(cloneB, "b.txt"), []byte("from b\n"), 0o644)
+	_, _ = rB.Commit(ctx, "add b.txt", nil, false)
+	if err := rB.Push(ctx); err != nil {
+		t.Fatalf("Push feat-b: %v", err)
+	}
+
+	// Open & merge PR #2 (feat-a -> main, fast-forward), then PR #3 (feat-b -> main, 3-way manifest-only!).
+	for _, spec := range []struct {
+		branch string
+		num    string
+	}{{"feat-a", "2"}, {"feat-b", "3"}} {
+		cr, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pulls",
+			strings.NewReader("base_branch=main&head_branch="+spec.branch+"&title=Add+"+spec.branch))
+		cr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		cr.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+		res, _ := noRedir.Do(cr)
+		_ = res.Body.Close()
+
+		mr, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/"+spec.num+"/merge", strings.NewReader(""))
+		mr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		mr.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+		mres, err := noRedir.Do(mr)
+		if err != nil || !strings.Contains(mres.Header.Get("Location"), "msg=Merged") {
+			t.Fatalf("merge PR #%s (%s) failed: err=%v loc=%q", spec.num, spec.branch, err, mres.Header.Get("Location"))
+		}
+		_ = mres.Body.Close()
+	}
+
+	// Verify final main contains BOTH a.txt and b.txt from manifest-only 3-way merge!
+	verifyDir := filepath.Join(t.TempDir(), "verify")
+	rV, err := repo.Clone(ctx, remoteURI, verifyDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatalf("Clone verify: %v", err)
+	}
+	defer func() { _ = rV.Close() }()
+	aBytes, errA := os.ReadFile(filepath.Join(verifyDir, "a.txt"))
+	bBytes, errB := os.ReadFile(filepath.Join(verifyDir, "b.txt"))
+	if errA != nil || string(aBytes) != "from a\n" || errB != nil || string(bBytes) != "from b\n" {
+		t.Fatalf("3-way merge missing files: a=(%q,%v) b=(%q,%v)", string(aBytes), errA, string(bBytes), errB)
+	}
+
+	// 6. Conflicting branch (modifies a.txt from older base) must be rejected by server-side merge!
+	_, _ = rB.Fork(ctx, "feat-conflict", "HEAD", "", true, view.FullSpec())
+	_ = os.WriteFile(filepath.Join(cloneB, "a.txt"), []byte("conflicting a\n"), 0o644)
+	_, _ = rB.Commit(ctx, "conflicting edit to a.txt", nil, false)
+	if err := rB.Push(ctx); err != nil {
+		t.Fatalf("Push feat-conflict: %v", err)
+	}
+	cr4, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pulls",
+		strings.NewReader("base_branch=main&head_branch=feat-conflict&title=Conflict+PR"))
+	cr4.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cr4.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	res4, _ := noRedir.Do(cr4)
+	_ = res4.Body.Close()
+
+	mr4, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/4/merge", strings.NewReader(""))
+	mr4.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mr4.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: tSess})
+	mres4, _ := noRedir.Do(mr4)
+	_ = mres4.Body.Close()
+	if !strings.Contains(mres4.Header.Get("Location"), "err=") {
+		t.Fatalf("expected conflict error on PR #4 merge, got Location=%q", mres4.Header.Get("Location"))
+	}
+	pr4, _ := pg.GetPullRequestByNumber(ctx, rp.ID, 4)
+	if pr4.State != "open" {
+		t.Fatalf("conflicting PR #4 should remain open, got %q", pr4.State)
+	}
+}
+
 func assertPageContains(t *testing.T, client *http.Client, u string, needles ...string) {
 	t.Helper()
 	resp, err := client.Get(u)

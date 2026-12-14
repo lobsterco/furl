@@ -195,3 +195,26 @@ func (s *Server) sendInviteEmail(ctx context.Context, baseURL, to, inviterHandle
 	}
 	return s.mailer.Send(ctx, msg)
 }
+
+func (s *Server) sendPRNotificationEmail(ctx context.Context, baseURL, to, owner, repoName string, prNum int, prTitle, actorHandle, reason, snippet, anchor string) error {
+	link := fmt.Sprintf("%s/%s/%s/pull/%d%s", strings.TrimRight(baseURL, "/"), owner, repoName, prNum, anchor)
+	subject := fmt.Sprintf("[%s/%s] %s (#%d)", owner, repoName, prTitle, prNum)
+	intro := fmt.Sprintf("@%s %s on %s/%s #%d (%s).", actorHandle, reason, owner, repoName, prNum, prTitle)
+	if trimmed := strings.TrimSpace(snippet); trimmed != "" {
+		if len(trimmed) > 280 {
+			trimmed = trimmed[:280] + "…"
+		}
+		intro += "\n\n\"" + trimmed + "\""
+	}
+	msg, err := renderActionEmail(to, subject, actionEmailData{
+		Heading:     fmt.Sprintf("%s/%s #%d", owner, repoName, prNum),
+		Intro:       intro,
+		ActionLabel: "View Pull Request →",
+		ActionURL:   link,
+		Footer:      "You received this because you were @mentioned or authored this pull request on furl hub.",
+	})
+	if err != nil {
+		return err
+	}
+	return s.mailer.Send(ctx, msg)
+}
