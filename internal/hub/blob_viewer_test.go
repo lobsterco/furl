@@ -139,8 +139,8 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 			t.Fatalf("JSONL blob missing %q", want)
 		}
 	}
-	if strings.Contains(jsonlBody, "Query in Browser with DuckDB-WASM") {
-		t.Fatalf("DuckDB-WASM panel must be hidden by default when EnableDuckDB=false")
+	if strings.Contains(jsonlBody, "Query in Browser with DuckDB-WASM") || strings.Contains(jsonlBody, "duckdb-wasm") {
+		t.Fatalf("DuckDB-WASM panel and script must be hidden by default when EnableDuckDB=false")
 	}
 
 	// Verify DuckDB-WASM panel appears when explicitly enabled via Config.EnableDuckDB.

@@ -445,6 +445,7 @@
     }
   }
 
+  {{if .View.DuckDBEnabled}}
   // Lazy-loaded in-browser DuckDB-WASM SQL engine for Parquet, CSV, TSV, and JSONL.
   var _duckState = { db: null, conn: null, initPromise: null, lastCols: [], lastRows: [] };
 
@@ -617,5 +618,6 @@
       });
     }
   })();
+  {{end}}
 </script>
 {{end}}

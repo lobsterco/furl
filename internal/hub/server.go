@@ -697,10 +697,7 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	view := buildBlobView(r.Context(), st, *entry, filePath)
-	if !s.cfg.EnableDuckDB {
-		view.DuckDBEnabled = false
-	}
+	view := buildBlobView(r.Context(), st, *entry, filePath, s.cfg.EnableDuckDB)
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)

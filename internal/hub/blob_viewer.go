@@ -165,7 +165,7 @@ type ArchiveEntryView struct {
 
 // buildBlobView inspects one file entry at ref and returns a structured,
 // XSS-safe BlobView for blob.html.
-func buildBlobView(ctx context.Context, st store.Store, entry manifest.Entry, filePath string) *BlobView {
+func buildBlobView(ctx context.Context, st store.Store, entry manifest.Entry, filePath string, enableDuckDB bool) *BlobView {
 	if entry.IsSymlink() {
 		return &BlobView{
 			Kind:       "symlink",
@@ -180,11 +180,11 @@ func buildBlobView(ctx context.Context, st store.Store, entry manifest.Entry, fi
 
 	switch {
 	case ext == ".parquet":
-		return buildParquetView(ctx, st, entry, baseName)
+		return buildParquetView(ctx, st, entry, baseName, enableDuckDB)
 	case ext == ".csv" || ext == ".tsv":
-		return buildDelimitedView(ctx, st, entry, baseName, ext)
+		return buildDelimitedView(ctx, st, entry, baseName, ext, enableDuckDB)
 	case ext == ".jsonl" || ext == ".ndjson":
-		return buildJSONLView(ctx, st, entry, baseName)
+		return buildJSONLView(ctx, st, entry, baseName, enableDuckDB)
 	case ext == ".sqlite" || ext == ".sqlite3" || ext == ".db":
 		return buildSQLiteView(ctx, st, entry)
 	case ext == ".safetensors":
@@ -299,17 +299,21 @@ func sqlQuoteIdent(name string) string {
 	return "'" + strings.ReplaceAll(name, "'", "''") + "'"
 }
 
-func buildParquetView(ctx context.Context, st store.Store, entry manifest.Entry, baseName string) *BlobView {
+func buildParquetView(ctx context.Context, st store.Store, entry manifest.Entry, baseName string, enableDuckDB bool) *BlobView {
 	v := &BlobView{
 		Kind:           "tabular",
 		FormatName:     "Parquet",
-		DuckDBEnabled:  entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
+		DuckDBEnabled:  enableDuckDB && entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
 		DuckDBFormat:   "parquet",
 		DuckDBFileName: baseName,
 		DefaultSQL:     fmt.Sprintf("SELECT *\nFROM %s\nLIMIT 100;", sqlQuoteIdent(baseName)),
 	}
 	if entry.Size > blobMaxStructuredBytes {
-		v.Warning = fmt.Sprintf("File is %s (> 16 MiB server preview cap) — run DuckDB SQL in your browser below or `furl fetch` locally.", formatBytes(entry.Size))
+		if v.DuckDBEnabled {
+			v.Warning = fmt.Sprintf("File is %s (> 16 MiB server preview cap) — run DuckDB SQL in your browser below or `furl fetch` locally.", formatBytes(entry.Size))
+		} else {
+			v.Warning = fmt.Sprintf("File is %s (> 16 MiB server preview cap) — download or run `furl fetch` locally.", formatBytes(entry.Size))
+		}
 		v.Summary = "Apache Parquet dataset"
 		return v
 	}
@@ -351,7 +355,7 @@ func buildParquetView(ctx context.Context, st store.Store, entry manifest.Entry,
 	return v
 }
 
-func buildDelimitedView(ctx context.Context, st store.Store, entry manifest.Entry, baseName, ext string) *BlobView {
+func buildDelimitedView(ctx context.Context, st store.Store, entry manifest.Entry, baseName, ext string, enableDuckDB bool) *BlobView {
 	isTSV := ext == ".tsv"
 	fmtName := "CSV"
 	duckFmt := "csv"
@@ -364,7 +368,7 @@ func buildDelimitedView(ctx context.Context, st store.Store, entry manifest.Entr
 	v := &BlobView{
 		Kind:           "tabular",
 		FormatName:     fmtName,
-		DuckDBEnabled:  entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
+		DuckDBEnabled:  enableDuckDB && entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
 		DuckDBFormat:   duckFmt,
 		DuckDBFileName: baseName,
 		DefaultSQL:     fmt.Sprintf("SELECT *\nFROM %s\nLIMIT 100;", sqlQuoteIdent(baseName)),
@@ -420,11 +424,11 @@ func buildDelimitedView(ctx context.Context, st store.Store, entry manifest.Entr
 	return v
 }
 
-func buildJSONLView(ctx context.Context, st store.Store, entry manifest.Entry, baseName string) *BlobView {
+func buildJSONLView(ctx context.Context, st store.Store, entry manifest.Entry, baseName string, enableDuckDB bool) *BlobView {
 	v := &BlobView{
 		Kind:           "tabular",
 		FormatName:     "JSONL",
-		DuckDBEnabled:  entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
+		DuckDBEnabled:  enableDuckDB && entry.Size > 0 && entry.Size <= blobMaxDuckDBBytes,
 		DuckDBFormat:   "jsonl",
 		DuckDBFileName: baseName,
 		DefaultSQL:     fmt.Sprintf("SELECT *\nFROM read_json_auto(%s)\nLIMIT 100;", sqlQuoteIdent(baseName)),
