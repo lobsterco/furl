@@ -7,12 +7,12 @@
 ## 1. Binding Boundary Invariants
 
 1. **`internal/repo` speaks `store.Store`, not Hub HTTP.**
-   - Every VCS command (`clone`, `push`, `pull`, `fetch`, `diff`, `log`, `merge`, `reset`, `check`, `clean`, `watch`) operates exclusively against the `store.Store` interface (`Get`, `GetRange`, `PutIfAbsent`, `CompareAndSwap`, `List`, `Delete`).
+   - Every VCS command (`clone`, `push`, `pull`, `fetch`, `diff`, `log`, `merge`, `reset`, `check`, `clean`, `watch`) operates exclusively against the `store.Store` interface (`Get`, `GetRange`, `PutIfAbsent`, `CompareAndSwap`, `List`, `ListAfter`, `Delete`).
    - Do **not** invent a separate Hub-specific push/pull/clone protocol inside `internal/repo`. Optional optimizations (like `store.PreflightPush`) MUST be small opt-in interfaces on `internal/store` that degrade to a no-op on raw buckets.
 
 2. **`internal/store/hub.go` owns the Data-Plane / Control-Plane Split.**
    - **Data plane (immutable objects: packs, indexes, manifests, snapshots):** `store.Hub` requests short-lived presigned URLs from Hub and streams bytes directly to/from object storage (R2/S3/GCS). Hub never mints presigned PUT URLs for `refs/` and never allows overwriting existing immutable objects.
-   - **Control plane (mutable refs: `refs/branches/*`):** `store.Hub` routes ref writes through Hub (`PUT /api/v1/repos/{owner}/{repo}/refs/...`), where Hub enforces auth, branch protection (`require_pr`, fast-forward ancestry, `require_signed`), and fail-closed `CompareAndSwap` against storage.
+   - **Control plane (refs: `refs/*`):** `store.Hub` routes ref operations through Hub (`PUT /api/v1/repos/{owner}/{repo}/refs/...`), where Hub enforces auth, branch protection on `refs/branches/*` (`require_pr`, fast-forward ancestry, `require_signed`), and fail-closed `CompareAndSwap` against storage.
 
 3. **Zero VCS Logic Duplication in `internal/hub`.**
    - Whenever Hub performs server-side VCS operations (branch protection `IsAncestor` / signature verification, web file & commit browsing, pull request semantic diffs, manifest-only 3-way web merge), it **MUST** import and reuse the exact same core packages as the CLI:
