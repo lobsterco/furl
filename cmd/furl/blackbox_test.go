@@ -7,14 +7,24 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/lobsterco/furl/internal/hub"
+	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/internal/store"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -1358,5 +1368,144 @@ func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(parentDir, ".furl")); !os.IsNotExist(err) {
 		t.Fatalf("clone leaked .furl/ into current directory! err=%v", err)
+	}
+}
+
+func testSharePNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestBlackBoxDiffShareEndToEnd runs `furl diff --share` against a real
+// hub.Server, verifying zero-signup upload, live URL/JSON output, HTML page,
+// image asset upload, and dynamic OG card rendering.
+func TestBlackBoxDiffShareEndToEnd(t *testing.T) {
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "cli-share-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("cli-share-test-secret-key-32-bytes!"),
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	home := t.TempDir()
+	baseEnv := []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"FURL_CREDENTIALS_FILE=" + filepath.Join(home, "credentials.json"),
+		"FURL_HUB_TOKEN=",
+		"FURL_HUB_HOST=",
+	}
+
+	mustFurl(t, bin, dir, baseEnv, "init")
+	writeDemoFile(t, dir, "notes.txt", "version one\n")
+	if err := os.WriteFile(filepath.Join(dir, "img.png"), testSharePNG(t, 255, 0, 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, dir, baseEnv, "commit", "base")
+
+	expDir := strings.Trim(mustFurl(t, bin, dir, baseEnv, "branch", "fork", "exp"), " \t\r\n\v\f")
+	writeDemoFile(t, expDir, "notes.txt", "version two\n")
+	if err := os.WriteFile(filepath.Join(expDir, "img.png"), testSharePNG(t, 0, 128, 255), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, expDir, baseEnv, "commit", "experiment")
+
+	// 1. --share with explicit --hub and 7d shorthand TTL prints just the live URL.
+	shareURL := strings.TrimSpace(mustFurl(t, bin, dir, baseEnv, "diff", "main", "exp", "--share", "--hub", ts.URL, "--ttl", "7d"))
+	if !strings.HasPrefix(shareURL, ts.URL+"/d/") {
+		t.Fatalf("unexpected share URL %q (want prefix %s/d/)", shareURL, ts.URL)
+	}
+	shortID := strings.TrimPrefix(shareURL, ts.URL+"/d/")
+	if shortID == "" || strings.Contains(shortID, "/") {
+		t.Fatalf("unexpected share id %q", shortID)
+	}
+
+	client := ts.Client()
+	pageResp, err := client.Get(shareURL)
+	if err != nil {
+		t.Fatalf("GET share page: %v", err)
+	}
+	pageBytes, _ := io.ReadAll(pageResp.Body)
+	_ = pageResp.Body.Close()
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET share page status = %d, want 200", pageResp.StatusCode)
+	}
+	page := string(pageBytes)
+	for _, want := range []string{`id="file-filter"`, `Copy link`, `property="og:image"`, `notes.txt`, `/d/` + shortID + `/asset/`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("shared page missing %q\n%s", want, page)
+		}
+	}
+	if got := strings.Count(page, "/asset/"); got < 3 {
+		t.Fatalf("expected old/new/diff image assets in shared page, got %d asset references", got)
+	}
+	assetRE := regexp.MustCompile(`src="(/d/[^"/]+/asset/[A-Za-z0-9._-]+)"`)
+	assetMatches := assetRE.FindAllStringSubmatch(page, -1)
+	if len(assetMatches) < 3 {
+		t.Fatalf("expected 3 asset URLs in page, got %d", len(assetMatches))
+	}
+	assetResp, err := client.Get(ts.URL + assetMatches[0][1])
+	if err != nil {
+		t.Fatalf("GET shared asset: %v", err)
+	}
+	assetBytes, _ := io.ReadAll(assetResp.Body)
+	_ = assetResp.Body.Close()
+	if assetResp.StatusCode != http.StatusOK || assetResp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("shared asset status=%d content-type=%q, want 200 image/png", assetResp.StatusCode, assetResp.Header.Get("Content-Type"))
+	}
+	if _, err := png.DecodeConfig(bytes.NewReader(assetBytes)); err != nil {
+		t.Fatalf("shared asset is not a valid PNG: %v", err)
+	}
+
+	// Dynamic OG card from the share.
+	ogResp, err := client.Get(ts.URL + "/og/d/" + shortID + ".png")
+	if err != nil {
+		t.Fatalf("GET share OG card: %v", err)
+	}
+	ogBytes, _ := io.ReadAll(ogResp.Body)
+	_ = ogResp.Body.Close()
+	if ogResp.StatusCode != http.StatusOK || ogResp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("OG card status=%d content-type=%q, want 200 image/png", ogResp.StatusCode, ogResp.Header.Get("Content-Type"))
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(ogBytes))
+	if err != nil || cfg.Width != 1200 || cfg.Height != 630 {
+		t.Fatalf("OG card decode config = %+v err=%v, want 1200x630", cfg, err)
+	}
+
+	// 2. --share --json with FURL_HUB_URL fallback and 30d shorthand.
+	jsonOut := strings.TrimSpace(mustFurl(t, bin, dir, append(baseEnv, "FURL_HUB_URL="+ts.URL),
+		"diff", "main", "exp", "--share", "--json", "--ttl", "30d"))
+	var shareRes struct {
+		ID        string `json:"id"`
+		URL       string `json:"url"`
+		OGImage   string `json:"og_image"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &shareRes); err != nil {
+		t.Fatalf("share --json invalid: %v\n%s", err, jsonOut)
+	}
+	if shareRes.ID == "" || shareRes.URL != ts.URL+"/d/"+shareRes.ID || shareRes.OGImage != ts.URL+"/og/d/"+shareRes.ID+".png" || shareRes.ExpiresAt == "" {
+		t.Fatalf("unexpected share --json response: %+v", shareRes)
 	}
 }

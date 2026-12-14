@@ -1,0 +1,133 @@
+{{define "content"}}
+{{$shared := .Shared}}
+<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:18px;">
+  <div style="flex:1;min-width:260px;">
+    <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:8px;">
+      <span class="pill pill-yellow">shared diff</span>
+      {{if or $shared.From $shared.To}}<span class="pill">{{$shared.From}} → {{$shared.To}}</span>{{end}}
+      <span class="pill pill-teal">{{$shared.FileCount}} file{{if ne $shared.FileCount 1}}s{{end}}</span>
+      {{range $shared.Formats}}<span class="pill pill-sky">{{.Adapter}} ×{{.Count}}</span>{{end}}
+    </div>
+    <h1 class="display" style="margin:0;font-size:26px;line-height:1.2;">{{$shared.Title}}</h1>
+    <p class="muted mono" style="margin:8px 0 0;font-size:12px;">
+      {{$shared.ExpiresAtLabel}}
+    </p>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <button type="button" class="btn btn-accent btn-sm" data-share-url="{{.ShareURL}}" onclick="copyText(this.dataset.shareUrl, this)">Copy link</button>
+  </div>
+</div>
+
+<div class="card-flat" style="padding:12px 14px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+  <input id="file-filter" type="search" placeholder="Filter files..." aria-label="Filter files" style="max-width:340px;" oninput="filterSharedFiles(this.value)" />
+  <span class="muted mono" style="font-size:12px;">Zero-login share · read-only snapshot</span>
+</div>
+
+{{range $file := $shared.Files}}
+<details class="card-flat diff-file" open data-shared-path="{{$file.Path}}" style="margin-bottom:14px;">
+  <summary style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
+    <div class="mono" style="font-weight:700;font-size:13.5px;word-break:break-all;">
+      <span class="chev">▶</span>
+      <span class="pill {{if eq $file.Status "added"}}pill-teal{{else if eq $file.Status "deleted"}}pill-coral{{else}}pill-yellow{{end}}" style="margin-right:6px;">{{$file.Status}}</span>
+      {{$file.Path}}
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <span class="pill pill-sky">{{$file.Adapter}}</span>
+      <span class="muted mono" style="font-size:12px;">{{$file.Summary}}</span>
+    </div>
+  </summary>
+  {{if $file.Warning}}
+    <div class="alert alert-err" style="margin:12px 14px;">{{$file.Warning}}</div>
+  {{end}}
+  {{if not $file.Sections}}
+    <div style="padding:12px 14px;font-size:13px;" class="muted mono">{{$file.Summary}}</div>
+  {{end}}
+  {{range $sec := $file.Sections}}
+    {{if $sec.Title}}
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;font-weight:700;" class="mono">
+        <span>{{$sec.Title}}</span>
+        {{if $sec.Truncated}}<span class="pill pill-yellow">showing first {{len $sec.Rows}} rows</span>{{end}}
+      </div>
+    {{end}}
+    {{if eq $sec.Kind "text"}}
+      <div class="diff-pre">
+        {{range $sec.Hunks}}
+          <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
+          {{range .Lines}}<span class="diff-line {{lineClass .}}">{{.}}</span>{{end}}
+        {{end}}
+      </div>
+    {{else if eq $sec.Kind "kv"}}
+      <table class="tbl">
+        <thead><tr><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
+        <tbody>
+          {{range $sec.Items}}
+            <tr class="{{kvOpClass .Op}}">
+              <td class="mono">{{.Op}}</td>
+              <td class="mono" style="font-weight:700;">{{.Key}}</td>
+              <td class="mono muted">{{.OldValue}}</td>
+              <td class="mono">{{.Value}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else if eq $sec.Kind "table"}}
+      <div class="diff-table-scroll">
+        <table class="tbl">
+          <thead><tr>{{range $sec.Columns}}<th class="{{colClass .}}">{{.}}</th>{{end}}</tr></thead>
+          <tbody>
+            {{range $sec.Rows}}
+              <tr class="{{rowClass .}}">{{range .}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}</tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{else if eq $sec.Kind "image"}}
+      <div style="padding:14px;">
+        {{if $sec.ImageMeta}}<div class="muted mono" style="font-size:12px;margin-bottom:10px;">{{$sec.ImageMeta}}</div>{{end}}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+          {{if $sec.OldURL}}
+            <figure style="margin:0;">
+              <figcaption class="muted mono" style="font-size:11px;margin-bottom:4px;">Before</figcaption>
+              <img src="{{$sec.OldURL}}" alt="Before image" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;background:#fff;image-rendering:auto;" />
+            </figure>
+          {{end}}
+          {{if $sec.NewURL}}
+            <figure style="margin:0;">
+              <figcaption class="muted mono" style="font-size:11px;margin-bottom:4px;">After</figcaption>
+              <img src="{{$sec.NewURL}}" alt="After image" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;background:#fff;image-rendering:auto;" />
+            </figure>
+          {{end}}
+          {{if $sec.DiffURL}}
+            <figure style="margin:0;">
+              <figcaption class="muted mono" style="font-size:11px;margin-bottom:4px;">Pixel diff</figcaption>
+              <img src="{{$sec.DiffURL}}" alt="Pixel diff heatmap" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;background:#fff;image-rendering:auto;" />
+            </figure>
+          {{end}}
+        </div>
+        {{if and (not $sec.OldURL) (not $sec.NewURL) (not $sec.DiffURL)}}
+          <div class="muted mono" style="font-size:12px;">Image assets not included in this share.</div>
+        {{end}}
+      </div>
+    {{else if eq $sec.Kind "audio"}}
+      <div style="padding:12px 14px;" class="muted mono">Audio diff (waveform not included in shared page).</div>
+    {{else if eq $sec.Kind "markdown"}}
+      <div class="md-body" style="padding:14px;">{{renderMarkdown $sec.Body}}</div>
+    {{else}}
+      {{if $sec.Title}}<div style="padding:12px 14px;" class="muted mono">{{$sec.Title}}</div>{{end}}
+    {{end}}
+  {{end}}
+</details>
+{{else}}
+<div class="card"><p class="muted" style="margin:0;">No file differences.</p></div>
+{{end}}
+
+<script>
+  function filterSharedFiles(q) {
+    var needle = (q || '').trim().toLowerCase();
+    document.querySelectorAll('details[data-shared-path]').forEach(function(el) {
+      var path = (el.getAttribute('data-shared-path') || '').toLowerCase();
+      el.style.display = (!needle || path.indexOf(needle) !== -1) ? '' : 'none';
+    });
+  }
+</script>
+{{end}}
