@@ -8,9 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -20,6 +22,7 @@ import (
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/gitbridge"
 	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
 )
@@ -433,10 +436,18 @@ func cmdClone(args []string) error {
 	if len(pos) < 1 {
 		return fmt.Errorf("clone needs a remote URI")
 	}
+	if len(pos) > 2 {
+		return fmt.Errorf("clone accepts at most <remote> [dir] (got extra argument %q)", pos[2])
+	}
 	remote := pos[0]
-	dir := "."
+	var dir string
 	if len(pos) > 1 {
 		dir = pos[1]
+	} else {
+		dir, err = defaultCloneDir(remote)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, doneProgress := withTTYProgress(context.Background())
 	defer doneProgress()
@@ -449,6 +460,46 @@ func cmdClone(args []string) error {
 	abs, _ := filepath.Abs(dir)
 	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, branch, r.Info.View.Describe())
 	return nil
+}
+
+// defaultCloneDir derives the target subdirectory name from a remote URI or
+// local path (matching `git clone` behavior): e.g.
+//
+//	https://hub.furl.sh/taylor/ml-workbench -> "ml-workbench"
+//	r2://my-bucket/projects/ml-workbench/   -> "ml-workbench"
+//	r2://my-bucket                          -> "my-bucket"
+//	file:///tmp/remotes/demo                -> "demo"
+func defaultCloneDir(remote string) (string, error) {
+	trimmed := strings.TrimSpace(remote)
+	if trimmed == "" {
+		return "", fmt.Errorf("clone needs a remote URI")
+	}
+	var base string
+	switch {
+	case store.IsHubURI(trimmed):
+		if ref, err := store.ParseHubURI(trimmed); err == nil && ref.Repo != "" {
+			base = ref.Repo
+		}
+	case strings.Contains(trimmed, "://"):
+		if u, err := url.Parse(trimmed); err == nil {
+			p := strings.Trim(u.Path, "/")
+			if p != "" {
+				base = path.Base(p)
+			} else if u.Host != "" {
+				base = u.Host
+			}
+		}
+	default:
+		clean := strings.TrimRight(trimmed, "/\\")
+		if clean != "" {
+			base = filepath.Base(clean)
+		}
+	}
+	base = strings.TrimSuffix(strings.TrimSpace(base), ".furl")
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "", fmt.Errorf("clone could not infer target directory from %q; pass an explicit directory (e.g. `furl clone %s ./repo`)", remote, remote)
+	}
+	return base, nil
 }
 
 func cmdStatus(args []string) error {
