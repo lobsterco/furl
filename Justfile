@@ -26,6 +26,14 @@ dev-down:
 dev-reset:
     docker compose -f docker-compose.hub.yml --profile https-443 down -v
 
+# List available dev seeds (e.g. multiformat-pr, cross-pr-graph, merge-torture)
+seed-list:
+    bash scripts/seed.sh list
+
+# Load one or more dev data seeds into local Hub (e.g. `just seed multiformat-pr` or `just seed all`)
+seed +args="list":
+    bash scripts/seed.sh {{args}}
+
 # Create a local dev invite code (e.g. `just invite 5 "reef team"`)
 invite uses="1" note="local dev":
     DATABASE_URL="${DATABASE_URL:-postgres://furl:furl_dev_password@127.0.0.1:5433/furl_hub?sslmode=disable}" \
