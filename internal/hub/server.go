@@ -101,11 +101,13 @@ func New(cfg Config) (*Server, error) {
 			}
 			return f.InlineComments[key]
 		},
-		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, canComment bool) map[string]any {
+		"inlineCommentsForLine": inlineCommentsForLine,
+		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, canComment bool, prBackURL string) map[string]any {
 			return map[string]any{
 				"File":       f,
 				"Hunks":      hunks,
 				"CanComment": canComment,
+				"PRBackURL":  prBackURL,
 			}
 		},
 		"lineClass": func(line string) string {

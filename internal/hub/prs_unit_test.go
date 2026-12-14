@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
 )
 
@@ -43,5 +45,32 @@ func TestExtractMentionsCapAndEmailExclusion(t *testing.T) {
 		if h == "example" {
 			t.Fatalf("email domain @example.com should not be extracted as a mention")
 		}
+	}
+}
+
+func TestTruncateUTF8AndInlineCommentsForLine(t *testing.T) {
+	// 3-byte UTF-8 arrow "→" (0xe2 0x86 0x92): cutting mid-rune must back up cleanly.
+	s := "0.48 → 0.44"
+	got := truncateUTF8(s, 7) // byte 5..7 is the 3-byte arrow
+	if !utf8.ValidString(got) || got != "0.48 " {
+		t.Fatalf("truncateUTF8(%q, 7) = %q (valid=%v), want %q", s, got, utf8.ValidString(got), "0.48 ")
+	}
+	invalid := "ok\xff\xfeend"
+	if cleaned := truncateUTF8(invalid, 100); !utf8.ValidString(cleaned) || cleaned != "okend" {
+		t.Fatalf("truncateUTF8(invalid) = %q", cleaned)
+	}
+
+	// Context line (OldNum=3, NewNum=5, Side="new") must surface both new-side and old-side comments.
+	wf := WebDiffFile{
+		Path: "train.py",
+		InlineComments: map[string][]db.PRComment{
+			"line:new:5": {{ID: "c1", Body: "new side"}},
+			"line:old:3": {{ID: "c2", Body: "old side"}},
+		},
+	}
+	ctxLine := WebDiffLine{OldNum: 3, NewNum: 5, Side: "new", LineNum: 5, AnchorKey: "line:new:5"}
+	cmts := inlineCommentsForLine(wf, ctxLine)
+	if len(cmts) != 2 || cmts[0].ID != "c1" || cmts[1].ID != "c2" {
+		t.Fatalf("inlineCommentsForLine(ctx) = %+v, want [c1 c2]", cmts)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/diff"
@@ -670,6 +671,42 @@ func buildWebTextHunks(slug string, hunks []diff.TextHunk) []WebDiffHunk {
 	return out
 }
 
+// truncateUTF8 trims s to valid UTF-8 of at most maxBytes without splitting
+// multi-byte runes (preventing PostgreSQL SQLSTATE 22021 errors on TEXT inserts).
+func truncateUTF8(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "")
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func inlineCommentsForLine(f WebDiffFile, ln WebDiffLine) []db.PRComment {
+	if f.InlineComments == nil {
+		return nil
+	}
+	out := f.InlineComments[ln.AnchorKey]
+	if ln.OldNum > 0 && ln.Side == "new" {
+		oldKey := fmt.Sprintf("line:old:%d", ln.OldNum)
+		if oldKey != ln.AnchorKey {
+			if extra := f.InlineComments[oldKey]; len(extra) > 0 {
+				combined := make([]db.PRComment, 0, len(out)+len(extra))
+				combined = append(combined, out...)
+				combined = append(combined, extra...)
+				return combined
+			}
+		}
+	}
+	return out
+}
+
 func buildWebTableRows(slug string, rows [][]string) []WebDiffRow {
 	out := make([]WebDiffRow, 0, len(rows))
 	for i, row := range rows {
@@ -687,7 +724,7 @@ func buildWebTableRows(slug string, rows [][]string) []WebDiffRow {
 		}
 		quote := strings.Join(row, " | ")
 		if len(quote) > 400 {
-			quote = quote[:400] + "…"
+			quote = truncateUTF8(quote, 397) + "…"
 		}
 		out = append(out, WebDiffRow{
 			RowNum:    num,
@@ -1794,10 +1831,8 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 		AuthorID: u.ID,
 		Body:     body,
 	}
-	filePath := strings.TrimSpace(r.FormValue("file_path"))
-	if len(filePath) > 512 {
-		filePath = filePath[:512]
-	}
+	const maxAnchorLine = 1_000_000
+	filePath := truncateUTF8(strings.TrimSpace(r.FormValue("file_path")), 512)
 	if filePath != "" {
 		cParams.FilePath = filePath
 		kind := strings.TrimSpace(r.FormValue("anchor_kind"))
@@ -1812,34 +1847,39 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 			}
 			cParams.Side = side
 		}
-		if ls, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_start"))); err == nil && ls > 0 {
+		if ls, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_start"))); err == nil && ls > 0 && ls <= maxAnchorLine {
 			cParams.LineStart = ls
 		}
-		if le, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_end"))); err == nil && le > 0 {
-			cParams.LineEnd = le
+		if cParams.LineStart > 0 {
+			if le, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_end"))); err == nil && le >= cParams.LineStart && le <= maxAnchorLine {
+				cParams.LineEnd = le
+			} else {
+				cParams.LineEnd = cParams.LineStart
+			}
 		}
-		if cParams.LineEnd < cParams.LineStart {
-			cParams.LineEnd = cParams.LineStart
-		}
-		quote := strings.TrimSpace(r.FormValue("quote"))
-		if len(quote) > 2000 {
-			quote = quote[:2000]
-		}
-		cParams.Quote = quote
+		cParams.Quote = truncateUTF8(strings.TrimSpace(r.FormValue("quote")), 2000)
 
 		snapHash := strings.TrimSpace(r.FormValue("snapshot_hash"))
 		if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
+			headSnap := pr.HeadSnapshot
+			if pr.State == "open" {
+				if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.HeadBranch); rerr == nil {
+					headSnap = rf.Snapshot
+				}
+			}
 			if snapHash != "" {
 				if _, rerr := manifest.ReadSnapshot(r.Context(), st, snapHash); rerr == nil {
-					cParams.SnapshotHash = snapHash
+					if snapHash == headSnap || snapHash == pr.HeadSnapshot || snapHash == pr.MergedSnapshot {
+						cParams.SnapshotHash = snapHash
+					} else if headSnap != "" {
+						if isAnc, aerr := manifest.IsAncestor(r.Context(), st, snapHash, headSnap); aerr == nil && isAnc {
+							cParams.SnapshotHash = snapHash
+						}
+					}
 				}
 			}
 			if cParams.SnapshotHash == "" {
-				if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.HeadBranch); rerr == nil {
-					cParams.SnapshotHash = rf.Snapshot
-				} else {
-					cParams.SnapshotHash = pr.HeadSnapshot
-				}
+				cParams.SnapshotHash = headSnap
 			}
 		}
 	}
@@ -1856,7 +1896,11 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "commented", anchor, true, nil)
 
 	redirectBase := prURL
-	if ret := safeNextPath(r.FormValue("return_to")); strings.HasPrefix(ret, prURL) {
+	retRaw := strings.TrimSpace(r.FormValue("return_to"))
+	if hashIdx := strings.IndexByte(retRaw, '#'); hashIdx >= 0 {
+		retRaw = retRaw[:hashIdx]
+	}
+	if ret := safeNextPath(retRaw); ret == prURL || strings.HasPrefix(ret, prURL+"/") || strings.HasPrefix(ret, prURL+"?") {
 		redirectBase = ret
 	}
 	http.Redirect(w, r, redirectBase+anchor, http.StatusSeeOther)

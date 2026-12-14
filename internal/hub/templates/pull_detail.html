@@ -384,7 +384,7 @@
 
         {{if eq $sec.Kind "text"}}
           <div class="diff-text-wrap" data-text-wrap="{{$f.Slug}}" style="overflow-x:auto;">
-            {{template "diff_text_table" (diffTableData $f $sec.TextHunks (ne $.User nil))}}
+            {{template "diff_text_table" (diffTableData $f $sec.TextHunks (ne $.User nil) "")}}
           </div>
         {{else if eq $sec.Kind "kv"}}
           <table class="tbl">

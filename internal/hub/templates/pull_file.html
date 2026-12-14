@@ -49,7 +49,7 @@
 
     {{if eq $sec.Kind "text"}}
       <div style="overflow-x:auto;">
-        {{template "diff_text_table" (diffTableData $.File $sec.TextHunks (ne $.User nil))}}
+        {{template "diff_text_table" (diffTableData $.File $sec.TextHunks (ne $.User nil) $.PRBackURL)}}
       </div>
     {{else if eq $sec.Kind "kv"}}
       <table class="tbl">

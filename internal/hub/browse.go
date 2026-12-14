@@ -226,10 +226,13 @@ func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, 
 		}
 	}
 	if snapHash == "" {
-		// Fall back to first available branch if default doesn't exist yet.
+		// Fall back to first available branch (or tag) if default doesn't exist yet.
 		if reqRef == "" && len(branches) > 0 {
 			branch = branches[0].Name
 			snapHash = branches[0].Snapshot
+		} else if reqRef == "" && len(tags) > 0 {
+			branch = tags[0].Name
+			snapHash = tags[0].Snapshot
 		} else {
 			// Might be a direct snapshot hash.
 			snapHash = branch

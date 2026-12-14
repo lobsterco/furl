@@ -9,7 +9,7 @@
           <td class="diff-ln" data-col-side="new">{{if $ln.NewNum}}{{$ln.NewNum}}{{end}}</td>
           <td class="diff-code-cell">{{$ln.Text}}</td>
         </tr>
-        {{$lineCmts := inlineCommentsAt $.File $ln.AnchorKey}}
+        {{$lineCmts := inlineCommentsForLine $.File $ln}}
         {{if $lineCmts}}
           <tr class="diff-inline-row"><td colspan="3" class="diff-inline-thread">
             {{range $c := $lineCmts}}
@@ -20,7 +20,7 @@
                     {{if $c.AnchorLabel}} <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>{{end}}
                     · {{timeAgo $c.CreatedAt}}
                   </div>
-                  <a href="#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                  <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                 </div>
                 <div class="md-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
               </div>
