@@ -1,0 +1,46 @@
+# 07 — Hub Control Plane vs. Blob Store Boundary
+
+`furl` supports both raw object-storage remotes (`s3://`, `r2://`, `gs://`, `file://`) and `furl` Hub remotes (`https://hub.furl.sh/<owner>/<repo>`). Keeping the boundary between the CLI VCS engine, the `store.Store` abstraction, and the Hub server crisp is essential so Hub never forks into a second VCS protocol or drifts in merge/manifest semantics.
+
+---
+
+## 1. Binding Boundary Invariants
+
+1. **`internal/repo` speaks `store.Store`, not Hub HTTP.**
+   - Every VCS command (`clone`, `push`, `pull`, `fetch`, `diff`, `log`, `merge`, `reset`, `check`, `clean`, `watch`) operates exclusively against the `store.Store` interface (`Get`, `GetRange`, `PutIfAbsent`, `CompareAndSwap`, `List`, `ListAfter`, `Delete`).
+   - Do **not** invent a separate Hub-specific push/pull/clone protocol inside `internal/repo`. Optional optimizations (like `store.PreflightPush`) MUST be small opt-in interfaces on `internal/store` that degrade to a no-op on raw buckets.
+
+2. **`internal/store/hub.go` owns the Data-Plane / Control-Plane Split.**
+   - **Data plane (immutable objects: packs, indexes, manifests, snapshots):** `store.Hub` requests short-lived presigned URLs from Hub and streams bytes directly to/from object storage (R2/S3/GCS). Hub never mints presigned PUT URLs for `refs/` and never allows overwriting existing immutable objects.
+   - **Control plane (refs: `refs/*`):** `store.Hub` routes ref operations through Hub (`PUT /api/v1/repos/{owner}/{repo}/refs/...`), where Hub enforces auth, branch protection on `refs/branches/*` (`require_pr`, fast-forward ancestry, `require_signed`), and fail-closed `CompareAndSwap` against storage.
+
+3. **Zero VCS Logic Duplication in `internal/hub`.**
+   - Whenever Hub performs server-side VCS operations (branch protection `IsAncestor` / signature verification, web file & commit browsing, pull request semantic diffs, manifest-only 3-way web merge), it **MUST** import and reuse the exact same core packages as the CLI:
+     - `internal/manifest` (Prolly manifests, snapshots, refs, ancestry, ignore/entries)
+     - `internal/chunk` (pack/index framing, chunk range reads)
+     - `internal/diff` (semantic diff adapters and comparison semantics)
+   - Never re-implement snapshot JSON parsing, Prolly manifest traversal/merging, ancestry walks, or diff algorithms separately inside `internal/hub`. If Hub needs a new VCS capability, add or expose the clean primitive in `internal/manifest`, `internal/chunk`, or `internal/diff` so both CLI and Hub stay 100% identical.
+
+---
+
+## 2. TODO — Encrypted Repositories on Hub
+
+Client-side encrypted repositories (`config.json` `"encryption"` enabled via `age` or SSH keys) are opaque to multi-tenant cloud object storage and to a zero-knowledge Hub server.
+
+- **Required UX & API flagging (TODO):**
+  - Detect encrypted repositories on Hub (by inspecting `config.json` `"encryption"` metadata) and **clearly flag them** in the Hub UI (repo header, file browser, PR diff/merge views) and API responses.
+  - Explicitly explain *why* server-side operations (web tree/file browsing, PR semantic diffs, 3-way web merge, and server-side `IsAncestor`/signature inspection on encrypted snapshots) are unavailable when Hub does not hold decryption keys—while confirming that zero-knowledge CLI `clone` / `push` / `pull` continue to work normally.
+  - Gracefully disable or guard server-side merge/diff/browse actions on encrypted repos instead of showing opaque parse/decryption errors.
+- **Future On-Prem / Trusted-Key-Holder Hub mode:**
+  - Offer an opt-in **on-prem / self-hosted Hub** configuration where the organization's Hub instance acts as an explicit **trusted recipient / key holder** (e.g., via an org-managed age/SSH identity or KMS/HSM-backed key added to the repo's recipients).
+  - In that mode, `internal/hub` passes a `*crypto.Cipher` into the exact same `manifest.*Sealed` / `chunk.*WithCipher` helpers already used by the CLI, unlocking full web browsing, PR semantic diffs, and server-side 3-way merges for encrypted repos without exposing plaintext on a shared multi-tenant cloud control plane.
+
+---
+
+## 3. Future Research — Small-Object Presign Latency Optimization
+
+- **Problem:** Under `store.Hub`, every immutable object read or write currently performs 2 HTTP round-trips: (1) ask Hub for a presigned URL (`POST /objects/sign-get` or `/objects/sign-put`), then (2) `GET`/`PUT` directly against R2/S3. For large `.pack` files this is ideal (zero data through Hub), but for workflows touching dozens of small metadata objects (`snapshots/*.json`, `manifests/*.zst`, `indexes/*.idx`), the extra round-trip adds noticeable latency on `clone`/`push`/`pull`.
+- **Research options (strictly encapsulated inside `internal/store/hub.go` + `internal/hub/remote_api.go`, zero `internal/repo` changes):**
+  1. **Batch presigning (`POST /api/v1/repos/{owner}/{repo}/objects/sign-batch`):** sign a batch of up to N object keys in one control-plane call before parallel direct-to-blob transfers.
+  2. **Small-object inline fast path (`< 64 KiB`):** allow tiny immutable metadata objects (snapshots, manifests, small indexes) to be fetched/uploaded in a single Hub round-trip while keeping large packs direct-to-blob via presigned URLs.
+  3. **Benchmark & compare** wall-clock latency, Hub Cloud Run egress/CPU cost, and R2/S3 concurrency across small-commit histories and large ML checkpoint repos before choosing a default.

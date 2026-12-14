@@ -36,3 +36,8 @@ Status of the spike. All nine steps are implemented and covered by tests; the S3
 - **3-way text merge** and explicit conflict resolution.
 - **Optional restic-style repo encryption** slotted into `config.json`'s `"encryption"` field.
 - **S3 CI lane:** the suite already starts RustFS in Docker; add it to CI with the image pre-pulled.
+
+## Hub & Store Follow-ups (see [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md))
+
+- **TODO — Encrypted repo UX & guards on Hub:** detect client-side encrypted repos (`config.json` `"encryption"`), clearly flag them in Hub UI/API, and explain why server-side operations (web browsing, PR diffs, 3-way web merge, encrypted snapshot inspection) are disabled on a zero-knowledge Hub while CLI `push`/`pull`/`clone` still work. Future follow-on: an **on-prem Hub trusted-key-holder mode** (org-managed recipient/KMS key) so encrypted repos can opt into full server-side PR diffs and merges.
+- **Research — Small-object presign round-trip latency:** evaluate batch presigning (`POST /objects/sign-batch`) vs. inlining small immutable metadata objects (`< 64 KiB` snapshots/manifests/indexes) inside `internal/store/hub.go` + `internal/hub/remote_api.go` (keeping large packs direct-to-blob and `internal/repo` unchanged).
