@@ -794,6 +794,18 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	}
+	const maxRangeBuffer = 16 << 20
+	if entry.Size <= maxRangeBuffer {
+		var buf bytes.Buffer
+		if err := streamEntryBytes(r.Context(), st, *entry, locs, &buf); err != nil {
+			log.Printf("hub: read raw %s: %v", filePath, err)
+			http.Error(w, "failed to read file bytes", http.StatusInternalServerError)
+			return
+		}
+		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(buf.Bytes()))
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
 		log.Printf("hub: stream raw %s: %v", filePath, err)
 	}

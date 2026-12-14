@@ -131,6 +131,21 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 	if ct := wavHdr.Get("Content-Type"); ct != "audio/wav" {
 		t.Fatalf("raw wav Content-Type = %q, want audio/wav", ct)
 	}
+	if ar := wavHdr.Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("raw wav missing Accept-Ranges: bytes (got %q)", ar)
+	}
+	// Safari requires HTTP 206 Partial Content for Range: bytes=0-1 on <audio> elements!
+	rangeReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/ml-workbench/raw/"+ref+"/audio/chime.wav", nil)
+	rangeReq.Header.Set("Range", "bytes=0-1")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatalf("Range GET raw wav: %v", err)
+	}
+	rangeBytes, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || len(rangeBytes) != 2 || !strings.HasPrefix(rangeResp.Header.Get("Content-Range"), "bytes 0-1/") {
+		t.Fatalf("Range GET wav = status %d len=%d Content-Range=%q, want 206 len=2", rangeResp.StatusCode, len(rangeBytes), rangeResp.Header.Get("Content-Range"))
+	}
 
 	// Verify JSONL tabular viewer renders cleanly and DuckDB-WASM is hidden by default.
 	jsonlBody, _ := getPage("/taylor/viewer-edge/blob/main/events.jsonl")
