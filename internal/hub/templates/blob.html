@@ -173,7 +173,7 @@
     {{if .View.Columns}}
       <div style="padding:8px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.16);font-size:12px;" class="muted">
         Server preview — showing {{len .View.Rows}}{{if .View.RowCountExact}} of {{.View.TotalRows}}{{end}} row(s)
-        {{if .View.SampleTruncated}} (use DuckDB-WASM above or <code>furl fetch {{.Entry.Path}}</code> for full dataset){{end}}
+        {{if .View.SampleTruncated}} ({{if .View.DuckDBEnabled}}use DuckDB-WASM above or {{end}}run <code>furl fetch {{.Entry.Path}}</code> for full dataset){{end}}
       </div>
       <div class="blob-table-wrap">
         <table class="blob-table">
@@ -445,6 +445,7 @@
     }
   }
 
+  {{if .View.DuckDBEnabled}}
   // Lazy-loaded in-browser DuckDB-WASM SQL engine for Parquet, CSV, TSV, and JSONL.
   var _duckState = { db: null, conn: null, initPromise: null, lastCols: [], lastRows: [] };
 
@@ -617,5 +618,6 @@
       });
     }
   })();
+  {{end}}
 </script>
 {{end}}

@@ -46,6 +46,7 @@ type Config struct {
 	GitHubClientID       string
 	GitHubClientSecret   string
 	DevAuth              bool // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
+	EnableDuckDB         bool // experimental opt-in: show in-browser DuckDB-WASM SQL panel on tabular blobs (default false)
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -696,7 +697,7 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	view := buildBlobView(r.Context(), st, *entry, filePath)
+	view := buildBlobView(r.Context(), st, *entry, filePath, s.cfg.EnableDuckDB)
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
