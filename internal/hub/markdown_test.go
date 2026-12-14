@@ -24,7 +24,7 @@ func TestRenderMarkdownHTMLFeaturesAndXSSSafety(t *testing.T) {
 		"    return 3e-4",
 		"```",
 		"",
-		"See [docs](https://furl.sh/docs) and [evil](javascript:alert(1)) and <script>alert(2)</script>.",
+		"See [docs](https://furl.sh/docs), [`CSVAdapter`](https://furl.sh/csv), [bad](https://furl.sh/`a`), [R&D](javascript:alert(1)), and <script>alert(2)</script>.",
 	}, "\n")
 
 	got := string(renderMarkdownHTML(src))
@@ -41,6 +41,8 @@ func TestRenderMarkdownHTMLFeaturesAndXSSSafety(t *testing.T) {
 		`<table class="tbl"><thead><tr><th>metric</th><th>before</th><th>after</th></tr></thead>`,
 		`<pre class="md-code"><code>def train():`,
 		`<a href="https://furl.sh/docs" rel="noopener noreferrer">docs</a>`,
+		`<a href="https://furl.sh/csv" rel="noopener noreferrer"><code>CSVAdapter</code></a>`,
+		`R&amp;D`,
 		`&lt;script&gt;alert(2)&lt;/script&gt;`,
 	} {
 		if !strings.Contains(got, want) {
@@ -52,6 +54,8 @@ func TestRenderMarkdownHTMLFeaturesAndXSSSafety(t *testing.T) {
 		"<script>",
 		"javascript:alert",
 		`<span class="mention">@notamention</span>`,
+		"\x00PH",
+		"R&amp;amp;D",
 	} {
 		if strings.Contains(got, forbid) {
 			t.Fatalf("rendered markdown must not contain %q\ngot:\n%s", forbid, got)

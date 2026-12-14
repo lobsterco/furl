@@ -82,7 +82,10 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: params.toString()
-          }).then(function(r) { return r.text(); }).then(function(html) {
+          }).then(function(r) {
+            if (!r.ok) throw new Error('preview failed');
+            return r.text();
+          }).then(function(html) {
             pane.innerHTML = html;
           }).catch(function() {
             pane.innerHTML = '<p class="muted" style="margin:0;font-size:13px;">Could not render preview.</p>';

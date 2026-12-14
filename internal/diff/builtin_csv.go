@@ -77,16 +77,24 @@ func CSVAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*F
 
 	var addedCols, deletedCols int
 	var schemaItems []KVItem
+	seenAdded := make(map[string]struct{}, len(newHeader))
 	for _, c := range newHeader {
 		if _, ok := oldSet[c]; !ok {
-			addedCols++
-			schemaItems = append(schemaItems, KVItem{Op: "add", Key: c, Value: "column"})
+			if _, dup := seenAdded[c]; !dup {
+				seenAdded[c] = struct{}{}
+				addedCols++
+				schemaItems = append(schemaItems, KVItem{Op: "add", Key: c, Value: "column"})
+			}
 		}
 	}
+	seenDeleted := make(map[string]struct{}, len(oldHeader))
 	for _, c := range oldHeader {
 		if _, ok := newSet[c]; !ok {
-			deletedCols++
-			schemaItems = append(schemaItems, KVItem{Op: "del", Key: c, OldValue: "column"})
+			if _, dup := seenDeleted[c]; !dup {
+				seenDeleted[c] = struct{}{}
+				deletedCols++
+				schemaItems = append(schemaItems, KVItem{Op: "del", Key: c, OldValue: "column"})
+			}
 		}
 	}
 

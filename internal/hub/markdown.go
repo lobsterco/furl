@@ -246,15 +246,16 @@ func renderInlineMarkdown(raw string) string {
 	})
 
 	// 2. Extract safe [label](url) links before escaping so URLs aren't mangled
-	//    by formatting regexes; validate scheme strictly.
+	//    by formatting regexes; validate scheme strictly (and forbid stashed
+	//    placeholder tokens inside URLs).
 	s = mdLinkRE.ReplaceAllStringFunc(s, func(match string) string {
 		m := mdLinkRE.FindStringSubmatch(match)
 		if len(m) != 3 {
 			return match
 		}
 		label, rawURL := m[1], strings.TrimSpace(m[2])
-		if !isSafeMarkdownURL(rawURL) {
-			return html.EscapeString(label)
+		if strings.ContainsRune(rawURL, '\x00') || !isSafeMarkdownURL(rawURL) {
+			return label
 		}
 		return stash(`<a href="` + html.EscapeString(rawURL) + `" rel="noopener noreferrer">` + html.EscapeString(label) + `</a>`)
 	})
@@ -274,9 +275,10 @@ func renderInlineMarkdown(raw string) string {
 	s = mdItalicRE.ReplaceAllString(s, "<em>$1</em>")
 	s = mentionTokenRE.ReplaceAllString(s, `${1}<span class="mention">@${2}</span>`)
 
-	// 5. Restore stashed inline code and link placeholders.
-	for i, val := range placeholders {
-		s = strings.ReplaceAll(s, "\x00PH"+itoaSimple(i)+"\x00", val)
+	// 5. Restore stashed placeholders in reverse order so inline code nested
+	//    inside link labels (e.g. [`code`](https://furl.sh)) expands cleanly.
+	for i := len(placeholders) - 1; i >= 0; i-- {
+		s = strings.ReplaceAll(s, "\x00PH"+itoaSimple(i)+"\x00", placeholders[i])
 	}
 	return s
 }

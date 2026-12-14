@@ -1300,7 +1300,7 @@ func TestHubDevAuthModeAndProdGuard(t *testing.T) {
 		t.Fatalf("NewLocalFS: %v", err)
 	}
 
-	// 1. Production BaseURL refuses DevAuth.
+	// 1. Production BaseURL and Cloud Run K_SERVICE both refuse DevAuth.
 	if _, err := hub.New(hub.Config{
 		DB:           pg,
 		ManagedStore: blobRoot,
@@ -1309,6 +1309,17 @@ func TestHubDevAuthModeAndProdGuard(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected hub.New to reject DevAuth for hub.furl.sh")
 	}
+	t.Run("cloud_run_k_service_guard", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "furl-hub")
+		if _, err := hub.New(hub.Config{
+			DB:           pg,
+			ManagedStore: blobRoot,
+			BaseURL:      "http://localhost:8080",
+			DevAuth:      true,
+		}); err == nil {
+			t.Fatalf("expected hub.New to reject DevAuth when K_SERVICE is set")
+		}
+	})
 
 	// 2. When DevAuth is false (default), /auth/dev-login is not registered (404).
 	prodSrv, err := hub.New(hub.Config{
