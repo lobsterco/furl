@@ -1,3 +1,6 @@
+// Boundary contract (docs/07-hub-and-store-boundary.md): server-side PR diffs
+// and manifest-only 3-way web merges MUST reuse internal/manifest, internal/chunk,
+// and internal/diff so Hub semantics never drift from the furl CLI.
 package hub
 
 import (

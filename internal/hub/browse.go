@@ -1,3 +1,7 @@
+// Boundary contract (docs/07-hub-and-store-boundary.md): Hub web browsing MUST
+// reuse internal/manifest and internal/chunk rather than re-implementing Prolly
+// manifest, snapshot, or pack logic. Encrypted repos without a trusted server
+// key cannot be inspected here and should be flagged explicitly in the UI/API.
 package hub
 
 import (

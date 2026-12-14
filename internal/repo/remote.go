@@ -40,6 +40,9 @@ func resolveRemoteConfig(rc workspace.RemoteConfig) workspace.RemoteConfig {
 	return rc
 }
 
+// openRemoteConfig constructs the store.Store for any remote URI.
+// Boundary contract (docs/07-hub-and-store-boundary.md): Hub remotes plug in
+// here as a standard store.Store so internal/repo stays blind to Hub HTTP.
 func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Store, error) {
 	uri := strings.Trim(rc.URI, " \t\r\n\v\f")
 	if uri == "" {
