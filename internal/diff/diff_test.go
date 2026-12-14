@@ -123,17 +123,125 @@ func TestCSVAdapter(t *testing.T) {
 	if fd.Stats["rows_before"].(int) != 2 || fd.Stats["rows_after"].(int) != 3 {
 		t.Fatalf("stats = %+v", fd.Stats)
 	}
-	var sawSchema, sawTable bool
-	for _, s := range fd.Sections {
-		switch s.Kind {
+	var sawSchema bool
+	var tbl *Section
+	for i := range fd.Sections {
+		switch fd.Sections[i].Kind {
 		case KindKV:
 			sawSchema = true
 		case KindTable:
-			sawTable = true
+			tbl = &fd.Sections[i]
 		}
 	}
-	if !sawSchema || !sawTable {
+	if !sawSchema || tbl == nil {
 		t.Fatalf("expected schema and table sections: %+v", fd.Sections)
+	}
+	wantCols := []string{"op", "id", "name", "score", "+ split"}
+	if len(tbl.Columns) != len(wantCols) {
+		t.Fatalf("columns = %v, want %v", tbl.Columns, wantCols)
+	}
+	for i := range wantCols {
+		if tbl.Columns[i] != wantCols[i] {
+			t.Fatalf("column[%d] = %q, want %q (all=%v)", i, tbl.Columns[i], wantCols[i], tbl.Columns)
+		}
+	}
+	// Row 1 modified score (10 → 11) and gained split=train; row 2 gained split=train; row 3 added.
+	if len(tbl.Rows) != 3 {
+		t.Fatalf("rows = %v, want 3 changed rows", tbl.Rows)
+	}
+	if tbl.Rows[0][0] != "~" || tbl.Rows[0][3] != "10 → 11" || tbl.Rows[0][4] != "train" {
+		t.Fatalf("row 0 = %v, want [~ 1 ann 10 → 11 train]", tbl.Rows[0])
+	}
+	if tbl.Rows[1][0] != "~" || tbl.Rows[1][3] != "20" || tbl.Rows[1][4] != "train" {
+		t.Fatalf("row 1 = %v, want [~ 2 bob 20 train]", tbl.Rows[1])
+	}
+	if tbl.Rows[2][0] != "+" || tbl.Rows[2][1] != "3" || tbl.Rows[2][4] != "train" {
+		t.Fatalf("row 2 = %v, want [+ 3 cal 30 train]", tbl.Rows[2])
+	}
+}
+
+func TestCSVAdapterDeletedColumnAndDuplicateRows(t *testing.T) {
+	dir := t.TempDir()
+	// Deleted column + removed row with key matching.
+	old := write(t, dir, "old.csv", "id,val,legacy\n1,a,x\n2,b,y\n")
+	nw := write(t, dir, "new.csv", "id,val\n1,a\n")
+	fd, err := CSVAdapter(context.Background(), old, nw, "t.csv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tbl *Section
+	for i := range fd.Sections {
+		if fd.Sections[i].Kind == KindTable {
+			tbl = &fd.Sections[i]
+		}
+	}
+	if tbl == nil {
+		t.Fatalf("expected table section: %+v", fd.Sections)
+	}
+	if len(tbl.Columns) != 4 || tbl.Columns[3] != "- legacy" {
+		t.Fatalf("columns = %v, want [op id val - legacy]", tbl.Columns)
+	}
+	if len(tbl.Rows) != 2 || tbl.Rows[0][0] != "~" || tbl.Rows[0][3] != "x" || tbl.Rows[1][0] != "-" || tbl.Rows[1][1] != "2" || tbl.Rows[1][3] != "y" {
+		t.Fatalf("rows = %v", tbl.Rows)
+	}
+
+	// Duplicate rows (no unique key column) + added column.
+	oldDup := write(t, dir, "old_dup.csv", "tag,val\na,1\na,1\n")
+	newDup := write(t, dir, "new_dup.csv", "tag,val,extra\na,1,foo\na,1,bar\n")
+	fdDup, err := CSVAdapter(context.Background(), oldDup, newDup, "dup.csv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl = nil
+	for i := range fdDup.Sections {
+		if fdDup.Sections[i].Kind == KindTable {
+			tbl = &fdDup.Sections[i]
+		}
+	}
+	if tbl == nil || len(tbl.Columns) != 4 || tbl.Columns[3] != "+ extra" || len(tbl.Rows) != 2 {
+		t.Fatalf("duplicate CSV diff table = %+v", tbl)
+	}
+	if tbl.Rows[0][0] != "~" || tbl.Rows[0][3] != "foo" || tbl.Rows[1][0] != "~" || tbl.Rows[1][3] != "bar" {
+		t.Fatalf("duplicate CSV rows = %v", tbl.Rows)
+	}
+}
+
+func TestCSVAdapterAddedAndDeletedPreserveColumns(t *testing.T) {
+	dir := t.TempDir()
+	nw := write(t, dir, "new.csv", "id,loss\n1,0.50\n2,0.35\n")
+
+	added, err := CSVAdapter(context.Background(), "", nw, "metrics.csv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tbl *Section
+	for i := range added.Sections {
+		if added.Sections[i].Kind == KindTable {
+			tbl = &added.Sections[i]
+		}
+	}
+	if tbl == nil {
+		t.Fatalf("expected table section for added CSV: %+v", added.Sections)
+	}
+	if len(tbl.Columns) != 3 || tbl.Columns[0] != "op" || tbl.Columns[1] != "id" || tbl.Columns[2] != "loss" {
+		t.Fatalf("added CSV columns = %v, want [op id loss]", tbl.Columns)
+	}
+	if len(tbl.Rows) != 2 || tbl.Rows[0][0] != "+" || tbl.Rows[0][1] != "1" || tbl.Rows[0][2] != "0.50" {
+		t.Fatalf("added CSV rows = %v", tbl.Rows)
+	}
+
+	deleted, err := CSVAdapter(context.Background(), nw, "", "metrics.csv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl = nil
+	for i := range deleted.Sections {
+		if deleted.Sections[i].Kind == KindTable {
+			tbl = &deleted.Sections[i]
+		}
+	}
+	if tbl == nil || len(tbl.Columns) != 3 || tbl.Columns[1] != "id" || tbl.Rows[0][0] != "-" || tbl.Rows[0][2] != "0.50" {
+		t.Fatalf("deleted CSV table = %+v", tbl)
 	}
 }
 
