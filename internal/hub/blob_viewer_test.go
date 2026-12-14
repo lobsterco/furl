@@ -119,6 +119,12 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 		}
 	}
 
+	// Verify README.md on the main repo tree view renders Markdown HTML (not raw # heading text).
+	repoBody, _ := getPage("/taylor/ml-workbench")
+	if !strings.Contains(repoBody, `<div class="md-body"`) || !strings.Contains(repoBody, `<h1>ML Workbench</h1>`) {
+		t.Fatalf("expected rendered Markdown README on repo tree page")
+	}
+
 	// Verify /raw/ Content-Types + strict sandbox CSP for SVG & WAV!
 	_, svgHdr := getPage("/taylor/ml-workbench/raw/" + ref + "/brand/mascot.svg")
 	if ct := svgHdr.Get("Content-Type"); ct != "image/svg+xml" {

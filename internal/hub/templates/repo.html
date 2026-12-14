@@ -121,7 +121,7 @@
         <div style="padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-weight:700;font-size:13px;" class="mono">
           {{.Browse.ReadmeName}}
         </div>
-        <pre style="margin:0;padding:18px;white-space:pre-wrap;font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;line-height:1.6;">{{.Browse.ReadmeContent}}</pre>
+        <div class="md-body" style="padding:20px 24px;">{{renderMarkdown .Browse.ReadmeContent}}</div>
       </div>
     {{end}}
   {{end}}
