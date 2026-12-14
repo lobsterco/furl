@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -2331,6 +2332,9 @@ func cmdWatch(args []string) error {
 	skew := fs.Duration("skew", 30*time.Second, "clock-skew lookback window")
 	once := fs.Bool("once", false, "poll once, update watermark, and exit")
 	asJSON := fs.Bool("json", false, "emit NDJSON (one JSON event per line)")
+	var branches stringList
+	fs.Var(&branches, "branch", "only deliver events for matching branch glob (repeatable, e.g. main or 'exp/*')")
+	execCmd := fs.String("exec", "", "shell command to run for each matched event (FURL_EVENT_* env vars)")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2357,9 +2361,40 @@ func cmdWatch(args []string) error {
 		Since:      *since,
 		CursorFile: *cursorFile,
 		SkewWindow: *skew,
+		Branches:   branches,
 	}
 
-	emit := func(events []repo.Event) error {
+	runHook := func(ctx context.Context, ev repo.Event) error {
+		if *execCmd == "" {
+			return nil
+		}
+		payload, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, "sh", "-c", *execCmd)
+		cmd.Env = append(os.Environ(),
+			"FURL_EVENT_ID="+ev.ID,
+			"FURL_EVENT_TYPE="+ev.Type,
+			"FURL_EVENT_BRANCH="+ev.Branch,
+			"FURL_EVENT_BEFORE="+ev.Before,
+			"FURL_EVENT_AFTER="+ev.After,
+			"FURL_EVENT_AUTHOR="+ev.Author,
+			"FURL_EVENT_MESSAGE="+ev.Message,
+			"FURL_EVENT_TIMESTAMP="+ev.Timestamp.UTC().Format(time.RFC3339),
+			"FURL_EVENT_JSON="+string(payload),
+		)
+		if *asJSON {
+			cmd.Stdout = os.Stderr
+		} else {
+			cmd.Stdout = os.Stdout
+		}
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+
+	emit := func(ctx context.Context, events []repo.Event) error {
+		var hookErr error
 		for _, ev := range events {
 			if *asJSON {
 				b, err := json.Marshal(ev)
@@ -2372,6 +2407,15 @@ func cmdWatch(args []string) error {
 					ev.Timestamp.Format("2006-01-02 15:04:05Z"),
 					ev.Branch, short(ev.Before), short(ev.After), ev.Message, ev.Author)
 			}
+			if err := runHook(ctx, ev); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: watch hook failed for event %s: %v\n", ev.ID, err)
+				if hookErr == nil {
+					hookErr = fmt.Errorf("watch hook failed for event %s: %w", ev.ID, err)
+				}
+			}
+		}
+		if *once {
+			return hookErr
 		}
 		return nil
 	}
@@ -2380,7 +2424,7 @@ func cmdWatch(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := emit(events); err != nil {
+	if err := emit(ctx, events); err != nil {
 		return err
 	}
 	if *once {
@@ -2401,7 +2445,7 @@ func cmdWatch(args []string) error {
 			if err != nil {
 				return err
 			}
-			if err := emit(events); err != nil {
+			if err := emit(ctx, events); err != nil {
 				return err
 			}
 		}

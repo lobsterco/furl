@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -56,6 +57,33 @@ type WatchOptions struct {
 	CursorFile string        // optional file path to persist WatchCursor (defaults to local state.db)
 	SkewWindow time.Duration // clock-skew lookback window (default 30s; negative disables lookback)
 	UseLocal   bool          // poll local-store instead of remote (for local-only testing)
+	Branches   []string      // optional branch glob filters (empty matches all branches)
+}
+
+func matchEventBranch(pattern, branch string) bool {
+	if pattern == branch || pattern == "*" {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/*") {
+		prefix := strings.TrimSuffix(pattern, "*")
+		if strings.HasPrefix(branch, prefix) {
+			return true
+		}
+	}
+	ok, err := path.Match(pattern, branch)
+	return err == nil && ok
+}
+
+func eventMatchesBranches(patterns []string, branch string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if matchEventBranch(p, branch) {
+			return true
+		}
+	}
+	return false
 }
 
 func newEventID(ts time.Time) string {
@@ -279,6 +307,7 @@ func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, Watc
 
 	var out []Event
 	newWatermark := cur.Watermark
+	processed := 0
 	for _, obj := range objs {
 		if !strings.HasSuffix(obj.Key, ".json") {
 			continue
@@ -296,14 +325,17 @@ func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, Watc
 		if err != nil {
 			return nil, cur, err
 		}
-		out = append(out, *ev)
+		processed++
 		seen[ev.ID] = struct{}{}
 		if ev.ID > newWatermark {
 			newWatermark = ev.ID
 		}
+		if eventMatchesBranches(opts.Branches, ev.Branch) {
+			out = append(out, *ev)
+		}
 	}
 
-	if len(out) > 0 || (opts.Since != "" && cur.Watermark == opts.Since) {
+	if len(out) > 0 || processed > 0 || (opts.Since != "" && cur.Watermark == opts.Since) {
 		cur.Watermark = newWatermark
 		// Keep only IDs within 2*skew of the watermark so the cursor stays tiny.
 		cutoff, hasCutoff := parseEventTime(newWatermark)

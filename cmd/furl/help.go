@@ -129,7 +129,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"remote probe": {
 		Synopsis: "furl remote probe [name|uri] [flags]",
-		Summary:  "Run a live 5-step compatibility probe (auth/bucket, If-None-Match create-once, If-Match CAS, byte-range read, and Delete cleanup) against a configured remote or any bucket URI (works outside a repository too).",
+		Summary:  "Run a live 6-step compatibility probe (auth/bucket, If-None-Match create-once, If-Match CAS, byte-range read, StartAfter offset list, and Delete cleanup) against a configured remote or any bucket URI (works outside a repository too).",
 		Examples: []string{
 			"furl remote probe",
 			"furl remote probe origin",
@@ -444,11 +444,12 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"watch": {
 		Synopsis: "furl watch [remote] [flags]",
-		Summary:  "Poll watermarked push events from the default (or named) remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS).",
+		Summary:  "Poll watermarked push events from the default (or named) remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS). Filter with repeatable --branch globs and run a shell command per matched event with --exec (event fields exposed as FURL_EVENT_* env vars; hook output goes to stderr when --json is set).",
 		Examples: []string{
 			"furl watch --once --json",
 			"furl watch r2 --once --json",
 			"furl watch --interval 5s --cursor ~/.cache/furl-watch.json",
+			"furl watch --branch 'exp/*' --exec 'echo $FURL_EVENT_BRANCH $FURL_EVENT_AFTER'",
 		},
 	},
 	"import": {
