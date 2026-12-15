@@ -116,6 +116,9 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return nil, err
 	}
+	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
+		return nil, fmt.Errorf("repo: fetch tags: %w", err)
+	}
 
 	matcher, err := matcherFor(r.RepoRoot, spec)
 	if err != nil {
@@ -229,6 +232,9 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 					return evErr
 				}
 			}
+			if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+				return fmt.Errorf("repo: push tags: %w", tagErr)
+			}
 			return nil
 		}
 		if !errors.Is(err, store.ErrPreconditionFailed) {
@@ -236,6 +242,9 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 		}
 		if remoteRef, etag, readErr := manifest.ReadRef(ctx, dst, branch); readErr == nil {
 			if remoteRef.Snapshot == localRef.Snapshot {
+				if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+					return fmt.Errorf("repo: push tags: %w", tagErr)
+				}
 				return nil
 			}
 			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
@@ -390,6 +399,9 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 			return "", err
 		}
+		if err := syncMissingTags(ctx, src, r.Local); err != nil {
+			return "", fmt.Errorf("repo: fetch tags: %w", err)
+		}
 		return "already up to date", nil
 	}
 	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Snapshot, r.Cipher)
@@ -408,6 +420,9 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 	}
 	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
 		return "", err
+	}
+	if err := syncMissingTags(ctx, src, r.Local); err != nil {
+		return "", fmt.Errorf("repo: fetch tags: %w", err)
 	}
 	return "fast-forwarded to " + ref.Snapshot, nil
 }
