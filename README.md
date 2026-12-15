@@ -125,13 +125,22 @@ furl diff main exp-1 --share --ttl 7d           # prints https://hub.furl.sh/d/<
 
 ## Storage providers
 
-| Provider | URI scheme | Auth / Env | Conditional writes | Status |
+See the full **[Verified Provider Compatibility Matrix](https://furl.sh/docs/providers)** (or run `furl remote probe <uri>` to test any S3-compatible endpoint in 2 seconds):
+
+| Provider | URI scheme | Conditional writes | Live Verification | Status |
 |---|---|---|---|---|
-| **Cloudflare R2** | `r2://` or `s3://` | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID` or `R2_ENDPOINT` | `If-None-Match` / `If-Match` | Tested |
-| **AWS S3** | `s3://` | Standard AWS credential chain (`AWS_*`, profiles, SSO, IAM roles) | `If-None-Match` / `If-Match` | Tested |
-| **Google Cloud Storage** | `gs://` | Application Default Credentials (native GCS API, not S3-interop) | `ifGenerationMatch` | Tested |
-| **RustFS / S3-compatible** | `s3://` | `--endpoint <url> --path-style` + `AWS_*` | `If-None-Match` / `If-Match` | Tested (CI default) |
-| **Local filesystem** | `file://` | — | Atomic rename / lock | Tested |
+| **Cloudflare R2** | `r2://` or `s3://` | `If-None-Match` / `If-Match` | 6/6 probe + full `-race` battery | **Verified** |
+| **AWS S3** | `s3://` | `If-None-Match` / `If-Match` | 6/6 probe + 60/60 `-race` battery | **Verified** |
+| **Google Cloud Storage** | `gs://` | `ifGenerationMatch` (native GCS API) | 6/6 probe + 60/60 `-race` battery | **Verified** |
+| **DigitalOcean Spaces** | `s3://` + `--endpoint` | `If-None-Match` / `If-Match` | 6/6 probe + 60/60 `-race` battery | **Verified** |
+| **Tigris** | `s3://` + `--endpoint` | `If-None-Match` / `If-Match` | 6/6 probe + 60/60 `-race` battery | **Verified** |
+| **MinIO** (self-hosted) | `s3://` + `--path-style` | `If-None-Match` / `If-Match` | 6/6 probe + 60/60 `-race` battery | **Verified** |
+| **RustFS** (self-hosted) | `s3://` + `--path-style` | `If-None-Match` / `If-Match` | CI default on every PR | **Verified** |
+| **SeaweedFS** (self-hosted) | `s3://` + `--path-style` | `If-None-Match` / `If-Match` | 6/6 probe | **Probe Pass** |
+| **Local filesystem** | `file://` | Atomic rename / lock | Every test run | **Verified** |
+| **Backblaze B2** | `s3://` | Unsupported (`HTTP 501`) | Probe fails loudly | **Unsupported** |
+| **Garage (`v2.0.0`)** | `s3://` + `--path-style` | Ignored (`HTTP 200` overwrite) | Probe fails loudly | **Unsupported** |
+| **Azure Blob Storage** | `az://` (planned) | `If-Match` / `If-None-Match` | Requires native Azure backend | **Planned** |
 
 ---
 

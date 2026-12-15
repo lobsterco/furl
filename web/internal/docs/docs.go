@@ -1,10 +1,25 @@
 // Package docs provides the curated documentation sections rendered at /docs.
 package docs
 
+// TableRow represents one row in an optional documentation table (for example
+// the verified object-storage provider compatibility matrix).
+type TableRow struct {
+	Cells      []string
+	Status     string // optional semantic pill rendered in the final column
+	StatusTone string // "verified", "probe", "unsupported", "planned"
+}
+
+// Table is an optional structured table rendered inside a documentation Section.
+type Table struct {
+	Headers []string
+	Rows    []TableRow
+}
+
 // Section is one block inside a documentation page.
 type Section struct {
 	Heading string
 	Body    string
+	Table   *Table
 	Code    string
 	Lang    string
 }
@@ -109,9 +124,39 @@ furl diff main exp-lr --share --ttl 7d --json`,
 		{
 			Slug:  "providers",
 			Title: "Cloud Storage Providers",
-			Lead:  "furl talks directly to your own bucket using conditional writes for atomic refs, with zero servers required.",
+			Lead:  "furl talks directly to your own bucket using atomic conditional writes for lock-free refs, with zero servers required.",
 			Order: 2,
 			Sections: []Section{
+				{
+					Heading: "Verified Provider Compatibility Matrix",
+					Body:    "Every verified provider below has been tested live against furl's 6-check compatibility probe (auth, create-once If-None-Match, CAS If-Match, byte-range reads, StartAfter pagination, cleanup) and our 60-test -race reliability battery (chaos recovery, age/SSH encryption, 5-client concurrent simulators, and the 6-cell encryption × signing × sparse matrix).",
+					Table: &Table{
+						Headers: []string{"Provider", "URI Scheme", "Conditional CAS", "Notes", "Status"},
+						Rows: []TableRow{
+							{Cells: []string{"Cloudflare R2", "r2:// or s3://", "If-None-Match / If-Match", "$0 egress · 6/6 probe + full battery"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"AWS S3", "s3://", "If-None-Match / If-Match", "Standard AWS SDK v2 chain · 60/60 battery"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"Google Cloud Storage", "gs://", "ifGenerationMatch", "Native GCS API (not S3-interop) · 60/60 battery"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"DigitalOcean Spaces", "s3://", "If-None-Match / If-Match", "Ceph RGW · 60/60 battery (258s)"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"Tigris", "s3://", "If-None-Match / If-Match", "Global S3 (t3.storage.dev) · 60/60 battery"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"MinIO (self-hosted)", "s3:// --path-style", "If-None-Match / If-Match", "On-prem & GPU clusters · 60/60 battery"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"RustFS (self-hosted)", "s3:// --path-style", "If-None-Match / If-Match", "CI default emulator on every PR"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"SeaweedFS (self-hosted)", "s3:// --path-style", "If-None-Match / If-Match", "Distributed Apache-2.0 S3 · 6/6 probe"}, Status: "Probe Pass", StatusTone: "probe"},
+							{Cells: []string{"Local filesystem", "file://", "Atomic rename / lock", "Zero-network local & NFS testing"}, Status: "Verified", StatusTone: "verified"},
+							{Cells: []string{"Backblaze B2", "s3://", "Unsupported (HTTP 501)", "S3 & native B2 APIs lack conditional PutObject"}, Status: "Unsupported", StatusTone: "unsupported"},
+							{Cells: []string{"Garage (v2.0.0)", "s3:// --path-style", "Ignored (HTTP 200)", "Silently ignores If-None-Match and overwrites"}, Status: "Unsupported", StatusTone: "unsupported"},
+							{Cells: []string{"Azure Blob Storage", "az:// (planned)", "If-Match / If-None-Match", "Requires native Azure backend (non-S3 API)"}, Status: "Planned", StatusTone: "planned"},
+						},
+					},
+				},
+				{
+					Heading: "Verify any bucket in 2 seconds (furl remote probe)",
+					Body:    "Before trusting a new S3-compatible provider, run furl remote probe. It checks auth, create-once, compare-and-swap (stale ETag & missing key), range reads, StartAfter cursor pagination, and cleans up all probe objects automatically.",
+					Lang:    "sh",
+					Code: `# Probe any S3-compatible endpoint directly (no repo required):
+furl remote probe s3://my-bucket --endpoint https://t3.storage.dev
+furl remote probe s3://my-bucket --endpoint http://127.0.0.1:9000 --path-style
+furl remote probe r2://my-bucket --json`,
+				},
 				{
 					Heading: "Cloudflare R2 (r2://)",
 					Body:    "First-class r2:// URIs resolve R2_* environment variables without clobbering existing AWS_* credentials, set region=auto, and persist the account endpoint in .furl/repo.json.",
@@ -127,10 +172,9 @@ furl clone r2://my-bucket/project ./project`,
 					Heading: "AWS S3 (s3://)",
 					Body:    "Uses the standard AWS SDK v2 credential chain (profiles, SSO, STS, IAM roles, or AWS_* environment variables) and native S3 If-None-Match / If-Match conditional PUTs.",
 					Lang:    "sh",
-					Code: `export AWS_REGION="us-east-1"
+					Code: `export AWS_REGION="us-east-2"
 furl init s3://my-bucket/project
-# Custom S3-compatible endpoints (RustFS, MinIO, B2):
-furl init s3://my-bucket/project --endpoint http://127.0.0.1:9000 --path-style`,
+furl clone s3://my-bucket/project ./project`,
 				},
 				{
 					Heading: "Google Cloud Storage (gs://)",
@@ -139,6 +183,28 @@ furl init s3://my-bucket/project --endpoint http://127.0.0.1:9000 --path-style`,
 					Code: `gcloud auth application-default login
 furl init gs://my-gcs-bucket/project
 furl clone gs://my-gcs-bucket/project ./project`,
+				},
+				{
+					Heading: "DigitalOcean Spaces & Tigris (s3:// + --endpoint)",
+					Body:    "Both DigitalOcean Spaces and Tigris pass furl's full 60-test reliability battery via standard S3 credentials plus --endpoint.",
+					Lang:    "sh",
+					Code: `# DigitalOcean Spaces (match AWS_REGION to your Space region, e.g. sfo3 / nyc3):
+export AWS_REGION="sfo3"
+furl init s3://my-space/project --endpoint https://sfo3.digitaloceanspaces.com
+
+# Tigris global object storage:
+export AWS_REGION="auto"
+furl init s3://my-tigris-bucket/project --endpoint https://t3.storage.dev`,
+				},
+				{
+					Heading: "Self-Hosted S3 (MinIO, RustFS, SeaweedFS)",
+					Body:    "For on-prem clusters, GPU boxes, or local development, pass --endpoint and --path-style. Avoid Garage v2.0.0 and Backblaze B2 until they enforce conditional PutObject preconditions.",
+					Lang:    "sh",
+					Code: `export AWS_REGION="us-east-1"
+export AWS_ACCESS_KEY_ID="minioadmin"
+export AWS_SECRET_ACCESS_KEY="minioadmin"
+
+furl init s3://my-bucket/project --endpoint http://127.0.0.1:9000 --path-style`,
 				},
 			},
 		},

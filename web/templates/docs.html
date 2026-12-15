@@ -21,6 +21,35 @@
       <div class="space-y-3">
         <h2 class="font-display text-xl font-extrabold text-[#14213D]">{{.Heading}}</h2>
         <p class="text-sm leading-relaxed text-[#14213D]/85">{{.Body}}</p>
+        {{if .Table}}
+        <div class="rounded-2xl border-2 border-[#14213D] bg-white shadow-[4px_4px_0px_#14213D] overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="border-b-2 border-[#14213D] bg-[#F4ECDC] font-mono text-[11px] uppercase tracking-wider text-[#14213D]">
+                  {{range .Table.Headers}}
+                  <th class="px-3.5 py-2.5 font-bold whitespace-nowrap">{{.}}</th>
+                  {{end}}
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[#14213D]/10">
+                {{range .Table.Rows}}
+                <tr class="hover:bg-[#FBF7EF]/70">
+                  {{range $i, $cell := .Cells}}
+                  <td class="px-3.5 py-2.5 {{if eq $i 0}}font-bold text-[#14213D] whitespace-nowrap{{else if eq $i 1}}font-mono text-xs text-[#14213D] whitespace-nowrap{{else if eq $i 2}}font-mono text-xs text-[#14213D]/80 whitespace-nowrap{{else}}text-xs text-[#14213D]/80{{end}}">{{$cell}}</td>
+                  {{end}}
+                  {{if .Status}}
+                  <td class="px-3.5 py-2.5 whitespace-nowrap">
+                    <span class="inline-block rounded-full border-2 border-[#14213D] px-2.5 py-0.5 font-mono text-[11px] font-bold {{if eq .StatusTone "verified"}}bg-[#2EC4B6] text-[#14213D]{{else if eq .StatusTone "probe"}}bg-[#BAE6FD] text-[#14213D]{{else if eq .StatusTone "unsupported"}}bg-[#FF6B4A] text-white{{else}}bg-[#F4ECDC] text-[#14213D]{{end}}">{{.Status}}</span>
+                  </td>
+                  {{end}}
+                </tr>
+                {{end}}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        {{end}}
         {{if .Code}}
         <div class="relative rounded-2xl border-2 border-[#14213D] bg-[#14213D] shadow-[4px_4px_0px_#2EC4B6] overflow-hidden">
           <div class="flex items-center justify-between border-b border-white/10 bg-[#0F1A30] px-4 py-2 font-mono text-[11px] text-slate-400">
