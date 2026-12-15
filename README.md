@@ -4,6 +4,8 @@
 
 `furl` is a single static Go binary (`CGO_ENABLED=0`) that stores versioned repositories directly in **S3, Cloudflare R2, Google Cloud Storage, or a local directory** — no Git server, no LFS sidecar, no DVC metadata glue, and no remote database.
 
+**[furl.sh](https://furl.sh)** · **[hub.furl.sh](https://hub.furl.sh)** · **[Docs](https://furl.sh/docs)**
+
 ---
 
 ## Why furl
@@ -13,13 +15,18 @@
 - **First-class sparse views:** Versioned `.furl/views/*.view` files (with auto-applied `default.view`), directory-scoped `ls` / `tree` with `[local]` / `[remote]` / `[mixed]` tags, `fetch` / `evict` hydration, and zero-download remote `rm`.
 - **Simple daily workflow:** No staging area, no `<<<<<<<` conflict markers (stateless 3-way `merge` with clean base/theirs copies), hierarchical `.gitignore` + `.furlignore` (where `!` in `.furlignore` can track large files Git ignores), and `restore` for dropping edits or cherry-picking files.
 - **Zero-knowledge encryption & SSH commit signing:** Opt-in `age` + SSH envelope encryption (`XChaCha20-Poly1305` with AAD + keyed chunk IDs that preserve dedup) and OpenSSH `SSHSIG` commit signing via `ssh-agent`.
-- **Pluggable semantic diffs:** Built-in `text`, `ipynb`, `csv`, `parquet`, `sqlite`, `image`, and `binary` adapters, external `furl-diff-<ext>` plugins, plus terminal, `--json`, and `--web` visual viewers.
+- **14 built-in semantic diff adapters:** `text`, `json`, `csv`/`tsv`, `ipynb`, `parquet`, `sqlite`, `safetensors`, `npy`/`npz`, `image`, `svg`, `audio`, `archive`, `pdf`, and `binary`, plus external `furl-diff-<ext>` plugins and terminal, `--json`, `--web`, and `--share` viewers.
+- **Optional furl Hub collaboration:** [`hub.furl.sh`](https://hub.furl.sh) adds managed zero-egress R2 or BYOBS hosting, semantic pull requests, and zero-signup `furl diff --share` links.
 
 ---
 
-## Install
+## Quick Install
 
-Requires Go 1.27+ (or `mise`):
+```sh
+curl -fsSL https://furl.sh/install.sh | sh
+```
+
+Or build from source with Go 1.27+ (or `mise`):
 
 ```sh
 GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest
@@ -31,6 +38,25 @@ Optional shell integration for `furl cd <branch>` (add to `~/.zshrc`, `~/.bashrc
 
 ```sh
 eval "$(furl shell-init zsh)"   # or: bash, fish
+```
+
+Website: [https://furl.sh](https://furl.sh) · Hub: [https://hub.furl.sh](https://hub.furl.sh)
+
+---
+
+## 5-Second Local Try
+
+Zero cloud credentials required — try `furl` in a throwaway directory first:
+
+```sh
+mkdir furl-demo && cd furl-demo
+echo 'hello furl' > notes.txt
+
+furl init && furl commit "first snapshot"
+echo 'second line' >> notes.txt
+
+furl diff --web                       # instant visual semantic diff in your browser
+furl branch new exp-1                 # Copy-on-Write branch directory from HEAD
 ```
 
 ---
@@ -46,7 +72,7 @@ furl init s3://my-bucket/project               # AWS S3
 
 # Daily loop (no staging area; respects .gitignore + .furlignore)
 furl status
-furl diff                                      # semantic diff (--stat, --json, --web)
+furl diff                                      # semantic diff (--stat, --json, --web, --share)
 furl commit "initial snapshot"                 # or: furl commit -S "signed" src/
 furl restore path/to/file                      # discard local edit (or --from <ref>)
 furl push && furl pull
@@ -68,6 +94,32 @@ furl watch --json                              # poll watermarked push events
 ```
 
 `furl` inherits your Git `user.name`, `user.email`, SSH `user.signingkey`, and global excludes automatically. Use `furl identity`, `furl ignore`, and `furl remote` for validated updates, and `furl settings` for a read-only dump of all effective settings.
+
+---
+
+## furl Hub (`hub.furl.sh`)
+
+[`hub.furl.sh`](https://hub.furl.sh) is an optional collaboration control plane on top of raw buckets — `furl` stays fully standalone without it.
+
+- **Managed R2, direct-to-blob:** Host on Hub-managed zero-egress Cloudflare R2. Large packs stream directly between the CLI and object storage via short-lived presigned URLs, so pack bytes never pass through Hub.
+- **BYOBS:** Connect an existing S3, R2, or GCS bucket (read-only on Hub) and browse commits, manifests, and semantic diffs without moving data.
+- **Semantic PRs:** Pull requests render all 14 built-in semantic diff adapters, with inline comments and manifest-only 3-way merges that copy zero pack bytes.
+- **Zero-signup diff shares:** `furl diff --share` uploads a standalone visual diff and prints an expiring `https://hub.furl.sh/d/<id>` link — no account required (`--ttl` accepts 1h–30d, default 30d).
+- **CLI auth & PR workflow:** `furl login` (or `furl hub login`), `furl hub` for `login|logout|whoami|pr`, and `furl pr` as the top-level PR shortcut.
+
+```sh
+furl login                                      # device-code flow (or --token / --username)
+furl clone https://hub.furl.sh/org/project && cd project   # Hub remote; data plane goes direct to blob storage
+furl branch new exp-1 --here
+# edit files...
+furl commit "tune lr" && furl push
+furl pr create --title "Tune LR" --head exp-1 --base main
+furl pr view 1
+furl pr merge 1 -y
+
+furl hub whoami                                 # or: furl hub pr ls, furl pr ls
+furl diff main exp-1 --share --ttl 7d           # prints https://hub.furl.sh/d/<id>
+```
 
 ---
 
@@ -128,6 +180,7 @@ FURL_TEST_STORE_URI=gs://my-test-bucket \
 - [`docs/04-workspace-and-state.md`](docs/04-workspace-and-state.md) — `.furl/` layout, SQLite state, LRU cache, CoW branches
 - [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) — `.furl/views/*.view` syntax and sparse-snapshot invariants
 - [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) — semantic diff `v1` plugin protocol and renderers
+- [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md) — Hub data-plane vs. ref control-plane boundary
 
 ---
 

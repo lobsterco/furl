@@ -24,41 +24,85 @@ func All() []Page {
 		{
 			Slug:  "quickstart",
 			Title: "Quickstart",
-			Lead:  "Go from zero to an encrypted, object-storage-backed repository in 60 seconds.",
+			Lead:  "Go from zero to a versioned repository in 10 seconds locally — no cloud credentials required — then point it at encrypted object storage or furl Hub when ready.",
 			Order: 1,
 			Sections: []Section{
 				{
 					Heading: "1. Install the static binary",
-					Body:    "furl ships as one zero-CGo Go binary with no runtime dependencies.",
+					Body:    "furl ships as one zero-CGo Go binary with no runtime dependencies. Learn more at https://furl.sh and https://hub.furl.sh.",
 					Lang:    "sh",
 					Code: `curl -fsSL https://furl.sh/install.sh | sh
 # or with Go 1.27+:
-GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest
-
-# Optional: enable 'furl cd <branch>' in your shell
-eval "$(furl shell-init zsh)"   # or: bash, fish`,
+GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest`,
 				},
 				{
-					Heading: "2. Initialize inside any directory",
-					Body:    "furl respects .gitignore and .furlignore automatically, and ignores .git/ by default so you can adopt it safely alongside Git.",
+					Heading: "2. 10-second local quickstart (no cloud credentials)",
+					Body:    "Try furl entirely locally first. It respects .gitignore and .furlignore automatically, and ignores .git/ by default so you can adopt it safely alongside Git.",
 					Lang:    "sh",
-					Code: `cd my-project
-furl init r2://my-bucket/my-project --encrypt
+					Code: `mkdir demo && cd demo
+echo 'hello furl' > notes.txt
+
+furl init
 furl status
-furl commit -S "initial snapshot"
-furl push`,
+furl commit "first snapshot"
+
+# edit files, then inspect a visual semantic diff in your browser
+echo 'second line' >> notes.txt
+furl diff --web
+
+# create a Copy-on-Write branch directory from HEAD
+furl branch new exp-1`,
 				},
 				{
 					Heading: "3. Branch, diff, and merge without conflict markers",
-					Body:    "Every branch gets an instant Copy-on-Write directory (APFS clonefile / Linux FICLONE). Merge never writes <<<<<<< markers into your files.",
+					Body:    "Every branch gets an instant Copy-on-Write directory (APFS clonefile / Linux FICLONE). Merge never writes <<<<<<< markers into your files. The furl cd shortcut needs the shell wrapper; enable it once below (or use furl branch new <name> and cd to the printed path).",
 					Lang:    "sh",
-					Code: `furl cd --new exp-lr             # or: furl branch new exp-lr (shorthand: -n)
+					Code: `# Enable shell integration so furl cd can change directories (zsh; also bash, fish):
+eval "$(furl shell-init zsh)"
+
+furl cd --new exp-lr             # create branch + CoW dir and jump in (or: furl branch new exp-lr)
 # edit train.py...
 furl diff --web                  # opens visual semantic diff in your browser
 furl commit "tune lr" -k lr=3e-4
 furl cd main
 furl merge exp-lr --incoming     # copies clean changes, stages conflict copies in .furl/merge/
 furl commit "merge exp-lr"`,
+				},
+				{
+					Heading: "4. Point it at a cloud bucket (R2, S3, or GCS)",
+					Body:    "When you are ready to share or back up, bind a remote. furl never creates buckets and probes conditional-write support. Git identity and SSH signing keys are inherited automatically; commit signing with -S is optional.",
+					Lang:    "sh",
+					Code: `# Cloudflare R2 (see Cloud Storage Providers for AWS S3 and GCS):
+export R2_ACCOUNT_ID="<32-hex-account-id>"
+export R2_ACCESS_KEY_ID="<token-access-key-id>"
+export R2_SECRET_ACCESS_KEY="<token-secret-access-key>"
+
+# Bind the existing local demo/ repo to R2 and push:
+furl remote add origin r2://my-bucket/my-project && furl push
+
+# Or initialize a brand-new encrypted repo:
+furl init r2://my-bucket/my-project --encrypt
+furl status
+furl commit "initial snapshot"
+furl push
+
+# Optional: enable SSH commit signing for this repo
+furl identity set --signing-key ~/.ssh/id_ed25519.pub --sign
+furl commit -S "signed snapshot"`,
+				},
+				{
+					Heading: "5. furl Hub (hub.furl.sh) & furl diff --share",
+					Body:    "hub.furl.sh is an optional collaboration control plane: host repos on Hub-managed zero-egress R2 with direct-to-blob presigned transfers, or connect an existing S3 / R2 / GCS bucket as BYOBS. Pull requests render the same 14 built-in semantic diff adapters as furl diff, and furl diff --share uploads a zero-signup visual diff link to hub.furl.sh/d/<id> with no account required (--ttl accepts 1h-30d). Use furl login to authenticate, furl hub for login/logout/whoami/pr, and furl pr as the PR shortcut.",
+					Lang:    "sh",
+					Code: `furl login                                   # device-code flow (or --token / --username)
+furl hub whoami
+furl pr ls
+furl pr create --title "Tune LR" --head exp-lr --base main
+furl pr view 1
+furl pr merge 1 --delete-branch -y
+
+furl diff main exp-lr --share                # zero-signup link: https://hub.furl.sh/d/<id>
+furl diff main exp-lr --share --ttl 7d --json`,
 				},
 			},
 		},
@@ -171,21 +215,23 @@ furl log --show-signature -n 5`,
 			Sections: []Section{
 				{
 					Heading: "Terminal, JSON, and visual --web diffs",
-					Body:    "Run furl diff on any commit, branch, or working tree. Built-in adapters automatically inspect Parquet schemas and row counts, Jupyter cells (stripping execution noise), SQLite tables, CSV/TSV files, images, and source code.",
+					Body:    "Run furl diff on any commit, branch, or working tree. All 14 built-in adapters ship in the binary: text, json, csv/tsv, ipynb, parquet, sqlite, safetensors, npy/npz, image, svg, audio, archive, pdf, and binary. They automatically inspect Parquet schemas and row counts, Jupyter cells (stripping execution noise), SQLite tables, CSV/TSV rows, Safetensors and NumPy headers, images, SVG, audio metadata, archives, PDFs, JSON, and source code.",
 					Lang:    "sh",
 					Code: `furl diff                         # semantic diff against HEAD
 furl diff main exp-lr             # compare two branches or commits
 furl diff --stat                  # fast summary with zero blob downloads
 furl diff --json                  # structured JSON output for scripts and agents
-furl diff --web                   # opens side-by-side images, tables & code in your browser`,
+furl diff --web                   # opens side-by-side images, tables & code in your browser
+furl diff --share                 # zero-signup share link on hub.furl.sh/d/<id>`,
 				},
 				{
 					Heading: "Optional custom diff commands in .furl/diff.toml",
-					Body:    "If your team has a proprietary internal file format, you can still wire a custom local executable per extension in .furl/diff.toml.",
+					Body:    "If your team has a proprietary internal file format, map a filename glob to an external plugin executable (or builtin:<name>) in the flat [adapters] table of .furl/diff.toml. External plugins are also discovered automatically as furl-diff-<ext> on PATH.",
 					Lang:    "toml",
-					Code: `[adapters.myformat]
-command = ["my-internal-differ"]
-extensions = [".myfmt"]`,
+					Code: `# .furl/diff.toml
+[adapters]
+"*.myfmt" = "my-internal-differ"
+"*.parquet" = "builtin:parquet"`,
 				},
 			},
 		},

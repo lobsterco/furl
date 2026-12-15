@@ -166,3 +166,78 @@ func TestInvalidLatestReleaseRejected(t *testing.T) {
 		t.Fatalf("DisplayURL(127.0.0.1:8787) = %q", got)
 	}
 }
+
+func TestHomeAndQuickstartGTMContent(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Home reflects the real bucket layout, all 14 shipped adapters, and Hub CTA.
+	home := httptest.NewRecorder()
+	srv.ServeHTTP(home, httptest.NewRequest("GET", "/", nil))
+	homeBody := home.Body.String()
+	for _, want := range []string{
+		"refs/branches/* (CAS)",
+		"refs/tags/*",
+		"All 14, built in",
+		"safetensors",
+		"npy/npz",
+		"https://hub.furl.sh",
+		"Managed R2 or BYOBS",
+		"furl diff main exp-lr --share",
+	} {
+		if !strings.Contains(homeBody, want) {
+			t.Fatalf("GET / missing %q", want)
+		}
+	}
+	for _, bad := range []string{"refs/heads/*", "being baked"} {
+		if strings.Contains(homeBody, bad) {
+			t.Fatalf("GET / still contains stale copy %q", bad)
+		}
+	}
+
+	// Quickstart leads with local zero-cloud try before cloud bucket setup, includes Hub/share docs, and avoids mandatory -S on step 1.
+	qs := httptest.NewRecorder()
+	srv.ServeHTTP(qs, httptest.NewRequest("GET", "/docs/quickstart", nil))
+	qsBody := qs.Body.String()
+	localIdx := strings.Index(qsBody, "10-second local quickstart")
+	r2InitIdx := strings.Index(qsBody, "furl init r2://")
+	if localIdx < 0 || r2InitIdx < 0 || localIdx > r2InitIdx {
+		t.Fatalf("quickstart local section (idx=%d) must precede cloud init (idx=%d)", localIdx, r2InitIdx)
+	}
+	for _, want := range []string{
+		"furl init",
+		"furl branch new exp-1",
+		"furl remote add origin r2://my-bucket/my-project",
+		"furl init r2://my-bucket/my-project --encrypt",
+		"furl diff --web",
+		`furl shell-init zsh`,
+		"furl login",
+		"furl hub whoami",
+		"furl pr create",
+		"furl diff main exp-lr --share",
+	} {
+		if !strings.Contains(qsBody, want) {
+			t.Fatalf("GET /docs/quickstart missing %q", want)
+		}
+	}
+	if strings.Contains(qsBody, `furl commit -S "initial snapshot"`) {
+		t.Fatal("GET /docs/quickstart still makes -S signing mandatory on the initial cloud step")
+	}
+
+	// Diffs docs show the real flat [adapters] diff.toml syntax, not the legacy stub table.
+	diffs := httptest.NewRecorder()
+	srv.ServeHTTP(diffs, httptest.NewRequest("GET", "/docs/diffs", nil))
+	diffsBody := diffs.Body.String()
+	for _, want := range []string{
+		"[adapters]",
+		`&#34;*.myfmt&#34; = &#34;my-internal-differ&#34;`,
+		"14 built-in adapters",
+		"furl diff --share",
+	} {
+		if !strings.Contains(diffsBody, want) {
+			t.Fatalf("GET /docs/diffs missing %q", want)
+		}
+	}
+	if strings.Contains(diffsBody, "[adapters.myformat]") {
+		t.Fatal("GET /docs/diffs still contains legacy [adapters.myformat] syntax")
+	}
+}
