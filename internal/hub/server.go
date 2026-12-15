@@ -240,6 +240,7 @@ func New(cfg Config) (*Server, error) {
 		"compare.html",
 		"repo_settings.html",
 		"tokens.html",
+		"account_keys.html",
 		"admin_invites.html",
 		"shared_diff.html",
 	}
@@ -351,7 +352,7 @@ func isNoStorePath(p string) bool {
 	case "/login", "/register", "/reset-password", "/forgot-password", "/verify-email", "/device":
 		return true
 	}
-	for _, prefix := range []string{"/auth/", "/api/v1/auth/", "/api/v1/whoami", "/verify-email/", "/settings/tokens", "/admin/"} {
+	for _, prefix := range []string{"/auth/", "/api/v1/auth/", "/api/v1/whoami", "/verify-email/", "/settings/tokens", "/settings/keys", "/api/v1/user/keys", "/admin/"} {
 		if strings.HasPrefix(p, prefix) {
 			return true
 		}
@@ -407,6 +408,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/settings/keys/"); ok {
+			if id, ok := strings.CutSuffix(rest, "/delete"); ok && id != "" && !strings.Contains(id, "/") {
+				r.SetPathValue("id", id)
+				s.handleSSHKeyDelete(w, r)
+				return
+			}
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -457,6 +465,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAPIPasswordLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/device/start", s.handleAPIDeviceStart)
 	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
+	s.mux.HandleFunc("GET /api/v1/user/keys", s.handleAPIListUserKeys)
+	s.mux.HandleFunc("POST /api/v1/user/keys", s.handleAPIAddUserKey)
+	s.mux.HandleFunc("DELETE /api/v1/user/keys/{id}", s.handleAPIDeleteUserKey)
+	s.mux.HandleFunc("GET /api/v1/repos", s.handleAPIListRepos)
 	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/files", s.handleAPIRepoFiles)
@@ -477,6 +489,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}", s.handleAPIGetPull)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/comments", s.handleAPIAddPullComment)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/merge", s.handleAPIMergePull)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/close", s.handleAPIClosePull)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/reopen", s.handleAPIReopenPull)
 
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
 	s.mux.HandleFunc("POST /markdown/preview", s.handleMarkdownPreview)
@@ -486,6 +500,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /settings/tokens", s.handleTokensPage)
 	s.mux.HandleFunc("POST /settings/tokens", s.handleTokenCreate)
 	s.mux.HandleFunc("POST /settings/tokens/{id}/revoke", s.handleTokenRevoke)
+	s.mux.HandleFunc("GET /settings/keys", s.handleSSHKeysPage)
+	s.mux.HandleFunc("POST /settings/keys", s.handleSSHKeyCreate)
+	// POST /settings/keys/{id}/delete is dispatched in ServeHTTP because its
+	// pattern conflicts with POST /{owner}/{repo}/branches/delete in ServeMux.
 	s.mux.HandleFunc("GET /admin/invites", s.handleAdminInvitesPage)
 	s.mux.HandleFunc("POST /admin/invites", s.handleAdminInviteCreate)
 	s.mux.HandleFunc("POST /admin/invites/{code}/resend", s.handleAdminInviteResend)
@@ -1048,7 +1066,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 				snapHash = tg.Snapshot
 			}
 			if snapHash != "" && !meta.Encrypted {
-				commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp.ID, snapHash, 50, tagsBySnap)
+				commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
 			}
 		}
 	}

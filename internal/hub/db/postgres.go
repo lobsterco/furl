@@ -700,6 +700,102 @@ func (s *Store) RevokeAPIToken(ctx context.Context, userID, tokenID string) erro
 	return err
 }
 
+// --- User SSH Signing Keys ---
+
+func (s *Store) CreateUserSSHKey(ctx context.Context, key UserSSHKey) (*UserSSHKey, error) {
+	key.Title = strings.TrimSpace(key.Title)
+	if key.Title == "" {
+		key.Title = "SSH signing key"
+	}
+	if strings.TrimSpace(key.PublicKey) == "" || strings.TrimSpace(key.Fingerprint) == "" {
+		return nil, ErrInvalidInput
+	}
+	if key.ID == "" {
+		key.ID = NewID("key")
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO user_ssh_keys (id, user_id, title, public_key, fingerprint)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at
+	`, key.ID, key.UserID, key.Title, key.PublicKey, key.Fingerprint).Scan(&key.CreatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &key, nil
+}
+
+func (s *Store) ListUserSSHKeys(ctx context.Context, userID string) ([]UserSSHKey, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, title, public_key, fingerprint, created_at
+		FROM user_ssh_keys
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserSSHKey
+	for rows.Next() {
+		var k UserSSHKey
+		if err := rows.Scan(&k.ID, &k.UserID, &k.Title, &k.PublicKey, &k.Fingerprint, &k.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteUserSSHKey(ctx context.Context, userID, keyID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM user_ssh_keys
+		WHERE id = $1 AND user_id = $2
+	`, keyID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListAllowedSigningKeysForRepo returns the registered SSH signing keys for the
+// repository owner and collaborators with write/admin role, excluding
+// suspended users.
+func (s *Store) ListAllowedSigningKeysForRepo(ctx context.Context, repoID string) ([]RepoSigningKey, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT k.public_key, COALESCE(u.email, ''), u.handle
+		FROM user_ssh_keys k
+		JOIN users u ON u.id = k.user_id
+		JOIN repos r ON r.id = $1
+		WHERE u.suspended_at IS NULL
+		  AND (
+			r.owner_id = u.id
+			OR EXISTS (
+				SELECT 1 FROM repo_collaborators c
+				WHERE c.repo_id = r.id
+				  AND c.user_id = u.id
+				  AND c.role IN ('write', 'admin')
+			)
+		  )
+		ORDER BY k.created_at ASC, k.id ASC
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RepoSigningKey
+	for rows.Next() {
+		var k RepoSigningKey
+		if err := rows.Scan(&k.PublicKey, &k.UserEmail, &k.UserHandle); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) CreateDeviceCode(ctx context.Context, deviceCodeHash, userCode string, expiresAt time.Time) error {
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO device_codes (device_code_hash, user_code, expires_at)

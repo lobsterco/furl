@@ -135,6 +135,23 @@ type APIToken struct {
 	CreatedAt   time.Time
 }
 
+type UserSSHKey struct {
+	ID          string    `json:"id"`
+	UserID      string    `json:"-"`
+	Title       string    `json:"title"`
+	PublicKey   string    `json:"public_key"`
+	Fingerprint string    `json:"fingerprint"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RepoSigningKey is one trusted signing key and its owning user identity for
+// verifying commits pushed to a repository.
+type RepoSigningKey struct {
+	PublicKey  string
+	UserEmail  string
+	UserHandle string
+}
+
 type DeviceCode struct {
 	DeviceCodeHash string
 	UserCode       string

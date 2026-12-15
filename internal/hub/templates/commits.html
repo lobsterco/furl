@@ -30,7 +30,7 @@
         <tr>
           <td class="mono" style="font-weight:700;">
             <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}" style="text-decoration:underline;">{{.ShortHash}}</a>
-            {{if .Signed}}<span class="pill pill-teal" style="margin-left:4px;">sig</span>{{end}}
+            {{if .Signed}}<span class="pill pill-teal" style="margin-left:4px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="margin-left:4px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
             {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="margin-left:4px;">🏷 {{.}}</a>{{end}}
           </td>
           <td style="font-weight:600;">

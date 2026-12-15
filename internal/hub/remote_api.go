@@ -797,9 +797,13 @@ func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st st
 			if err != nil {
 				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): cannot inspect snapshot for signature", branch, rule.Pattern)
 			}
-			vr := snap.Verify(nil)
+			allowed := allowedSignersForRepo(ctx, s.db, rp)
+			vr := snap.Verify(allowed)
 			if !vr.Signed || !vr.Valid {
-				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): valid SSHSIG commit signature required (`furl commit -S`)", branch, rule.Pattern)
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): requires signed commits (`furl commit -S`)", branch, rule.Pattern)
+			}
+			if !vr.Trusted {
+				return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): commit signature is not trusted; register your SSH signing key at /settings/keys", branch, rule.Pattern)
 			}
 		}
 	}
@@ -910,6 +914,38 @@ func (s *Server) handleAPICreateRepo(w http.ResponseWriter, r *http.Request) {
 		"default_branch": rp.DefaultBranch,
 		"remote_uri":     fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
 	})
+}
+
+func (s *Server) handleAPIListRepos(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if u == nil {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	repos, err := s.db.ListReposForUser(r.Context(), u.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list repositories")
+		return
+	}
+	out := make([]map[string]any, 0, len(repos))
+	base := s.baseURL(r)
+	for _, rp := range repos {
+		out = append(out, map[string]any{
+			"id":             rp.ID,
+			"owner":          rp.OwnerHandle,
+			"name":           rp.Name,
+			"description":    rp.Description,
+			"visibility":     rp.Visibility,
+			"storage_mode":   rp.StorageMode,
+			"default_branch": rp.DefaultBranch,
+			"star_count":     rp.StarCount,
+			"last_push_at":   rp.LastPushAt,
+			"created_at":     rp.CreatedAt,
+			"updated_at":     rp.UpdatedAt,
+			"remote_uri":     fmt.Sprintf("%s/%s/%s", base, rp.OwnerHandle, rp.Name),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repos": out})
 }
 
 func (s *Server) handleAPIGetRepo(w http.ResponseWriter, r *http.Request) {
