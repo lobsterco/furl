@@ -483,6 +483,36 @@ func (s *Store) ListInvites(ctx context.Context) ([]Invite, error) {
 	return out, rows.Err()
 }
 
+// FindActiveInviteByEmail returns the newest active invite targeting email.
+func (s *Store) FindActiveInviteByEmail(ctx context.Context, email string) (*Invite, error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return nil, ErrNotFound
+	}
+	var (
+		inv       Invite
+		createdBy *string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
+		FROM invites
+		WHERE lower(target_hint) = lower($1)
+		  AND revoked_at IS NULL
+		  AND uses < max_uses
+		  AND (expires_at IS NULL OR expires_at > now())
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, email).Scan(
+		&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
+		&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	inv.CreatedBy = derefString(createdBy)
+	return &inv, nil
+}
+
 func (s *Store) RevokeInvite(ctx context.Context, code string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE invites SET revoked_at = now() WHERE code = $1 AND revoked_at IS NULL`, code)
 	return err

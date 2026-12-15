@@ -297,20 +297,45 @@ func (s *Server) isBootstrapOpen(ctx context.Context) bool {
 	return err == nil && n == 0
 }
 
+func (s *Server) registerTemplateData(ctx context.Context, invite string) map[string]any {
+	data := map[string]any{
+		"Title":                "Create account · furl hub",
+		"Invite":               invite,
+		"InviteOnly":           s.cfg.InviteOnly,
+		"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
+		"BootstrapOpen":        s.isBootstrapOpen(ctx),
+		"GitHubEnabled":        s.githubEnabled(),
+	}
+	if invite != "" {
+		inv, err := s.db.GetInvite(ctx, invite)
+		if err != nil || !inv.IsActive(time.Now()) {
+			data["Error"] = "That invite link has expired, been revoked, or already been used."
+			return data
+		}
+		data["InviteValid"] = true
+		if isValidEmail(inv.TargetHint) {
+			email := strings.TrimSpace(inv.TargetHint)
+			data["InviteEmail"] = email
+			data["Email"] = email
+			local, _, _ := strings.Cut(email, "@")
+			if local != "" {
+				h := sanitizeHandle(strings.ToLower(local))
+				if _, herr := s.db.GetUserByHandle(ctx, h); herr != nil {
+					data["Handle"] = h
+				}
+			}
+		}
+	}
+	return data
+}
+
 func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 	if u := userFromContext(r.Context()); u != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	invite := strings.TrimSpace(r.URL.Query().Get("invite"))
-	s.render(w, r, "register.html", map[string]any{
-		"Title":                "Create account · furl hub",
-		"Invite":               invite,
-		"InviteOnly":           s.cfg.InviteOnly,
-		"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
-		"BootstrapOpen":        s.isBootstrapOpen(r.Context()),
-		"GitHubEnabled":        s.githubEnabled(),
-	})
+	s.render(w, r, "register.html", s.registerTemplateData(r.Context(), invite))
 }
 
 func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
@@ -329,20 +354,27 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 	invite := strings.TrimSpace(r.FormValue("invite"))
 	bootstrapOpen := s.isBootstrapOpen(r.Context())
 
+	var inviteInv *db.Invite
+	if invite != "" {
+		if inv, ierr := s.db.GetInvite(r.Context(), invite); ierr == nil {
+			inviteInv = inv
+		}
+	}
+
 	renderErr := func(status int, msg string) {
+		data := s.registerTemplateData(r.Context(), invite)
+		data["Error"] = msg
+		if handle != "" {
+			data["Handle"] = handle
+		}
+		if email != "" {
+			data["Email"] = email
+		}
+		if displayName != "" {
+			data["DisplayName"] = displayName
+		}
 		w.WriteHeader(status)
-		s.render(w, r, "register.html", map[string]any{
-			"Title":                "Create account · furl hub",
-			"Error":                msg,
-			"Handle":               handle,
-			"Email":                email,
-			"DisplayName":          displayName,
-			"Invite":               invite,
-			"InviteOnly":           s.cfg.InviteOnly,
-			"RequireVerifiedEmail": s.cfg.RequireVerifiedEmail,
-			"BootstrapOpen":        s.isBootstrapOpen(r.Context()),
-			"GitHubEnabled":        s.githubEnabled(),
-		})
+		s.render(w, r, "register.html", data)
 	}
 
 	if err := db.ValidateHandle(handle); err != nil {
@@ -373,9 +405,14 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		renderErr(http.StatusBadRequest, err.Error())
 		return
 	}
+	autoVerify := inviteInv != nil && inviteInv.IsActive(time.Now()) &&
+		inviteInv.MaxUses == 1 &&
+		isValidEmail(inviteInv.TargetHint) &&
+		strings.EqualFold(strings.TrimSpace(inviteInv.TargetHint), email)
 	u, err := s.db.CreateUser(r.Context(), db.CreateUserParams{
 		Handle:              handle,
 		Email:               email,
+		EmailVerified:       autoVerify,
 		DisplayName:         displayName,
 		PasswordHash:        pwHash,
 		BootstrapFirstAdmin: useBootstrap,
@@ -394,7 +431,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if u.Email != "" {
+	if u.Email != "" && !u.IsEmailVerified() {
 		if token, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "verify_email", 24*time.Hour); terr == nil && token != "" {
 			if serr := s.sendVerificationEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, token); serr != nil {
 				log.Printf("hub: send verification email to %s: %v", u.Email, serr)
@@ -402,7 +439,7 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.cfg.RequireVerifiedEmail {
+	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
 		s.render(w, r, "verify_email.html", map[string]any{
 			"Title":   "Check your inbox · furl hub",
 			"Pending": true,
@@ -927,7 +964,16 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. New user registration via GitHub (verified HUB_ADMIN_EMAILS bypass invite gate).
-	if s.cfg.InviteOnly && strings.TrimSpace(st.Invite) == "" && !ghIsAdmin {
+	inviteCode := strings.TrimSpace(st.Invite)
+	if s.cfg.InviteOnly && inviteCode == "" && !ghIsAdmin {
+		for _, em := range verifiedEmails {
+			if inv, invErr := s.db.FindActiveInviteByEmail(r.Context(), em); invErr == nil && inv != nil {
+				inviteCode = inv.Code
+				break
+			}
+		}
+	}
+	if s.cfg.InviteOnly && inviteCode == "" && !ghIsAdmin {
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "register.html", map[string]any{
 			"Title":         "Invite required · furl hub",
@@ -962,7 +1008,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		GitHubID:      &ghID,
 		GitHubLogin:   ghUser.Login,
 		IsAdmin:       ghIsAdmin,
-		InviteCode:    st.Invite,
+		InviteCode:    inviteCode,
 	})
 	if err != nil {
 		msg := "Could not create account from GitHub."
@@ -976,7 +1022,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "register.html", map[string]any{
 			"Title":         "Create account · furl hub",
 			"Error":         msg,
-			"Invite":        st.Invite,
+			"Invite":        inviteCode,
 			"InviteOnly":    s.cfg.InviteOnly,
 			"GitHubEnabled": true,
 		})

@@ -123,6 +123,7 @@ func New(cfg Config) (*Server, error) {
 		"renderMarkdown":   renderMarkdownHTML,
 		"renderDiffQuote":  renderDiffQuote,
 		"join":             strings.Join,
+		"isEmail":          isValidEmail,
 		"commentPermalink": commentDiffPermalink,
 		"inlineCommentsAt": func(f WebDiffFile, key string) []db.PRComment {
 			if f.InlineComments == nil {
@@ -425,6 +426,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /settings/tokens/{id}/revoke", s.handleTokenRevoke)
 	s.mux.HandleFunc("GET /admin/invites", s.handleAdminInvitesPage)
 	s.mux.HandleFunc("POST /admin/invites", s.handleAdminInviteCreate)
+	s.mux.HandleFunc("POST /admin/invites/{code}/resend", s.handleAdminInviteResend)
 	s.mux.HandleFunc("POST /admin/invites/{code}/revoke", s.handleAdminInviteRevoke)
 	s.mux.HandleFunc("POST /admin/users/{id}/admin", s.handleAdminUserToggle)
 
@@ -1377,6 +1379,26 @@ func (s *Server) handleAdminUserToggle(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/invites?msg=Updated+admin+permissions", http.StatusSeeOther)
 }
 
+func parseInviteRecipients(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		email := strings.ToLower(strings.TrimSpace(f))
+		if email == "" {
+			continue
+		}
+		if _, ok := seen[email]; ok {
+			continue
+		}
+		seen[email] = struct{}{}
+		out = append(out, email)
+	}
+	return out
+}
+
 func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.verifySameOrigin(r) {
 		http.Error(w, "invalid origin", http.StatusForbidden)
@@ -1392,15 +1414,76 @@ func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request)
 	if maxUses <= 0 {
 		maxUses = 1
 	}
-	sendEmail := strings.TrimSpace(r.FormValue("send_email"))
-	if sendEmail != "" && !isValidEmail(sendEmail) {
-		http.Redirect(w, r, "/admin/invites?err=Invalid+recipient+email+address", http.StatusSeeOther)
-		return
-	}
 	note := strings.TrimSpace(r.FormValue("note"))
 	targetHint := strings.TrimSpace(r.FormValue("target_hint"))
-	if targetHint == "" && sendEmail != "" {
-		targetHint = sendEmail
+	sendEmail := strings.TrimSpace(r.FormValue("send_email"))
+	if sendEmail != "" {
+		recipients := parseInviteRecipients(sendEmail)
+		if len(recipients) == 0 {
+			http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Invalid recipient email address"), http.StatusSeeOther)
+			return
+		}
+		if len(recipients) > 20 {
+			http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("You can send up to 20 email invites at once"), http.StatusSeeOther)
+			return
+		}
+		for _, email := range recipients {
+			if !isValidEmail(email) {
+				http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Invalid recipient email address: "+email), http.StatusSeeOther)
+				return
+			}
+		}
+		for _, email := range recipients {
+			if existing, err := s.db.GetUserByEmail(r.Context(), email); err == nil && existing != nil {
+				http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape(email+" already has a Hub account"), http.StatusSeeOther)
+				return
+			}
+		}
+		var created []*db.Invite
+		var failed []string
+		for _, email := range recipients {
+			inv, err := s.db.CreateInvite(r.Context(), db.Invite{
+				CreatedBy:  u.ID,
+				Note:       note,
+				TargetHint: email,
+				MaxUses:    1,
+			})
+			if err != nil {
+				http.Error(w, "could not create invite", http.StatusInternalServerError)
+				return
+			}
+			created = append(created, inv)
+			if err := s.sendInviteEmail(r.Context(), s.baseURL(r), email, u.Handle, inv.Code, note); err != nil {
+				log.Printf("hub: send invite email to %s: %v", email, err)
+				failed = append(failed, email)
+			}
+		}
+		if len(failed) > 0 {
+			msg := "Invite created, but email delivery failed"
+			if len(created) != 1 {
+				msg = fmt.Sprintf("Created %d invites, but email delivery failed for %d", len(created), len(failed))
+			}
+			q := "/admin/invites?err=" + url.QueryEscape(msg)
+			if len(created) == 1 {
+				q += "&new=" + url.QueryEscape(created[0].Code)
+			}
+			http.Redirect(w, r, q, http.StatusSeeOther)
+			return
+		}
+		if len(created) == 1 {
+			http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(created[0].Code)+"&msg="+url.QueryEscape("Invite emailed to "+recipients[0]), http.StatusSeeOther)
+			return
+		}
+		shown := recipients
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		list := strings.Join(shown, ", ")
+		if len(recipients) > len(shown) {
+			list += ", ..."
+		}
+		http.Redirect(w, r, "/admin/invites?msg="+url.QueryEscape(fmt.Sprintf("Sent %d email invites (%s)", len(recipients), list)), http.StatusSeeOther)
+		return
 	}
 	inv, err := s.db.CreateInvite(r.Context(), db.Invite{
 		CreatedBy:  u.ID,
@@ -1412,16 +1495,39 @@ func (s *Server) handleAdminInviteCreate(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "could not create invite", http.StatusInternalServerError)
 		return
 	}
-	if sendEmail != "" {
-		if err := s.sendInviteEmail(r.Context(), s.baseURL(r), sendEmail, u.Handle, inv.Code, note); err != nil {
-			log.Printf("hub: send invite email to %s: %v", sendEmail, err)
-			http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code)+"&err="+url.QueryEscape("Invite created, but email delivery failed"), http.StatusSeeOther)
-			return
-		}
-		http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code)+"&msg="+url.QueryEscape("Invite emailed to "+sendEmail), http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code), http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminInviteResend(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code), http.StatusSeeOther)
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	code := strings.TrimSpace(r.PathValue("code"))
+	inv, err := s.db.GetInvite(r.Context(), code)
+	if err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Invite not found"), http.StatusSeeOther)
+		return
+	}
+	if !inv.IsActive(time.Now()) {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Invite is no longer active"), http.StatusSeeOther)
+		return
+	}
+	if !isValidEmail(inv.TargetHint) {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Only email-targeted invites can be resent"), http.StatusSeeOther)
+		return
+	}
+	if err := s.sendInviteEmail(r.Context(), s.baseURL(r), inv.TargetHint, u.Handle, inv.Code, inv.Note); err != nil {
+		log.Printf("hub: resend invite email to %s: %v", inv.TargetHint, err)
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not send invite email"), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/admin/invites?msg="+url.QueryEscape("Resent invite to "+inv.TargetHint), http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminInviteRevoke(w http.ResponseWriter, r *http.Request) {
