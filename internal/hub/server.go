@@ -558,6 +558,8 @@ func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
 	name := path.Base(strings.TrimSpace(r.PathValue("file")))
 	var ct string
 	switch name {
+	case "hub.css":
+		ct = "text/css; charset=utf-8"
 	case "favicon.svg":
 		ct = "image/svg+xml"
 	case "favicon.ico":
