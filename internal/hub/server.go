@@ -53,6 +53,11 @@ type Config struct {
 	// SSRF protection). Never set these in production wiring.
 	WebhookURLValidator func(string) error
 	WebhookHTTPClient   *http.Client
+	// LinearAPIEndpoint and LinearHTTPClient are optional test hooks for the
+	// Linear integration. Production defaults to https://api.linear.app/graphql
+	// and newSafeHTTPClient(8*time.Second).
+	LinearAPIEndpoint string
+	LinearHTTPClient  *http.Client
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -121,8 +126,11 @@ func New(cfg Config) (*Server, error) {
 		"pathSegments":     escapePathSegments,
 		"renderMentions":   renderMentionsHTML,
 		"renderMarkdown":   renderMarkdownHTML,
+		"autolinkText":     autolinkLinearPlain,
+		"autolinkHTML":     autolinkLinearHTML,
 		"renderDiffQuote":  renderDiffQuote,
 		"join":             strings.Join,
+		"hasPrefix":        strings.HasPrefix,
 		"isEmail":          isValidEmail,
 		"commentPermalink": commentDiffPermalink,
 		"inlineCommentsAt": func(f WebDiffFile, key string) []db.PRComment {
@@ -132,7 +140,11 @@ func New(cfg Config) (*Server, error) {
 			return f.InlineComments[key]
 		},
 		"inlineCommentsForLine": inlineCommentsForLine,
-		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, user *db.User, isAdmin bool, prBackURL string, secKey string, secTitle string) map[string]any {
+		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, user *db.User, isAdmin bool, prBackURL string, secKey string, secTitle string, linear ...*db.RepoLinearIntegration) map[string]any {
+			var linearCfg *db.RepoLinearIntegration
+			if len(linear) > 0 {
+				linearCfg = linear[0]
+			}
 			return map[string]any{
 				"File":       f,
 				"Hunks":      hunks,
@@ -142,6 +154,7 @@ func New(cfg Config) (*Server, error) {
 				"PRBackURL":  prBackURL,
 				"SecKey":     secKey,
 				"SecTitle":   secTitle,
+				"Linear":     linearCfg,
 			}
 		},
 		"lineClass": func(line string) string {
@@ -473,6 +486,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches", s.handleRepoBranchRuleAdd)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/webhooks/{deliveryID}/replay", s.handleRepoWebhookReplay)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations", s.handleRepoIntegrationCreate)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/test", s.handleRepoIntegrationTest)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/toggle", s.handleRepoIntegrationToggle)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/delete", s.handleRepoIntegrationDelete)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/linear", s.handleRepoLinearSave)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/linear/delete", s.handleRepoLinearDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/create", s.handleRepoBranchCreate)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/delete", s.handleRepoBranchDelete)
 }
@@ -728,6 +747,7 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		"HeadStatuses": headStatuses,
 		"OpenCount":    openPRs,
 		"RemoteURI":    fmt.Sprintf("%s/%s/%s", base, rp.OwnerHandle, rp.Name),
+		"Linear":       s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab":    "code",
 	}
 	if rp.Visibility == "public" && !s.cfg.PrivateAlpha {
@@ -994,6 +1014,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		"Commits":   commits,
 		"MetaKeys":  metaKeys,
 		"OpenCount": openPRs,
+		"Linear":    s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab": "commits",
 	})
 }
@@ -1033,6 +1054,8 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	collabs, _ := s.db.ListCollaborators(r.Context(), rp.ID)
 	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
 	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
+	integrations, _ := s.db.ListRepoIntegrations(r.Context(), rp.ID)
+	linearCfg := s.linearConfigForRepo(r.Context(), rp.ID)
 	var branches []BrowseBranch
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
 		if meta, merr := s.getRepoMeta(r.Context(), st, rp); merr == nil {
@@ -1054,6 +1077,9 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		"BranchRules":       rules,
 		"Branches":          branches,
 		"WebhookDeliveries": deliveries,
+		"Integrations":      integrations,
+		"Linear":            linearCfg,
+		"LinearHasKey":      linearCfg != nil && strings.TrimSpace(linearCfg.APIKeyEnc) != "",
 		"OpenCount":         openPRs,
 		"Flash":             r.URL.Query().Get("msg"),
 		"Error":             r.URL.Query().Get("err"),

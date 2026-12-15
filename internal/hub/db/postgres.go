@@ -913,14 +913,17 @@ func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) (*
 	if d.ID == "" {
 		d.ID = NewID("whd")
 	}
+	if strings.TrimSpace(d.Kind) == "" {
+		d.Kind = "webhook"
+	}
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO webhook_deliveries (
-			id, repo_id, event_type, target_url, payload_json,
+			id, repo_id, integration_id, kind, event_type, target_url, payload_json,
 			status_code, response_excerpt, error_text, duration_ms
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		RETURNING delivered_at
-	`, d.ID, d.RepoID, d.EventType, d.TargetURL, d.PayloadJSON,
+	`, d.ID, d.RepoID, nullString(d.IntegrationID), d.Kind, d.EventType, d.TargetURL, d.PayloadJSON,
 		d.StatusCode, d.ResponseExcerpt, d.ErrorText, d.DurationMS).Scan(&d.DeliveredAt)
 	if err != nil {
 		return nil, mapPGError(err)
@@ -936,7 +939,7 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, repoID string, limit 
 		limit = 200
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, event_type, target_url, payload_json,
+		SELECT id, repo_id, coalesce(integration_id, ''), kind, event_type, target_url, payload_json,
 		       status_code, response_excerpt, error_text, duration_ms, delivered_at
 		FROM webhook_deliveries
 		WHERE repo_id = $1
@@ -951,7 +954,7 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, repoID string, limit 
 	for rows.Next() {
 		var d WebhookDelivery
 		if err := rows.Scan(
-			&d.ID, &d.RepoID, &d.EventType, &d.TargetURL, &d.PayloadJSON,
+			&d.ID, &d.RepoID, &d.IntegrationID, &d.Kind, &d.EventType, &d.TargetURL, &d.PayloadJSON,
 			&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
 		); err != nil {
 			return nil, err
@@ -964,18 +967,218 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, repoID string, limit 
 func (s *Store) GetWebhookDelivery(ctx context.Context, repoID, deliveryID string) (*WebhookDelivery, error) {
 	var d WebhookDelivery
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, repo_id, event_type, target_url, payload_json,
+		SELECT id, repo_id, coalesce(integration_id, ''), kind, event_type, target_url, payload_json,
 		       status_code, response_excerpt, error_text, duration_ms, delivered_at
 		FROM webhook_deliveries
 		WHERE repo_id = $1 AND id = $2
 	`, repoID, deliveryID).Scan(
-		&d.ID, &d.RepoID, &d.EventType, &d.TargetURL, &d.PayloadJSON,
+		&d.ID, &d.RepoID, &d.IntegrationID, &d.Kind, &d.EventType, &d.TargetURL, &d.PayloadJSON,
 		&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
 	)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
 	return &d, nil
+}
+
+// --- Repo Integrations (Slack & Custom Signed Webhooks) ---
+
+func (s *Store) ListRepoIntegrations(ctx context.Context, repoID string) ([]RepoIntegration, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled, created_at, updated_at
+		FROM repo_integrations
+		WHERE repo_id = $1
+		ORDER BY created_at ASC, id ASC
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RepoIntegration
+	for rows.Next() {
+		var in RepoIntegration
+		if err := rows.Scan(&in.ID, &in.RepoID, &in.Kind, &in.Name, &in.TargetURL, &in.SecretEnc,
+			&in.Events, &in.BranchFilter, &in.Enabled, &in.CreatedAt, &in.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetRepoIntegration(ctx context.Context, repoID, id string) (*RepoIntegration, error) {
+	var in RepoIntegration
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled, created_at, updated_at
+		FROM repo_integrations
+		WHERE repo_id = $1 AND id = $2
+	`, repoID, id).Scan(&in.ID, &in.RepoID, &in.Kind, &in.Name, &in.TargetURL, &in.SecretEnc,
+		&in.Events, &in.BranchFilter, &in.Enabled, &in.CreatedAt, &in.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &in, nil
+}
+
+var defaultIntegrationEvents = []string{"push", "pull_request", "pull_request_comment", "commit_status"}
+
+func (s *Store) CreateRepoIntegration(ctx context.Context, in RepoIntegration) (*RepoIntegration, error) {
+	if in.ID == "" {
+		in.ID = NewID("int")
+	}
+	in.Kind = strings.TrimSpace(in.Kind)
+	if in.Kind != "slack" && in.Kind != "webhook" {
+		return nil, ErrInvalidInput
+	}
+	in.TargetURL = strings.TrimSpace(in.TargetURL)
+	if in.TargetURL == "" {
+		return nil, ErrInvalidInput
+	}
+	if len(in.Events) == 0 {
+		in.Events = append([]string(nil), defaultIntegrationEvents...)
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO repo_integrations (id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING created_at, updated_at
+	`, in.ID, in.RepoID, in.Kind, strings.TrimSpace(in.Name), in.TargetURL, in.SecretEnc,
+		in.Events, strings.TrimSpace(in.BranchFilter), in.Enabled).
+		Scan(&in.CreatedAt, &in.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &in, nil
+}
+
+func (s *Store) DeleteRepoIntegration(ctx context.Context, repoID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM repo_integrations WHERE repo_id = $1 AND id = $2`, repoID, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ToggleRepoIntegration(ctx context.Context, repoID, id string, enabled bool) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE repo_integrations SET enabled = $3, updated_at = now()
+		WHERE repo_id = $1 AND id = $2
+	`, repoID, id, enabled)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Linear Integration ---
+
+func (s *Store) GetRepoLinearIntegration(ctx context.Context, repoID string) (*RepoLinearIntegration, error) {
+	var cfg RepoLinearIntegration
+	err := s.pool.QueryRow(ctx, `
+		SELECT repo_id, workspace_slug, team_keys, api_key_enc,
+		       auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words,
+		       last_sync_status, last_sync_at, created_at, updated_at
+		FROM repo_linear_integrations
+		WHERE repo_id = $1
+	`, repoID).Scan(&cfg.RepoID, &cfg.WorkspaceSlug, &cfg.TeamKeys, &cfg.APIKeyEnc,
+		&cfg.AutoAttachPR, &cfg.TransitionOnOpen, &cfg.TransitionOnMerge, &cfg.OnlyClosingWords,
+		&cfg.LastSyncStatus, &cfg.LastSyncAt, &cfg.CreatedAt, &cfg.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &cfg, nil
+}
+
+func (s *Store) UpsertRepoLinearIntegration(ctx context.Context, cfg RepoLinearIntegration) (*RepoLinearIntegration, error) {
+	teamKeys := cfg.TeamKeys
+	if teamKeys == nil {
+		teamKeys = []string{}
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO repo_linear_integrations (
+			repo_id, workspace_slug, team_keys, api_key_enc,
+			auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (repo_id) DO UPDATE SET
+			workspace_slug = EXCLUDED.workspace_slug,
+			team_keys = EXCLUDED.team_keys,
+			api_key_enc = EXCLUDED.api_key_enc,
+			auto_attach_pr = EXCLUDED.auto_attach_pr,
+			transition_on_open = EXCLUDED.transition_on_open,
+			transition_on_merge = EXCLUDED.transition_on_merge,
+			only_closing_words = EXCLUDED.only_closing_words,
+			updated_at = now()
+		RETURNING repo_id, workspace_slug, team_keys, api_key_enc,
+		          auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words,
+		          last_sync_status, last_sync_at, created_at, updated_at
+	`, cfg.RepoID, cfg.WorkspaceSlug, teamKeys, cfg.APIKeyEnc,
+		cfg.AutoAttachPR, cfg.TransitionOnOpen, cfg.TransitionOnMerge, cfg.OnlyClosingWords).
+		Scan(&cfg.RepoID, &cfg.WorkspaceSlug, &cfg.TeamKeys, &cfg.APIKeyEnc,
+			&cfg.AutoAttachPR, &cfg.TransitionOnOpen, &cfg.TransitionOnMerge, &cfg.OnlyClosingWords,
+			&cfg.LastSyncStatus, &cfg.LastSyncAt, &cfg.CreatedAt, &cfg.UpdatedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &cfg, nil
+}
+
+func (s *Store) UpdateLinearSyncStatus(ctx context.Context, repoID, status string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE repo_linear_integrations
+		SET last_sync_status = $2, last_sync_at = now(), updated_at = now()
+		WHERE repo_id = $1
+	`, repoID, truncateStatus(status))
+	return err
+}
+
+func truncateStatus(s string) string {
+	s = strings.TrimSpace(s)
+	const maxBytes = 512
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
+}
+
+func (s *Store) DeleteRepoLinearIntegration(ctx context.Context, repoID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM repo_linear_integrations WHERE repo_id = $1`, repoID)
+	return err
+}
+
+// ListOpenPullRequestsByHeadSnapshot returns open pull requests whose current
+// head snapshot matches snapshotHash (used to refresh Linear attachments when
+// commit statuses change).
+func (s *Store) ListOpenPullRequestsByHeadSnapshot(ctx context.Context, repoID, snapshotHash string) ([]PullRequest, error) {
+	rows, err := s.pool.Query(ctx, prSelect+`
+		WHERE p.repo_id = $1 AND p.state = 'open' AND p.head_snapshot = $2
+		ORDER BY p.number DESC LIMIT 50
+	`, repoID, snapshotHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PullRequest
+	for rows.Next() {
+		pr, err := scanPR(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *pr)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) TouchRepoPush(ctx context.Context, repoID string) error {

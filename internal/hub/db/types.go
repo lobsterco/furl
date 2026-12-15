@@ -238,6 +238,8 @@ type PRComment struct {
 type WebhookDelivery struct {
 	ID              string    `json:"id"`
 	RepoID          string    `json:"repo_id"`
+	IntegrationID   string    `json:"integration_id,omitempty"`
+	Kind            string    `json:"kind"`
 	EventType       string    `json:"event_type"`
 	TargetURL       string    `json:"target_url"`
 	PayloadJSON     string    `json:"payload_json"`
@@ -246,6 +248,35 @@ type WebhookDelivery struct {
 	ErrorText       string    `json:"error_text"`
 	DurationMS      int64     `json:"duration_ms"`
 	DeliveredAt     time.Time `json:"delivered_at"`
+}
+
+type RepoIntegration struct {
+	ID           string    `json:"id"`
+	RepoID       string    `json:"repo_id"`
+	Kind         string    `json:"kind"` // "slack" | "webhook"
+	Name         string    `json:"name"`
+	TargetURL    string    `json:"target_url"`
+	SecretEnc    string    `json:"-"`
+	Events       []string  `json:"events"`
+	BranchFilter string    `json:"branch_filter"`
+	Enabled      bool      `json:"enabled"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type RepoLinearIntegration struct {
+	RepoID            string     `json:"repo_id"`
+	WorkspaceSlug     string     `json:"workspace_slug"`
+	TeamKeys          []string   `json:"team_keys"`
+	APIKeyEnc         string     `json:"-"`
+	AutoAttachPR      bool       `json:"auto_attach_pr"`
+	TransitionOnOpen  bool       `json:"transition_on_open"`
+	TransitionOnMerge bool       `json:"transition_on_merge"`
+	OnlyClosingWords  bool       `json:"only_closing_words"`
+	LastSyncStatus    string     `json:"last_sync_status"`
+	LastSyncAt        *time.Time `json:"last_sync_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // IsInline reports whether this comment is anchored to a file/selection in the diff.

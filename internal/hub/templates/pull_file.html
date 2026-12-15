@@ -59,7 +59,7 @@
 
     {{if eq $sec.Kind "text"}}
       <div style="overflow-x:auto;">
-        {{template "diff_text_table" (diffTableData $.File $sec.TextHunks $.User $.IsAdmin $.PRBackURL $sec.SecKey $sec.Title)}}
+        {{template "diff_text_table" (diffTableData $.File $sec.TextHunks $.User $.IsAdmin $.PRBackURL $sec.SecKey $sec.Title $.Linear)}}
       </div>
     {{else if eq $sec.Kind "kv"}}
       <div style="overflow-x:auto;">
@@ -94,7 +94,7 @@
                           <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in PR conversation</a>
                         </div>
                       </div>
-                      <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                      <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
                     </div>
                   {{end}}
                 </td></tr>
@@ -138,7 +138,7 @@
                           <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in PR conversation</a>
                         </div>
                       </div>
-                      <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                      <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
                     </div>
                   {{end}}
                 </td></tr>
@@ -165,7 +165,7 @@
         {{if $sec.DiffImgData}}<div style="margin-top:12px;"><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Waveform Diff</div><img src="{{$sec.DiffImgData}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
       </div>
     {{else if eq $sec.Kind "markdown"}}
-      <div class="md-body" style="padding:18px 20px;font-size:14.5px;">{{renderMarkdown $sec.Body}}</div>
+      <div class="md-body" style="padding:18px 20px;font-size:14.5px;">{{autolinkHTML (renderMarkdown $sec.Body) $.Linear}}</div>
     {{end}}
   {{else}}
     <div style="padding:16px;" class="muted mono">{{.File.Summary}}</div>
@@ -173,7 +173,7 @@
   </div>
   {{if .File.RawTextHunks}}
     <div id="diff-pane-raw-{{.File.Slug}}" style="display:none;overflow-x:auto;">
-      {{template "diff_text_table" (diffTableData $.File .File.RawTextHunks $.User $.IsAdmin $.PRBackURL "" "")}}
+      {{template "diff_text_table" (diffTableData $.File .File.RawTextHunks $.User $.IsAdmin $.PRBackURL "" "" $.Linear)}}
     </div>
   {{end}}
   {{$fileCmts := inlineCommentsAt .File "file"}}
@@ -195,7 +195,7 @@
             <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in PR conversation</a>
           </div>
         </div>
-        <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+        <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
       </div>
     {{end}}
   </div>

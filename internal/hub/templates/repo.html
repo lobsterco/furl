@@ -75,7 +75,7 @@
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:11px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);font-size:13px;">
           <div>
             <strong>{{.Browse.Snapshot.DisplayAuthor}}</strong>
-            <span class="muted" style="margin-left:6px;">{{.Browse.Snapshot.Message}}</span>
+            <span class="muted" style="margin-left:6px;">{{autolinkText .Browse.Snapshot.Message $.Linear}}</span>
             {{if .Browse.Snapshot.Signature}}<span class="pill pill-teal" style="margin-left:6px;">signed</span>{{end}}
           </div>
           <div class="mono muted" style="font-size:12px;">

@@ -14,7 +14,7 @@
             <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
               <span class="pill {{if eq .PR.State "open"}}pill-teal{{else if eq .PR.State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:12px;padding:4px 11px;">{{.PR.State}}</span>
               <h1 class="display" style="margin:0;font-size:25px;line-height:1.2;">
-                {{.PR.Title}} <span class="muted mono" style="font-weight:600;font-size:21px;">#{{.PR.Number}}</span>
+                {{autolinkText .PR.Title .Linear}} <span class="muted mono" style="font-weight:600;font-size:21px;">#{{.PR.Number}}</span>
               </h1>
             </div>
             <p class="muted" style="margin:8px 0 0;font-size:13px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
@@ -40,7 +40,7 @@
       <!-- Read View -->
       <div id="pr-desc-view" class="pr-hero-body md-body">
         {{- if .PR.Body -}}
-          {{renderMarkdown .PR.Body}}
+          {{autolinkHTML (renderMarkdown .PR.Body) .Linear}}
         {{- else -}}
           <p class="muted" style="font-style:italic;font-size:14px;">No description provided.{{if .CanEdit}} Click <strong>Edit</strong> to add one.{{end}}</p>
         {{- end -}}
@@ -214,7 +214,11 @@
                   {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="font-size:10px;padding:0 6px;" title="Tag {{.}}">🏷 {{.}}</a>{{end}}
                 </div>
               {{end}}
-              <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" style="display:block;font-weight:600;font-size:12.5px;line-height:1.35;overflow-wrap:anywhere;">{{.Subject}}</a>
+              {{if $.Linear}}
+                <span style="display:block;font-weight:600;font-size:12.5px;line-height:1.35;overflow-wrap:anywhere;">{{autolinkText .Subject $.Linear}}</span>
+              {{else}}
+                <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" style="display:block;font-weight:600;font-size:12.5px;line-height:1.35;overflow-wrap:anywhere;">{{.Subject}}</a>
+              {{end}}
             </div>
           {{end}}
         </div>
@@ -285,7 +289,7 @@
           {{if and .IsInline .Quote}}
             {{if $.Compare}}{{renderDiffQuote . $.Compare.Files}}{{else}}{{renderDiffQuote . nil}}{{end}}
           {{end}}
-          <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{renderMarkdown .Body}}</div>
+          <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>
         </div>
         {{if $canEditCmt}}
           <form id="cmt-form-{{.ID}}" method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/edit" style="display:none;margin:0;" data-md-editor="cmt-{{.ID}}">
@@ -414,7 +418,7 @@
 
         {{if eq $sec.Kind "text"}}
           <div class="diff-text-wrap" data-text-wrap="{{$f.Slug}}" style="overflow-x:auto;">
-            {{template "diff_text_table" (diffTableData $f $sec.TextHunks $.User $.IsAdmin "" $sec.SecKey $sec.Title)}}
+            {{template "diff_text_table" (diffTableData $f $sec.TextHunks $.User $.IsAdmin "" $sec.SecKey $sec.Title $.Linear)}}
           </div>
         {{else if eq $sec.Kind "kv"}}
           <div class="diff-table-scroll">
@@ -449,7 +453,7 @@
                               <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                             </div>
                           </div>
-                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
                         </div>
                       {{end}}
                     </td></tr>
@@ -493,7 +497,7 @@
                               <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                             </div>
                           </div>
-                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
                         </div>
                       {{end}}
                     </td></tr>
@@ -525,7 +529,7 @@
             {{if $sec.DiffImgData}}<div style="margin-top:12px;"><div class="mono muted" style="font-size:11px;margin-bottom:4px;">Waveform Diff</div><img src="{{$sec.DiffImgData}}" style="max-width:100%;border:2px solid var(--navy);border-radius:8px;" /></div>{{end}}
           </div>
         {{else if eq $sec.Kind "markdown"}}
-          <div class="md-body" style="padding:14px 16px;font-size:13.5px;">{{renderMarkdown $sec.Body}}</div>
+          <div class="md-body" style="padding:14px 16px;font-size:13.5px;">{{autolinkHTML (renderMarkdown $sec.Body) $.Linear}}</div>
         {{end}}
       {{else}}
         <div style="padding:12px 14px;font-size:13px;" class="muted mono">{{$f.Summary}}</div>
@@ -533,7 +537,7 @@
       </div>
       {{if $f.RawTextHunks}}
         <div id="diff-pane-raw-{{$f.Slug}}" style="display:none;overflow-x:auto;">
-          {{template "diff_text_table" (diffTableData $f $f.RawTextHunks $.User $.IsAdmin "" "" "")}}
+          {{template "diff_text_table" (diffTableData $f $f.RawTextHunks $.User $.IsAdmin "" "" "" $.Linear)}}
         </div>
       {{end}}
       {{$fileCmts := inlineCommentsAt $f "file"}}
@@ -555,7 +559,7 @@
                 <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
               </div>
             </div>
-            <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+            <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
           </div>
         {{end}}
       </div>
