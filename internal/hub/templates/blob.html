@@ -562,9 +562,18 @@
     }
   }
 
+  function maxBlobIndex(kind, tbl) {
+    if (!tbl) return 0;
+    var attr = kind === 'L' ? 'tr[data-line]' : 'tr[data-row]';
+    return tbl.querySelectorAll(attr).length;
+  }
+
   function collectBlobSelectionText(kind, tbl, start, end) {
+    var maxN = maxBlobIndex(kind, tbl);
+    if (!maxN || start > maxN) return '';
+    var clampedEnd = Math.min(end, maxN);
     var out = [];
-    for (var n = start; n <= end; n++) {
+    for (var n = start; n <= clampedEnd; n++) {
       var row = document.getElementById(kind + n);
       if (!row || !tbl.contains(row)) continue;
       if (kind === 'L') {
@@ -657,6 +666,10 @@
       var tabBtn = tbl.dataset.tabBtn ? document.getElementById(tbl.dataset.tabBtn) : null;
       switchBlobPane(tbl.dataset.showPane, tbl.dataset.hidePane, tabBtn);
     }
+
+    var maxN = maxBlobIndex(kind, tbl);
+    if (!maxN || start > maxN) return;
+    end = Math.min(end, maxN);
 
     var firstRow = null;
     var lastRow = null;

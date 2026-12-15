@@ -3,6 +3,7 @@ package hub
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/hub/db"
 )
@@ -81,6 +82,44 @@ func TestRenderDiffQuoteAndXSSSafety(t *testing.T) {
 			t.Fatalf("cross-side renderDiffQuote missing %q\n%s", want, crossGot)
 		}
 	}
+
+	// Cross-side quote starting on a context line (leading ' ' prefix preserved,
+	// plus legacy trimmed first line fallback) still resolves exact old/new lines.
+	ctxFiles := []WebDiffFile{{
+		Path: "src/train.py",
+		Sections: []WebDiffSection{{
+			Kind: "text",
+			TextHunks: []WebDiffHunk{{
+				Lines: []WebDiffLine{
+					{OldNum: 4, NewNum: 4, Class: "diff-ctx", Text: "     for e in range(epochs):"},
+					{OldNum: 5, Class: "diff-del", Text: "-        loss = old()"},
+					{NewNum: 5, Class: "diff-add", Text: "+        loss = new()"},
+				},
+			}},
+		}},
+	}}
+	for _, q := range []string{
+		"     for e in range(epochs):\n-        loss = old()\n+        loss = new()",
+		"for e in range(epochs):\n-        loss = old()\n+        loss = new()",
+	} {
+		ctxGot := string(renderDiffQuote(db.PRComment{
+			FilePath:   "src/train.py",
+			AnchorKind: "line",
+			Side:       "new",
+			LineStart:  4,
+			LineEnd:    5,
+			Quote:      q,
+		}, ctxFiles))
+		for _, want := range []string{
+			`<td class="diff-ln">4</td><td class="diff-ln">4</td>`,
+			`<td class="diff-ln">5</td><td class="diff-ln"></td>`,
+			`<td class="diff-ln"></td><td class="diff-ln">5</td>`,
+		} {
+			if !strings.Contains(ctxGot, want) {
+				t.Fatalf("context cross-side renderDiffQuote missing %q\n%s", want, ctxGot)
+			}
+		}
+	}
 }
 
 func TestHighlightCodeAutoDetectAndExplicitLang(t *testing.T) {
@@ -97,11 +136,15 @@ func TestHighlightCodeAutoDetectAndExplicitLang(t *testing.T) {
 		{"auto diff", "@@ -1,2 +1,2 @@\n-old line\n+new line", "", "diff", `class="hl-add">+new line</span>`},
 		{"auto xml", "<svg><rect fill=\"#FFD166\"/></svg>", "", "xml", `class="hl-kw">svg</span>`},
 		{"explicit sql", "SELECT epoch, val_loss FROM runs WHERE epoch > 5;", "sql", "sql", `class="hl-kw">SELECT</span>`},
+		{"utf8 xml tag", `<à attr="1"><Å/></à>`, "xml", "xml", `class="hl-kw">à</span>`},
 		{"xss safe", "const x = '<script>alert(1)</script>';", "js", "javascript", `&lt;script&gt;`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hl, lang := highlightCodeHTML(tc.code, tc.rawLang)
+			if !utf8.ValidString(hl) {
+				t.Fatalf("highlighted HTML produced invalid UTF-8: %q", hl)
+			}
 			if lang != tc.wantLang {
 				t.Fatalf("lang = %q, want %q", lang, tc.wantLang)
 			}

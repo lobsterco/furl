@@ -2168,7 +2168,7 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		cParams.Quote = truncateUTF8(strings.TrimSpace(r.FormValue("quote")), 2000)
+		cParams.Quote = truncateUTF8(strings.Trim(r.FormValue("quote"), "\r\n"), 2000)
 
 		snapHash := strings.TrimSpace(r.FormValue("snapshot_hash"))
 		if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {

@@ -940,6 +940,9 @@
         setDiffFileMode(slug, 'raw');
       }
       var rows = diffLinesForScope(secKey);
+      if (!rows.length && !secKey) {
+        rows = Array.prototype.slice.call(document.querySelectorAll('tr[data-diff-line="1"]'));
+      }
       var startIdx = -1, endIdx = -1;
       for (var i = 0; i < rows.length; i++) {
         if (startIdx < 0 && lineNumForSide(rows[i], startSide) === startNum) startIdx = i;
@@ -948,7 +951,13 @@
       if (startIdx >= 0) {
         if (endIdx < 0) endIdx = startIdx;
         var target = rows[startIdx];
-        applyVisualLineSelection(slug, target.dataset.filePath, secKey, target.dataset.secTitle || '', startIdx, endIdx, startSide, endSide, true, false);
+        var resolvedSec = target.dataset.secKey || secKey;
+        var scoped = diffLinesForScope(resolvedSec);
+        var sIdx = scoped.indexOf(target);
+        var eIdx = scoped.indexOf(rows[endIdx]);
+        if (sIdx < 0) sIdx = 0;
+        if (eIdx < 0) eIdx = sIdx;
+        applyVisualLineSelection(slug, target.dataset.filePath, resolvedSec, target.dataset.secTitle || '', sIdx, eIdx, startSide, endSide, true, false);
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     } else {

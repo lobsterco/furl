@@ -6,7 +6,6 @@ import (
 	"html"
 	"html/template"
 	"strings"
-	"unicode"
 
 	"github.com/lobsterco/furl/internal/hub/db"
 )
@@ -162,7 +161,8 @@ func matchQuoteLinesInFiles(c db.PRComment, files []WebDiffFile, quoteLines []st
 				for start := 0; start <= len(h.Lines)-len(quoteLines); start++ {
 					match := true
 					for j, ql := range quoteLines {
-						if h.Lines[start+j].Text != ql {
+						ht := h.Lines[start+j].Text
+						if ht != ql && !(j == 0 && strings.TrimLeft(ht, " \t") == ql) {
 							match = false
 							break
 						}
@@ -258,8 +258,7 @@ func detectCodeLang(code string) string {
 
 	// 2. JSON object/array check
 	if (strings.HasPrefix(trim, "{") && strings.HasSuffix(trim, "}")) || (strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]")) {
-		var tmp any
-		if json.Unmarshal([]byte(trim), &tmp) == nil {
+		if json.Valid([]byte(trim)) {
 			return "json"
 		}
 	}
@@ -488,7 +487,7 @@ func highlightXMLTag(tag string) string {
 				i++
 			}
 			j := i
-			for j < n && !unicode.IsSpace(rune(tag[j])) && tag[j] != '>' && tag[j] != '/' {
+			for j < n && tag[j] != ' ' && tag[j] != '\t' && tag[j] != '\n' && tag[j] != '\r' && tag[j] != '>' && tag[j] != '/' {
 				j++
 			}
 			if j > i {

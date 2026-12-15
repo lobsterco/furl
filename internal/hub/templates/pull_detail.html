@@ -1600,8 +1600,11 @@
         syncDiffToggleButtons();
         var slug = details.dataset.fileSlug || '';
         var rawPane = slug ? document.getElementById('diff-pane-raw-' + slug) : null;
+        var structPane = slug ? document.getElementById('diff-pane-structured-' + slug) : null;
         if (rawPane && rawPane.contains(card)) {
           setDiffFileMode(slug, 'raw');
+        } else if (structPane && structPane.contains(card)) {
+          setDiffFileMode(slug, 'structured');
         }
       }
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1694,6 +1697,9 @@
         var rA = parseInt(mRow[2], 10), rB = mRow[3] ? parseInt(mRow[3], 10) : rA;
         var rS = Math.min(rA, rB), rE = Math.max(rA, rB);
         openDiffFile('diff-' + rSlug);
+        if (document.getElementById('diff-pane-raw-' + rSlug)) {
+          setDiffFileMode(rSlug, 'structured');
+        }
         var rEl = document.getElementById('diff-' + rSlug + '-row-' + rS);
         if (rEl) {
           applyRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, true, false);
