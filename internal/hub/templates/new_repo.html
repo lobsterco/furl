@@ -37,10 +37,14 @@
           <label class="field-label" for="storage_uri">BYOBS Storage URI</label>
           <input id="storage_uri" name="storage_uri" type="text" class="mono" value="{{.StorageURI}}" placeholder="r2://my-bucket/project or s3://bucket/prefix or gs://bucket/prefix" />
         </div>
-        <div class="form-row" style="margin-bottom:0;">
+        <div class="form-row" style="margin-bottom:8px;">
           <label class="field-label" for="storage_endpoint">Custom S3/R2 Endpoint (optional)</label>
           <input id="storage_endpoint" name="storage_endpoint" type="text" class="mono" value="{{.StorageEndpoint}}" placeholder="https://..." />
         </div>
+        <p class="muted" style="margin:0;font-size:12px;">
+          Works with Cloudflare R2, AWS S3, GCS, DigitalOcean Spaces, Tigris, MinIO, RustFS, and SeaweedFS.
+          <a href="https://furl.sh/docs/providers" target="_blank" rel="noopener noreferrer" style="font-weight:700;text-decoration:underline;">View provider compatibility matrix →</a>
+        </p>
       </div>
 
       <div class="form-row" style="display:flex;align-items:center;gap:8px;">

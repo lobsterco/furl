@@ -49,6 +49,29 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `property="og:image" content="https://furl.sh/static/og-card.png"`) {
 			t.Fatalf("GET %s missing og:image meta tag", path)
 		}
+		if path == "/" && !strings.Contains(rec.Body.String(), `href="/docs/providers"`) {
+			t.Fatalf("GET / missing link to /docs/providers")
+		}
+		if path == "/docs/providers" {
+			for _, want := range []string{
+				"Verified Provider Compatibility Matrix",
+				"Cloudflare R2",
+				"AWS S3",
+				"Google Cloud Storage",
+				"DigitalOcean Spaces",
+				"Tigris",
+				"MinIO",
+				"RustFS",
+				"SeaweedFS",
+				"Backblaze B2",
+				"Garage (v2.0.0)",
+				"furl remote probe",
+			} {
+				if !strings.Contains(rec.Body.String(), want) {
+					t.Fatalf("GET /docs/providers missing %q", want)
+				}
+			}
+		}
 	}
 
 	// 1b. Static OpenGraph PNG card is served at /static/og-card.png as 1200x630 PNG.
