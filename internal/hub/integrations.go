@@ -221,7 +221,7 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 	}
 
 	payload := map[string]any{
-		"text":   fallback,
+		"text":   escapeSlackMrkdwn(fallback),
 		"blocks": blocks,
 	}
 	return json.Marshal(payload)

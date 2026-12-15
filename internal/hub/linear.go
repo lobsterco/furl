@@ -674,7 +674,7 @@ func (s *Server) syncPRToLinear(ctx context.Context, rp *db.Repo, pr *db.PullReq
 	}
 	apiKey, err := OpenSecret(s.integrationSealKey(), cfg.APIKeyEnc)
 	if err != nil {
-		_ = s.db.UpdateLinearSyncStatus(ctx, rp.ID, "API key decrypt failed")
+		_ = s.db.UpdateLinearSyncStatus(ctx, rp.ID, "Sync failed: API key decrypt failed")
 		return err
 	}
 	ciSummary := s.ciSummaryForSnapshot(ctx, rp.ID, pr.HeadSnapshot)

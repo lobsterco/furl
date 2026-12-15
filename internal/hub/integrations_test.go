@@ -993,9 +993,36 @@ func TestIntegrationsHardeningGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildSlackPayload: %v", err)
 	}
-	slackStr := string(slackRaw)
-	if strings.Contains(slackStr, "<!channel>") || strings.Contains(slackStr, "<!here>") || strings.Contains(slackStr, "<https://evil.test|") {
-		t.Fatalf("unescaped Slack mrkdwn injection in payload: %s", slackStr)
+	var decodedSlack struct {
+		Text   string `json:"text"`
+		Blocks []struct {
+			Text *struct {
+				Text string `json:"text"`
+			} `json:"text"`
+			Elements []struct {
+				Text string `json:"text"`
+			} `json:"elements"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal(slackRaw, &decodedSlack); err != nil {
+		t.Fatalf("json.Unmarshal slack payload: %v", err)
+	}
+	var allTexts []string
+	allTexts = append(allTexts, decodedSlack.Text)
+	for _, blk := range decodedSlack.Blocks {
+		if blk.Text != nil {
+			allTexts = append(allTexts, blk.Text.Text)
+		}
+		for _, el := range blk.Elements {
+			allTexts = append(allTexts, el.Text)
+		}
+	}
+	joined := strings.Join(allTexts, "\n")
+	if strings.Contains(joined, "<!channel>") || strings.Contains(joined, "<!here>") || strings.Contains(joined, "<https://evil.test|") {
+		t.Fatalf("unescaped Slack mrkdwn injection in decoded payload: %s", joined)
+	}
+	if !strings.Contains(decodedSlack.Text, "&lt;!channel&gt;") || !strings.Contains(joined, "&lt;!here&gt;") {
+		t.Fatalf("expected escaped Slack mrkdwn tokens in decoded payload: text=%q all=%q", decodedSlack.Text, joined)
 	}
 
 	// 4. Unchecking all 4 Linear checkboxes (with toggles_present=1) persists all-false,
