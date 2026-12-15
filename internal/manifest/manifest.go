@@ -279,7 +279,7 @@ func compress(data []byte) ([]byte, error) {
 
 var zstdDecoderPool = sync.Pool{
 	New: func() any {
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(512<<20))
 		if err != nil {
 			return nil
 		}
@@ -291,7 +291,7 @@ func decompress(data []byte) ([]byte, error) {
 	dec, _ := zstdDecoderPool.Get().(*zstd.Decoder)
 	if dec == nil {
 		var err error
-		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(512<<20))
 		if err != nil {
 			return nil, err
 		}

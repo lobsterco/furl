@@ -187,7 +187,7 @@ func (w *PackWriter) Flush(ctx context.Context) error {
 // Packs returns the packs written so far.
 func (w *PackWriter) Packs() []PackInfo { return w.packs }
 
-// zstdDecoderPool reuses decoders across chunk, index, and footer reads.
+// zstdDecoderPool reuses decoders across chunk and footer reads.
 // Each decoder is single-threaded and bounded to 64 MiB so pooled instances
 // cannot retain unbounded memory across large or malformed frames.
 var zstdDecoderPool = sync.Pool{
@@ -219,6 +219,32 @@ func decodeZstd(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer releaseZstdDecoder(dec)
+	return dec.DecodeAll(data, nil)
+}
+
+// indexZstdDecoderPool decodes index objects, which can be much larger than
+// a single chunk. The 512 MiB bound avoids ErrDecoderSizeExceeded on large
+// repositories while still capping memory per pooled decoder.
+var indexZstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(512<<20))
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
+func decodeIndexZstd(data []byte) ([]byte, error) {
+	dec, _ := indexZstdDecoderPool.Get().(*zstd.Decoder)
+	if dec == nil {
+		var err error
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(512<<20))
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer indexZstdDecoderPool.Put(dec)
 	return dec.DecodeAll(data, nil)
 }
 

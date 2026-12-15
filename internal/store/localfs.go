@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/zeebo/blake3"
 )
@@ -225,7 +226,7 @@ func (s *LocalFS) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		if dirPrefix := prefix[:idx]; dirPrefix != "" && ValidateKeyPrefix(dirPrefix) == nil {
 			walkRoot = filepath.Join(s.root, filepath.FromSlash(dirPrefix))
 			if _, err := os.Stat(walkRoot); err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 					return nil, nil
 				}
 				return nil, err

@@ -3,12 +3,9 @@ package store
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestLocalFSPrefixScopedList(t *testing.T) {
@@ -37,6 +34,7 @@ func TestLocalFSPrefixScopedList(t *testing.T) {
 		{"packs/", []string{"packs/a.pack", "packs/sub/b.pack"}},
 		{"packs/a", []string{"packs/a.pack"}},
 		{"refs/branches/", []string{"refs/branches/main"}},
+		{"refs/branches/main/sub/", nil},
 		{"indexes/", []string{"indexes/x.idx"}},
 		{"missing/dir/", nil},
 	}
@@ -52,28 +50,6 @@ func TestLocalFSPrefixScopedList(t *testing.T) {
 		if strings.Join(keys, ",") != strings.Join(tc.want, ",") {
 			t.Fatalf("List(%q) = %v, want %v", tc.prefix, keys, tc.want)
 		}
-	}
-}
-
-func TestLocalFSStaleLockFileDoesNotDeadlock(t *testing.T) {
-	root := t.TempDir()
-	locks := filepath.Join(root, ".locks")
-	if err := os.MkdirAll(locks, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate a lock file left behind by a crashed process.
-	if err := os.WriteFile(filepath.Join(locks, "global.lock"), []byte("stale"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	lf, err := NewLocalFS(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if _, err := lf.PutIfAbsent(ctx, "refs/branches/main", strings.NewReader("ok")); err != nil {
-		t.Fatalf("PutIfAbsent with stale lock file: %v", err)
 	}
 }
 

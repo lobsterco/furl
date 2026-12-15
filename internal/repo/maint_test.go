@@ -28,9 +28,10 @@ func (c *closerStore) Close() error {
 func TestRepoCloseClosesRemoteAndCachedClosers(t *testing.T) {
 	def := &closerStore{}
 	alt := &closerStore{}
+	wrapped := &closerStore{}
 	r := &Repo{
 		Remote:  def,
-		remotes: map[string]store.Store{"origin": def, "backup": alt},
+		remotes: map[string]store.Store{"origin": def, "backup": alt, "wrapped": store.WithRetry(wrapped, store.DefaultRetryPolicy())},
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
@@ -40,6 +41,9 @@ func TestRepoCloseClosesRemoteAndCachedClosers(t *testing.T) {
 	}
 	if alt.closed != 1 {
 		t.Fatalf("cached remote closed %d times, want 1", alt.closed)
+	}
+	if wrapped.closed != 1 {
+		t.Fatalf("retry-wrapped remote closed %d times, want 1", wrapped.closed)
 	}
 }
 

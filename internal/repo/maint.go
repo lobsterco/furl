@@ -356,7 +356,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 
 		snap, err := manifest.ReadSnapshotSealed(ctx, ancestryStore, snapHash, r.Cipher)
 		if err != nil {
-			if !isRemote && errors.Is(err, store.ErrNotFound) {
+			if !isRemote && r.Remote != nil && errors.Is(err, store.ErrNotFound) {
 				// Local GC never aborts because history extends beyond local data.
 				continue
 			}

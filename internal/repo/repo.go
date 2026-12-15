@@ -352,22 +352,22 @@ func (r *Repo) Close() error {
 	r.remotes = nil
 	r.remotesMu.Unlock()
 
-	seen := map[uintptr]struct{}{}
+	seen := map[any]struct{}{}
 	closeOne := func(st store.Store) {
-		if st == nil {
-			return
-		}
-		if _, ok := st.(io.Closer); !ok {
-			return
-		}
-		if v := reflect.ValueOf(st); v.Kind() == reflect.Ptr {
-			p := v.Pointer()
-			if _, dup := seen[p]; dup {
+		for st != nil {
+			if reflect.TypeOf(st).Comparable() {
+				if _, dup := seen[st]; dup {
+					return
+				}
+				seen[st] = struct{}{}
+			}
+			closeStoreIfCloser(st)
+			u, ok := st.(interface{ Unwrap() store.Store })
+			if !ok {
 				return
 			}
-			seen[p] = struct{}{}
+			st = u.Unwrap()
 		}
-		closeStoreIfCloser(st)
 	}
 	closeOne(r.Remote)
 	for _, st := range cached {
