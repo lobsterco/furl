@@ -346,6 +346,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/admin/users/") && strings.HasSuffix(r.URL.Path, "/delete") {
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/users/"), "/delete")
+		if id != "" && !strings.Contains(id, "/") {
+			r.SetPathValue("id", id)
+			s.handleAdminUserDelete(w, r)
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -429,6 +437,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /admin/invites/{code}/resend", s.handleAdminInviteResend)
 	s.mux.HandleFunc("POST /admin/invites/{code}/revoke", s.handleAdminInviteRevoke)
 	s.mux.HandleFunc("POST /admin/users/{id}/admin", s.handleAdminUserToggle)
+	s.mux.HandleFunc("POST /admin/users/{id}/suspend", s.handleAdminUserSuspend)
+	// POST /admin/users/{id}/delete is dispatched in ServeHTTP because its
+	// pattern conflicts with POST /{owner}/{repo}/branches/delete in ServeMux.
 
 	// Web UI — Repository pages
 	s.mux.HandleFunc("GET /{owner}/{repo}", s.handleRepoTree)
@@ -1377,6 +1388,110 @@ func (s *Server) handleAdminUserToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/admin/invites?msg=Updated+admin+permissions", http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminUserSuspend(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	if targetID == u.ID {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Cannot freeze your own account"), http.StatusSeeOther)
+		return
+	}
+	target, err := s.db.GetUserByID(r.Context(), targetID)
+	if err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("User not found"), http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	suspended := target.SuspendedAt == nil
+	switch strings.ToLower(strings.TrimSpace(r.FormValue("suspend"))) {
+	case "true", "1", "yes":
+		suspended = true
+	case "false", "0", "no":
+		suspended = false
+	}
+	if err := s.db.SetUserSuspended(r.Context(), targetID, suspended); err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not update user"), http.StatusSeeOther)
+		return
+	}
+	msg := "Froze @" + target.Handle
+	if !suspended {
+		msg = "Unfroze @" + target.Handle
+	}
+	http.Redirect(w, r, "/admin/invites?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+}
+
+func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	u := userFromContext(r.Context())
+	if u == nil || !u.IsAdmin {
+		http.Error(w, "admin access required", http.StatusForbidden)
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	if targetID == u.ID {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Cannot delete your own account"), http.StatusSeeOther)
+		return
+	}
+	target, err := s.db.GetUserByID(r.Context(), targetID)
+	if err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("User not found"), http.StatusSeeOther)
+		return
+	}
+	// Capture owned managed repos before the DELETE cascades repos away.
+	var ownedManaged []db.Repo
+	if repos, err := s.db.ListReposForUser(r.Context(), targetID); err == nil {
+		for _, rp := range repos {
+			if rp.OwnerID == targetID && rp.StorageMode == "managed" {
+				ownedManaged = append(ownedManaged, rp)
+			}
+		}
+	}
+	if err := s.db.DeleteUser(r.Context(), targetID); err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not delete user"), http.StatusSeeOther)
+		return
+	}
+	for i := range ownedManaged {
+		rp := &ownedManaged[i]
+		if s.metaCache != nil {
+			s.metaCache.Delete(rp.ID)
+		}
+		s.deleteManagedRepoBlobs(r.Context(), rp)
+	}
+	http.Redirect(w, r, "/admin/invites?msg="+url.QueryEscape("Deleted @"+target.Handle), http.StatusSeeOther)
+}
+
+func (s *Server) deleteManagedRepoBlobs(ctx context.Context, rp *db.Repo) {
+	if s.managedStore == nil || strings.TrimSpace(rp.StoragePrefix) == "" {
+		return
+	}
+	sub, err := store.SubStore(s.managedStore, rp.StoragePrefix)
+	if err != nil {
+		log.Printf("hub: delete blobs for repo %s: substore: %v", rp.ID, err)
+		return
+	}
+	infos, err := sub.List(ctx, "")
+	if err != nil {
+		log.Printf("hub: delete blobs for repo %s: list: %v", rp.ID, err)
+		return
+	}
+	for _, info := range infos {
+		if err := sub.Delete(ctx, info.Key); err != nil {
+			log.Printf("hub: delete blobs for repo %s: delete %s: %v", rp.ID, info.Key, err)
+			return
+		}
+	}
 }
 
 func parseInviteRecipients(raw string) []string {

@@ -17,11 +17,12 @@ import (
 )
 
 type inviteTestEnv struct {
-	pg     *db.Store
-	srv    *hub.Server
-	ts     *httptest.Server
-	mailer *captureMailer
-	client *http.Client
+	pg        *db.Store
+	srv       *hub.Server
+	ts        *httptest.Server
+	mailer    *captureMailer
+	client    *http.Client
+	blobStore store.Store
 }
 
 func newInviteTestEnv(t *testing.T, requireVerified bool) *inviteTestEnv {
@@ -46,7 +47,7 @@ func newInviteTestEnv(t *testing.T, requireVerified bool) *inviteTestEnv {
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &inviteTestEnv{pg: pg, srv: srv, ts: ts, mailer: mailer, client: client}
+	return &inviteTestEnv{pg: pg, srv: srv, ts: ts, mailer: mailer, client: client, blobStore: blobRoot}
 }
 
 func (e *inviteTestEnv) createAdminAndSession(t *testing.T) (*db.User, *http.Cookie) {

@@ -23,6 +23,8 @@ const (
 	sessionLifetime      = 30 * 24 * time.Hour
 )
 
+const frozenAccountMessage = "This account has been frozen by an administrator."
+
 type ctxKeyUser struct{}
 
 func userFromContext(ctx context.Context) *db.User {
@@ -38,7 +40,7 @@ func (s *Server) authenticate(r *http.Request) (*db.User, bool) {
 			tok := strings.TrimSpace(authz[7:])
 			if tok != "" {
 				u, _, err := s.db.AuthenticateAPIToken(r.Context(), HashToken(tok))
-				if err == nil {
+				if err == nil && u.SuspendedAt == nil {
 					return u, true
 				}
 			}
@@ -50,7 +52,7 @@ func (s *Server) authenticate(r *http.Request) (*db.User, bool) {
 		return nil, false
 	}
 	u, err := s.db.GetUserBySessionHash(r.Context(), HashToken(c.Value))
-	if err != nil {
+	if err != nil || u.SuspendedAt != nil {
 		return nil, false
 	}
 	return u, false
@@ -170,6 +172,11 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Invalid username/email or password.", login, ""))
 		return
 	}
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", frozenAccountMessage, login, ""))
+		return
+	}
 	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
 		w.WriteHeader(http.StatusForbidden)
 		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Please verify your email address before signing in. Check your inbox or request a new verification link below.", login, u.Email))
@@ -256,6 +263,11 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		u = created
 	}
 
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", frozenAccountMessage, handle, ""))
+		return
+	}
 	if err := s.setSessionCookie(w, r, u.ID); err != nil {
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
@@ -569,7 +581,7 @@ func (s *Server) handleMagicLoginRequest(w http.ResponseWriter, r *http.Request)
 	_ = r.ParseForm()
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
-		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && (!s.cfg.RequireVerifiedEmail || u.IsEmailVerified()) {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil && (!s.cfg.RequireVerifiedEmail || u.IsEmailVerified()) {
 			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "magic_login", 15*time.Minute); terr == nil && tok != "" {
 				if serr := s.sendMagicLoginEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
 					log.Printf("hub: send magic link to %s: %v", u.Email, serr)
@@ -614,6 +626,14 @@ func (s *Server) handleMagicLoginPage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · furl hub",
+			"Error": frozenAccountMessage,
+		})
+		return
+	}
 	s.render(w, r, "magic_login.html", map[string]any{
 		"Title":  "Complete sign in · furl hub",
 		"Token":  token,
@@ -644,6 +664,14 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 		s.render(w, r, "magic_login.html", map[string]any{
 			"Title": "Sign in link · furl hub",
 			"Error": "Could not complete sign-in for this email.",
+		})
+		return
+	}
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "magic_login.html", map[string]any{
+			"Title": "Sign in link · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -910,6 +938,16 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 1. Already linked to an existing Hub user?
 	if u, err := s.db.GetUserByGitHubID(r.Context(), ghUser.ID); err == nil {
+		if u.SuspendedAt != nil {
+			w.WriteHeader(http.StatusForbidden)
+			s.render(w, r, "login.html", map[string]any{
+				"Title":         "Sign in · furl hub",
+				"Error":         frozenAccountMessage,
+				"GitHubEnabled": true,
+				"InviteOnly":    s.cfg.InviteOnly,
+			})
+			return
+		}
 		if ghIsAdmin && !u.IsAdmin {
 			_ = s.db.SetUserAdmin(r.Context(), u.ID, true)
 		}
@@ -946,6 +984,16 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	// verified the exact same email address and the Hub account is not already
 	// linked to a different GitHub identity.
 	if linked, linkErr := s.tryAutoLinkGitHubByVerifiedEmail(r.Context(), ghUser.ID, ghUser.Login, ghUser.AvatarURL, verifiedEmails, ghIsAdmin); linked != nil {
+		if linked.SuspendedAt != nil {
+			w.WriteHeader(http.StatusForbidden)
+			s.render(w, r, "login.html", map[string]any{
+				"Title":         "Sign in · furl hub",
+				"Error":         frozenAccountMessage,
+				"GitHubEnabled": true,
+				"InviteOnly":    s.cfg.InviteOnly,
+			})
+			return
+		}
 		if err := s.setSessionCookie(w, r, linked.ID); err != nil {
 			http.Error(w, "session error", http.StatusInternalServerError)
 			return
@@ -1047,6 +1095,9 @@ func (s *Server) tryAutoLinkGitHubByVerifiedEmail(ctx context.Context, ghID int6
 		if existing.GitHubID != nil && *existing.GitHubID != ghID {
 			return nil, errors.New("that email is already linked to a different GitHub account")
 		}
+		if existing.SuspendedAt != nil {
+			return existing, nil
+		}
 		if !existing.IsEmailVerified() {
 			return nil, errors.New("an unverified Hub account with that email already exists; verify your email or sign in with password first")
 		}
@@ -1138,6 +1189,10 @@ func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	if u.SuspendedAt != nil {
+		writeJSONError(w, http.StatusForbidden, frozenAccountMessage)
+		return
+	}
 	if s.cfg.RequireVerifiedEmail && !u.IsEmailVerified() {
 		writeJSONError(w, http.StatusForbidden, "email verification required before signing in")
 		return
@@ -1206,6 +1261,10 @@ func (s *Server) handleAPIDevicePoll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "user lookup failed")
 		return
 	}
+	if u.SuspendedAt != nil {
+		writeJSONError(w, http.StatusForbidden, frozenAccountMessage)
+		return
+	}
 	plain, prefix, hash := NewAPIToken()
 	if _, err := s.db.CreateAPIToken(r.Context(), db.APIToken{
 		UserID:      u.ID,
@@ -1251,6 +1310,15 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	u := userFromContext(r.Context())
 	if u == nil {
 		http.Redirect(w, r, "/login?next=/device", http.StatusSeeOther)
+		return
+	}
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "device.html", map[string]any{
+			"Title": "Authorize CLI · furl hub",
+			"User":  u,
+			"Error": frozenAccountMessage,
+		})
 		return
 	}
 	if err := r.ParseForm(); err != nil {
