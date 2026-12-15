@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
@@ -545,5 +546,86 @@ func TestAdminInvitesPageLayoutAndBanner(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("admin users table missing %q", want)
 		}
+	}
+}
+
+func TestFrozenUserCannotVerifyEmailResetPasswordOrMisdispatchDelete(t *testing.T) {
+	env := newInviteTestEnv(t, true)
+	ctx := context.Background()
+	_, adminCookie := env.createAdminAndSession(t)
+
+	// Create an unverified user and mint both verify_email and reset_password tokens before freezing.
+	pwHash, _ := hub.HashPassword("initialpass123")
+	u, err := env.pg.CreateUser(ctx, db.CreateUserParams{
+		Handle:        "pendinguser",
+		Email:         "pending@example.com",
+		EmailVerified: false,
+		PasswordHash:  pwHash,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser pendinguser: %v", err)
+	}
+	verifyTok := "verify-tok-frozen-test"
+	resetTok := "reset-tok-frozen-test"
+	if err := env.pg.CreateEmailToken(ctx, hub.HashToken(verifyTok), u.ID, u.Email, "verify_email", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateEmailToken verify: %v", err)
+	}
+	if err := env.pg.CreateEmailToken(ctx, hub.HashToken(resetTok), u.ID, u.Email, "reset_password", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateEmailToken reset: %v", err)
+	}
+
+	// Freeze the account.
+	if err := env.pg.SetUserSuspended(ctx, u.ID, true); err != nil {
+		t.Fatalf("SetUserSuspended: %v", err)
+	}
+
+	// 1. GET & POST /verify-email must reject with 403, must NOT mark verified, and must NOT mint a session cookie.
+	vGetResp, vGetBody := env.getWithCookie(t, "/verify-email?token="+verifyTok, nil)
+	if vGetResp.StatusCode != http.StatusForbidden || !strings.Contains(vGetBody, "frozen") {
+		t.Fatalf("GET /verify-email frozen = (%d, %q), want 403 frozen", vGetResp.StatusCode, vGetBody)
+	}
+	vPostResp, vPostBody := env.postForm(t, "/verify-email", nil, url.Values{"token": {verifyTok}})
+	if vPostResp.StatusCode != http.StatusForbidden || !strings.Contains(vPostBody, "frozen") {
+		t.Fatalf("POST /verify-email frozen = (%d, %q), want 403 frozen", vPostResp.StatusCode, vPostBody)
+	}
+	for _, c := range vPostResp.Cookies() {
+		if c.Name == "furl_hub_session" && c.Value != "" {
+			t.Fatalf("POST /verify-email minted a session cookie for a frozen user!")
+		}
+	}
+	gotU, err := env.pg.GetUserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if gotU.IsEmailVerified() {
+		t.Fatalf("frozen user's email was marked verified!")
+	}
+
+	// 2. Resend verify & forgot password must NOT dispatch emails for frozen accounts.
+	beforeMail := env.mailer.count()
+	_, _ = env.postForm(t, "/verify-email/resend", nil, url.Values{"email": {u.Email}})
+	_, _ = env.postForm(t, "/forgot-password", nil, url.Values{"email": {u.Email}})
+	if env.mailer.count() != beforeMail {
+		t.Fatalf("mailer dispatched %d emails to frozen user, want 0", env.mailer.count()-beforeMail)
+	}
+
+	// 3. GET & POST /reset-password must reject frozen account with 403 and preserve existing password hash.
+	rGetResp, rGetBody := env.getWithCookie(t, "/reset-password?token="+resetTok, nil)
+	if rGetResp.StatusCode != http.StatusForbidden || !strings.Contains(rGetBody, "frozen") {
+		t.Fatalf("GET /reset-password frozen = (%d, %q), want 403 frozen", rGetResp.StatusCode, rGetBody)
+	}
+	rPostResp, rPostBody := env.postForm(t, "/reset-password", nil, url.Values{"token": {resetTok}, "password": {"newpassword123"}})
+	if rPostResp.StatusCode != http.StatusForbidden || !strings.Contains(rPostBody, "frozen") {
+		t.Fatalf("POST /reset-password frozen = (%d, %q), want 403 frozen", rPostResp.StatusCode, rPostBody)
+	}
+	gotU, _ = env.pg.GetUserByID(ctx, u.ID)
+	if !hub.VerifyPassword("initialpass123", gotU.PasswordHash) {
+		t.Fatalf("frozen user's password was mutated by /reset-password!")
+	}
+
+	// 4. Malformed POST /admin/users/delete must NOT misdispatch to handleAdminUserDelete with id="delete".
+	malResp, _ := env.postForm(t, "/admin/users/delete", adminCookie, nil)
+	if malResp.StatusCode == http.StatusSeeOther && strings.Contains(malResp.Header.Get("Location"), "User+not+found") {
+		t.Fatalf("POST /admin/users/delete misdispatched to handleAdminUserDelete (Location=%q)", malResp.Header.Get("Location"))
 	}
 }

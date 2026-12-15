@@ -346,12 +346,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/admin/users/") && strings.HasSuffix(r.URL.Path, "/delete") {
-		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/users/"), "/delete")
-		if id != "" && !strings.Contains(id, "/") {
-			r.SetPathValue("id", id)
-			s.handleAdminUserDelete(w, r)
-			return
+	if r.Method == http.MethodPost {
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/admin/users/"); ok {
+			if id, ok := strings.CutSuffix(rest, "/delete"); ok && id != "" && !strings.Contains(id, "/") {
+				r.SetPathValue("id", id)
+				s.handleAdminUserDelete(w, r)
+				return
+			}
 		}
 	}
 	s.mux.ServeHTTP(w, r)
@@ -1450,12 +1451,15 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Capture owned managed repos before the DELETE cascades repos away.
+	repos, err := s.db.ListReposForUser(r.Context(), targetID)
+	if err != nil {
+		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not load user repositories"), http.StatusSeeOther)
+		return
+	}
 	var ownedManaged []db.Repo
-	if repos, err := s.db.ListReposForUser(r.Context(), targetID); err == nil {
-		for _, rp := range repos {
-			if rp.OwnerID == targetID && rp.StorageMode == "managed" {
-				ownedManaged = append(ownedManaged, rp)
-			}
+	for _, rp := range repos {
+		if rp.OwnerID == targetID && rp.StorageMode == "managed" {
+			ownedManaged = append(ownedManaged, rp)
 		}
 	}
 	if err := s.db.DeleteUser(r.Context(), targetID); err != nil {
@@ -1487,9 +1491,8 @@ func (s *Server) deleteManagedRepoBlobs(ctx context.Context, rp *db.Repo) {
 		return
 	}
 	for _, info := range infos {
-		if err := sub.Delete(ctx, info.Key); err != nil {
+		if err := sub.Delete(ctx, info.Key); err != nil && !errors.Is(err, store.ErrNotFound) {
 			log.Printf("hub: delete blobs for repo %s: delete %s: %v", rp.ID, info.Key, err)
-			return
 		}
 	}
 }

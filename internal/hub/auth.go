@@ -497,12 +497,20 @@ func (s *Server) handleVerifyEmailPage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	_, email, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "verify_email")
+	userID, email, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "verify_email")
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
 			"Title": "Verify email · furl hub",
 			"Error": "This verification link is invalid or has expired. Request a fresh link from the sign-in page.",
+		})
+		return
+	}
+	if u, uerr := s.db.GetUserByID(r.Context(), userID); uerr != nil || u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -524,12 +532,38 @@ func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "verify_email")
+	tokenHash := HashToken(token)
+	peekUserID, _, perr := s.db.PeekEmailToken(r.Context(), tokenHash, "verify_email")
+	if perr != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · furl hub",
+			"Error": "This verification link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	if target, uerr := s.db.GetUserByID(r.Context(), peekUserID); uerr != nil || target.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · furl hub",
+			"Error": frozenAccountMessage,
+		})
+		return
+	}
+	userID, email, err := s.db.ConsumeEmailToken(r.Context(), tokenHash, "verify_email")
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "verify_email.html", map[string]any{
 			"Title": "Verify email · furl hub",
 			"Error": "This verification link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	if target, uerr := s.db.GetUserByID(r.Context(), userID); uerr != nil || target.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -539,6 +573,14 @@ func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request)
 		s.render(w, r, "verify_email.html", map[string]any{
 			"Title": "Verify email · furl hub",
 			"Error": "Could not verify email address.",
+		})
+		return
+	}
+	if u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "verify_email.html", map[string]any{
+			"Title": "Verify email · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -557,7 +599,7 @@ func (s *Server) handleResendVerifyEmail(w http.ResponseWriter, r *http.Request)
 	_ = r.ParseForm()
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
-		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && !u.IsEmailVerified() {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil && !u.IsEmailVerified() {
 			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "verify_email", 24*time.Hour); terr == nil && tok != "" {
 				if serr := s.sendVerificationEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
 					log.Printf("hub: resend verification email to %s: %v", u.Email, serr)
@@ -696,7 +738,7 @@ func (s *Server) handleForgotPasswordSubmit(w http.ResponseWriter, r *http.Reque
 	_ = r.ParseForm()
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
-		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil {
+		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil {
 			if tok, terr := s.issueEmailToken(r.Context(), u.ID, u.Email, "reset_password", time.Hour); terr == nil && tok != "" {
 				if serr := s.sendPasswordResetEmail(r.Context(), s.baseURL(r), u.Email, u.Handle, tok); serr != nil {
 					log.Printf("hub: send password reset to %s: %v", u.Email, serr)
@@ -720,11 +762,20 @@ func (s *Server) handleResetPasswordPage(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	if _, _, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "reset_password"); err != nil {
+	userID, _, err := s.db.PeekEmailToken(r.Context(), HashToken(token), "reset_password")
+	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
 			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid or has expired.",
+		})
+		return
+	}
+	if u, uerr := s.db.GetUserByID(r.Context(), userID); uerr != nil || u.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -753,11 +804,20 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	tokenHash := HashToken(token)
-	if _, _, err := s.db.PeekEmailToken(r.Context(), tokenHash, "reset_password"); err != nil {
+	peekUserID, _, perr := s.db.PeekEmailToken(r.Context(), tokenHash, "reset_password")
+	if perr != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		s.render(w, r, "reset_password.html", map[string]any{
 			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	if target, uerr := s.db.GetUserByID(r.Context(), peekUserID); uerr != nil || target.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
@@ -777,6 +837,14 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 		s.render(w, r, "reset_password.html", map[string]any{
 			"Title": "Reset password · furl hub",
 			"Error": "This password reset link is invalid, expired, or has already been used.",
+		})
+		return
+	}
+	if target, uerr := s.db.GetUserByID(r.Context(), userID); uerr != nil || target.SuspendedAt != nil {
+		w.WriteHeader(http.StatusForbidden)
+		s.render(w, r, "reset_password.html", map[string]any{
+			"Title": "Reset password · furl hub",
+			"Error": frozenAccountMessage,
 		})
 		return
 	}
