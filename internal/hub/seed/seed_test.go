@@ -14,7 +14,9 @@ import (
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/hub/seed"
 	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/internal/view"
 )
 
 func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
@@ -215,6 +217,22 @@ func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
 	pr4After, _ := pg.GetPullRequestByNumber(ctx, mergeLab.ID, 4)
 	if pr4After.State != "open" {
 		t.Fatalf("expected file/dir collision PR #4 to remain open, got state=%q", pr4After.State)
+	}
+
+	// 3f. Sparse clone `taylor/ml-workbench --view code` from live Hub server
+	//     and verify `furl status` reports ZERO modifieds and ZERO collisions!
+	cloneDir := filepath.Join(t.TempDir(), "ml-workbench")
+	cloned, err := repo.Clone(ctx, ts.URL+"/taylor/ml-workbench", cloneDir, "main", view.ViewSpec{Views: []string{"code"}}, "", false, false)
+	if err != nil {
+		t.Fatalf("repo.Clone(ml-workbench --view code): %v", err)
+	}
+	defer cloned.Close()
+	st, err := cloned.Status(ctx)
+	if err != nil {
+		t.Fatalf("cloned.Status: %v", err)
+	}
+	if len(st.Changes) != 0 {
+		t.Fatalf("expected clean status on fresh sparse clone of seeded repo, got %+v", st.Changes)
 	}
 
 	// Unknown seed name must return a clear error.
