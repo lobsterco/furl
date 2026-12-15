@@ -76,6 +76,12 @@ type Server struct {
 	objCache      *byteLRU
 	compareCache  *compareLRU
 	metaCache     *repoMetaLRU
+
+	loginIPLimiter      *rateLimiter
+	loginIDLimiter      *rateLimiter
+	registerIPLimiter   *rateLimiter
+	emailRequestLimiter *rateLimiter
+	deviceStartLimiter  *rateLimiter
 }
 
 // New constructs a Hub Server.
@@ -91,6 +97,10 @@ func New(cfg Config) (*Server, error) {
 	}
 	secret := cfg.SecretKey
 	if len(secret) < 16 {
+		if os.Getenv("K_SERVICE") != "" {
+			return nil, errors.New("hub: HUB_SECRET_KEY must be at least 16 bytes when running on Cloud Run (K_SERVICE is set)")
+		}
+		log.Printf("hub: WARNING: HUB_SECRET_KEY is missing or shorter than 16 bytes; generating an ephemeral key (unsafe for production, sessions/signed tokens will not survive restarts)")
 		secret = make([]byte, 32)
 		_, _ = rand.Read(secret)
 	}
@@ -264,20 +274,25 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:           cfg,
-		db:            cfg.DB,
-		managedStore:  cfg.ManagedStore,
-		mailer:        mailer,
-		secretKey:     secret,
-		secureCookies: strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
-		adminEmails:   adminEmails,
-		staticFS:      staticSub,
-		templates:     pages,
-		mux:           http.NewServeMux(),
-		shareLimiter:  newShareRateLimiter(20, time.Hour),
-		objCache:      newByteLRU(hubObjCacheMaxBytes, hubObjCacheMaxItems),
-		compareCache:  newCompareLRU(hubCompareCacheMaxItems, hubCompareCacheMaxBytes),
-		metaCache:     newRepoMetaLRU(hubMetaCacheMaxItems),
+		cfg:                 cfg,
+		db:                  cfg.DB,
+		managedStore:        cfg.ManagedStore,
+		mailer:              mailer,
+		secretKey:           secret,
+		secureCookies:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
+		adminEmails:         adminEmails,
+		staticFS:            staticSub,
+		templates:           pages,
+		mux:                 http.NewServeMux(),
+		shareLimiter:        newShareRateLimiter(20, time.Hour),
+		objCache:            newByteLRU(hubObjCacheMaxBytes, hubObjCacheMaxItems),
+		compareCache:        newCompareLRU(hubCompareCacheMaxItems, hubCompareCacheMaxBytes),
+		metaCache:           newRepoMetaLRU(hubMetaCacheMaxItems),
+		loginIPLimiter:      newRateLimiter(15, time.Minute),
+		loginIDLimiter:      newRateLimiter(10, time.Minute),
+		registerIPLimiter:   newRateLimiter(10, time.Minute),
+		emailRequestLimiter: newRateLimiter(10, time.Minute),
+		deviceStartLimiter:  newRateLimiter(15, time.Minute),
 	}
 	s.routes()
 	return s, nil
@@ -314,15 +329,34 @@ func (s *Server) EnsureBootstrapAdmin(ctx context.Context, handle, email, passwo
 	return true, nil
 }
 
+func (s *Server) secureRequest(r *http.Request) bool {
+	return s.secureCookies || r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
 func (s *Server) baseURL(r *http.Request) string {
 	if s.cfg.BaseURL != "" {
 		return strings.TrimRight(s.cfg.BaseURL, "/")
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if s.secureRequest(r) {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+// isNoStorePath covers auth, token, and admin routes whose responses must never
+// be cached by browsers or intermediary proxies.
+func isNoStorePath(p string) bool {
+	switch p {
+	case "/login", "/register", "/reset-password", "/forgot-password", "/verify-email", "/device":
+		return true
+	}
+	for _, prefix := range []string{"/auth/", "/verify-email/", "/settings/tokens", "/admin/"} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // ServeHTTP applies baseline security headers, resolves the authenticated user,
@@ -332,6 +366,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if s.secureRequest(r) {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+	if isNoStorePath(r.URL.Path) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 
 	u, isBearer := s.authenticate(r)
 	if u != nil {
@@ -530,7 +570,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := s.db.Ping(ctx); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy", "db": err.Error()})
+		log.Printf("hub: healthz database ping failed: %v", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -623,8 +664,8 @@ func (s *Server) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request) {
 	storageEndpoint := strings.TrimSpace(r.FormValue("storage_endpoint"))
 	protectMain := r.FormValue("protect_main") == "on"
 
-	renderErr := func(msg string) {
-		w.WriteHeader(http.StatusBadRequest)
+	renderErrStatus := func(status int, msg string) {
+		w.WriteHeader(status)
 		s.render(w, r, "new_repo.html", map[string]any{
 			"Title":           "New repository · furl hub",
 			"Error":           msg,
@@ -635,6 +676,20 @@ func (s *Server) handleNewRepoSubmit(w http.ResponseWriter, r *http.Request) {
 			"StorageURI":      storageURI,
 			"StorageEndpoint": storageEndpoint,
 		})
+	}
+	renderErr := func(msg string) {
+		renderErrStatus(http.StatusBadRequest, msg)
+	}
+	if !u.IsAdmin {
+		n, cerr := s.db.CountReposByOwner(r.Context(), u.ID)
+		if cerr != nil {
+			renderErrStatus(http.StatusInternalServerError, "Could not verify repository count.")
+			return
+		}
+		if n >= maxReposPerUser {
+			renderErrStatus(http.StatusForbidden, fmt.Sprintf("Repository limit reached (%d repositories per account).", maxReposPerUser))
+			return
+		}
 	}
 	if mode == "byobs" {
 		if !u.IsAdmin {

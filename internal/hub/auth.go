@@ -21,9 +21,25 @@ const (
 	sessionCookieName    = "furl_hub_session"
 	oauthStateCookieName = "furl_hub_oauth_state"
 	sessionLifetime      = 30 * 24 * time.Hour
+	maxAuthFormBytes     = 64 << 10
 )
 
 const frozenAccountMessage = "This account has been frozen by an administrator."
+
+// parseAuthForm bounds unauthenticated auth form bodies and parses them.
+func parseAuthForm(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthFormBytes)
+	if err := r.ParseForm(); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "bad form", http.StatusBadRequest)
+		}
+		return false
+	}
+	return true
+}
 
 type ctxKeyUser struct{}
 
@@ -70,7 +86,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, userID
 		Path:     "/",
 		Expires:  exp,
 		HttpOnly: true,
-		Secure:   s.secureCookies,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	return nil
@@ -86,7 +102,7 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   s.secureCookies,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -158,16 +174,25 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+	if !s.checkRateLimit(w, r, s.loginIPLimiter, "login-ip:"+clientIP(r), false) {
+		return
+	}
+	if !parseAuthForm(w, r) {
 		return
 	}
 	login := strings.TrimSpace(r.FormValue("username"))
 	pw := r.FormValue("password")
 	next := safeNextPath(r.FormValue("next"))
+	if login != "" && !s.checkRateLimit(w, r, s.loginIDLimiter, "login-id:"+strings.ToLower(login), false) {
+		return
+	}
 
 	u, err := s.db.GetUserByLogin(r.Context(), login)
-	if err != nil || !VerifyPassword(pw, u.PasswordHash) {
+	storedHash := ""
+	if err == nil && u != nil {
+		storedHash = u.PasswordHash
+	}
+	if !verifyPasswordOrDummy(pw, storedHash) || err != nil || u == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		s.render(w, r, "login.html", s.loginTemplateData(r.Context(), next, "", "Invalid username/email or password.", login, ""))
 		return
@@ -355,8 +380,10 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+	if !s.checkRateLimit(w, r, s.registerIPLimiter, "register-ip:"+clientIP(r), false) {
+		return
+	}
+	if !parseAuthForm(w, r) {
 		return
 	}
 	handle := strings.TrimSpace(r.FormValue("handle"))
@@ -410,6 +437,12 @@ func (s *Server) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
 	useBootstrap := bootstrapOpen && invite == "" && s.isAdminEmail(email)
 	if s.cfg.InviteOnly && invite == "" && !useBootstrap {
 		renderErr(http.StatusForbidden, "hub.furl.sh is currently invite-only. Please enter a valid invite code.")
+		return
+	}
+	// Validate invite existence/active state BEFORE Argon2id so unauthenticated
+	// bogus invites cannot saturate argonSem.
+	if invite != "" && (inviteInv == nil || !inviteInv.IsActive(time.Now())) {
+		renderErr(http.StatusForbidden, "That invite code is invalid, expired, or has already been used.")
 		return
 	}
 	pwHash, err := HashPassword(pw)
@@ -596,7 +629,12 @@ func (s *Server) handleResendVerifyEmail(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !s.checkRateLimit(w, r, s.emailRequestLimiter, "email-ip:"+clientIP(r), false) {
+		return
+	}
+	if !parseAuthForm(w, r) {
+		return
+	}
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
 		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil && !u.IsEmailVerified() {
@@ -620,7 +658,12 @@ func (s *Server) handleMagicLoginRequest(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !s.checkRateLimit(w, r, s.emailRequestLimiter, "email-ip:"+clientIP(r), false) {
+		return
+	}
+	if !parseAuthForm(w, r) {
+		return
+	}
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
 		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil && (!s.cfg.RequireVerifiedEmail || u.IsEmailVerified()) {
@@ -735,7 +778,12 @@ func (s *Server) handleForgotPasswordSubmit(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !s.checkRateLimit(w, r, s.emailRequestLimiter, "email-ip:"+clientIP(r), false) {
+		return
+	}
+	if !parseAuthForm(w, r) {
+		return
+	}
 	email := strings.TrimSpace(r.FormValue("email"))
 	if isValidEmail(email) {
 		if u, err := s.db.GetUserByEmail(r.Context(), email); err == nil && u.SuspendedAt == nil {
@@ -790,7 +838,9 @@ func (s *Server) handleResetPasswordSubmit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !parseAuthForm(w, r) {
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
 	pw := r.FormValue("password")
 	// Validate the reset token BEFORE running Argon2id so invalid tokens can
@@ -895,7 +945,7 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		Path:     "/auth/github",
 		MaxAge:   600,
 		HttpOnly: true,
-		Secure:   s.secureCookies,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	cbURL := s.baseURL(r) + "/auth/github/callback"
@@ -921,7 +971,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		Path:     "/auth/github",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   s.secureCookies,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	if err != nil || c.Value == "" || c.Value != stateParam || code == "" {
@@ -1243,6 +1293,9 @@ func (s *Server) handleAPIWhoami(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.checkRateLimit(w, r, s.loginIPLimiter, "login-ip:"+clientIP(r), true) {
+		return
+	}
 	var body struct {
 		Username  string `json:"username"`
 		Password  string `json:"password"`
@@ -1252,8 +1305,17 @@ func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
+	if login := strings.TrimSpace(body.Username); login != "" {
+		if !s.checkRateLimit(w, r, s.loginIDLimiter, "login-id:"+strings.ToLower(login), true) {
+			return
+		}
+	}
 	u, err := s.db.GetUserByLogin(r.Context(), body.Username)
-	if err != nil || !VerifyPassword(body.Password, u.PasswordHash) {
+	storedHash := ""
+	if err == nil && u != nil {
+		storedHash = u.PasswordHash
+	}
+	if !verifyPasswordOrDummy(body.Password, storedHash) || err != nil || u == nil {
 		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -1287,6 +1349,9 @@ func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAPIDeviceStart(w http.ResponseWriter, r *http.Request) {
+	if !s.checkRateLimit(w, r, s.deviceStartLimiter, "device-ip:"+clientIP(r), true) {
+		return
+	}
 	secret, hash, userCode := NewDeviceCodes()
 	exp := time.Now().UTC().Add(10 * time.Minute)
 	if err := s.db.CreateDeviceCode(r.Context(), hash, userCode, exp); err != nil {

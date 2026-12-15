@@ -19,7 +19,22 @@ import (
 	"github.com/lobsterco/furl/internal/store"
 )
 
-const presignTTL = 15 * time.Minute
+const (
+	presignTTL       = 15 * time.Minute
+	maxReposPerUser  = 100
+	maxPackPutBytes  = 32 << 20
+	maxSmallPutBytes = 4 << 20
+	maxCASBytes      = 4 << 20
+)
+
+// maxPutBytesForKey caps immutable objects: packs may be up to 32 MiB while
+// indexes/manifests/snapshots/keys/events/config stay small.
+func maxPutBytesForKey(key string) int64 {
+	if strings.HasPrefix(key, "packs/") {
+		return maxPackPutBytes
+	}
+	return maxSmallPutBytes
+}
 
 func (s *Server) managedBucketName() string {
 	cur := s.managedStore
@@ -321,7 +336,8 @@ func (s *Server) handleAPISignPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Key string `json:"key"`
+		Key  string `json:"key"`
+		Size int64  `json:"size"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
@@ -329,6 +345,10 @@ func (s *Server) handleAPISignPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := store.ValidateKey(body.Key); err != nil || !isImmutableKey(body.Key) {
 		writeJSONError(w, http.StatusBadRequest, "invalid or disallowed object key")
+		return
+	}
+	if body.Size < 0 || body.Size > maxPutBytesForKey(body.Key) {
+		writeJSONError(w, http.StatusBadRequest, "object size exceeds limit for key")
 		return
 	}
 	if body.Key == "config.json" && s.metaCache != nil {
@@ -428,8 +448,19 @@ func (s *Server) handleAPIBlob(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "disallowed object key")
 			return
 		}
+		limit := maxPutBytesForKey(key)
+		if r.ContentLength > limit {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "object exceeds size limit for key")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		etag, err := st.PutIfAbsent(r.Context(), key, r.Body)
 		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "object exceeds size limit for key")
+				return
+			}
 			writeStoreError(w, err)
 			return
 		}
@@ -518,9 +549,18 @@ func (s *Server) handleAPIObjectCAS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	if r.ContentLength > maxCASBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "object exceeds size limit")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCASBytes))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "read body failed")
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "object exceeds size limit")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "read body failed")
+		}
 		return
 	}
 	newETag, err := st.CompareAndSwap(r.Context(), key, expected, bytes.NewReader(body))
@@ -825,6 +865,17 @@ func (s *Server) handleAPICreateRepo(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.validateBYOBSConfig(body.StorageURI, body.StorageEndpoint); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if !u.IsAdmin {
+		n, cerr := s.db.CountReposByOwner(r.Context(), u.ID)
+		if cerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not verify repository count")
+			return
+		}
+		if n >= maxReposPerUser {
+			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("repository limit reached (%d repositories per account)", maxReposPerUser))
 			return
 		}
 	}

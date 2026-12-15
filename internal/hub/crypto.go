@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -24,13 +26,21 @@ const (
 	argonThreads = 4
 	argonKeyLen  = 32
 	argonSaltLen = 16
+	// maxPasswordBytes caps Argon2id input so huge form values cannot force
+	// unbounded memory/CPU in the password hasher.
+	maxPasswordBytes = 1024
 )
 
 // argonSem bounds concurrent 64 MiB Argon2id derivations so simultaneous login
 // requests cannot OOM a Cloud Run container.
 var argonSem = make(chan struct{}, 4)
 
+// argonCalls counts Argon2id derivations for tests that assert rejected inputs
+// never reach the expensive password hash.
+var argonCalls atomic.Int64
+
 func deriveArgon2(password string, salt []byte, t, mem uint32, threads uint8, keyLen uint32) []byte {
+	argonCalls.Add(1)
 	argonSem <- struct{}{}
 	defer func() { <-argonSem }()
 	return argon2.IDKey([]byte(password), salt, t, mem, threads, keyLen)
@@ -41,6 +51,9 @@ func deriveArgon2(password string, salt []byte, t, mem uint32, threads uint8, ke
 func HashPassword(password string) (string, error) {
 	if len(password) < 8 {
 		return "", errors.New("password must be at least 8 characters")
+	}
+	if len(password) > maxPasswordBytes {
+		return "", errors.New("password must be at most 1024 bytes")
 	}
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -59,7 +72,7 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword verifies a plaintext password against a stored Argon2id PHC hash.
 func VerifyPassword(password, encoded string) bool {
-	if encoded == "" || password == "" {
+	if encoded == "" || password == "" || len(password) > maxPasswordBytes {
 		return false
 	}
 	parts := strings.Split(encoded, "$")
@@ -84,6 +97,31 @@ func VerifyPassword(password, encoded string) bool {
 	}
 	got := deriveArgon2(password, salt, t, mem, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+var (
+	dummyHashOnce sync.Once
+	dummyHashVal  string
+)
+
+// dummyPasswordHash returns a lazily-computed Argon2id PHC hash used to keep
+// login timing uniform when the account does not exist (or has no password).
+func dummyPasswordHash() string {
+	dummyHashOnce.Do(func() {
+		dummyHashVal, _ = HashPassword("furl-hub-timing-equalizer-not-a-real-password")
+	})
+	return dummyHashVal
+}
+
+// verifyPasswordOrDummy verifies password against stored. When stored is empty
+// it still performs an Argon2id derivation against the dummy hash so unknown
+// accounts take the same time as a wrong password.
+func verifyPasswordOrDummy(password, stored string) bool {
+	if stored == "" {
+		_ = VerifyPassword(password, dummyPasswordHash())
+		return false
+	}
+	return VerifyPassword(password, stored)
 }
 
 // HashToken returns the hex SHA-256 digest of a bearer/session/device secret.
