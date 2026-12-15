@@ -62,6 +62,7 @@ type shareRateLimiter struct {
 	buckets      map[string]*shareBucket
 	capacity     float64
 	refillPerSec float64
+	lastSweep    time.Time
 }
 
 type shareBucket struct {
@@ -87,9 +88,11 @@ func (l *shareRateLimiter) allow(key string, now time.Time) bool {
 	if l == nil {
 		return true
 	}
+	const maxBuckets = 8192
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.buckets) > 4096 {
+	if len(l.buckets) > 4096 && now.Sub(l.lastSweep) >= time.Minute {
+		l.lastSweep = now
 		for k, b := range l.buckets {
 			if now.Sub(b.last) > 3*time.Hour {
 				delete(l.buckets, k)
@@ -98,6 +101,24 @@ func (l *shareRateLimiter) allow(key string, now time.Time) bool {
 	}
 	b, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= maxBuckets {
+			// Hard cap: evict stale/oldest entries so memory stays strictly bounded.
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range l.buckets {
+				if now.Sub(v.last) > 3*time.Hour {
+					delete(l.buckets, k)
+					continue
+				}
+				if oldestKey == "" || v.last.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.last
+				}
+			}
+			if len(l.buckets) >= maxBuckets && oldestKey != "" {
+				delete(l.buckets, oldestKey)
+			}
+		}
 		b = &shareBucket{tokens: l.capacity, last: now}
 		l.buckets[key] = b
 	}
@@ -790,7 +811,7 @@ func (s *Server) handleOGSharedDiff(w http.ResponseWriter, r *http.Request, file
 	title := sanitizeShareTitle(sd.Title, report)
 	desc := ""
 	if report.From != "" || report.To != "" {
-		desc = fmt.Sprintf("%s -> %s", report.From, report.To)
+		desc = fmt.Sprintf("%s -> %s", truncateUTF8(report.From, 120), truncateUTF8(report.To, 120))
 	}
 	pills := []string{fmt.Sprintf("%d FILES", len(report.Files))}
 	formats := collectFormatCounts(report)
@@ -816,6 +837,10 @@ func (s *Server) handleOGSharedDiff(w http.ResponseWriter, r *http.Request, file
 }
 
 func (s *Server) handleOGRepo(w http.ResponseWriter, r *http.Request, owner, file string) {
+	if s.cfg.PrivateAlpha {
+		http.NotFound(w, r)
+		return
+	}
 	owner = strings.TrimSpace(owner)
 	file = strings.TrimSpace(file)
 	if !strings.HasSuffix(file, ".png") {

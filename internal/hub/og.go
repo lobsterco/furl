@@ -243,32 +243,42 @@ func ogWrapText(text string, maxWidth, scale, maxLines int) []string {
 		maxChars = 1
 	}
 	var lines []string
-	var cur string
-	addWord := func(word string) {
-		if cur == "" {
-			cur = word
-		} else {
-			cur += " " + word
+	var cur []rune
+	flushCur := func() {
+		if len(cur) > 0 {
+			lines = append(lines, string(cur))
+			cur = cur[:0]
 		}
 	}
 	for _, word := range fields {
-		for len([]rune(word)) > maxChars {
-			chunk := string([]rune(word)[:maxChars])
-			word = string([]rune(word)[maxChars:])
-			if cur != "" {
-				lines = append(lines, cur)
-				cur = ""
+		if maxLines > 0 && len(lines) > maxLines {
+			break
+		}
+		runes := []rune(word)
+		for len(runes) > maxChars {
+			flushCur()
+			if maxLines > 0 && len(lines) > maxLines {
+				break
 			}
-			lines = append(lines, chunk)
+			lines = append(lines, string(runes[:maxChars]))
+			runes = runes[maxChars:]
 		}
-		if cur != "" && len([]rune(cur))+1+len([]rune(word)) > maxChars {
-			lines = append(lines, cur)
-			cur = ""
+		if maxLines > 0 && len(lines) > maxLines {
+			break
 		}
-		addWord(word)
+		if len(cur) > 0 && len(cur)+1+len(runes) > maxChars {
+			flushCur()
+			if maxLines > 0 && len(lines) > maxLines {
+				break
+			}
+		}
+		if len(cur) > 0 {
+			cur = append(cur, ' ')
+		}
+		cur = append(cur, runes...)
 	}
-	if cur != "" {
-		lines = append(lines, cur)
+	if maxLines <= 0 || len(lines) <= maxLines {
+		flushCur()
 	}
 	if maxLines > 0 && len(lines) > maxLines {
 		lines = lines[:maxLines]

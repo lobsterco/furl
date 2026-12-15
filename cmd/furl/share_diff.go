@@ -51,6 +51,7 @@ type shareDiffOptions struct {
 	Hub        string
 	TTL        string
 	ScratchDir string
+	RepoDir    string
 	AsJSON     bool
 }
 
@@ -137,14 +138,26 @@ func cliShareImageType(filePath string, data []byte) (contentType, ext string, o
 	return "", "", false
 }
 
-func buildShareDiffPayload(report *diff.Report, scratchDir string) (diff.Report, []shareDiffAssetPayload, error) {
+func buildShareDiffPayload(report *diff.Report, scratchDir, repoDir string) (diff.Report, []shareDiffAssetPayload, error) {
 	out := diff.Report{Version: 1, From: report.From, To: report.To, Files: make([]diff.FileDiff, len(report.Files))}
 	var assets []shareDiffAssetPayload
 	seen := map[string]string{}
 
-	encodePath := func(raw string) (string, error) {
+	encodePath := func(raw, allowedRepoRel string) (string, error) {
 		raw = strings.TrimSpace(raw)
-		if raw == "" || !sharePathWithinDir(scratchDir, raw) {
+		if raw == "" {
+			return "", nil
+		}
+		allowed := sharePathWithinDir(scratchDir, raw)
+		if !allowed && repoDir != "" && allowedRepoRel != "" {
+			expected := filepath.Join(repoDir, filepath.FromSlash(allowedRepoRel))
+			if cleanRaw, err1 := filepath.Abs(raw); err1 == nil {
+				if cleanExp, err2 := filepath.Abs(expected); err2 == nil && cleanRaw == cleanExp && sharePathWithinDir(repoDir, raw) {
+					allowed = true
+				}
+			}
+		}
+		if !allowed {
 			return "", nil
 		}
 		if existing, ok := seen[raw]; ok {
@@ -186,15 +199,15 @@ func buildShareDiffPayload(report *diff.Report, scratchDir string) (diff.Report,
 			fc.Sections = make([]diff.Section, len(f.Sections))
 			for j, sec := range f.Sections {
 				sc := sec
-				oldName, err := encodePath(sc.OldFile)
+				oldName, err := encodePath(sc.OldFile, "")
 				if err != nil {
 					return out, nil, err
 				}
-				newName, err := encodePath(sc.NewFile)
+				newName, err := encodePath(sc.NewFile, f.Path)
 				if err != nil {
 					return out, nil, err
 				}
-				diffName, err := encodePath(sc.DiffFile)
+				diffName, err := encodePath(sc.DiffFile, "")
 				if err != nil {
 					return out, nil, err
 				}
@@ -224,7 +237,7 @@ func shareDiffReport(report *diff.Report, opts shareDiffOptions) error {
 		return fmt.Errorf("share: %w", err)
 	}
 
-	sharedReport, assets, err := buildShareDiffPayload(report, opts.ScratchDir)
+	sharedReport, assets, err := buildShareDiffPayload(report, opts.ScratchDir, opts.RepoDir)
 	if err != nil {
 		return err
 	}

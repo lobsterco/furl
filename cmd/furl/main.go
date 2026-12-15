@@ -2179,6 +2179,7 @@ func cmdDiff(args []string) error {
 			Hub:        *hubFlag,
 			TTL:        *ttlFlag,
 			ScratchDir: scratch,
+			RepoDir:    r.Dir,
 			AsJSON:     *asJSON,
 		})
 	case *asJSON:
