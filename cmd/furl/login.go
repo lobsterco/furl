@@ -29,7 +29,7 @@ func cmdLogin(args []string) error {
 	tokenName := fs.String("name", "", "label for the minted CLI token")
 	noBrowser := fs.Bool("no-browser", false, "do not automatically open the verification URL in your browser")
 	fs.Usage = func() {
-		fmt.Print(`usage: furl login [host] [--token <tok> | --username <handle> [--password <pw>]]
+		fmt.Print(`usage: furl hub login [host] [--token <tok> | --username <handle> [--password <pw>]]
 
 Authenticate the furl CLI with a furl Hub instance (default: hub.furl.sh).
 Without --token or --username, starts a browser device-code login flow.
@@ -162,7 +162,7 @@ Without --token or --username, starts a browser device-code login flow.
 func cmdLogout(args []string) error {
 	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Print("usage: furl logout [host]\n\nRemove saved credentials for a furl Hub host (default: hub.furl.sh).\n")
+		fmt.Print("usage: furl hub logout [host]\n\nRemove saved credentials for a furl Hub host (default: hub.furl.sh).\n")
 	}
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -192,7 +192,7 @@ func cmdWhoami(args []string) error {
 	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		fmt.Print("usage: furl whoami [host] [--json]\n\nVerify and display the authenticated furl Hub user.\n")
+		fmt.Print("usage: furl hub whoami [host] [--json]\n\nVerify and display the authenticated furl Hub user.\n")
 		fs.PrintDefaults()
 	}
 	pos, err := parseArgs(fs, args)

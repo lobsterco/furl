@@ -509,48 +509,75 @@ func makePDFBytes(v2 bool) []byte {
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString("%PDF-1.7\n")
-	objNum := 1
+	buf.WriteString("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
+	offsets := []int{0} // 1-indexed object byte offsets
+	writeObj := func(num int, body string) {
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+
 	kidRefs := make([]string, len(pages))
-	nextObj := 4
+	nextObj := 5
 	for i := range pages {
 		kidRefs[i] = fmt.Sprintf("%d 0 R", nextObj+i*2)
 	}
-	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n", objNum)
-	objNum++
-	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Pages /Kids [%s] /Count %d >>\nendobj\n", objNum, strings.Join(kidRefs, " "), len(pages))
-	objNum++
-	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n", objNum)
-	objNum++
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d /MediaBox [0 0 612 792] >>", strings.Join(kidRefs, " "), len(pages)))
+	writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	writeObj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
 
-	for _, pageLines := range pages {
+	objNum := 5
+	for pi, pageLines := range pages {
 		pageObj := objNum
 		streamObj := objNum + 1
 		objNum += 2
-		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>\nendobj\n", pageObj, streamObj)
+		writeObj(pageObj, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>", streamObj))
 
 		var rawStream bytes.Buffer
-		rawStream.WriteString("BT /F1 12 Tf 50 740 Td\n")
-		for _, l := range pageLines {
-			fmt.Fprintf(&rawStream, "(%s) Tj 0 -18 Td\n", escapePDFText(l))
+		// Crisp header rule & title on page 1, clean section typography on every page.
+		rawStream.WriteString("0.08 0.13 0.24 rg\n")
+		if pi == 0 {
+			fmt.Fprintf(&rawStream, "BT /F2 17 Tf 54 742 Td (%s) Tj ET\n", escapePDFText(title))
+			rawStream.WriteString("0.08 0.13 0.24 RG 1.5 w 54 728 m 558 728 l S\n")
+			rawStream.WriteString("BT /F1 12 Tf 54 700 Td\n")
+		} else {
+			rawStream.WriteString("BT /F1 12 Tf 54 740 Td\n")
+		}
+		for li, l := range pageLines {
+			if li == 0 {
+				fmt.Fprintf(&rawStream, "/F2 14 Tf (%s) Tj /F1 12 Tf 0 -24 Td\n", escapePDFText(l))
+			} else {
+				fmt.Fprintf(&rawStream, "(%s) Tj 0 -20 Td\n", escapePDFText(l))
+			}
 		}
 		rawStream.WriteString("ET\n")
+		fmt.Fprintf(&rawStream, "0.45 0.48 0.55 rg BT /F1 9 Tf 54 36 Td (%s  |  Page %d of %d) Tj ET\n", escapePDFText(title), pi+1, len(pages))
 
 		var comp bytes.Buffer
 		zw := zlib.NewWriter(&comp)
 		_, _ = zw.Write(rawStream.Bytes())
 		_ = zw.Close()
 
+		offsets = append(offsets, buf.Len())
 		fmt.Fprintf(&buf, "%d 0 obj\n<< /Filter /FlateDecode /Length %d >>\nstream\n", streamObj, comp.Len())
 		buf.Write(comp.Bytes())
 		buf.WriteString("\nendstream\nendobj\n")
 	}
 
 	for i := 0; i < imgCount; i++ {
-		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /Length 4 >>\nstream\n0000\nendstream\nendobj\n", objNum)
+		writeObj(objNum, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xFF\xD1\x66\nendstream")
 		objNum++
 	}
-	fmt.Fprintf(&buf, "%d 0 obj\n<< /Title (%s) /Author (furl seed) /Producer (%s) >>\nendobj\n%%%%EOF\n", objNum, title, producer)
+	infoObj := objNum
+	writeObj(infoObj, fmt.Sprintf("<< /Title (%s) /Author (furl seed) /Producer (%s) >>", title, producer))
+
+	xrefOffset := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n", len(offsets))
+	buf.WriteString("0000000000 65535 f \n")
+	for i := 1; i < len(offsets); i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets), infoObj, xrefOffset)
 	return buf.Bytes()
 }
 

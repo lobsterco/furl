@@ -243,7 +243,7 @@ echo "  Worktree:   $ROOT_DIR"
 echo "  Admin:      $HUB_ADMIN_HANDLE / $HUB_ADMIN_PASSWORD"
 echo "  Postgres:   127.0.0.1:5433 (furl_hub)"
 echo "  RustFS:     $HUB_STORAGE_ENDPOINT (console: http://127.0.0.1:9001)"
-echo "  CLI login:  furl login $HUB_BASE_URL"
+echo "  CLI login:  furl hub login $HUB_BASE_URL"
 if [ "$HAS_HOST" -ne 1 ]; then
   echo ""
   echo "  Tip: run 'just dev-setup' once to trust mkcert CA & map furl.dev + hub.furl.dev in /etc/hosts!"

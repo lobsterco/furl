@@ -10,21 +10,27 @@
     </div>
     <h1 class="display" style="margin:0;font-size:26px;line-height:1.2;">{{$shared.Title}}</h1>
     <p class="muted mono" style="margin:8px 0 0;font-size:12px;">
-      {{$shared.ExpiresAtLabel}}
+      {{$shared.ExpiresAtLabel}} · Click or drag any lines/rows (or click Note) to share a highlighted link with an optional URL note
     </p>
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    <button type="button" class="btn btn-accent btn-sm" data-share-url="{{.ShareURL}}" onclick="copyText(this.dataset.shareUrl, this)">Copy link</button>
+    <button type="button" class="btn btn-accent btn-sm" data-share-url="{{.ShareURL}}" onclick="copyText(window.location.href, this)">Copy link</button>
   </div>
 </div>
 
 <div class="card-flat" style="padding:12px 14px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
   <input id="file-filter" type="search" placeholder="Filter files..." aria-label="Filter files" style="max-width:340px;" oninput="filterSharedFiles(this.value)" />
-  <span class="muted mono" style="font-size:12px;">Zero-login share · read-only snapshot</span>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span class="muted mono" style="font-size:12px;">Zero-login share · URL-only notes</span>
+    {{if $shared.Files}}
+      <button type="button" id="diff-expand-all-btn" class="btn btn-sm" style="display:none;" onclick="setAllSharedFiles(true)">Expand all</button>
+      <button type="button" id="diff-collapse-all-btn" class="btn btn-sm" onclick="setAllSharedFiles(false)">Collapse all</button>
+    {{end}}
+  </div>
 </div>
 
 {{range $file := $shared.Files}}
-<details class="card-flat diff-file" open data-shared-path="{{$file.Path}}" style="margin-bottom:14px;">
+<details id="diff-{{$file.Slug}}" class="card-flat diff-file" open data-shared-path="{{$file.Path}}" data-file-slug="{{$file.Slug}}" data-file-path="{{$file.Path}}" style="margin-bottom:14px;">
   <summary style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
     <div class="mono" style="font-weight:700;font-size:13.5px;word-break:break-all;">
       <span class="chev">▶</span>
@@ -34,6 +40,7 @@
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
       <span class="pill pill-sky">{{$file.Adapter}}</span>
       <span class="muted mono" style="font-size:12px;">{{$file.Summary}}</span>
+      <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="event.preventDefault();event.stopPropagation();openSharedFileNote('{{$file.Slug}}','{{$file.Path}}','')" title="Add a stateless URL-encoded note on this file">+ Note</button>
     </div>
   </summary>
   {{if $file.Warning}}
@@ -50,33 +57,54 @@
       </div>
     {{end}}
     {{if eq $sec.Kind "text"}}
-      <div class="diff-pre">
-        {{range $sec.Hunks}}
-          <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
-          {{range .Lines}}<span class="diff-line {{lineClass .}}">{{.}}</span>{{end}}
-        {{end}}
+      <div style="overflow-x:auto;">
+        <table class="diff-code-tbl" data-file-slug="{{$file.Slug}}" data-file-path="{{$file.Path}}" data-sec-key="{{$sec.SecKey}}">
+          <tbody>
+            {{range $h := $sec.TextHunks}}
+              <tr><td colspan="3" class="diff-hunk-hdr">@@ -{{$h.OldStart}},{{$h.OldLines}} +{{$h.NewStart}},{{$h.NewLines}} @@</td></tr>
+              {{range $ln := $h.Lines}}
+                <tr id="{{$ln.AnchorID}}" class="{{$ln.Class}}" data-diff-line="1" data-file-slug="{{$file.Slug}}" data-file-path="{{$file.Path}}" data-sec-key="{{$sec.SecKey}}" data-sec-title="{{$sec.Title}}" data-side="{{$ln.Side}}" data-old-num="{{$ln.OldNum}}" data-new-num="{{$ln.NewNum}}" data-line-num="{{$ln.LineNum}}" onmousedown="startSharedLineDrag(this, event)" onmouseenter="extendSharedLineDrag(this)">
+                  <td class="diff-ln" data-col-side="old">{{if $ln.OldNum}}{{$ln.OldNum}}{{end}}</td>
+                  <td class="diff-ln" data-col-side="new">{{if $ln.NewNum}}{{$ln.NewNum}}{{end}}</td>
+                  <td class="diff-code-cell">{{$ln.Text}}</td>
+                </tr>
+              {{end}}
+            {{end}}
+          </tbody>
+        </table>
       </div>
     {{else if eq $sec.Kind "kv"}}
-      <table class="tbl">
-        <thead><tr><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
-        <tbody>
-          {{range $sec.Items}}
-            <tr class="{{kvOpClass .Op}}">
-              <td class="mono">{{.Op}}</td>
-              <td class="mono" style="font-weight:700;">{{.Key}}</td>
-              <td class="mono muted">{{.OldValue}}</td>
-              <td class="mono">{{.Value}}</td>
-            </tr>
-          {{end}}
-        </tbody>
-      </table>
+      <div class="diff-table-scroll">
+        <table class="tbl">
+          <thead><tr><th style="width:44px;text-align:center;">#</th><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
+          <tbody>
+            {{range $row := $sec.KVRows}}
+              <tr id="{{$row.AnchorID}}" class="{{$row.RowClass}}" data-diff-row="1" data-file-slug="{{$file.Slug}}" data-file-path="{{$file.Path}}" data-row-num="{{$row.RowNum}}" onmousedown="startSharedRowDrag(this, event)" onmouseenter="extendSharedRowDrag(this)">
+                <td class="mono muted" style="font-size:11px;white-space:nowrap;text-align:center;">{{$row.RowNum}}</td>
+                <td class="mono">{{$row.Item.Op}}</td>
+                <td class="mono" style="font-weight:700;">{{$row.Item.Key}}</td>
+                <td class="mono muted">{{$row.Item.OldValue}}</td>
+                <td class="mono">{{$row.Item.Value}}</td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
     {{else if eq $sec.Kind "table"}}
       <div class="diff-table-scroll">
         <table class="tbl">
-          <thead><tr>{{range $sec.Columns}}<th class="{{colClass .}}">{{.}}</th>{{end}}</tr></thead>
+          <thead>
+            <tr>
+              <th style="width:44px;text-align:center;">#</th>
+              {{range $sec.Columns}}<th class="{{colClass .}}">{{.}}</th>{{end}}
+            </tr>
+          </thead>
           <tbody>
-            {{range $sec.Rows}}
-              <tr class="{{rowClass .}}">{{range .}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}</tr>
+            {{range $row := $sec.TableRows}}
+              <tr id="{{$row.AnchorID}}" class="{{$row.RowClass}}" data-diff-row="1" data-file-slug="{{$file.Slug}}" data-file-path="{{$file.Path}}" data-row-num="{{$row.RowNum}}" onmousedown="startSharedRowDrag(this, event)" onmouseenter="extendSharedRowDrag(this)">
+                <td class="mono muted" style="font-size:11px;white-space:nowrap;text-align:center;">{{$row.RowNum}}</td>
+                {{range $row.Cells}}<td class="mono" style="font-size:12px;">{{.}}</td>{{end}}
+              </tr>
             {{end}}
           </tbody>
         </table>
@@ -116,12 +144,17 @@
       {{if $sec.Title}}<div style="padding:12px 14px;" class="muted mono">{{$sec.Title}}</div>{{end}}
     {{end}}
   {{end}}
+  <div id="shared-file-note-{{$file.Slug}}" class="diff-inline-thread shared-file-note-slot" style="display:none;border-bottom:none;"></div>
 </details>
 {{else}}
 <div class="card"><p class="muted" style="margin:0;">No file differences.</p></div>
 {{end}}
 
 <script>
+  var MAX_URL_NOTE_CHARS = 500;
+  var sharedSel = null;
+  var isDraggingShared = false;
+
   function filterSharedFiles(q) {
     var needle = (q || '').trim().toLowerCase();
     document.querySelectorAll('details[data-shared-path]').forEach(function(el) {
@@ -129,5 +162,586 @@
       el.style.display = (!needle || path.indexOf(needle) !== -1) ? '' : 'none';
     });
   }
+
+  function syncSharedToggleButtons() {
+    var expBtn = document.getElementById('diff-expand-all-btn');
+    var colBtn = document.getElementById('diff-collapse-all-btn');
+    if (!expBtn || !colBtn) return;
+    var files = document.querySelectorAll('details.diff-file');
+    var openCount = 0;
+    files.forEach(function(el) { if (el.open) openCount++; });
+    expBtn.style.display = openCount < files.length ? '' : 'none';
+    colBtn.style.display = openCount > 0 ? '' : 'none';
+  }
+
+  function setAllSharedFiles(open) {
+    document.querySelectorAll('details.diff-file').forEach(function(el) { el.open = open; });
+    syncSharedToggleButtons();
+  }
+
+  function openSharedFile(slug) {
+    var el = document.getElementById('diff-' + slug);
+    if (el) { el.open = true; syncSharedToggleButtons(); }
+  }
+
+  document.querySelectorAll('details.diff-file').forEach(function(el) {
+    el.addEventListener('toggle', syncSharedToggleButtons);
+  });
+  syncSharedToggleButtons();
+
+  // UTF-8 safe base64url encode/decode for stateless URL-fragment notes (#...&n=<b64>).
+  function encodeNoteB64(text) {
+    var trimmed = (text || '').trim().slice(0, MAX_URL_NOTE_CHARS);
+    if (!trimmed) return '';
+    var bytes = new TextEncoder().encode(trimmed);
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodeNoteB64(b64) {
+    if (!b64 || b64.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(b64)) return '';
+    try {
+      var std = b64.replace(/-/g, '+').replace(/_/g, '/');
+      while (std.length % 4) std += '=';
+      var bin = atob(std);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(bytes).slice(0, MAX_URL_NOTE_CHARS);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildSharedFragment(anchorFrag, noteText) {
+    var enc = encodeNoteB64(noteText);
+    return enc ? (anchorFrag + '&n=' + enc) : anchorFrag;
+  }
+
+  function clearSharedSelection(clearHash) {
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row, .shared-note-row, .shared-composer-row').forEach(function(el) { el.remove(); });
+    document.querySelectorAll('.shared-file-note-slot').forEach(function(el) { el.textContent = ''; el.style.display = 'none'; });
+    sharedSel = null;
+    if (clearHash && window.history && window.history.replaceState && /^#diff-/i.test(window.location.hash || '')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }
+
+  function sharedLinesForScope(slug, secKey) {
+    secKey = secKey || '';
+    var out = [];
+    document.querySelectorAll('tr[data-diff-line="1"][data-file-slug="' + slug + '"]').forEach(function(row) {
+      if ((row.dataset.secKey || '') === secKey) out.push(row);
+    });
+    return out;
+  }
+
+  function sharedLineNumForSide(tr, side) {
+    return parseInt(side === 'old' ? tr.dataset.oldNum : tr.dataset.newNum, 10) || 0;
+  }
+
+  function sharedRowSideNum(tr, pref) {
+    var o = parseInt(tr.dataset.oldNum, 10) || 0;
+    var n = parseInt(tr.dataset.newNum, 10) || 0;
+    if (pref === 'old' && o > 0) return { side: 'old', num: o };
+    if (pref === 'new' && n > 0) return { side: 'new', num: n };
+    if (n > 0) return { side: 'new', num: n };
+    if (o > 0) return { side: 'old', num: o };
+    return null;
+  }
+
+  function buildSharedNoteCard(titleText, noteText, fullFrag, onEdit) {
+    var card = document.createElement('div');
+    card.className = 'card-flat';
+
+    var hdr = document.createElement('div');
+    hdr.className = 'muted';
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;';
+
+    var left = document.createElement('div');
+    left.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+    var badge = document.createElement('span');
+    badge.className = 'pill pill-yellow';
+    badge.style.cssText = 'font-size:10px;padding:0 7px;';
+    badge.textContent = 'Shared note';
+    var lbl = document.createElement('span');
+    lbl.className = 'mono';
+    lbl.style.color = 'var(--navy)';
+    lbl.textContent = titleText;
+    left.appendChild(badge);
+    left.appendChild(lbl);
+
+    var right = document.createElement('div');
+    right.style.cssText = 'display:flex;align-items:center;gap:6px;';
+    var editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn btn-sm';
+    editBtn.style.cssText = 'padding:1px 7px;font-size:11px;';
+    editBtn.textContent = 'Edit note';
+    editBtn.onclick = onEdit;
+    right.appendChild(editBtn);
+
+    var copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-primary btn-sm';
+    copyBtn.style.cssText = 'padding:1px 8px;font-size:11px;';
+    copyBtn.textContent = 'Copy link';
+    copyBtn.onclick = function() {
+      copyText(window.location.origin + window.location.pathname + '#' + fullFrag, copyBtn);
+    };
+    right.appendChild(copyBtn);
+
+    var clrBtn = document.createElement('button');
+    clrBtn.type = 'button';
+    clrBtn.className = 'btn btn-sm';
+    clrBtn.style.cssText = 'padding:1px 7px;font-size:11px;';
+    clrBtn.textContent = '×';
+    clrBtn.title = 'Dismiss note';
+    clrBtn.onclick = function() { clearSharedSelection(true); };
+    right.appendChild(clrBtn);
+
+    hdr.appendChild(left);
+    hdr.appendChild(right);
+
+    var body = document.createElement('div');
+    body.style.cssText = 'padding:10px 12px;font-size:13.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--navy);';
+    body.textContent = noteText;
+
+    card.appendChild(hdr);
+    card.appendChild(body);
+    return card;
+  }
+
+  function buildSharedNoteComposer(titleText, anchorFrag, initialNote, onSave, onCancel) {
+    var box = document.createElement('div');
+    box.className = 'card-flat';
+    box.style.background = '#fff';
+
+    var hdr = document.createElement('div');
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 12px;background:var(--cream-dark);border-bottom:1.5px solid rgba(20,33,61,0.16);font-size:12px;';
+    var left = document.createElement('span');
+    left.className = 'mono';
+    left.style.fontWeight = '700';
+    left.textContent = titleText;
+    var hint = document.createElement('span');
+    hint.className = 'muted';
+    hint.style.fontSize = '11px';
+    hint.textContent = 'Stored only in the URL fragment (max ' + MAX_URL_NOTE_CHARS + ' chars)';
+    hdr.appendChild(left);
+    hdr.appendChild(hint);
+
+    var form = document.createElement('form');
+    form.style.cssText = 'padding:10px 12px;margin:0;';
+
+    var ta = document.createElement('textarea');
+    ta.rows = 3;
+    ta.maxLength = MAX_URL_NOTE_CHARS;
+    ta.placeholder = 'Write a note to embed in the shared link...';
+    ta.value = initialNote || '';
+    ta.style.cssText = 'font-size:13px;margin-bottom:8px;';
+
+    var foot = document.createElement('div');
+    foot.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;';
+    var countEl = document.createElement('span');
+    countEl.className = 'muted mono';
+    countEl.style.fontSize = '11px';
+    function updateCount() { countEl.textContent = ta.value.length + ' / ' + MAX_URL_NOTE_CHARS; }
+    ta.addEventListener('input', updateCount);
+    updateCount();
+
+    var btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;align-items:center;';
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-sm';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = onCancel;
+
+    var saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'btn btn-primary btn-sm';
+    saveBtn.textContent = 'Copy link with note';
+
+    btns.appendChild(cancelBtn);
+    btns.appendChild(saveBtn);
+    foot.appendChild(countEl);
+    foot.appendChild(btns);
+    form.appendChild(ta);
+    form.appendChild(foot);
+
+    form.addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      var txt = ta.value.trim().slice(0, MAX_URL_NOTE_CHARS);
+      if (!txt) return;
+      var fullFrag = buildSharedFragment(anchorFrag, txt);
+      var fullURL = window.location.origin + window.location.pathname + '#' + fullFrag;
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + fullFrag);
+      }
+      copyText(fullURL, saveBtn);
+      setTimeout(function() { onSave(txt, fullFrag); }, 350);
+    });
+
+    ta.addEventListener('keydown', function(e) {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (form.requestSubmit) form.requestSubmit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+      }
+    });
+
+    box.appendChild(hdr);
+    box.appendChild(form);
+    setTimeout(function() { ta.focus(); }, 0);
+    return box;
+  }
+
+  function showRowNoteCard(lastRow, colSpan, titleText, anchorFrag, noteText) {
+    document.querySelectorAll('.diff-sel-bar-row, .shared-note-row, .shared-composer-row').forEach(function(el) { el.remove(); });
+    var fullFrag = buildSharedFragment(anchorFrag, noteText);
+    var tr = document.createElement('tr');
+    tr.className = 'shared-note-row';
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    td.className = 'diff-inline-thread';
+    td.appendChild(buildSharedNoteCard(titleText, noteText, fullFrag, function() {
+      showRowNoteComposer(lastRow, colSpan, titleText, anchorFrag, noteText);
+    }));
+    tr.appendChild(td);
+    lastRow.insertAdjacentElement('afterend', tr);
+  }
+
+  function showRowNoteComposer(lastRow, colSpan, titleText, anchorFrag, initialNote) {
+    document.querySelectorAll('.shared-note-row, .shared-composer-row').forEach(function(el) { el.remove(); });
+    var tr = document.createElement('tr');
+    tr.className = 'shared-composer-row';
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    td.className = 'diff-inline-thread';
+    td.appendChild(buildSharedNoteComposer(titleText, anchorFrag, initialNote,
+      function(savedText) { showRowNoteCard(lastRow, colSpan, titleText, anchorFrag, savedText); },
+      function() {
+        tr.remove();
+        if (initialNote) showRowNoteCard(lastRow, colSpan, titleText, anchorFrag, initialNote);
+      }
+    ));
+    tr.appendChild(td);
+    var after = lastRow;
+    if (after.nextElementSibling && after.nextElementSibling.classList.contains('diff-sel-bar-row')) {
+      after = after.nextElementSibling;
+    }
+    after.insertAdjacentElement('afterend', tr);
+  }
+
+  function insertSharedSelBar(lastRow, colSpan, titleText, anchorFrag) {
+    document.querySelectorAll('.diff-sel-bar-row').forEach(function(el) { el.remove(); });
+    var barRow = document.createElement('tr');
+    barRow.className = 'diff-sel-bar-row';
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    var bar = document.createElement('div');
+    bar.className = 'diff-sel-bar';
+
+    var left = document.createElement('span');
+    left.className = 'mono';
+    left.textContent = titleText;
+
+    var actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;gap:6px;align-items:center;';
+
+    var noteBtn = document.createElement('button');
+    noteBtn.type = 'button';
+    noteBtn.className = 'btn btn-primary btn-sm';
+    noteBtn.textContent = '+ Add note';
+    noteBtn.onclick = function() { showRowNoteComposer(lastRow, colSpan, titleText, anchorFrag, ''); };
+    actions.appendChild(noteBtn);
+
+    var linkBtn = document.createElement('button');
+    linkBtn.type = 'button';
+    linkBtn.className = 'btn btn-sm';
+    linkBtn.textContent = 'Copy permalink';
+    linkBtn.onclick = function() {
+      copyText(window.location.origin + window.location.pathname + '#' + anchorFrag, linkBtn);
+    };
+    actions.appendChild(linkBtn);
+
+    var clrBtn = document.createElement('button');
+    clrBtn.type = 'button';
+    clrBtn.className = 'btn btn-sm';
+    clrBtn.textContent = '×';
+    clrBtn.title = 'Clear selection';
+    clrBtn.onclick = function() { clearSharedSelection(true); };
+    actions.appendChild(clrBtn);
+
+    bar.appendChild(left);
+    bar.appendChild(actions);
+    td.appendChild(bar);
+    barRow.appendChild(td);
+    lastRow.insertAdjacentElement('afterend', barRow);
+  }
+
+  function showSharedFileNoteCard(slug, filePath, noteText) {
+    clearSharedSelection(false);
+    openSharedFile(slug);
+    var slot = document.getElementById('shared-file-note-' + slug);
+    if (!slot) return;
+    var anchorFrag = 'diff-' + slug;
+    var fullFrag = buildSharedFragment(anchorFrag, noteText);
+    slot.textContent = '';
+    slot.appendChild(buildSharedNoteCard(filePath + ' · File', noteText, fullFrag, function() {
+      openSharedFileNote(slug, filePath, noteText);
+    }));
+    slot.style.display = '';
+  }
+
+  function openSharedFileNote(slug, filePath, initialNote) {
+    clearSharedSelection(false);
+    openSharedFile(slug);
+    var slot = document.getElementById('shared-file-note-' + slug);
+    if (!slot) return;
+    var anchorFrag = 'diff-' + slug;
+    slot.textContent = '';
+    slot.appendChild(buildSharedNoteComposer(filePath + ' · File', anchorFrag, initialNote,
+      function(savedText) { showSharedFileNoteCard(slug, filePath, savedText); },
+      function() {
+        slot.textContent = '';
+        slot.style.display = 'none';
+        if (initialNote) showSharedFileNoteCard(slug, filePath, initialNote);
+      }
+    ));
+    slot.style.display = '';
+    slot.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function applySharedLineSelection(slug, path, secKey, secTitle, anchorIdx, endIdx, anchorSide, endSide, showBar, updateHash, noteText) {
+    secKey = secKey || '';
+    secTitle = secTitle || '';
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row, .shared-note-row, .shared-composer-row').forEach(function(el) { el.remove(); });
+    document.querySelectorAll('.shared-file-note-slot').forEach(function(el) { el.textContent = ''; el.style.display = 'none'; });
+
+    var rows = sharedLinesForScope(slug, secKey);
+    if (!rows.length) return;
+    var lo = Math.max(0, Math.min(anchorIdx, endIdx));
+    var hi = Math.min(rows.length - 1, Math.max(anchorIdx, endIdx));
+    if (lo > hi) return;
+
+    sharedSel = { kind: 'line', slug: slug, path: path, secKey: secKey, secTitle: secTitle, anchorIdx: anchorIdx, endIdx: endIdx, anchorSide: anchorSide, endSide: endSide };
+
+    var hasDel = false, hasAdd = false, oldNums = [], newNums = [];
+    for (var i = lo; i <= hi; i++) {
+      var row = rows[i];
+      row.classList.add('diff-line-selected');
+      if (row.classList.contains('diff-del')) hasDel = true;
+      if (row.classList.contains('diff-add')) hasAdd = true;
+      var oN = parseInt(row.dataset.oldNum, 10) || 0;
+      var nN = parseInt(row.dataset.newNum, 10) || 0;
+      if (oN > 0) oldNums.push(oN);
+      if (nN > 0) newNums.push(nN);
+    }
+
+    var firstRow = rows[lo], lastRow = rows[hi];
+    var startAnc = sharedRowSideNum(firstRow, anchorIdx <= endIdx ? anchorSide : endSide);
+    var endAnc = sharedRowSideNum(lastRow, anchorIdx <= endIdx ? endSide : anchorSide);
+    if (!startAnc || !endAnc) return;
+
+    var secPart = secKey ? ('-' + secKey) : '';
+    var sPref = startAnc.side === 'old' ? 'L' : 'R';
+    var ePref = endAnc.side === 'old' ? 'L' : 'R';
+    var anchorFrag = (lo === hi)
+      ? ('diff-' + slug + secPart + '-' + sPref + startAnc.num)
+      : ('diff-' + slug + secPart + '-' + sPref + startAnc.num + '-' + ePref + endAnc.num);
+    if (updateHash && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + anchorFrag);
+    }
+
+    var label;
+    if (hasDel && hasAdd) {
+      var lp = oldNums.length ? ('old L' + oldNums[0] + (oldNums[oldNums.length - 1] > oldNums[0] ? '–' + oldNums[oldNums.length - 1] : '')) : '';
+      var rp = newNums.length ? ('L' + newNums[0] + (newNums[newNums.length - 1] > newNums[0] ? '–' + newNums[newNums.length - 1] : '')) : '';
+      label = (lp && rp) ? (lp + ' → ' + rp) : (rp || lp);
+    } else if (endAnc.side === 'old') {
+      label = 'old L' + (oldNums[0] || endAnc.num) + (oldNums.length && oldNums[oldNums.length - 1] > oldNums[0] ? '–' + oldNums[oldNums.length - 1] : '');
+    } else {
+      label = 'L' + (newNums[0] || endAnc.num) + (newNums.length && newNums[newNums.length - 1] > newNums[0] ? '–' + newNums[newNums.length - 1] : '');
+    }
+    var titleText = path + (secKey && secTitle ? (' · ' + secTitle) : '') + ' · ' + label;
+
+    if (noteText) {
+      showRowNoteCard(lastRow, 3, titleText, anchorFrag, noteText);
+    } else if (showBar) {
+      insertSharedSelBar(lastRow, 3, titleText, anchorFrag);
+    }
+  }
+
+  function applySharedRowSelection(slug, path, anchor, start, end, showBar, updateHash, noteText) {
+    document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
+    document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
+    document.querySelectorAll('.diff-sel-bar-row, .shared-note-row, .shared-composer-row').forEach(function(el) { el.remove(); });
+    document.querySelectorAll('.shared-file-note-slot').forEach(function(el) { el.textContent = ''; el.style.display = 'none'; });
+
+    sharedSel = { kind: 'row', slug: slug, path: path, anchor: anchor, start: start, end: end };
+    var lastRow = null;
+    document.querySelectorAll('tr[data-diff-row="1"][data-file-slug="' + slug + '"]').forEach(function(row) {
+      var n = parseInt(row.dataset.rowNum, 10) || 0;
+      if (n >= start && n <= end) {
+        row.classList.add('diff-row-selected');
+        lastRow = row;
+      }
+    });
+    if (!lastRow) return;
+
+    var anchorFrag = 'diff-' + slug + '-row-' + start + (end > start ? '-' + end : '');
+    if (updateHash && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + anchorFrag);
+    }
+    var titleText = path + ' · ' + (end > start ? ('Rows ' + start + '–' + end) : ('Row ' + start));
+    if (noteText) {
+      showRowNoteCard(lastRow, 99, titleText, anchorFrag, noteText);
+    } else if (showBar) {
+      insertSharedSelBar(lastRow, 99, titleText, anchorFrag);
+    }
+  }
+
+  function startSharedLineDrag(tr, ev) {
+    if (!tr || (ev && ev.button !== 0)) return;
+    if (ev) ev.preventDefault();
+    var slug = tr.dataset.fileSlug, path = tr.dataset.filePath;
+    var secKey = tr.dataset.secKey || '', secTitle = tr.dataset.secTitle || '';
+    var rows = sharedLinesForScope(slug, secKey);
+    var idx = rows.indexOf(tr);
+    if (idx < 0) return;
+    var colSide = (ev && ev.target && ev.target.dataset && ev.target.dataset.colSide) ? ev.target.dataset.colSide : (tr.dataset.side || 'new');
+    var res = sharedRowSideNum(tr, colSide);
+    if (!res) return;
+    if (ev && ev.shiftKey && sharedSel && sharedSel.kind === 'line' && sharedSel.slug === slug && (sharedSel.secKey || '') === secKey && typeof sharedSel.anchorIdx === 'number') {
+      applySharedLineSelection(slug, path, secKey, secTitle, sharedSel.anchorIdx, idx, sharedSel.anchorSide, res.side, true, true, '');
+      return;
+    }
+    isDraggingShared = true;
+    applySharedLineSelection(slug, path, secKey, secTitle, idx, idx, res.side, res.side, false, false, '');
+  }
+
+  function extendSharedLineDrag(tr) {
+    if (!isDraggingShared || !tr || !sharedSel || sharedSel.kind !== 'line') return;
+    if (tr.dataset.fileSlug !== sharedSel.slug || (tr.dataset.secKey || '') !== (sharedSel.secKey || '')) return;
+    var rows = sharedLinesForScope(sharedSel.slug, sharedSel.secKey || '');
+    var idx = rows.indexOf(tr);
+    if (idx < 0) return;
+    var cur = sharedRowSideNum(tr, sharedSel.anchorSide);
+    applySharedLineSelection(sharedSel.slug, sharedSel.path, sharedSel.secKey || '', sharedSel.secTitle || '', sharedSel.anchorIdx, idx, sharedSel.anchorSide, cur ? cur.side : sharedSel.anchorSide, false, false, '');
+  }
+
+  function startSharedRowDrag(tr, ev) {
+    if (!tr || (ev && ev.button !== 0)) return;
+    if (ev) ev.preventDefault();
+    var slug = tr.dataset.fileSlug, path = tr.dataset.filePath, num = parseInt(tr.dataset.rowNum, 10) || 0;
+    if (!slug || !num) return;
+    if (ev && ev.shiftKey && sharedSel && sharedSel.kind === 'row' && sharedSel.slug === slug) {
+      applySharedRowSelection(slug, path, sharedSel.anchor, Math.min(sharedSel.anchor, num), Math.max(sharedSel.anchor, num), true, true, '');
+      return;
+    }
+    isDraggingShared = true;
+    applySharedRowSelection(slug, path, num, num, num, false, false, '');
+  }
+
+  function extendSharedRowDrag(tr) {
+    if (!isDraggingShared || !tr || !sharedSel || sharedSel.kind !== 'row') return;
+    if (tr.dataset.fileSlug !== sharedSel.slug) return;
+    var num = parseInt(tr.dataset.rowNum, 10) || 0;
+    if (!num) return;
+    applySharedRowSelection(sharedSel.slug, sharedSel.path, sharedSel.anchor, Math.min(sharedSel.anchor, num), Math.max(sharedSel.anchor, num), false, false, '');
+  }
+
+  window.addEventListener('mouseup', function() {
+    if (!isDraggingShared) return;
+    isDraggingShared = false;
+    if (!sharedSel) return;
+    if (sharedSel.kind === 'line') {
+      applySharedLineSelection(sharedSel.slug, sharedSel.path, sharedSel.secKey || '', sharedSel.secTitle || '', sharedSel.anchorIdx, sharedSel.endIdx, sharedSel.anchorSide, sharedSel.endSide, true, true, '');
+    } else if (sharedSel.kind === 'row') {
+      applySharedRowSelection(sharedSel.slug, sharedSel.path, sharedSel.anchor, sharedSel.start, sharedSel.end, true, true, '');
+    }
+  });
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && sharedSel) {
+      clearSharedSelection(true);
+    }
+  });
+
+  (function() {
+    function applySharedHash(rawHash) {
+      var hash = (rawHash || '').replace(/^#/, '');
+      if (!hash) return;
+      var anchorPart = hash;
+      var noteText = '';
+      var nIdx = hash.indexOf('&n=');
+      if (nIdx >= 0) {
+        anchorPart = hash.slice(0, nIdx);
+        noteText = decodeNoteB64(hash.slice(nIdx + 3));
+      }
+
+      var mLine = anchorPart.match(/^diff-([0-9a-f]{8})(?:-(s\d+))?-([LR])(\d+)(?:-([LR])(\d+))?$/);
+      if (mLine) {
+        var slug = mLine[1], secKey = mLine[2] || '';
+        var startSide = mLine[3] === 'L' ? 'old' : 'new';
+        var startNum = parseInt(mLine[4], 10);
+        var endSide = mLine[5] ? (mLine[5] === 'L' ? 'old' : 'new') : startSide;
+        var endNum = mLine[6] ? parseInt(mLine[6], 10) : startNum;
+        openSharedFile(slug);
+        var rows = sharedLinesForScope(slug, secKey);
+        var sIdx = -1, eIdx = -1;
+        for (var i = 0; i < rows.length; i++) {
+          if (sIdx < 0 && sharedLineNumForSide(rows[i], startSide) === startNum) sIdx = i;
+          if (sharedLineNumForSide(rows[i], endSide) === endNum) eIdx = i;
+        }
+        if (sIdx >= 0) {
+          if (eIdx < 0) eIdx = sIdx;
+          var target = rows[sIdx];
+          applySharedLineSelection(slug, target.dataset.filePath, secKey, target.dataset.secTitle || '', sIdx, eIdx, startSide, endSide, false, false, noteText);
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        return;
+      }
+      var mRow = anchorPart.match(/^diff-([0-9a-f]{8})-row-(\d+)(?:-(\d+))?$/);
+      if (mRow) {
+        var rSlug = mRow[1];
+        var rA = parseInt(mRow[2], 10), rB = mRow[3] ? parseInt(mRow[3], 10) : rA;
+        var rS = Math.min(rA, rB), rE = Math.max(rA, rB);
+        openSharedFile(rSlug);
+        var rEl = document.getElementById('diff-' + rSlug + '-row-' + rS);
+        if (rEl) {
+          applySharedRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, false, false, noteText);
+          rEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        return;
+      }
+      var mFile = anchorPart.match(/^diff-([0-9a-f]{8})$/);
+      if (mFile) {
+        var fSlug = mFile[1];
+        var fEl = document.getElementById('diff-' + fSlug);
+        if (fEl) {
+          openSharedFile(fSlug);
+          if (noteText) {
+            showSharedFileNoteCard(fSlug, fEl.dataset.filePath || '', noteText);
+            var slot = document.getElementById('shared-file-note-' + fSlug);
+            if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else {
+            fEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+      }
+    }
+
+    applySharedHash(window.location.hash);
+    window.addEventListener('hashchange', function() { applySharedHash(window.location.hash); });
+  })();
 </script>
 {{end}}
