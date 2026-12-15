@@ -5,10 +5,13 @@ import (
 	"container/list"
 	"context"
 	"io"
+	"maps"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 )
 
@@ -19,7 +22,16 @@ const (
 	hubObjCacheEntryBase    = 128      // per-entry map/list struct overhead estimate
 	hubCompareCacheMaxItems = 64       // bounded LRU of immutable (baseSnap, headSnap) PR/Compare diffs
 	hubCompareCacheMaxBytes = 24 << 20 // 24 MiB estimated cap for cached CompareResult payloads
+	hubMetaCacheMaxItems    = 512      // bounded short-TTL LRU of repo branches/tags/encryption metadata
+	hubMetaTTLManaged       = 15 * time.Second
+	hubMetaTTLBYOBS         = 5 * time.Second
 )
+
+// isRepoMetaKey reports whether writing/deleting key mutates repo-level
+// branches, tags, or encryption metadata cached in repoMetaLRU.
+func isRepoMetaKey(key string) bool {
+	return strings.HasPrefix(key, "refs/") || key == "config.json"
+}
 
 // isImmutableStoreKey reports whether key refers to a strictly content-addressed,
 // immutable furl object safe to cache forever without invalidation.
@@ -133,6 +145,7 @@ type cachedImmutableStore struct {
 	base      store.Store
 	namespace string
 	cache     *byteLRU
+	metaCache *repoMetaLRU
 }
 
 func (s *cachedImmutableStore) Unwrap() store.Store { return s.base }
@@ -180,11 +193,19 @@ func (s *cachedImmutableStore) GetRange(ctx context.Context, key string, off, le
 }
 
 func (s *cachedImmutableStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
-	return s.base.PutIfAbsent(ctx, key, r)
+	etag, err := s.base.PutIfAbsent(ctx, key, r)
+	if err == nil && s.metaCache != nil && isRepoMetaKey(key) {
+		s.metaCache.Delete(s.namespace)
+	}
+	return etag, err
 }
 
 func (s *cachedImmutableStore) CompareAndSwap(ctx context.Context, key, expectedETag string, r io.Reader) (string, error) {
-	return s.base.CompareAndSwap(ctx, key, expectedETag, r)
+	etag, err := s.base.CompareAndSwap(ctx, key, expectedETag, r)
+	if err == nil && s.metaCache != nil && isRepoMetaKey(key) {
+		s.metaCache.Delete(s.namespace)
+	}
+	return etag, err
 }
 
 func (s *cachedImmutableStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
@@ -197,10 +218,127 @@ func (s *cachedImmutableStore) ListAfter(ctx context.Context, prefix, startAfter
 
 func (s *cachedImmutableStore) Delete(ctx context.Context, key string) error {
 	err := s.base.Delete(ctx, key)
-	if err == nil && s.cache != nil && isImmutableStoreKey(key) {
-		s.cache.Delete(s.cacheKey(key))
+	if err == nil {
+		if s.cache != nil && isImmutableStoreKey(key) {
+			s.cache.Delete(s.cacheKey(key))
+		}
+		if s.metaCache != nil && isRepoMetaKey(key) {
+			s.metaCache.Delete(s.namespace)
+		}
 	}
 	return err
+}
+
+// --- Short-TTL Write-Through-Invalidated Repo Metadata LRU ---
+
+// cachedRepoMeta holds a repository's branch tips, tags, and encryption flag
+// so switching between Code & Data, Commits, PRs, and Settings avoids repeating
+// 6-8 sequential object-storage round-trips.
+type cachedRepoMeta struct {
+	Encrypted bool
+	Branches  map[string]manifest.Ref
+	Tags      map[string]manifest.Ref
+	expiresAt time.Time
+}
+
+type repoMetaCacheItem struct {
+	repoID string
+	meta   cachedRepoMeta
+}
+
+type repoMetaLRU struct {
+	mu       sync.Mutex
+	maxItems int
+	ll       *list.List
+	entries  map[string]*list.Element
+}
+
+func newRepoMetaLRU(maxItems int) *repoMetaLRU {
+	if maxItems <= 0 {
+		maxItems = hubMetaCacheMaxItems
+	}
+	return &repoMetaLRU{
+		maxItems: maxItems,
+		ll:       list.New(),
+		entries:  make(map[string]*list.Element),
+	}
+}
+
+func cloneRepoMeta(src cachedRepoMeta) cachedRepoMeta {
+	cp := cachedRepoMeta{
+		Encrypted: src.Encrypted,
+		expiresAt: src.expiresAt,
+	}
+	if src.Branches != nil {
+		cp.Branches = make(map[string]manifest.Ref, len(src.Branches))
+		maps.Copy(cp.Branches, src.Branches)
+	}
+	if src.Tags != nil {
+		cp.Tags = make(map[string]manifest.Ref, len(src.Tags))
+		maps.Copy(cp.Tags, src.Tags)
+	}
+	return cp
+}
+
+func (c *repoMetaLRU) Get(repoID string) (cachedRepoMeta, bool) {
+	if c == nil {
+		return cachedRepoMeta{}, false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[repoID]
+	if !ok {
+		return cachedRepoMeta{}, false
+	}
+	it := el.Value.(*repoMetaCacheItem)
+	if now.After(it.meta.expiresAt) {
+		delete(c.entries, repoID)
+		c.ll.Remove(el)
+		return cachedRepoMeta{}, false
+	}
+	c.ll.MoveToFront(el)
+	return cloneRepoMeta(it.meta), true
+}
+
+func (c *repoMetaLRU) Put(repoID string, meta cachedRepoMeta, ttl time.Duration) {
+	if c == nil || ttl <= 0 {
+		return
+	}
+	stored := cloneRepoMeta(meta)
+	stored.expiresAt = time.Now().Add(ttl)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[repoID]; ok {
+		it := el.Value.(*repoMetaCacheItem)
+		it.meta = stored
+		c.ll.MoveToFront(el)
+	} else {
+		el := c.ll.PushFront(&repoMetaCacheItem{repoID: repoID, meta: stored})
+		c.entries[repoID] = el
+	}
+	for c.ll.Len() > c.maxItems {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		it := back.Value.(*repoMetaCacheItem)
+		delete(c.entries, it.repoID)
+		c.ll.Remove(back)
+	}
+}
+
+func (c *repoMetaLRU) Delete(repoID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[repoID]; ok {
+		delete(c.entries, repoID)
+		c.ll.Remove(el)
+	}
 }
 
 // --- Bounded LRU for Rendered Immutable CompareResults ---
@@ -342,18 +480,25 @@ func (c *compareLRU) Put(key string, res *CompareResult) {
 	}
 }
 
-// hydrateCompareMutableState attaches fresh Postgres commit statuses and live
-// repo tags onto a cached CompareResult so mutable metadata is never stale.
-func hydrateCompareMutableState(ctx context.Context, st store.Store, hubDB *db.Store, repoID string, res *CompareResult) {
+// hydrateCompareMutableState attaches fresh Postgres commit statuses (in one
+// batched query) and live repo tags onto a cached CompareResult so mutable
+// metadata is never stale.
+func hydrateCompareMutableState(ctx context.Context, tagsBySnap map[string][]string, hubDB *db.Store, repoID string, res *CompareResult) {
 	if res == nil || len(res.Commits) == 0 {
 		return
 	}
-	_, tagsBySnap, _ := listRepoTags(ctx, st)
+	var statusMap map[string][]db.CommitStatus
+	if hubDB != nil {
+		hashes := make([]string, len(res.Commits))
+		for i, c := range res.Commits {
+			hashes[i] = c.Hash
+		}
+		statusMap, _ = hubDB.ListCommitStatusesForSnapshots(ctx, repoID, hashes)
+	}
 	for i := range res.Commits {
 		res.Commits[i].Tags = tagsBySnap[res.Commits[i].Hash]
-		if hubDB != nil {
-			statuses, _ := hubDB.ListCommitStatuses(ctx, repoID, res.Commits[i].Hash)
-			res.Commits[i].Statuses = statuses
+		if statusMap != nil {
+			res.Commits[i].Statuses = statusMap[res.Commits[i].Hash]
 		}
 	}
 }

@@ -70,6 +70,7 @@ type Server struct {
 	shareLimiter  *shareRateLimiter
 	objCache      *byteLRU
 	compareCache  *compareLRU
+	metaCache     *repoMetaLRU
 }
 
 // New constructs a Hub Server.
@@ -262,6 +263,7 @@ func New(cfg Config) (*Server, error) {
 		shareLimiter:  newShareRateLimiter(20, time.Hour),
 		objCache:      newByteLRU(hubObjCacheMaxBytes, hubObjCacheMaxItems),
 		compareCache:  newCompareLRU(hubCompareCacheMaxItems, hubCompareCacheMaxBytes),
+		metaCache:     newRepoMetaLRU(hubMetaCacheMaxItems),
 	}
 	s.routes()
 	return s, nil
@@ -679,7 +681,7 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		browseErr = err.Error()
 		browse = &RepoBrowseState{Empty: true}
 	} else {
-		browse, err = browseRepoTree(r.Context(), st, rp.DefaultBranch, ref, dirPath, rules)
+		browse, err = s.browseRepoTree(r.Context(), st, rp, ref, dirPath, rules)
 		if err != nil {
 			browseErr = err.Error()
 			browse = &RepoBrowseState{Empty: true}
@@ -937,16 +939,24 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 	var tags []BrowseTag
 	if err == nil {
 		rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
-		branches, _ = listRepoBranches(r.Context(), st, rules)
-		tags, _, _ = listRepoTags(r.Context(), st)
-		snapHash := ref
-		if rf, _, rerr := manifest.ReadRef(r.Context(), st, ref); rerr == nil {
-			snapHash = rf.Snapshot
-		} else if tg, _, terr := manifest.ReadTag(r.Context(), st, ref); terr == nil {
-			snapHash = tg.Snapshot
-		}
-		if snapHash != "" {
-			commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp.ID, snapHash, 50)
+		meta, merr := s.getRepoMeta(r.Context(), st, rp)
+		if merr == nil {
+			branches = branchesFromRefs(meta.Branches, rules)
+			var tagsBySnap map[string][]string
+			tags, tagsBySnap = tagsFromRefs(meta.Tags)
+			snapHash := ref
+			if br, ok := meta.Branches[ref]; ok {
+				snapHash = br.Snapshot
+			} else if tg, ok := meta.Tags[ref]; ok {
+				snapHash = tg.Snapshot
+			} else if rf, _, rerr := manifest.ReadRef(r.Context(), st, ref); rerr == nil {
+				snapHash = rf.Snapshot
+			} else if tg, _, terr := manifest.ReadTag(r.Context(), st, ref); terr == nil {
+				snapHash = tg.Snapshot
+			}
+			if snapHash != "" && !meta.Encrypted {
+				commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp.ID, snapHash, 50, tagsBySnap)
+			}
 		}
 	}
 	starred := false
@@ -1007,7 +1017,9 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	var branches []BrowseBranch
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
-		branches, _ = listRepoBranches(r.Context(), st, rules)
+		if meta, merr := s.getRepoMeta(r.Context(), st, rp); merr == nil {
+			branches = branchesFromRefs(meta.Branches, rules)
+		}
 	}
 	starred := false
 	if u != nil {

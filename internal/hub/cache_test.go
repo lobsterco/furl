@@ -266,3 +266,81 @@ func TestCompareLRUClonesIsolatedPerRequestStateAndSkipsDegraded(t *testing.T) {
 		t.Fatal("degraded CompareResult must never be cached")
 	}
 }
+
+func TestRepoMetaLRUTTLWriteThroughInvalidationAndBatchedStatuses(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaLRU := newRepoMetaLRU(4)
+	wrapped := &cachedImmutableStore{base: fs, namespace: "repo-meta", metaCache: metaLRU}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if _, ok := metaLRU.Get("repo-meta"); !ok {
+		t.Fatal("expected metaLRU hit")
+	}
+	// Writing any refs/* key through cachedImmutableStore must invalidate metaCache immediately.
+	etag, err := wrapped.PutIfAbsent(ctx, "refs/heads/main", bytes.NewReader([]byte(`{"snapshot":"abc"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("PutIfAbsent on refs/heads/main did not invalidate metaCache")
+	}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if _, err := wrapped.CompareAndSwap(ctx, "refs/heads/main", etag, bytes.NewReader([]byte(`{"snapshot":"def"}`))); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("CompareAndSwap on refs/heads/main did not invalidate metaCache")
+	}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if err := wrapped.Delete(ctx, "refs/heads/main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("Delete on refs/heads/main did not invalidate metaCache")
+	}
+
+	// TTL expiry drops stale entries automatically.
+	metaLRU.Put("repo-ttl", cachedRepoMeta{Encrypted: true}, 5*time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+	if _, ok := metaLRU.Get("repo-ttl"); ok {
+		t.Fatal("expired metaLRU entry was still returned")
+	}
+
+	// Verify batched Postgres ListCommitStatusesForSnapshots returns grouped statuses in 1 query.
+	pg := db.OpenTestDB(t)
+	u, err := pg.CreateUser(ctx, db.CreateUserParams{
+		Handle:       "batcher",
+		Email:        "batcher@example.com",
+		PasswordHash: "pw",
+		DisplayName:  "Batcher",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := pg.CreateRepo(ctx, db.Repo{OwnerID: u.ID, Name: "batch-repo", Visibility: "public", StorageMode: "managed", DefaultBranch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap1", Context: "ci/a", State: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap1", Context: "ci/b", State: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap2", Context: "ci/a", State: "failure"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := pg.ListCommitStatusesForSnapshots(ctx, rp.ID, []string{"snap1", "snap2", "snap3"})
+	if err != nil {
+		t.Fatalf("ListCommitStatusesForSnapshots: %v", err)
+	}
+	if len(got["snap1"]) != 2 || len(got["snap2"]) != 1 || len(got["snap3"]) != 0 {
+		t.Fatalf("unexpected batched statuses: %+v", got)
+	}
+}

@@ -361,7 +361,8 @@ func computeMetricDeltas(oldMeta, newMeta map[string]string) []MetricDelta {
 // fresh Postgres commit statuses and live repo tags hydrated), and falls back
 // to parallel coalesced diff computation on miss.
 func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string) (*CompareResult, error) {
-	if isRepoEncrypted(ctx, st) {
+	meta, merr := s.getRepoMeta(ctx, st, rp)
+	if merr == nil && meta.Encrypted {
 		return &CompareResult{
 			BaseRef:     baseRef,
 			HeadRef:     headRef,
@@ -369,10 +370,29 @@ func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *d
 			MergeStatus: "encrypted",
 		}, nil
 	}
+	if merr != nil && isRepoEncrypted(ctx, st) {
+		return &CompareResult{
+			BaseRef:     baseRef,
+			HeadRef:     headRef,
+			Encrypted:   true,
+			MergeStatus: "encrypted",
+		}, nil
+	}
+	resolveSnap := func(ref string) (string, error) {
+		if merr == nil {
+			if b, ok := meta.Branches[ref]; ok {
+				return b.Snapshot, nil
+			}
+			if tg, ok := meta.Tags[ref]; ok {
+				return tg.Snapshot, nil
+			}
+		}
+		return resolveRefOrHash(ctx, st, ref)
+	}
 	baseSnap := baseSnapOverride
 	if baseSnap == "" {
 		var err error
-		baseSnap, err = resolveRefOrHash(ctx, st, baseRef)
+		baseSnap, err = resolveSnap(baseRef)
 		if err != nil {
 			return &CompareResult{BaseRef: baseRef, HeadRef: headRef, MergeStatus: "missing-branch"}, nil
 		}
@@ -380,19 +400,20 @@ func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *d
 	headSnap := headSnapOverride
 	if headSnap == "" {
 		var err error
-		headSnap, err = resolveRefOrHash(ctx, st, headRef)
+		headSnap, err = resolveSnap(headRef)
 		if err != nil {
 			return &CompareResult{BaseRef: baseRef, HeadRef: headRef, MergeStatus: "missing-branch"}, nil
 		}
 	}
+	_, tagsBySnap := tagsFromRefs(meta.Tags)
 	cacheKey := rp.ID + ":" + rp.OwnerHandle + "/" + rp.Name + ":" + baseSnap + ":" + headSnap
 	if s.compareCache != nil {
 		if hit, ok := s.compareCache.Get(cacheKey, baseRef, headRef); ok {
-			hydrateCompareMutableState(ctx, st, s.db, rp.ID, hit)
+			hydrateCompareMutableState(ctx, tagsBySnap, s.db, rp.ID, hit)
 			return hit, nil
 		}
 	}
-	res, err := computeCompareInner(ctx, st, s.db, rp, baseRef, headRef, baseSnap, headSnap, true)
+	res, err := computeCompareInner(ctx, st, s.db, rp, baseRef, headRef, baseSnap, headSnap, true, tagsBySnap)
 	if err != nil {
 		return nil, err
 	}
@@ -403,10 +424,10 @@ func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *d
 }
 
 func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string) (*CompareResult, error) {
-	return computeCompareInner(ctx, st, hubDB, rp, baseRef, headRef, baseSnapOverride, headSnapOverride, false)
+	return computeCompareInner(ctx, st, hubDB, rp, baseRef, headRef, baseSnapOverride, headSnapOverride, false, nil)
 }
 
-func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string, alreadyCheckedEncrypted bool) (*CompareResult, error) {
+func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string, alreadyCheckedEncrypted bool, tagsBySnap map[string][]string) (*CompareResult, error) {
 	res := &CompareResult{
 		BaseRef: baseRef,
 		HeadRef: headRef,
@@ -493,7 +514,7 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	if stopSnap == "" {
 		stopSnap = baseSnap
 	}
-	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp.ID, headSnap, stopSnap, 50)
+	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp.ID, headSnap, stopSnap, 50, tagsBySnap)
 	res.Commits = commits
 	if walkDegraded {
 		res.degraded = true
@@ -537,11 +558,14 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	return res, nil
 }
 
-func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repoID, headHash, stopHash string, limit int) ([]BrowseCommit, bool) {
+func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repoID, headHash, stopHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, bool) {
 	cur := headHash
 	seen := map[string]struct{}{}
-	_, tagsBySnap, _ := listRepoTags(ctx, st)
+	if tagsBySnap == nil {
+		_, tagsBySnap, _ = listRepoTags(ctx, st)
+	}
 	var out []BrowseCommit
+	var hashes []string
 	degraded := false
 	for cur != "" && cur != stopHash && len(out) < limit {
 		if _, dup := seen[cur]; dup {
@@ -553,7 +577,7 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 			degraded = true
 			break
 		}
-		statuses, _ := hubDB.ListCommitStatuses(ctx, repoID, cur)
+		hashes = append(hashes, cur)
 		out = append(out, BrowseCommit{
 			Hash:      cur,
 			ShortHash: shortHash(cur),
@@ -564,12 +588,18 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 			Signed:    snap.Signature != nil,
 			Tags:      tagsBySnap[cur],
 			Meta:      snap.Meta,
-			Statuses:  statuses,
 		})
 		if len(snap.Parents) == 0 {
 			break
 		}
 		cur = snap.Parents[0]
+	}
+	if hubDB != nil && len(hashes) > 0 {
+		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, repoID, hashes); serr == nil {
+			for i := range out {
+				out[i].Statuses = statusMap[out[i].Hash]
+			}
+		}
 	}
 	return out, degraded
 }

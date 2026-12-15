@@ -1110,6 +1110,37 @@ func (s *Store) ListCommitStatuses(ctx context.Context, repoID, snapshotHash str
 	return out, rows.Err()
 }
 
+// ListCommitStatusesForSnapshots fetches commit statuses for multiple snapshot
+// hashes in a single Postgres round-trip, avoiding N+1 queries on commit logs
+// and PR commit lists.
+func (s *Store) ListCommitStatusesForSnapshots(ctx context.Context, repoID string, snapshotHashes []string) (map[string][]CommitStatus, error) {
+	out := make(map[string][]CommitStatus)
+	if len(snapshotHashes) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, repo_id, snapshot_hash, context, state, description, target_url, creator_id, created_at, updated_at
+		FROM commit_statuses
+		WHERE repo_id = $1 AND snapshot_hash = ANY($2)
+		ORDER BY snapshot_hash ASC, context ASC
+	`, repoID, snapshotHashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cs CommitStatus
+		var creator *string
+		if err := rows.Scan(&cs.ID, &cs.RepoID, &cs.SnapshotHash, &cs.Context, &cs.State,
+			&cs.Description, &cs.TargetURL, &creator, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
+			return nil, err
+		}
+		cs.CreatorID = derefString(creator)
+		out[cs.SnapshotHash] = append(out[cs.SnapshotHash], cs)
+	}
+	return out, rows.Err()
+}
+
 // --- Pull Requests & Comments ---
 
 const prSelect = `
