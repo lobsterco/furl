@@ -400,7 +400,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
 </section>
 
 <!-- 60-SECOND PROVIDER RECIPES -->
-<section class="mx-auto max-w-6xl px-5 sm:px-8 pt-20">
+<section class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
   <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
     <div>
       <span class="inline-block rounded-full bg-[#2EC4B6]/25 border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
@@ -448,7 +448,7 @@ furl push</code></pre>
 
 <!-- FURL HUB -->
 <section id="hub" class="border-t-2 border-[#14213D] bg-[#FBF7EF]">
-  <div class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
+  <div class="mx-auto max-w-6xl px-5 sm:px-8 pt-20">
     <div class="rounded-2xl bg-[#14213D] text-[#FBF7EF] border-2 border-[#14213D] shadow-[6px_6px_0px_#2EC4B6] p-6 sm:p-8">
       <div class="grid lg:grid-cols-12 gap-10 items-center">
         <div class="lg:col-span-6 space-y-4">
@@ -464,11 +464,11 @@ furl push</code></pre>
           <div class="grid sm:grid-cols-2 gap-3 pt-1">
             <div class="rounded-xl bg-white/10 border border-white/10 p-4">
               <div class="font-display font-extrabold text-white">Semantic PRs</div>
-              <p class="mt-1 text-xs text-slate-300 leading-relaxed">Every pull request renders all 14 built-in semantic diff viewers — parquet, notebooks, images, safetensors, PDFs, SQLite, and more — with manifest-only 3-way merges.</p>
+              <p class="mt-1.5 text-xs text-slate-300 leading-relaxed">Every pull request renders all 14 built-in semantic diff viewers — parquet, notebooks, images, safetensors, PDFs, SQLite, and more — with manifest-only 3-way merges.</p>
             </div>
             <div class="rounded-xl bg-white/10 border border-white/10 p-4">
-              <div class="font-display font-extrabold text-white">Zero-signup shares</div>
-              <p class="mt-1 text-xs text-slate-300 leading-relaxed"><code class="font-mono text-[#FFD166]">furl diff --share</code> uploads an expiring visual diff and prints a <code class="font-mono text-[#FFD166]">hub.furl.sh/d/&lt;id&gt;</code> link — no account required.</p>
+              <div class="font-display font-extrabold text-white">Managed R2 or BYOBS</div>
+              <p class="mt-1.5 text-xs text-slate-300 leading-relaxed">Host repos on Hub-managed zero-egress R2 with direct-to-blob presigned transfers, or connect an existing S3, R2, or GCS bucket (read-only) and browse commits, manifests, and semantic diffs with zero data migration.</p>
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -484,7 +484,7 @@ furl push</code></pre>
           <pre class="rounded-xl bg-[#0F1A30] border-2 border-white/10 p-4 font-mono text-[11px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl login</span>
 logged in to hub.furl.sh as you
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl clone https://hub.furl.sh/org/project</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl clone https://hub.furl.sh/org/project &amp;&amp; cd project</span>
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl branch new exp-lr --here</span>
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl commit "tune lr" &amp;&amp; furl push</span>
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl pr create --title "Tune LR" --head exp-lr</span>

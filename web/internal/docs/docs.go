@@ -77,6 +77,10 @@ export R2_ACCOUNT_ID="<32-hex-account-id>"
 export R2_ACCESS_KEY_ID="<token-access-key-id>"
 export R2_SECRET_ACCESS_KEY="<token-secret-access-key>"
 
+# Bind the existing local demo/ repo to R2 and push:
+furl remote add origin r2://my-bucket/my-project && furl push
+
+# Or initialize a brand-new encrypted repo:
 furl init r2://my-bucket/my-project --encrypt
 furl status
 furl commit "initial snapshot"

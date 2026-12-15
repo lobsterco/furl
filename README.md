@@ -109,7 +109,7 @@ furl watch --json                              # poll watermarked push events
 
 ```sh
 furl login                                      # device-code flow (or --token / --username)
-furl clone https://hub.furl.sh/org/project      # Hub remote; data plane goes direct to blob storage
+furl clone https://hub.furl.sh/org/project && cd project   # Hub remote; data plane goes direct to blob storage
 furl branch new exp-1 --here
 # edit files...
 furl commit "tune lr" && furl push

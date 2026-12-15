@@ -181,7 +181,8 @@ func TestHomeAndQuickstartGTMContent(t *testing.T) {
 		"safetensors",
 		"npy/npz",
 		"https://hub.furl.sh",
-		"furl diff --share",
+		"Managed R2 or BYOBS",
+		"furl diff main exp-lr --share",
 	} {
 		if !strings.Contains(homeBody, want) {
 			t.Fatalf("GET / missing %q", want)
@@ -205,6 +206,8 @@ func TestHomeAndQuickstartGTMContent(t *testing.T) {
 	for _, want := range []string{
 		"furl init",
 		"furl branch new exp-1",
+		"furl remote add origin r2://my-bucket/my-project",
+		"furl init r2://my-bucket/my-project --encrypt",
 		"furl diff --web",
 		`furl shell-init zsh`,
 		"furl login",
