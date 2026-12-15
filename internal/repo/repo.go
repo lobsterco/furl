@@ -956,11 +956,13 @@ func (r *Repo) LogWithOptions(ctx context.Context, limit int, verify bool) ([]Lo
 
 // VerifyReport describes the signature verification outcome for one snapshot.
 type VerifyReport struct {
-	Snapshot    string `json:"snapshot"`
-	Author      string `json:"author"`
-	AuthorName  string `json:"author_name,omitempty"`
-	AuthorEmail string `json:"author_email,omitempty"`
-	Message     string `json:"message"`
+	Snapshot                 string `json:"snapshot"`
+	Author                   string `json:"author"`
+	AuthorName               string `json:"author_name,omitempty"`
+	AuthorEmail              string `json:"author_email,omitempty"`
+	Message                  string `json:"message"`
+	AllowedSigners           int    `json:"allowed_signers,omitempty"`
+	AllowedSignersConfigured bool   `json:"-"`
 	furlcrypto.VerifyResult
 }
 
@@ -989,13 +991,28 @@ func (r *Repo) Verify(ctx context.Context, ref string) (*VerifyReport, error) {
 	}
 	vr := snap.Verify(allowed)
 	return &VerifyReport{
-		Snapshot:     snapHash,
-		Author:       snap.DisplayAuthor(),
-		AuthorName:   snap.AuthorName,
-		AuthorEmail:  snap.AuthorEmail,
-		Message:      snap.Message,
-		VerifyResult: vr,
+		Snapshot:                 snapHash,
+		Author:                   snap.DisplayAuthor(),
+		AuthorName:               snap.AuthorName,
+		AuthorEmail:              snap.AuthorEmail,
+		Message:                  snap.Message,
+		AllowedSigners:           len(allowed),
+		AllowedSignersConfigured: r.hasAllowedSignersFile(),
+		VerifyResult:             vr,
 	}, nil
+}
+
+func (r *Repo) hasAllowedSignersFile() bool {
+	cfg := r.Config()
+	for _, p := range []string{filepath.Join(r.Dir, ".furl", "allowed_signers"), cfg.AllowedSignersFile} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Repo) loadAllowedSigners() ([]furlcrypto.AllowedSigner, error) {
@@ -1057,8 +1074,10 @@ func (r *Repo) ListDir(ctx context.Context, ref, dirPrefix string) ([]DirEntryLi
 			}
 			status := "remote"
 			if checkDisk && matcher.Match(e.Path) {
-				if _, statErr := os.Lstat(joinRepo(r.Dir, e.Path)); statErr == nil {
-					status = "local"
+				if abs, jerr := safeJoinRepo(r.Dir, e.Path); jerr == nil {
+					if _, statErr := os.Lstat(abs); statErr == nil {
+						status = "local"
+					}
 				}
 			}
 			return []DirEntryListing{{
@@ -1101,8 +1120,10 @@ func (r *Repo) ListDir(ctx context.Context, ref, dirPrefix string) ([]DirEntryLi
 		}
 		status := "remote"
 		if checkDisk && matcher.Match(e.Path) {
-			if _, statErr := os.Lstat(joinRepo(r.Dir, e.Path)); statErr == nil {
-				status = "local"
+			if abs, jerr := safeJoinRepo(r.Dir, e.Path); jerr == nil {
+				if _, statErr := os.Lstat(abs); statErr == nil {
+					status = "local"
+				}
 			}
 		}
 		files = append(files, DirEntryListing{
@@ -1166,8 +1187,10 @@ func (r *Repo) ListFiles(ctx context.Context, ref, prefix string) ([]FileListing
 		}
 		isLocal := false
 		if checkDisk && matcher.Match(e.Path) {
-			if _, statErr := os.Lstat(joinRepo(r.Dir, e.Path)); statErr == nil {
-				isLocal = true
+			if abs, jerr := safeJoinRepo(r.Dir, e.Path); jerr == nil {
+				if _, statErr := os.Lstat(abs); statErr == nil {
+					isLocal = true
+				}
 			}
 		}
 		out = append(out, FileListing{

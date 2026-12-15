@@ -165,7 +165,7 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDemoFile(t, dir, "notes.custom", "v2\n")
-	diffOut := mustFurl(t, bin, dir, []string{"PATH=" + pluginDir + string(os.PathListSeparator) + os.Getenv("PATH")}, "diff", "--json")
+	diffOut := mustFurl(t, bin, dir, []string{"PATH=" + pluginDir + string(os.PathListSeparator) + os.Getenv("PATH"), "FURL_ALLOW_DIFF_PLUGINS=1"}, "diff", "--json")
 	var report struct {
 		From  string `json:"from"`
 		To    string `json:"to"`
@@ -434,6 +434,16 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 	sepDiff := mustFurl(t, bin, root, env, "diff", "before-del", "--", "services/fleet/app.go")
 	if !strings.Contains(sepDiff, "D services/fleet/app.go") {
 		t.Fatalf("diff <old-ref> -- <path> = %q", sepDiff)
+	}
+
+	// A cryptographically valid signature from a principal not listed in
+	// allowed_signers must make `furl verify` exit non-zero.
+	mustFurl(t, bin, root, env, "identity", "set", "--email", "other@furl.sh")
+	writeDemoFile(t, root, "other.txt", "untrusted principal\n")
+	mustFurl(t, bin, root, env, "commit", "-S", "untrusted principal", "other.txt")
+	vOut, vErrOut, vErr := runFurl(t, bin, root, env, "verify", "HEAD")
+	if vErr == nil || !strings.Contains(vOut+vErrOut, "not trusted") {
+		t.Fatalf("verify with untrusted allowed_signers should fail, err=%v out=%q stderr=%q", vErr, vOut, vErrOut)
 	}
 }
 

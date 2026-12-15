@@ -72,7 +72,7 @@ func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Sto
 		if err != nil {
 			return nil, err
 		}
-		tok := config.LookupHubToken(ref.Host)
+		tok := config.LookupHubToken(ref.BaseURL)
 		st, err := store.NewHub(uri, tok, nil)
 		if err != nil {
 			return nil, err

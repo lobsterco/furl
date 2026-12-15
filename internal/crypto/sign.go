@@ -11,7 +11,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -135,7 +137,7 @@ func VerifyPayload(payload []byte, sig *Signature, allowed []AllowedSigner, expe
 		}
 		keyMatched = true
 		matchedPrincipals = append(matchedPrincipals, entry.Principals...)
-		if expectedPrincipal == "" || principalMatches(entry.Principals, expectedPrincipal) {
+		if expectedPrincipal != "" && principalMatches(entry.Principals, expectedPrincipal) {
 			res.Trusted = true
 		}
 	}
@@ -143,6 +145,8 @@ func VerifyPayload(payload []byte, sig *Signature, allowed []AllowedSigner, expe
 	switch {
 	case res.Trusted:
 		res.Reason = "good trusted signature"
+	case expectedPrincipal == "":
+		res.Reason = "valid signature, but no expected principal was provided to evaluate trust"
 	case keyMatched:
 		res.Reason = fmt.Sprintf("valid signature, but key principals %v do not match author %q", matchedPrincipals, expectedPrincipal)
 	default:
@@ -195,8 +199,38 @@ func ParseAllowedSigners(text string) ([]AllowedSigner, error) {
 		rest := strings.Trim(line[idx+1:], " \t")
 		// Optional options field (e.g. namespaces="git") sits before key type.
 		if !looksLikeSSHKeyType(rest) {
-			if idx2 := strings.IndexAny(rest, " \t"); idx2 >= 0 {
-				rest = strings.Trim(rest[idx2+1:], " \t")
+			var optFields []string
+			for i := 0; i < 16 && !looksLikeSSHKeyType(rest); i++ {
+				field, keyPart := splitFirstOptionField(rest)
+				if field == "" {
+					break
+				}
+				optFields = append(optFields, field)
+				next := strings.Trim(keyPart, " \t")
+				if next == rest {
+					break
+				}
+				rest = next
+			}
+			namespaces, hasNamespaces, validBefore, hasValidBefore, validAfter, hasValidAfter := parseAllowedSignerOptions(strings.Join(optFields, ","))
+			if hasNamespaces {
+				nsOK := false
+				for _, ns := range namespaces {
+					if ns == SSHSigNamespace {
+						nsOK = true
+						break
+					}
+				}
+				if !nsOK {
+					continue
+				}
+			}
+			now := time.Now().UTC()
+			if hasValidBefore && !now.Before(validBefore) {
+				continue
+			}
+			if hasValidAfter && now.Before(validAfter) {
+				continue
 			}
 		}
 		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(rest))
@@ -223,6 +257,117 @@ func looksLikeSSHKeyType(s string) bool {
 		strings.HasPrefix(s, "ecdsa-sha2-") ||
 		strings.HasPrefix(s, "sk-ssh-") ||
 		strings.HasPrefix(s, "sk-ecdsa-")
+}
+
+func splitFirstOptionField(s string) (field, rest string) {
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			inQuote = !inQuote
+		case ' ', '\t':
+			if !inQuote {
+				return s[:i], strings.TrimLeft(s[i:], " \t")
+			}
+		}
+	}
+	return s, ""
+}
+
+func splitQuotedCommaList(s string) []string {
+	var parts []string
+	start := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			inQuote = !inQuote
+		case ',':
+			if !inQuote {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func unquoteOptionValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		if s, err := strconv.Unquote(v); err == nil {
+			return s
+		}
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+func parseAllowedSignerTime(v string) (time.Time, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		"20060102Z",
+		"200601021504Z",
+		"20060102150405Z",
+		"20060102",
+		"200601021504",
+		"20060102150405",
+		time.RFC3339,
+	} {
+		if t, err := time.ParseInLocation(layout, v, time.UTC); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// maxAllowedSignerTime is used as a fail-closed valid-after value when the
+// option cannot be parsed: every "now" is before it, so the key is skipped.
+var maxAllowedSignerTime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
+func parseAllowedSignerOptions(opt string) (namespaces []string, hasNamespaces bool, validBefore time.Time, hasValidBefore bool, validAfter time.Time, hasValidAfter bool) {
+	for _, part := range splitQuotedCommaList(opt) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = unquoteOptionValue(v)
+		switch k {
+		case "namespaces":
+			hasNamespaces = true
+			for _, ns := range strings.Split(v, ",") {
+				if ns = strings.TrimSpace(ns); ns != "" {
+					namespaces = append(namespaces, ns)
+				}
+			}
+		case "valid-before":
+			hasValidBefore = true
+			if t, ok := parseAllowedSignerTime(v); ok {
+				validBefore = t
+			} else {
+				// Fail closed when the expiry cannot be parsed.
+				validBefore = time.Unix(0, 0)
+			}
+		case "valid-after":
+			hasValidAfter = true
+			if t, ok := parseAllowedSignerTime(v); ok {
+				validAfter = t
+			} else {
+				// Fail closed when the start time cannot be parsed.
+				validAfter = maxAllowedSignerTime
+			}
+		}
+	}
+	return namespaces, hasNamespaces, validBefore, hasValidBefore, validAfter, hasValidAfter
 }
 
 func principalMatches(principals []string, target string) bool {

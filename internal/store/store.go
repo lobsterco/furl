@@ -216,6 +216,9 @@ func ValidateRefName(name string) error {
 	if name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
 		return ErrInvalidKey
 	}
+	if strings.ContainsRune(name, '\\') {
+		return ErrInvalidKey
+	}
 	for _, r := range name {
 		if r <= ' ' || r == 0x7f {
 			return ErrInvalidKey

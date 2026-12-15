@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -72,34 +73,78 @@ func Extract(path string) string {
 
 // Config controls adapter selection.
 type Config struct {
-	// Commands maps a glob to an explicit plugin executable.
+	// Commands maps a glob to an explicit plugin executable or builtin:<name>.
 	Commands map[string]string
 	// Timeout bounds one plugin invocation.
 	Timeout time.Duration
+	// AllowPlugins permits executing external adapter executables named
+	// explicitly in Commands. Repo-tracked configuration must only enable this
+	// when explicitly trusted by the user.
+	AllowPlugins bool
+	// AllowPathPlugins permits auto-discovering furl-diff-<ext> executables on
+	// PATH. Repo-tracked configuration must only enable this when explicitly
+	// trusted by the user; user-local config alone never enables it.
+	AllowPathPlugins bool
+}
+
+// IsBuiltinAdapter reports whether name is one of furl's compiled-in adapters.
+func IsBuiltinAdapter(name string) bool {
+	_, ok := builtinAdapters()[strings.TrimPrefix(name, "builtin:")]
+	return ok
+}
+
+// builtinCommand resolves cmd when it names a built-in adapter either as
+// "builtin:<name>" or as a bare built-in adapter name.
+func builtinCommand(cmd string) (name string, fn AdapterFunc, ok bool) {
+	if strings.HasPrefix(cmd, "builtin:") {
+		name = strings.TrimPrefix(cmd, "builtin:")
+		fn, ok = builtinAdapters()[name]
+		return name, fn, ok
+	}
+	if fn, found := builtinAdapters()[cmd]; found {
+		return cmd, fn, true
+	}
+	return "", nil, false
 }
 
 // Resolve chooses the adapter for path. It returns either a built-in function
-// or the plugin executable path.
+// or the plugin executable path. Commands are evaluated in sorted pattern order
+// so resolution is deterministic regardless of Go map iteration order.
 func Resolve(path string, cfg Config) (name string, fn AdapterFunc, plugin string, builtin bool) {
-	for pattern, cmd := range cfg.Commands {
+	patterns := make([]string, 0, len(cfg.Commands))
+	for pattern := range cfg.Commands {
+		patterns = append(patterns, pattern)
+	}
+	sort.Strings(patterns)
+	for _, pattern := range patterns {
+		cmd := cfg.Commands[pattern]
+		match, _ := filepath.Match(pattern, filepath.Base(path))
 		if strings.HasPrefix(cmd, "builtin:") {
-			bname := strings.TrimPrefix(cmd, "builtin:")
-			if match, _ := filepath.Match(pattern, filepath.Base(path)); match {
-				if f, ok := builtinAdapters()[bname]; ok {
+			if match {
+				if bname, f, ok := builtinCommand(cmd); ok {
 					return bname, f, "", true
 				}
 			}
 			continue
 		}
-		if match, _ := filepath.Match(pattern, filepath.Base(path)); match {
-			return filepath.Base(cmd), nil, cmd, false
+		if !match {
+			continue
 		}
+		if bname, f, ok := builtinCommand(cmd); ok {
+			return bname, f, "", true
+		}
+		if !cfg.AllowPlugins {
+			continue
+		}
+		return filepath.Base(cmd), nil, cmd, false
 	}
 
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
-	if ext != "" {
-		if exe, err := exec.LookPath("furl-diff-" + ext); err == nil {
-			return "furl-diff-" + ext, nil, exe, false
+	if cfg.AllowPathPlugins {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+		if ext != "" {
+			if exe, err := exec.LookPath("furl-diff-" + ext); err == nil {
+				return "furl-diff-" + ext, nil, exe, false
+			}
 		}
 	}
 

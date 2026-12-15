@@ -394,7 +394,8 @@ func TestPluginDiscoveryAndFallback(t *testing.T) {
 
 	target := write(t, dir, "file.custom", "hello")
 
-	name, fn, plugin, builtin := Resolve(target, Config{})
+	cfg := Config{AllowPlugins: true, AllowPathPlugins: true}
+	name, fn, plugin, builtin := Resolve(target, cfg)
 	if builtin || plugin == "" {
 		t.Fatalf("expected external plugin, got name=%q builtin=%v", name, builtin)
 	}
@@ -409,7 +410,7 @@ func TestPluginDiscoveryAndFallback(t *testing.T) {
 	}
 
 	brokenTarget := write(t, dir, "file.broken", "data")
-	_, _, brokenPlugin, _ := Resolve(brokenTarget, Config{})
+	_, _, brokenPlugin, _ := Resolve(brokenTarget, cfg)
 	if brokenPlugin == "" {
 		t.Fatal("expected broken plugin to be discovered")
 	}

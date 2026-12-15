@@ -171,20 +171,29 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 		}
 		if !opts.DryRun {
 			if cp.theirs.Old != nil {
-				dst := filepath.Join(mergeRoot, "base", filepath.FromSlash(cp.theirs.Path))
+				dst, err := safeJoinRepo(filepath.Join(mergeRoot, "base"), cp.theirs.Path)
+				if err != nil {
+					return nil, err
+				}
 				if err := r.writeEntryFile(ctx, dst, *cp.theirs.Old); err != nil {
 					return nil, err
 				}
 				c.BaseFile = dst
 			}
 			if cp.theirs.New != nil {
-				dst := filepath.Join(mergeRoot, "theirs", filepath.FromSlash(cp.theirs.Path))
+				dst, err := safeJoinRepo(filepath.Join(mergeRoot, "theirs"), cp.theirs.Path)
+				if err != nil {
+					return nil, err
+				}
 				if err := r.writeEntryFile(ctx, dst, *cp.theirs.New); err != nil {
 					return nil, err
 				}
 				c.TheirsFile = dst
 			}
-			oursDisk := joinRepo(r.Dir, cp.theirs.Path)
+			oursDisk, err := safeJoinRepo(r.Dir, cp.theirs.Path)
+			if err != nil {
+				return nil, err
+			}
 			if _, statErr := os.Lstat(oursDisk); statErr == nil {
 				c.OursFile = oursDisk
 			}
@@ -264,7 +273,11 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 					continue
 				}
 				matchedAny = true
-				if err := r.writeEntryFile(ctx, joinRepo(r.Dir, e.Path), e); err != nil {
+				dst, err := safeJoinRepo(r.Dir, e.Path)
+				if err != nil {
+					return nil, err
+				}
+				if err := r.writeEntryFile(ctx, dst, e); err != nil {
 					return nil, err
 				}
 				if !matcher.Match(e.Path) {
@@ -279,7 +292,11 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 				}
 				if _, stillThere := theirsMap[p]; !stillThere {
 					matchedAny = true
-					removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, p))
+					abs, err := safeJoinRepo(r.Dir, p)
+					if err != nil {
+						return nil, err
+					}
+					removeFileAndEmptyParents(r.Dir, abs)
 					applied[p] = true
 				}
 			}
@@ -394,9 +411,17 @@ func (r *Repo) setPendingOverride(ov workspace.ManifestOverride) {
 func (r *Repo) applyChangeToDisk(ctx context.Context, ch manifest.FileChange) error {
 	switch ch.Kind {
 	case manifest.ChangeAdded, manifest.ChangeModified:
-		return r.writeEntryFile(ctx, joinRepo(r.Dir, ch.Path), *ch.New)
+		dst, err := safeJoinRepo(r.Dir, ch.Path)
+		if err != nil {
+			return err
+		}
+		return r.writeEntryFile(ctx, dst, *ch.New)
 	case manifest.ChangeDeleted:
-		removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, ch.Path))
+		abs, err := safeJoinRepo(r.Dir, ch.Path)
+		if err != nil {
+			return err
+		}
+		removeFileAndEmptyParents(r.Dir, abs)
 		return nil
 	default:
 		return nil

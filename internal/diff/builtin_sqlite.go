@@ -4,26 +4,45 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
 )
+
+const sqliteInspectTimeout = 2 * time.Second
 
 type sqliteSchema struct {
 	tables map[string]string
 	counts map[string]int64
 }
 
-func inspectSQLite(path string) (*sqliteSchema, error) {
+func sqliteReadOnlyURI(path string) string {
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
+	return u.String()
+}
+
+func quoteSQLiteIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func inspectSQLite(ctx context.Context, path string) (*sqliteSchema, error) {
 	out := &sqliteSchema{tables: map[string]string{}, counts: map[string]int64{}}
 	if path == "" {
 		return out, nil
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqliteReadOnlyURI(path))
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	qctx, cancel := context.WithTimeout(ctx, sqliteInspectTimeout)
+	defer cancel()
+
+	rows, err := db.QueryContext(qctx, `SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		return nil, err
 	}
@@ -37,12 +56,16 @@ func inspectSQLite(path string) (*sqliteSchema, error) {
 		out.tables[name] = ddl
 		names = append(names, name)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
 	_ = rows.Close()
 
 	sort.Strings(names)
 	for _, name := range names {
 		var n int64
-		if err := db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %q`, name)).Scan(&n); err == nil {
+		if err := db.QueryRowContext(qctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, quoteSQLiteIdent(name))).Scan(&n); err == nil {
 			out.counts[name] = n
 		}
 	}
@@ -52,11 +75,11 @@ func inspectSQLite(path string) (*sqliteSchema, error) {
 // SQLiteAdapter compares table schemas and row counts, and samples row-level
 // changes for small tables.
 func SQLiteAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (*FileDiff, error) {
-	before, err := inspectSQLite(oldPath)
+	before, err := inspectSQLite(ctx, oldPath)
 	if err != nil {
 		return nil, err
 	}
-	after, err := inspectSQLite(newPath)
+	after, err := inspectSQLite(ctx, newPath)
 	if err != nil {
 		return nil, err
 	}

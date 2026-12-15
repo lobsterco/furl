@@ -215,6 +215,22 @@ func (h *Hub) signObject(ctx context.Context, endpoint, key string) (PresignedRe
 	if strings.HasPrefix(pr.URL, "/") {
 		pr.URL = h.ref.BaseURL + pr.URL
 	}
+	u, err := url.Parse(pr.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return PresignedRequest{}, fmt.Errorf("store: hub returned unsafe presigned url %q", pr.URL)
+	}
+	expectedMethod := http.MethodPut
+	if strings.HasSuffix(endpoint, "/sign-get") {
+		expectedMethod = http.MethodGet
+	}
+	method := strings.ToUpper(strings.TrimSpace(pr.Method))
+	if method == "" {
+		method = expectedMethod
+	}
+	if method != expectedMethod {
+		return PresignedRequest{}, fmt.Errorf("store: hub returned unexpected presigned method %q for %s", pr.Method, endpoint)
+	}
+	pr.Method = method
 	return pr, nil
 }
 
@@ -346,8 +362,10 @@ func (h *Hub) GetRange(ctx context.Context, key string, offset, length int64) (i
 		return resp.Body, nil
 	}
 	if resp.StatusCode == http.StatusOK {
-		// Some servers return 200 for full-body responses; slice to requested range.
-		data, rerr := io.ReadAll(resp.Body)
+		// Some servers return 200 for full-body responses; slice to requested
+		// range after bounding how much of the body we are willing to buffer.
+		const maxRangeFullBodyBytes = 64 << 20
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRangeFullBodyBytes))
 		_ = resp.Body.Close()
 		if rerr != nil {
 			return nil, rerr

@@ -84,6 +84,47 @@ type Built struct {
 	Leaves   []Leaf
 }
 
+// ValidateEntryPath rejects repo-relative paths that would escape the
+// checkout, reference reserved metadata directories, or use non-portable
+// separators. Only the explicitly tracked repository configuration under
+// .furl/ (.furl/views/**, .furl/diff.toml, .furl/allowed_signers) is allowed.
+func ValidateEntryPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("manifest: invalid entry path %q: empty path", p)
+	}
+	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+		return fmt.Errorf("manifest: invalid entry path %q: leading or trailing slash", p)
+	}
+	if strings.ContainsRune(p, '\\') || strings.ContainsRune(p, 0) {
+		return fmt.Errorf("manifest: invalid entry path %q: forbidden character", p)
+	}
+	segments := strings.Split(p, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("manifest: invalid entry path %q: invalid path segment", p)
+		}
+	}
+	first := strings.ToLower(segments[0])
+	if first == ".git" {
+		return fmt.Errorf("manifest: invalid entry path %q: .git is reserved", p)
+	}
+	if first == ".furl" {
+		if len(segments) == 1 {
+			return fmt.Errorf("manifest: invalid entry path %q: .furl is reserved", p)
+		}
+		rel := strings.Join(segments[1:], "/")
+		switch {
+		case len(segments) == 2 && (segments[1] == "diff.toml" || segments[1] == "allowed_signers"):
+			return nil
+		case len(segments) >= 3 && strings.EqualFold(segments[1], "views"):
+			return nil
+		default:
+			return fmt.Errorf("manifest: invalid entry path %q: .furl/%s is not tracked", p, rel)
+		}
+	}
+	return nil
+}
+
 // Encode renders a manifest as canonical JSON.
 func Encode(m Manifest) ([]byte, error) {
 	if m.Entries == nil {
@@ -103,6 +144,23 @@ func Decode(data []byte) (*Manifest, error) {
 	}
 	if m.Version != Version {
 		return nil, fmt.Errorf("manifest: unsupported version %d", m.Version)
+	}
+	for _, e := range m.Entries {
+		if err := ValidateEntryPath(e.Path); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range m.Pages {
+		if p.FirstPath != "" {
+			if err := ValidateEntryPath(p.FirstPath); err != nil {
+				return nil, err
+			}
+		}
+		if p.LastPath != "" && p.LastPath != "\xff" {
+			if err := ValidateEntryPath(p.LastPath); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return &m, nil
 }
@@ -136,8 +194,8 @@ func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error)
 
 	var totalBytes int64
 	for i, e := range sorted {
-		if e.Path == "" {
-			return nil, fmt.Errorf("manifest: empty path")
+		if err := ValidateEntryPath(e.Path); err != nil {
+			return nil, err
 		}
 		if i > 0 && sorted[i-1].Path == e.Path {
 			return nil, fmt.Errorf("manifest: duplicate path %q", e.Path)

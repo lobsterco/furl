@@ -59,7 +59,7 @@ Without --token or --username, starts a browser device-code login flow.
 		if err != nil {
 			return fmt.Errorf("login: verify token against %s: %w", baseURL, err)
 		}
-		if err := furlconfig.SaveHubCredential(hostKey, tok, handle); err != nil {
+		if err := furlconfig.SaveHubCredential(baseURL, tok, handle); err != nil {
 			return err
 		}
 		fmt.Printf("logged in to %s as %s\n", hostKey, handle)
@@ -71,11 +71,20 @@ Without --token or --username, starts a browser device-code login flow.
 		pw := *passwordFlag
 		if pw == "" {
 			fmt.Fprintf(os.Stderr, "Password for %s@%s: ", user, hostKey)
-			line, rerr := bufio.NewReader(os.Stdin).ReadString('\n')
-			if rerr != nil && rerr != io.EOF {
-				return rerr
+			if isTerminal(os.Stdin) {
+				line, rerr := readTerminalPassword(os.Stdin)
+				fmt.Fprintln(os.Stderr)
+				if rerr != nil {
+					return rerr
+				}
+				pw = line
+			} else {
+				line, rerr := bufio.NewReader(os.Stdin).ReadString('\n')
+				if rerr != nil && rerr != io.EOF {
+					return rerr
+				}
+				pw = strings.TrimRight(line, "\r\n")
 			}
-			pw = strings.TrimRight(line, "\r\n")
 		}
 		if pw == "" {
 			return fmt.Errorf("login: password cannot be empty")
@@ -92,7 +101,7 @@ Without --token or --username, starts a browser device-code login flow.
 		if err != nil {
 			return err
 		}
-		if err := furlconfig.SaveHubCredential(hostKey, tok, handle); err != nil {
+		if err := furlconfig.SaveHubCredential(baseURL, tok, handle); err != nil {
 			return err
 		}
 		fmt.Printf("logged in to %s as %s\n", hostKey, handle)
@@ -151,7 +160,7 @@ Without --token or --username, starts a browser device-code login flow.
 		if pending {
 			continue
 		}
-		if err := furlconfig.SaveHubCredential(hostKey, tok, handle); err != nil {
+		if err := furlconfig.SaveHubCredential(baseURL, tok, handle); err != nil {
 			return err
 		}
 		fmt.Printf("logged in to %s as %s\n", hostKey, handle)
@@ -207,7 +216,7 @@ func cmdWhoami(args []string) error {
 	if err != nil {
 		return err
 	}
-	tok := furlconfig.LookupHubToken(hostKey)
+	tok := furlconfig.LookupHubToken(baseURL)
 	if tok == "" {
 		return fmt.Errorf("not logged in to %s (run `furl login %s`)", hostKey, hostKey)
 	}

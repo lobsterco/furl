@@ -39,3 +39,33 @@ func TestHubCredentialsRoundTrip(t *testing.T) {
 		t.Fatalf("LookupHubToken after delete = %q, want empty", got)
 	}
 }
+
+func TestHubCredentialsNotSentOverPlaintextHTTP(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "credentials.json")
+	t.Setenv("FURL_CREDENTIALS_FILE", p)
+	t.Setenv("FURL_HUB_TOKEN", "")
+
+	if err := SaveHubCredential("https://hub.furl.sh", "furl_https_secret", "taylor"); err != nil {
+		t.Fatal(err)
+	}
+	if got := LookupHubToken("https://hub.furl.sh"); got != "furl_https_secret" {
+		t.Fatalf("https lookup = %q, want token", got)
+	}
+	if got := LookupHubToken("hub.furl.sh"); got != "furl_https_secret" {
+		t.Fatalf("host-only default https lookup = %q, want token", got)
+	}
+	if got := LookupHubToken("http://hub.furl.sh"); got != "" {
+		t.Fatalf("https token leaked over http: %q", got)
+	}
+
+	// Loopback http is allowed for local development.
+	if err := SaveHubCredential("http://127.0.0.1:8080", "local_secret", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if got := LookupHubToken("http://127.0.0.1:8080"); got != "local_secret" {
+		t.Fatalf("loopback http lookup = %q, want local_secret", got)
+	}
+	if got := LookupHubToken("http://localhost:8080"); got != "" {
+		t.Fatalf("unrelated loopback host returned token: %q", got)
+	}
+}

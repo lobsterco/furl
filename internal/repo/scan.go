@@ -64,8 +64,10 @@ func (r *Repo) IsIgnored(relPath string) (bool, error) {
 	if rel == "" || rel == "." {
 		return false, nil
 	}
-	if fi, statErr := os.Lstat(joinRepo(r.Dir, rel)); statErr == nil && fi.IsDir() {
-		return ignore.MatchDir(rel), nil
+	if abs, err := safeJoinRepo(r.Dir, rel); err == nil {
+		if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
+			return ignore.MatchDir(rel), nil
+		}
 	}
 	return ignore.Match(rel), nil
 }
@@ -737,8 +739,26 @@ func matcherFor(root string, spec view.ViewSpec) (*view.Matcher, error) {
 	return view.NewMatcher(root, spec)
 }
 
-func joinRepo(root, rel string) string {
-	return filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
+// safeJoinRepo joins a validated repo-relative entry path under root and
+// verifies the result stays strictly inside root.
+func safeJoinRepo(root, rel string) (string, error) {
+	if err := manifest.ValidateEntryPath(rel); err != nil {
+		return "", err
+	}
+	if root == "" {
+		return "", fmt.Errorf("repo: cannot join %q with empty root", rel)
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	rootAbs = filepath.Clean(rootAbs)
+	target := filepath.Join(rootAbs, filepath.FromSlash(rel))
+	r, err := filepath.Rel(rootAbs, target)
+	if err != nil || r == "." || r == ".." || filepath.IsAbs(r) || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("repo: path %q escapes root", rel)
+	}
+	return target, nil
 }
 
 // entryFromCache rebuilds a manifest entry from a stat-cache row.

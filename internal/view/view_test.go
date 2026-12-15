@@ -91,6 +91,31 @@ func TestAdHocIncludeAndExclude(t *testing.T) {
 	}
 }
 
+func TestInvalidViewNamesAndIncludesRejected(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"", ".", "..", "../evil", "a/b", `a\b`, "nul\x00", "bad..name"} {
+		if err := ValidateViewName(name); err == nil {
+			t.Fatalf("ValidateViewName(%q) = nil, want error", name)
+		}
+		if p := ViewPath(root, name); p != "" {
+			t.Fatalf("ViewPath(%q) = %q, want empty", name, p)
+		}
+	}
+	if err := ValidateViewName("default"); err != nil {
+		t.Fatalf("ValidateViewName(default) = %v", err)
+	}
+
+	// @include with a traversal name must be rejected.
+	writeView(t, root, "evil", "@include ../../../etc/passwd\n")
+	if _, err := NewMatcher(root, ViewSpec{Views: []string{"evil"}}); !errors.Is(err, ErrInvalidViewName) {
+		t.Fatalf("traversal @include: want ErrInvalidViewName, got %v", err)
+	}
+	// View names in a spec must also be validated.
+	if _, err := NewMatcher(root, ViewSpec{Views: []string{"../evil"}}); !errors.Is(err, ErrInvalidViewName) {
+		t.Fatalf("traversal view spec: want ErrInvalidViewName, got %v", err)
+	}
+}
+
 func TestSpecExpandAndShrink(t *testing.T) {
 	s := FullSpec()
 	s.Shrink("data/**")

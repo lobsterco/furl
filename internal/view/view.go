@@ -16,8 +16,9 @@ import (
 
 // Sentinel errors.
 var (
-	ErrViewNotFound = errors.New("view: not found")
-	ErrViewCycle    = errors.New("view: include cycle")
+	ErrViewNotFound    = errors.New("view: not found")
+	ErrViewCycle       = errors.New("view: include cycle")
+	ErrInvalidViewName = errors.New("view: invalid name")
 )
 
 // ViewSpec is a checkout's materialized scope, persisted in checkout.json.
@@ -89,19 +90,47 @@ type Matcher struct {
 // ViewsDir is the tracked view directory inside a repository.
 func ViewsDir(root string) string { return filepath.Join(root, ".furl", "views") }
 
-// ViewPath resolves a named view file.
+// ValidateViewName rejects view names that are empty, contain path
+// separators, or could escape the .furl/views directory.
+func ValidateViewName(name string) error {
+	if name == "" || name == "." || name == ".." ||
+		strings.Contains(name, "..") ||
+		strings.ContainsAny(name, `/\`) ||
+		strings.ContainsRune(name, 0) {
+		return fmt.Errorf("%w: %q", ErrInvalidViewName, name)
+	}
+	return nil
+}
+
+// ViewPath resolves a named view file, returning "" for invalid names.
 func ViewPath(root, name string) string {
-	return filepath.Join(ViewsDir(root), name+".view")
+	if err := ValidateViewName(name); err != nil {
+		return ""
+	}
+	base := ViewsDir(root)
+	p := filepath.Join(base, name+".view")
+	rel, err := filepath.Rel(base, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return ""
+	}
+	return p
 }
 
 func compileRules(root, name string, seen map[string]bool) ([]rule, error) {
+	if err := ValidateViewName(name); err != nil {
+		return nil, err
+	}
 	if seen[name] {
 		return nil, fmt.Errorf("%w: %s", ErrViewCycle, name)
 	}
 	seen[name] = true
 	defer delete(seen, name)
 
-	data, err := os.ReadFile(ViewPath(root, name))
+	path := ViewPath(root, name)
+	if path == "" {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidViewName, name)
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrViewNotFound, name)
