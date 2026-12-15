@@ -818,8 +818,17 @@ a.pr-file-link:hover { background: var(--bg); }
 [data-theme="dark"] [style*="background:#fff"],
 [data-theme="dark"] [style*="background: #fff"],
 [data-theme="dark"] [style*="background:#fffdf8"],
-[data-theme="dark"] [style*="background: #fffdf8"] {
+[data-theme="dark"] [style*="background: #fffdf8"],
+[data-theme="dark"] [style*="background: rgb(255, 255, 255)"],
+[data-theme="dark"] [style*="background:rgb(255, 255, 255)"] {
   background: var(--surface) !important;
+}
+[data-theme="dark"] .inline-cmt-edit-form { background: var(--surface) !important; color: var(--ink) !important; }
+[data-theme="dark"] [style*="background:var(--yellow)"],
+[data-theme="dark"] [style*="background: var(--yellow)"] {
+  color: var(--accent-ink) !important;
+  border-color: var(--border) !important;
+  box-shadow: 3px 3px 0 var(--shadow) !important;
 }
 [data-theme="dark"] img[style*="background:#fff"],
 [data-theme="dark"] img[style*="background: #fff"] { background: #fff !important; }
@@ -848,6 +857,7 @@ a.pr-file-link:hover { background: var(--bg); }
 [data-theme="dark"] .duckdb-panel { background: var(--surface); border-bottom-color: var(--border); }
 [data-theme="dark"] .duckdb-sql { background: var(--surface); color: var(--ink); border-color: var(--border); }
 [data-theme="dark"] .duckdb-chip { background: var(--surface-alt); color: var(--ink); border-color: var(--border); }
+[data-theme="dark"] .duckdb-chip:hover { background: var(--yellow) !important; color: var(--accent-ink) !important; }
 [data-theme="dark"] .nb-cell { border-bottom-color: var(--border-soft); }
 [data-theme="dark"] .nb-cell.is-highlighted { background: rgba(255, 209, 102, 0.22); box-shadow: inset 4px 0 0 var(--yellow); }
 [data-theme="dark"] .nb-cell-anchor { background: var(--surface-alt); border-color: var(--border-soft); }
@@ -856,7 +866,7 @@ a.pr-file-link:hover { background: var(--bg); }
 [data-theme="dark"] .nb-out { background: var(--surface-alt); color: var(--ink); }
 [data-theme="dark"] .nb-out pre.code { color: var(--ink); }
 [data-theme="dark"] .nb-code-wrap { background: var(--surface); border-color: var(--border); }
-[data-theme="dark"] .img-stage-light { background: var(--bg); }
+[data-theme="dark"] .img-stage-light { background: #FBF7EF !important; }
 [data-theme="dark"] .img-stage-check {
   background-color: #162238;
   background-image: linear-gradient(45deg, #263652 25%, transparent 25%), linear-gradient(-45deg, #263652 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #263652 75%), linear-gradient(-45deg, transparent 75%, #263652 75%);

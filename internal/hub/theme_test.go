@@ -33,6 +33,14 @@ func TestHubStylesheetThemeAndMobileControls(t *testing.T) {
 		`--surface: #131E33`,
 		`@media (max-width: 760px)`,
 		`.nav-toggle`,
+		`[data-theme="dark"] [style*="background:var(--yellow)"]`,
+		`[data-theme="dark"] [style*="background: var(--yellow)"]`,
+		`[data-theme="dark"] [style*="background: rgb(255, 255, 255)"]`,
+		`[data-theme="dark"] [style*="background:rgb(255, 255, 255)"]`,
+		`[data-theme="dark"] .inline-cmt-edit-form { background: var(--surface) !important; color: var(--ink) !important; }`,
+		`[data-theme="dark"] .duckdb-chip:hover { background: var(--yellow) !important; color: var(--accent-ink) !important; }`,
+		`[data-theme="dark"] .img-stage-light { background: #FBF7EF !important; }`,
+		`box-shadow: 3px 3px 0 var(--shadow) !important;`,
 	} {
 		if !strings.Contains(css, want) {
 			t.Fatalf("hub.css missing %q", want)
