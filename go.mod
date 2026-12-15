@@ -16,6 +16,7 @@ require (
 	github.com/pressly/goose/v3 v3.24.3
 	github.com/zeebo/blake3 v0.3.0
 	golang.org/x/crypto v0.61.0
+	golang.org/x/image v0.49.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/api v0.317.0

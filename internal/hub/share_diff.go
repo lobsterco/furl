@@ -22,6 +22,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 )
 
@@ -845,23 +846,83 @@ func (s *Server) handleOGSharedDiff(w http.ResponseWriter, r *http.Request, file
 	title := sanitizeShareTitle(sd.Title, report)
 	desc := ""
 	if report.From != "" || report.To != "" {
-		desc = fmt.Sprintf("%s -> %s", truncateUTF8(report.From, 120), truncateUTF8(report.To, 120))
+		desc = fmt.Sprintf("%s → %s", truncateUTF8(report.From, 44), truncateUTF8(report.To, 44))
 	}
-	pills := []string{fmt.Sprintf("%d FILES", len(report.Files))}
+	fileLabel := fmt.Sprintf("%d files", len(report.Files))
+	if len(report.Files) == 1 {
+		fileLabel = "1 file"
+	}
+	pills := []ogPill{{Text: fileLabel, BG: ogSky, FG: ogNavy}}
 	formats := collectFormatCounts(report)
 	for i, fc := range formats {
-		if i >= 4 {
-			pills = append(pills, fmt.Sprintf("+%d MORE", len(formats)-i))
+		if i >= 3 {
+			pills = append(pills, ogPill{Text: fmt.Sprintf("+%d more", len(formats)-i), BG: ogCreamDark, FG: ogNavy})
 			break
 		}
-		pills = append(pills, fmt.Sprintf("%s %d", fc.Adapter, fc.Count))
+		pills = append(pills, ogPill{Text: fmt.Sprintf("%s · %d", strings.ToLower(fc.Adapter), fc.Count)})
 	}
+
+	var previewRows []ogPreviewRow
+	var addedCnt, modCnt, delCnt int
+	for i, f := range report.Files {
+		switch strings.ToLower(strings.TrimSpace(f.Status)) {
+		case "added", "add", "a":
+			addedCnt++
+		case "deleted", "delete", "removed", "d":
+			delCnt++
+		default:
+			modCnt++
+		}
+		if i >= 6 {
+			continue
+		}
+		b, bg, fg := ogChangeBadge(f.Status)
+		tag := strings.ToUpper(strings.TrimSpace(f.Adapter))
+		if tag == "" {
+			tag = ogFileFormatTag(f.Path)
+		}
+		previewRows = append(previewRows, ogPreviewRow{
+			Badge:   b,
+			BadgeBG: bg,
+			BadgeFG: fg,
+			Path:    f.Path,
+			Meta:    tag,
+		})
+	}
+	previewTitle := ""
+	previewMore := ""
+	if len(previewRows) > 0 {
+		previewTitle = fmt.Sprintf("DIFF FILES (%d)", len(report.Files))
+		if len(report.Files) > len(previewRows) {
+			previewMore = fmt.Sprintf("+ %d more files", len(report.Files)-len(previewRows))
+		} else {
+			var parts []string
+			if addedCnt > 0 {
+				parts = append(parts, fmt.Sprintf("+%d added", addedCnt))
+			}
+			if modCnt > 0 {
+				parts = append(parts, fmt.Sprintf("~%d modified", modCnt))
+			}
+			if delCnt > 0 {
+				parts = append(parts, fmt.Sprintf("-%d deleted", delCnt))
+			}
+			previewMore = strings.Join(parts, " · ")
+		}
+	}
+
 	data, err := renderOGPNG(ogCardSpec{
-		Kicker:      "SHARED DIFF",
-		Title:       title,
-		Description: desc,
-		Pills:       pills,
-		Footer:      displayShareHost(s.baseURL(r)) + "/d/" + shortID,
+		Kicker:       "SHARED DIFF",
+		KickerBG:     ogYellow,
+		KickerFG:     ogNavy,
+		Eyebrow:      "furl diff --share",
+		Title:        title,
+		Description:  desc,
+		DescMono:     true,
+		Pills:        pills,
+		PreviewTitle: previewTitle,
+		PreviewRows:  previewRows,
+		PreviewMore:  previewMore,
+		Footer:       displayShareHost(s.baseURL(r)) + "/d/" + shortID,
 	})
 	if err != nil {
 		http.Error(w, "could not render og card", http.StatusInternalServerError)
@@ -895,20 +956,112 @@ func (s *Server) handleOGRepo(w http.ResponseWriter, r *http.Request, owner, fil
 	if desc == "" {
 		desc = "A public repository on furl Hub"
 	}
-	pills := []string{
-		"BRANCH " + rp.DefaultBranch,
-		"PUBLIC",
-		fmt.Sprintf("%d STARS", rp.StarCount),
+	starTxt := fmt.Sprintf("%d stars", rp.StarCount)
+	if rp.StarCount == 1 {
+		starTxt = "1 star"
+	}
+	pills := []ogPill{
+		{Text: rp.DefaultBranch, BG: ogYellow, FG: ogNavy},
+		{Text: starTxt, BG: ogCreamDark, FG: ogNavy},
+	}
+	if openPRs, _, _, perr := s.db.CountPullRequestsByState(r.Context(), rp.ID); perr == nil && openPRs > 0 {
+		prTxt := fmt.Sprintf("%d open PRs", openPRs)
+		if openPRs == 1 {
+			prTxt = "1 open PR"
+		}
+		pills = append(pills, ogPill{Text: prTxt, BG: ogSky, FG: ogNavy})
 	}
 	if rp.LastPushAt != nil {
-		pills = append(pills, "UPDATED "+rp.LastPushAt.UTC().Format("2006-01-02"))
+		pills = append(pills, ogPill{Text: "updated " + rp.LastPushAt.UTC().Format("2006-01-02"), BG: ogCreamDark, FG: ogNavy})
 	}
+
+	// Cheaply build a top-level tree preview from cached meta + manifest (zero blob reads).
+	var previewTitle, previewMore string
+	var previewRows []ogPreviewRow
+	if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
+		if meta, merr := s.getRepoMeta(r.Context(), st, rp); merr == nil && !meta.Encrypted {
+			branch := strings.TrimSpace(rp.DefaultBranch)
+			if branch == "" {
+				branch = "main"
+			}
+			if br, ok := meta.Branches[branch]; ok && br.Snapshot != "" {
+				if snap, err1 := manifest.ReadSnapshot(r.Context(), st, br.Snapshot); err1 == nil {
+					if m, err2 := manifest.Load(r.Context(), st, snap.Manifest); err2 == nil {
+						if rawEntries, err3 := manifest.Entries(r.Context(), st, m); err3 == nil && len(rawEntries) > 0 {
+							type topItem struct {
+								name  string
+								isDir bool
+								count int
+							}
+							dirs := map[string]*topItem{}
+							var files []topItem
+							for _, e := range rawEntries {
+								p := strings.Trim(e.Path, "/")
+								if p == "" || strings.HasPrefix(p, ".furl/") {
+									continue
+								}
+								if idx := strings.IndexByte(p, '/'); idx >= 0 {
+									d := p[:idx]
+									if dirs[d] == nil {
+										dirs[d] = &topItem{name: d + "/", isDir: true}
+									}
+									dirs[d].count++
+								} else {
+									files = append(files, topItem{name: p})
+								}
+							}
+							var dirList []topItem
+							for _, d := range dirs {
+								dirList = append(dirList, *d)
+							}
+							sort.Slice(dirList, func(i, j int) bool { return dirList[i].name < dirList[j].name })
+							sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+							ordered := append(dirList, files...)
+							for i, it := range ordered {
+								if i >= 6 {
+									break
+								}
+								if it.isDir {
+									previewRows = append(previewRows, ogPreviewRow{
+										Badge:   "DIR",
+										BadgeBG: ogSky,
+										BadgeFG: ogNavy,
+										Path:    it.name,
+										Meta:    fmt.Sprintf("%d", it.count),
+									})
+								} else {
+									previewRows = append(previewRows, ogPreviewRow{
+										Badge:   "F",
+										BadgeBG: ogCreamDark,
+										BadgeFG: ogNavy,
+										Path:    it.name,
+										Meta:    ogFileFormatTag(it.name),
+									})
+								}
+							}
+							if len(previewRows) > 0 {
+								previewTitle = "REPO SNAPSHOT"
+								previewMore = fmt.Sprintf("%d files · %s", m.TotalFiles, formatBytes(m.TotalBytes))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	data, err := renderOGPNG(ogCardSpec{
-		Kicker:      "PUBLIC REPOSITORY",
-		Title:       rp.OwnerHandle + "/" + rp.Name,
-		Description: desc,
-		Pills:       pills,
-		Footer:      displayShareHost(s.baseURL(r)) + "/" + rp.OwnerHandle + "/" + rp.Name,
+		Kicker:       "PUBLIC REPOSITORY",
+		KickerBG:     ogTeal,
+		KickerFG:     ogNavy,
+		Eyebrow:      "@" + rp.OwnerHandle,
+		Title:        rp.OwnerHandle + "/" + rp.Name,
+		Description:  desc,
+		Pills:        pills,
+		PreviewTitle: previewTitle,
+		PreviewRows:  previewRows,
+		PreviewMore:  previewMore,
+		Footer:       displayShareHost(s.baseURL(r)) + "/" + rp.OwnerHandle + "/" + rp.Name,
 	})
 	if err != nil {
 		http.Error(w, "could not render og card", http.StatusInternalServerError)
