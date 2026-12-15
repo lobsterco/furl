@@ -67,6 +67,7 @@ type Server struct {
 	staticFS      fs.FS
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
+	shareLimiter  *shareRateLimiter
 }
 
 // New constructs a Hub Server.
@@ -192,6 +193,7 @@ func New(cfg Config) (*Server, error) {
 		"repo_settings.html",
 		"tokens.html",
 		"admin_invites.html",
+		"shared_diff.html",
 	}
 	pages := make(map[string]*template.Template, len(pageFiles))
 	for _, pf := range pageFiles {
@@ -234,6 +236,7 @@ func New(cfg Config) (*Server, error) {
 		staticFS:      staticSub,
 		templates:     pages,
 		mux:           http.NewServeMux(),
+		shareLimiter:  newShareRateLimiter(20, time.Hour),
 	}
 	s.routes()
 	return s, nil
@@ -303,6 +306,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
 	}
+	// /og/ cards are dispatched here instead of via ServeMux because their
+	// multi-segment paths overlap the catch-all /{owner}/{repo}/... web routes.
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/og/") {
+		s.serveOGPath(w, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -340,6 +349,11 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("GET /device", s.handleDevicePage)
 	s.mux.HandleFunc("POST /device", s.handleDeviceApprove)
+
+	// Zero-signup shared diffs (and dynamic OpenGraph cards, dispatched in ServeHTTP)
+	s.mux.HandleFunc("POST /api/v1/diffs/share", s.handleAPIShareDiff)
+	s.mux.HandleFunc("GET /d/{shortID}", s.handleSharedDiffPage)
+	s.mux.HandleFunc("GET /d/{shortID}/asset/{name}", s.handleSharedDiffAsset)
 
 	// Auth & Repo JSON API
 	s.mux.HandleFunc("GET /api/v1/whoami", s.handleAPIWhoami)

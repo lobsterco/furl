@@ -4,7 +4,22 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{{.Title}}</title>
-  <meta name="description" content="furl hub — blob-native version control for code, datasets, and ML workspaces." />
+  {{if .OGDescription}}<meta name="description" content="{{.OGDescription}}" />{{else}}<meta name="description" content="furl hub — blob-native version control for code, datasets, and ML workspaces." />{{end}}
+  {{if .OGTitle}}
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="furl hub" />
+  <meta property="og:title" content="{{.OGTitle}}" />
+  {{if .OGDescription}}<meta property="og:description" content="{{.OGDescription}}" />{{end}}
+  {{if .OGImage}}<meta property="og:image" content="{{.OGImage}}" />{{end}}
+  <meta name="twitter:title" content="{{.OGTitle}}" />
+  {{if .OGDescription}}<meta name="twitter:description" content="{{.OGDescription}}" />{{end}}
+  {{if .OGImage}}
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="{{.OGImage}}" />
+  {{else}}
+  <meta name="twitter:card" content="summary" />
+  {{end}}
+  {{end}}
   <link rel="icon" href="/favicon.ico" sizes="32x32" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png" />

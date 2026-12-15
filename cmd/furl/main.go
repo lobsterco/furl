@@ -175,7 +175,7 @@ Setup & Remotes:
 Current branch:
   status                             working-tree changes, active view, pending merge links
   commit <msg> [paths...]            record a commit (all changes, or only listed paths)
-  diff [a] [b] [paths...]            semantic diff (--stat, --json, --web)
+  diff [a] [b] [paths...]            semantic diff (--stat, --json, --web, --share)
   log [-n N]                         commit history
   merge <ref> [paths...]             3-way report & pull (--incoming, --all, --dry-run, --clear)
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
@@ -2078,6 +2078,9 @@ func cmdDiff(args []string) error {
 	web := fs.Bool("web", false, "serve a local visual viewer")
 	noOpen := fs.Bool("no-open", false, "do not automatically open the browser with --web")
 	port := fs.Int("port", 0, "viewer port (0 picks a free port)")
+	share := fs.Bool("share", false, "upload the diff report to furl Hub and print a shareable URL")
+	hubFlag := fs.String("hub", "", "furl Hub base URL for --share (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	ttlFlag := fs.String("ttl", "720h", "share link lifetime for --share (e.g. 24h, 7d, 30d; 1h-30d)")
 	rest, err := parseArgs(fs, flagArgs)
 	if err != nil {
 		return err
@@ -2154,7 +2157,7 @@ func cmdDiff(args []string) error {
 	}
 
 	var scratch string
-	if *web {
+	if *web || *share {
 		scratch, err = os.MkdirTemp("", "furl-diff-web-*")
 		if err != nil {
 			return err
@@ -2174,6 +2177,14 @@ func cmdDiff(args []string) error {
 		return err
 	}
 	switch {
+	case *share:
+		return shareDiffReport(report, shareDiffOptions{
+			Hub:        *hubFlag,
+			TTL:        *ttlFlag,
+			ScratchDir: scratch,
+			RepoDir:    r.Dir,
+			AsJSON:     *asJSON,
+		})
 	case *asJSON:
 		return diff.RenderJSON(os.Stdout, *report)
 	case *web:

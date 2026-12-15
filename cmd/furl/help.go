@@ -184,6 +184,8 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl diff --stat                 # fast summary with zero blob downloads",
 			"furl diff --download             # fetch large (>50 MiB) remote blobs for full diff",
 			"furl diff --web                  # open visual diff viewer in browser",
+			"furl diff --share                # upload zero-signup share link to hub.furl.sh/d/<id>",
+			"furl diff --share --hub https://hub.furl.sh --ttl 7d",
 		},
 	},
 	"log": {
