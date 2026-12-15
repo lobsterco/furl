@@ -945,3 +945,152 @@ func TestLinearIntegrationDiscoveryAutolinksAndLiveSync(t *testing.T) {
 		t.Fatalf("GetRepoLinearIntegration after delete = %v, want ErrNotFound", err)
 	}
 }
+
+func TestIntegrationsHardeningGuards(t *testing.T) {
+	// 1. SealSecret / OpenSecret must reject an empty encryption key.
+	if _, err := SealSecret(nil, "lin_api_secret"); err == nil {
+		t.Fatalf("SealSecret(nil, ...) unexpectedly succeeded")
+	}
+	sealed, err := SealSecret([]byte("strong-test-key-16b"), "lin_api_secret")
+	if err != nil {
+		t.Fatalf("SealSecret: %v", err)
+	}
+	if _, err := OpenSecret(nil, sealed); err == nil {
+		t.Fatalf("OpenSecret(nil, ...) unexpectedly succeeded")
+	}
+
+	// 2. extractLinearIssueKeys filters strictly by configured team_keys (ignoring
+	// technical tokens like UTF-8/SHA-256 and out-of-scope teams) and prioritizes closing keys.
+	allowed := map[string]struct{}{"ENG": {}}
+	pr := &db.PullRequest{
+		Title:      "Upgrade UTF-8 and SHA-256 over HTTP-2 for OPS-99",
+		Body:       "Touches ENG-1 ENG-2 ENG-3 ENG-4 ENG-5 ENG-6 ENG-7 ENG-8 ENG-9 ENG-10 ENG-11. Closes ENG-42.",
+		HeadBranch: "feat/TLS-1-ENG-42",
+	}
+	keys, closing := extractLinearIssueKeys(pr, allowed)
+	if !closing["ENG-42"] {
+		t.Fatalf("expected ENG-42 in closing set: %+v", closing)
+	}
+	if len(keys) != maxLinearKeysPerPR || keys[0] != "ENG-42" {
+		t.Fatalf("expected closing key ENG-42 prioritized first within cap %d, got %+v", maxLinearKeysPerPR, keys)
+	}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "ENG-") {
+			t.Fatalf("out-of-scope token leaked into extracted keys: %q (all=%+v)", k, keys)
+		}
+	}
+
+	// 3. Slack mrkdwn escaping neutralizes <!channel> and <url|spoof> injections.
+	rp := &db.Repo{OwnerHandle: "taylor", Name: "reef"}
+	slackRaw, err := buildSlackPayload("https://hub.furl.sh", rp, "pull_request", "opened", map[string]any{
+		"number":      7,
+		"title":       "Alert <!channel> & <https://evil.test|click|here>",
+		"head_branch": "feat/<!here>",
+		"base_branch": "main",
+		"author":      "alice",
+		"state":       "open",
+	})
+	if err != nil {
+		t.Fatalf("buildSlackPayload: %v", err)
+	}
+	slackStr := string(slackRaw)
+	if strings.Contains(slackStr, "<!channel>") || strings.Contains(slackStr, "<!here>") || strings.Contains(slackStr, "<https://evil.test|") {
+		t.Fatalf("unescaped Slack mrkdwn injection in payload: %s", slackStr)
+	}
+
+	// 4. Unchecking all 4 Linear checkboxes (with toggles_present=1) persists all-false,
+	// and replaying a delivery from a deleted Slack integration never signs with legacy WebhookSecret.
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "hardening-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	var gotSlackReplaySig string
+	var gotSlackReplayCount int
+	slackTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSlackReplaySig = r.Header.Get("X-Furl-Signature-256")
+		gotSlackReplayCount++
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(slackTS.Close)
+
+	srv, err := New(Config{
+		DB:                  pg,
+		ManagedStore:        blobRoot,
+		SecretKey:           []byte("hardening-secret-key-32-bytes!!!!"),
+		InviteOnly:          true,
+		WebhookURLValidator: func(string) error { return nil },
+		WebhookHTTPClient:   &http.Client{Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	pwHash, _ := HashPassword("password1234")
+	owner, err := pg.CreateUser(ctx, db.CreateUserParams{
+		Handle: "admin1", Email: "admin1@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	repoRow, err := pg.CreateRepo(ctx, db.Repo{
+		OwnerID: owner.ID, Name: "hardened", Visibility: "private", StorageMode: "managed",
+		WebhookURL: "https://legacy.example.com/hook", WebhookSecret: "legacy-top-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	sess, sessHash := NewSessionToken()
+	if err := pg.CreateSession(ctx, sessHash, owner.ID, "test", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cookie := &http.Cookie{Name: "furl_hub_session", Value: sess}
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// Save Linear autolinks with toggles_present=1 and ALL checkboxes unchecked.
+	resp := postFormNoRedirect(t, noRedir, ts.URL+"/admin1/hardened/settings/integrations/linear", cookie, url.Values{
+		"workspace_slug":  {"acme"},
+		"team_keys":       {"ENG"},
+		"toggles_present": {"1"},
+	})
+	_ = resp.Body.Close()
+	linCfg, err := pg.GetRepoLinearIntegration(ctx, repoRow.ID)
+	if err != nil {
+		t.Fatalf("GetRepoLinearIntegration: %v", err)
+	}
+	if linCfg.AutoAttachPR || linCfg.TransitionOnOpen || linCfg.TransitionOnMerge || linCfg.OnlyClosingWords {
+		t.Fatalf("all-unchecked Linear toggles were not saved as false: %+v", linCfg)
+	}
+
+	// Create Slack integration, record a test delivery, delete the integration, then replay the delivery.
+	integ, err := pg.CreateRepoIntegration(ctx, db.RepoIntegration{
+		RepoID: repoRow.ID, Kind: "slack", Name: "Alerts", TargetURL: slackTS.URL, Events: []string{"push"}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRepoIntegration: %v", err)
+	}
+	del := srv.sendIntegrationPayload(ctx, repoRow, integ, "test", slackTS.URL, []byte(`{"text":"hi"}`))
+	if del == nil || del.StatusCode != http.StatusOK {
+		t.Fatalf("initial slack send failed: %+v", del)
+	}
+	if err := pg.DeleteRepoIntegration(ctx, repoRow.ID, integ.ID); err != nil {
+		t.Fatalf("DeleteRepoIntegration: %v", err)
+	}
+	storedDel, err := pg.GetWebhookDelivery(ctx, repoRow.ID, del.ID)
+	if err != nil {
+		t.Fatalf("GetWebhookDelivery: %v", err)
+	}
+	replayed, err := srv.replayWebhook(ctx, repoRow, storedDel)
+	if err != nil || replayed == nil || replayed.StatusCode != http.StatusOK {
+		t.Fatalf("replay deleted slack delivery = (%+v, %v), want 200", replayed, err)
+	}
+	if gotSlackReplaySig != "" {
+		t.Fatalf("replaying deleted Slack delivery leaked legacy HMAC signature: %q", gotSlackReplaySig)
+	}
+	if replayed.Kind != "slack" || gotSlackReplayCount != 2 {
+		t.Fatalf("expected kind=slack and 2 hits, got kind=%q hits=%d", replayed.Kind, gotSlackReplayCount)
+	}
+}

@@ -130,6 +130,7 @@ func New(cfg Config) (*Server, error) {
 		"autolinkHTML":     autolinkLinearHTML,
 		"renderDiffQuote":  renderDiffQuote,
 		"join":             strings.Join,
+		"hasPrefix":        strings.HasPrefix,
 		"isEmail":          isValidEmail,
 		"commentPermalink": commentDiffPermalink,
 		"inlineCommentsAt": func(f WebDiffFile, key string) []db.PRComment {

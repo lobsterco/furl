@@ -86,13 +86,14 @@
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
         <h3 class="display" style="margin:0;font-size:17px;">Linear</h3>
         {{if .Linear}}
-          {{if .Linear.LastSyncStatus}}<span class="pill {{if eq .Linear.LastSyncStatus "Synced 0 issue(s)"}}pill-yellow{{else}}pill-teal{{end}}">{{.Linear.LastSyncStatus}}</span>{{end}}
+          {{if .Linear.LastSyncStatus}}<span class="pill {{if hasPrefix .Linear.LastSyncStatus "Sync failed"}}pill-coral{{else if eq .Linear.LastSyncStatus "Synced 0 issue(s)"}}pill-yellow{{else}}pill-teal{{end}}">{{.Linear.LastSyncStatus}}</span>{{end}}
         {{else}}
           <span class="pill">not configured</span>
         {{end}}
       </div>
       <p class="muted" style="margin:0 0 12px;font-size:12px;">Autolink <code>ENG-123</code> references in issues, comments, and commits. Providing an API key verifies it, discovers your workspace/teams, attaches PRs, and moves issues to In Review / Done.</p>
       <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear">
+        <input type="hidden" name="toggles_present" value="1" />
         <div class="form-row">
           <label class="field-label" for="linear_api_key">Linear API Key (optional for autolinks-only)</label>
           <input id="linear_api_key" name="api_key" type="password" class="mono" value="" autocomplete="off"

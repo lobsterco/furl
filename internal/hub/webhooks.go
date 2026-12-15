@@ -69,12 +69,14 @@ func (s *Server) emitWebhook(rp *db.Repo, eventType, action string, fields map[s
 	legacyTarget := strings.TrimSpace(rp.WebhookURL)
 	baseURL := s.defaultBaseURL()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		if legacyTarget != "" {
-			_ = s.sendWebhook(ctx, rp, eventType, legacyTarget, body)
+			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = s.sendWebhook(dctx, rp, eventType, legacyTarget, body)
+			cancel()
 		}
-		integs, err := s.db.ListRepoIntegrations(ctx, rp.ID)
+		lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		integs, err := s.db.ListRepoIntegrations(lctx, rp.ID)
+		lcancel()
 		if err != nil {
 			return
 		}
@@ -86,15 +88,16 @@ func (s *Server) emitWebhook(rp *db.Repo, eventType, action string, fields map[s
 			if !integrationBranchMatches(integ.BranchFilter, fieldsCopy) {
 				continue
 			}
+			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if integ.Kind == "slack" {
-				slackBody, serr := buildSlackPayload(baseURL, rp, eventType, action, fieldsCopy)
-				if serr != nil {
-					continue
+				if slackBody, serr := buildSlackPayload(baseURL, rp, eventType, action, fieldsCopy); serr == nil {
+					_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), slackBody)
 				}
-				_ = s.sendIntegrationPayload(ctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), slackBody)
+				cancel()
 				continue
 			}
-			_ = s.sendIntegrationPayload(ctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), body)
+			_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), body)
+			cancel()
 		}
 	}()
 }
@@ -240,11 +243,41 @@ func (s *Server) replayWebhook(ctx context.Context, rp *db.Repo, del *db.Webhook
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if strings.TrimSpace(del.IntegrationID) != "" {
-		if integ, err := s.db.GetRepoIntegration(ctx, rp.ID, del.IntegrationID); err == nil && integ != nil {
-			return s.sendIntegrationPayload(ctx, rp, integ, del.EventType, target, []byte(del.PayloadJSON)), nil
+		integ, err := s.db.GetRepoIntegration(ctx, rp.ID, del.IntegrationID)
+		if err != nil || integ == nil {
+			return nil, errors.New("integration for this delivery no longer exists")
 		}
+		return s.sendIntegrationPayload(ctx, rp, integ, del.EventType, target, []byte(del.PayloadJSON)), nil
 	}
-	return s.sendWebhook(ctx, rp, del.EventType, target, []byte(del.PayloadJSON)), nil
+	payload := []byte(del.PayloadJSON)
+	if del.Kind == "slack" {
+		newDel := &db.WebhookDelivery{
+			ID:          db.NewID("whd"),
+			RepoID:      rp.ID,
+			Kind:        "slack",
+			EventType:   del.EventType,
+			TargetURL:   target,
+			PayloadJSON: del.PayloadJSON,
+		}
+		return s.sendDelivery(ctx, rp, newDel, payload, "", false), nil
+	}
+	// Only sign with the legacy repo WebhookSecret when replaying a delivery
+	// targeting the configured legacy webhook URL (never a deleted integration).
+	secret := ""
+	sign := false
+	if legacy := strings.TrimSpace(rp.WebhookURL); legacy != "" && target == legacy {
+		secret = rp.WebhookSecret
+		sign = true
+	}
+	newDel := &db.WebhookDelivery{
+		ID:          db.NewID("whd"),
+		RepoID:      rp.ID,
+		Kind:        "webhook",
+		EventType:   del.EventType,
+		TargetURL:   target,
+		PayloadJSON: del.PayloadJSON,
+	}
+	return s.sendDelivery(ctx, rp, newDel, payload, secret, sign), nil
 }
 
 type hubPushEvent struct {

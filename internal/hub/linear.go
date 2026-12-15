@@ -384,10 +384,11 @@ func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
 		enc = ""
 	}
 
-	// Preserve sensible defaults when the request omits all toggle fields (for
-	// example a minimal API/test submission). When toggles are present, absent
-	// checkboxes mean "off".
-	hasAnyToggle := r.PostForm.Has("auto_attach_pr") || r.PostForm.Has("transition_on_open") ||
+	// Preserve sensible defaults only when neither toggles_present nor any
+	// individual toggle field was submitted (e.g. minimal API/test submission).
+	// From the web UI, hidden toggles_present=1 ensures unchecking all four
+	// checkboxes persists all-false cleanly.
+	hasAnyToggle := r.PostForm.Has("toggles_present") || r.PostForm.Has("auto_attach_pr") || r.PostForm.Has("transition_on_open") ||
 		r.PostForm.Has("transition_on_merge") || r.PostForm.Has("only_closing_words")
 	autoAttach := true
 	transitionOpen := true
@@ -446,15 +447,23 @@ func (s *Server) linearConfigForRepo(ctx context.Context, repoID string) *db.Rep
 
 // --- Live outbound Linear PR sync ---
 
-func extractLinearIssueKeys(pr *db.PullRequest) ([]string, map[string]bool) {
+func extractLinearIssueKeys(pr *db.PullRequest, allowedTeams map[string]struct{}) ([]string, map[string]bool) {
 	closing := map[string]bool{}
-	if pr == nil {
+	if pr == nil || len(allowedTeams) == 0 {
 		return nil, closing
+	}
+	teamAllowed := func(key string) bool {
+		prefix, _, ok := strings.Cut(key, "-")
+		if !ok {
+			return false
+		}
+		_, allowed := allowedTeams[prefix]
+		return allowed
 	}
 	seen := map[string]struct{}{}
 	var keys []string
 	addKey := func(k string) {
-		if k == "" || len(keys) >= maxLinearKeysPerPR {
+		if k == "" || !teamAllowed(k) || len(keys) >= maxLinearKeysPerPR {
 			return
 		}
 		if _, dup := seen[k]; dup {
@@ -463,19 +472,24 @@ func extractLinearIssueKeys(pr *db.PullRequest) ([]string, map[string]bool) {
 		seen[k] = struct{}{}
 		keys = append(keys, k)
 	}
-	for _, text := range []string{pr.Title, pr.Body, pr.HeadBranch} {
-		for _, m := range linearIssueRE.FindAllString(text, -1) {
-			addKey(m)
-		}
-	}
+	// Prioritize explicit closing references so they are never evicted by
+	// maxLinearKeysPerPR when a PR body mentions many other tickets.
 	for _, text := range []string{pr.Title, pr.Body} {
 		for _, m := range linearClosingRE.FindAllStringSubmatch(text, -1) {
 			if len(m) < 2 {
 				continue
 			}
 			key := m[1]
+			if !teamAllowed(key) {
+				continue
+			}
 			closing[key] = true
 			addKey(key)
+		}
+	}
+	for _, text := range []string{pr.Title, pr.Body, pr.HeadBranch} {
+		for _, m := range linearIssueRE.FindAllString(text, -1) {
+			addKey(m)
 		}
 	}
 	return keys, closing
@@ -653,7 +667,7 @@ func (s *Server) syncPRToLinear(ctx context.Context, rp *db.Repo, pr *db.PullReq
 	if cfg == nil || strings.TrimSpace(cfg.APIKeyEnc) == "" {
 		return nil
 	}
-	keys, closing := extractLinearIssueKeys(pr)
+	keys, closing := extractLinearIssueKeys(pr, linearAllowedTeams(cfg))
 	if len(keys) == 0 {
 		_ = s.db.UpdateLinearSyncStatus(ctx, rp.ID, "No linked issues")
 		return nil

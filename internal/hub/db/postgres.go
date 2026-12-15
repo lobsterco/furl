@@ -1139,10 +1139,18 @@ func (s *Store) UpdateLinearSyncStatus(ctx context.Context, repoID, status strin
 
 func truncateStatus(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 512 {
-		return s[:512]
+	const maxBytes = 512
+	if len(s) <= maxBytes {
+		return s
 	}
-	return s
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
 }
 
 func (s *Store) DeleteRepoLinearIntegration(ctx context.Context, repoID string) error {

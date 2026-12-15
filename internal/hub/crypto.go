@@ -132,12 +132,9 @@ func NewDeviceCodes() (deviceSecret, deviceHash, userCode string) {
 
 const sealedSecretPrefix = "enc:v1:"
 
-// integrationSealKey uses the configured secret key when provided, falling
-// back to the server's generated key.
+// integrationSealKey returns the server's validated secret key (>= 16 bytes
+// enforced by New).
 func (s *Server) integrationSealKey() []byte {
-	if s != nil && len(s.cfg.SecretKey) > 0 {
-		return s.cfg.SecretKey
-	}
 	if s != nil {
 		return s.secretKey
 	}
@@ -150,6 +147,9 @@ func (s *Server) integrationSealKey() []byte {
 func SealSecret(key []byte, plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
+	}
+	if len(key) == 0 {
+		return "", errors.New("sealed secret: empty encryption key")
 	}
 	sum := sha256.Sum256(key)
 	block, err := aes.NewCipher(sum[:])
@@ -176,6 +176,9 @@ func SealSecret(key []byte, plaintext string) (string, error) {
 func OpenSecret(key []byte, sealed string) (string, error) {
 	if sealed == "" {
 		return "", nil
+	}
+	if len(key) == 0 {
+		return "", errors.New("sealed secret: empty encryption key")
 	}
 	if !strings.HasPrefix(sealed, sealedSecretPrefix) {
 		return "", errors.New("sealed secret: missing enc:v1 prefix")

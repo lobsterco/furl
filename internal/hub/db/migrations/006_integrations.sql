@@ -40,6 +40,7 @@ ALTER TABLE webhook_deliveries
     CHECK (event_type IN ('push', 'pull_request', 'pull_request_comment', 'commit_status', 'test'));
 
 -- +goose Down
+DELETE FROM webhook_deliveries WHERE event_type = 'test';
 ALTER TABLE webhook_deliveries DROP CONSTRAINT IF EXISTS webhook_deliveries_event_type_check;
 ALTER TABLE webhook_deliveries
     ADD CONSTRAINT webhook_deliveries_event_type_check

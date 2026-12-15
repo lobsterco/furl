@@ -84,13 +84,27 @@ func slackRepoURL(baseURL string, rp *db.Repo) string {
 	return fmt.Sprintf("%s/%s/%s", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name))
 }
 
+var slackMrkdwnReplacer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+func escapeSlackMrkdwn(s string) string {
+	return slackMrkdwnReplacer.Replace(s)
+}
+
+func escapeSlackLinkLabel(s string) string {
+	return strings.ReplaceAll(escapeSlackMrkdwn(s), "|", "∣")
+}
+
 // buildSlackPayload renders a compact Block Kit message for an integration
-// event. All user-controlled strings are included as plain text in JSON, and
-// Slack renders mrkdwn safely while links point back to the Hub.
+// event. All user-controlled strings are escaped for Slack mrkdwn so special
+// tokens (e.g. <!channel>, <url|spoof>) cannot inject links or mentions.
 func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fields map[string]any) ([]byte, error) {
 	repoLabel := fmt.Sprintf("%s/%s", rp.OwnerHandle, rp.Name)
 	repoURL := slackRepoURL(baseURL, rp)
-	repoLink := fmt.Sprintf("<%s|%s>", repoURL, repoLabel)
+	repoLink := fmt.Sprintf("<%s|%s>", repoURL, escapeSlackLinkLabel(repoLabel))
 	var fallback string
 	var blocks []map[string]any
 
@@ -102,18 +116,18 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 		}
 		after := strings.TrimSpace(fieldString(fields, "after"))
 		sender := strings.TrimSpace(fieldString(fields, "sender"))
-		headline := fmt.Sprintf("*%s* push to `%s`", repoLink, branch)
+		headline := fmt.Sprintf("*%s* push to `%s`", repoLink, escapeSlackMrkdwn(branch))
 		if sender != "" {
-			headline = fmt.Sprintf("*%s* pushed to `%s`", sender, branch)
+			headline = fmt.Sprintf("*%s* pushed to `%s`", escapeSlackMrkdwn(sender), escapeSlackMrkdwn(branch))
 		}
 		fallback = fmt.Sprintf("%s: push to %s", repoLabel, branch)
 		blocks = append(blocks, slackSectionBlock(headline))
 		ctxParts := []string{fmt.Sprintf("repository %s", repoLink)}
 		if after != "" {
-			ctxParts = append(ctxParts, fmt.Sprintf("commit `%s`", shortHash(after)))
+			ctxParts = append(ctxParts, fmt.Sprintf("commit `%s`", escapeSlackMrkdwn(shortHash(after))))
 		}
 		if msg := strings.TrimSpace(fieldString(fields, "message")); msg != "" {
-			ctxParts = append(ctxParts, msg)
+			ctxParts = append(ctxParts, escapeSlackMrkdwn(truncateUTF8(msg, 240)))
 		}
 		blocks = append(blocks, slackContextBlock(strings.Join(ctxParts, " · ")))
 
@@ -127,19 +141,19 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 		head := strings.TrimSpace(fieldString(fields, "head_branch"))
 		base := strings.TrimSpace(fieldString(fields, "base_branch"))
 		prURL := fmt.Sprintf("%s/pull/%s", repoURL, url.PathEscape(num))
-		prLink := fmt.Sprintf("<%s|#%s %s>", prURL, num, title)
+		prLink := fmt.Sprintf("<%s|#%s %s>", prURL, escapeSlackLinkLabel(num), escapeSlackLinkLabel(title))
 		fallback = fmt.Sprintf("PR #%s %s: %s (%s)", num, action, title, repoLabel)
-		line := fmt.Sprintf("*%s* %s %s", repoLink, action, prLink)
+		line := fmt.Sprintf("*%s* %s %s", repoLink, escapeSlackMrkdwn(action), prLink)
 		blocks = append(blocks, slackSectionBlock(line))
 		ctxParts := []string{}
 		if head != "" || base != "" {
-			ctxParts = append(ctxParts, fmt.Sprintf("`%s` → `%s`", head, base))
+			ctxParts = append(ctxParts, fmt.Sprintf("`%s` → `%s`", escapeSlackMrkdwn(head), escapeSlackMrkdwn(base)))
 		}
 		if author != "" {
-			ctxParts = append(ctxParts, "@"+author)
+			ctxParts = append(ctxParts, "@"+escapeSlackMrkdwn(author))
 		}
 		if state := strings.TrimSpace(fieldString(fields, "state")); state != "" {
-			ctxParts = append(ctxParts, state)
+			ctxParts = append(ctxParts, escapeSlackMrkdwn(state))
 		}
 		if len(ctxParts) > 0 {
 			blocks = append(blocks, slackContextBlock(strings.Join(ctxParts, " · ")))
@@ -155,9 +169,9 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 			author = strings.TrimSpace(fieldString(fields, "sender"))
 		}
 		prURL := fmt.Sprintf("%s/pull/%s", repoURL, url.PathEscape(num))
-		prLink := fmt.Sprintf("<%s|#%s %s>", prURL, num, title)
+		prLink := fmt.Sprintf("<%s|#%s %s>", prURL, escapeSlackLinkLabel(num), escapeSlackLinkLabel(title))
 		fallback = fmt.Sprintf("New comment on PR #%s in %s", num, repoLabel)
-		blocks = append(blocks, slackSectionBlock(fmt.Sprintf("*%s* commented on %s:\n>%s", author, prLink, truncateUTF8(body, 1200))))
+		blocks = append(blocks, slackSectionBlock(fmt.Sprintf("*%s* commented on %s:\n>%s", escapeSlackMrkdwn(author), prLink, escapeSlackMrkdwn(truncateUTF8(body, 1200)))))
 		blocks = append(blocks, slackContextBlock(fmt.Sprintf("repository %s", repoLink)))
 
 	case "commit_status":
@@ -182,14 +196,14 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 			emoji = ":large_yellow_circle:"
 		}
 		fallback = fmt.Sprintf("%s %s: %s on %s", emoji, contextName, state, repoLabel)
-		line := fmt.Sprintf("%s *%s* %s on %s", emoji, contextName, state, repoLink)
+		line := fmt.Sprintf("%s *%s* %s on %s", emoji, escapeSlackMrkdwn(contextName), escapeSlackMrkdwn(state), repoLink)
 		if description != "" {
-			line += "\n" + description
+			line += "\n" + escapeSlackMrkdwn(truncateUTF8(description, 240))
 		}
 		blocks = append(blocks, slackSectionBlock(line))
 		ctxParts := []string{fmt.Sprintf("repository %s", repoLink)}
 		if snapshot != "" {
-			ctxParts = append(ctxParts, fmt.Sprintf("commit `%s`", shortHash(snapshot)))
+			ctxParts = append(ctxParts, fmt.Sprintf("commit `%s`", escapeSlackMrkdwn(shortHash(snapshot))))
 		}
 		blocks = append(blocks, slackContextBlock(strings.Join(ctxParts, " · ")))
 
@@ -202,7 +216,7 @@ func buildSlackPayload(baseURL string, rp *db.Repo, eventType, action string, fi
 			msg = fmt.Sprintf("%s event from %s", eventType, repoLabel)
 		}
 		fallback = msg
-		blocks = append(blocks, slackSectionBlock(fmt.Sprintf("*%s* %s", repoLink, msg)))
+		blocks = append(blocks, slackSectionBlock(fmt.Sprintf("*%s* %s", repoLink, escapeSlackMrkdwn(msg))))
 		blocks = append(blocks, slackContextBlock(fmt.Sprintf("repository %s", repoLink)))
 	}
 
@@ -270,13 +284,15 @@ func (s *Server) handleRepoIntegrationCreate(w http.ResponseWriter, r *http.Requ
 		cleaned = append([]string(nil), integrationEventNames...)
 	}
 	secretEnc := ""
-	if secret := strings.TrimSpace(r.FormValue("secret")); secret != "" {
-		sealed, err := SealSecret(s.integrationSealKey(), secret)
-		if err != nil {
-			s.redirectSettings(w, r, rp, "err", "Could not seal secret: "+err.Error())
-			return
+	if kind != "slack" {
+		if secret := strings.TrimSpace(r.FormValue("secret")); secret != "" {
+			sealed, err := SealSecret(s.integrationSealKey(), secret)
+			if err != nil {
+				s.redirectSettings(w, r, rp, "err", "Could not seal secret: "+err.Error())
+				return
+			}
+			secretEnc = sealed
 		}
-		secretEnc = sealed
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
@@ -301,17 +317,6 @@ func (s *Server) handleRepoIntegrationCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.redirectSettings(w, r, rp, "msg", "Integration added")
-}
-
-func (s *Server) activeIntegrations(ctx context.Context, rp *db.Repo) []db.RepoIntegration {
-	if s == nil || s.db == nil || rp == nil {
-		return nil
-	}
-	integs, err := s.db.ListRepoIntegrations(ctx, rp.ID)
-	if err != nil {
-		return nil
-	}
-	return integs
 }
 
 func (s *Server) handleRepoIntegrationTest(w http.ResponseWriter, r *http.Request) {
