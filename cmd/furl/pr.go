@@ -243,9 +243,13 @@ func cmdPr(args []string) error {
 			return cmdPrComment(rest)
 		case "merge":
 			return cmdPrMerge(rest)
+		case "close":
+			return cmdPrClose(rest)
+		case "reopen":
+			return cmdPrReopen(rest)
 		default:
 			printCommandHelpTo(os.Stderr, "pr")
-			return fmt.Errorf("unknown pr subcommand %q", sub)
+			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, view, comment, merge, close, or reopen)", sub)
 		}
 	}
 	return cmdPrList(args)
@@ -481,6 +485,64 @@ func cmdPrComment(args []string) error {
 		return printJSONData(data)
 	}
 	fmt.Printf("commented on pull request #%d\n", num)
+	return nil
+}
+
+func cmdPrClose(args []string) error {
+	return cmdPrSetState(args, "close", "closed")
+}
+
+func cmdPrReopen(args []string) error {
+	return cmdPrSetState(args, "reopen", "reopened")
+}
+
+func cmdPrSetState(args []string, action, verb string) error {
+	fs := newFlagSet("pr " + action)
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("pr %s requires <number>", action)
+	}
+	num, err := parsePRNumber(pos[0])
+	if err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	client, err := resolvePRClient(r, *remote)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodPost, fmt.Sprintf("/pulls/%d/%s", num, action), nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		URL    string `json:"url"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	n := out.Number
+	if n == 0 {
+		n = num
+	}
+	fmt.Printf("%s pull request #%d\n", verb, n)
+	if out.URL != "" {
+		fmt.Println(out.URL)
+	}
 	return nil
 }
 

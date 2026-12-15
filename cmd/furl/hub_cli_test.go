@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,7 +14,25 @@ import (
 	"testing"
 
 	"github.com/lobsterco/furl/internal/repo"
+	"golang.org/x/crypto/ssh"
 )
+
+func testSSHPublicKey(t *testing.T, comment string) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	if comment != "" {
+		key += " " + comment
+	}
+	return key
+}
 
 func TestBlackBoxTagCLI(t *testing.T) {
 	bin := furlBinary(t)
@@ -221,6 +241,450 @@ func TestBlackBoxHubRepoCLI(t *testing.T) {
 	}
 	if _, _, err := runFurl(t, bin, tmp, env, "hub", "repo", "create", "x", "--public", "--private", "--host", ts.URL); err == nil {
 		t.Fatal("expected --public --private conflict error")
+	}
+}
+
+func TestBlackBoxHubRepoListCLI(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+
+	var mu sync.Mutex
+	var reqs []hubRecordedRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		mu.Lock()
+		reqs = append(reqs, hubRecordedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"repos": []map[string]any{
+					{
+						"id": "rp_1", "owner": "taylor", "name": "reef",
+						"description": "Reef experiments", "visibility": "private",
+						"storage_mode": "managed", "default_branch": "main",
+						"remote_uri": "http://" + r.Host + "/taylor/reef",
+					},
+					{
+						"id": "rp_2", "owner": "taylor", "name": "site",
+						"description": "Public site", "visibility": "public",
+						"storage_mode": "byobs", "default_branch": "main",
+						"remote_uri": "http://" + r.Host + "/taylor/site",
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+		}
+	}))
+	defer ts.Close()
+
+	env := []string{"FURL_HUB_TOKEN=repo-list-token"}
+	human := mustFurl(t, bin, tmp, env, "hub", "repo", "ls", "--host", ts.URL)
+	for _, want := range []string{
+		"taylor/reef", "private", "managed", "Reef experiments",
+		"taylor/site", "public", "byobs", "Public site",
+	} {
+		if !strings.Contains(human, want) {
+			t.Fatalf("repo ls human missing %q:\n%s", want, human)
+		}
+	}
+	mu.Lock()
+	listReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if listReq.Method != http.MethodGet || listReq.Path != "/api/v1/repos" || listReq.Auth != "Bearer repo-list-token" {
+		t.Fatalf("unexpected repo ls request: %+v", listReq)
+	}
+
+	jsonOut := mustFurl(t, bin, tmp, env, "hub", "repo", "ls", "--host", ts.URL, "--json")
+	var listed struct {
+		Repos []struct {
+			ID          string `json:"id"`
+			Owner       string `json:"owner"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Visibility  string `json:"visibility"`
+			StorageMode string `json:"storage_mode"`
+		} `json:"repos"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &listed); err != nil {
+		t.Fatalf("repo ls --json invalid: %v\n%s", err, jsonOut)
+	}
+	if len(listed.Repos) != 2 || listed.Repos[0].Owner != "taylor" || listed.Repos[0].Name != "reef" ||
+		listed.Repos[0].Visibility != "private" || listed.Repos[0].StorageMode != "managed" ||
+		listed.Repos[1].Visibility != "public" || listed.Repos[1].StorageMode != "byobs" {
+		t.Fatalf("unexpected repo ls --json output: %+v", listed)
+	}
+}
+
+func TestBlackBoxHubKeyCLI(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pubKey := testSSHPublicKey(t, "laptop@example")
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte(pubKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	litKey := testSSHPublicKey(t, "desktop@example")
+
+	var mu sync.Mutex
+	var reqs []hubRecordedRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		mu.Lock()
+		reqs = append(reqs, hubRecordedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/user/keys":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"id": "key_1", "title": "laptop", "public_key": pubKey,
+					"fingerprint": "SHA256:abc123", "created_at": "2026-01-02T03:04:05Z",
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/user/keys":
+			title, _ := body["title"].(string)
+			publicKey, _ := body["public_key"].(string)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "key_2", "title": title, "public_key": publicKey,
+				"fingerprint": "SHA256:def456", "created_at": "2026-01-03T04:05:06Z",
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/user/keys/key_1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+		}
+	}))
+	defer ts.Close()
+
+	env := []string{"FURL_HUB_TOKEN=key-token", "HOME=" + home}
+
+	human := mustFurl(t, bin, tmp, env, "hub", "key", "ls", "--host", ts.URL)
+	for _, want := range []string{"key_1", "laptop", "SHA256:abc123", "2026-01-02T03:04:05Z"} {
+		if !strings.Contains(human, want) {
+			t.Fatalf("key ls human missing %q:\n%s", want, human)
+		}
+	}
+	mu.Lock()
+	lsReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if lsReq.Method != http.MethodGet || lsReq.Path != "/api/v1/user/keys" || lsReq.Auth != "Bearer key-token" {
+		t.Fatalf("unexpected key ls request: %+v", lsReq)
+	}
+
+	jsonOut := mustFurl(t, bin, tmp, env, "hub", "key", "ls", "--host", ts.URL, "--json")
+	var listed struct {
+		Keys []struct {
+			ID          string `json:"id"`
+			Title       string `json:"title"`
+			Fingerprint string `json:"fingerprint"`
+			CreatedAt   string `json:"created_at"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &listed); err != nil || len(listed.Keys) != 1 ||
+		listed.Keys[0].ID != "key_1" || listed.Keys[0].Fingerprint != "SHA256:abc123" {
+		t.Fatalf("key ls --json invalid: err=%v out=%s", err, jsonOut)
+	}
+
+	// Bare `furl hub key` defaults to ls.
+	bare := mustFurl(t, bin, tmp, env, "hub", "key", "--host", ts.URL)
+	if !strings.Contains(bare, "key_1") {
+		t.Fatalf("bare hub key missing key listing:\n%s", bare)
+	}
+
+	// Add from a ~/ path (tilde expansion) with a trailing newline in the file.
+	addFileOut := mustFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "~/.ssh/id_ed25519.pub", "--host", ts.URL)
+	for _, want := range []string{"key_2", "laptop", "SHA256:def456"} {
+		if !strings.Contains(addFileOut, want) {
+			t.Fatalf("key add (file) output missing %q:\n%s", want, addFileOut)
+		}
+	}
+	mu.Lock()
+	addFileReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if addFileReq.Method != http.MethodPost || addFileReq.Path != "/api/v1/user/keys" || addFileReq.Auth != "Bearer key-token" {
+		t.Fatalf("unexpected key add request: %+v", addFileReq)
+	}
+	if addFileReq.Body["title"] != "laptop" || addFileReq.Body["public_key"] != pubKey {
+		t.Fatalf("unexpected key add file body: %+v", addFileReq.Body)
+	}
+
+	// Add a literal key string, using --json.
+	addLitOut := mustFurl(t, bin, tmp, env, "hub", "key", "add", "desktop", litKey, "--host", ts.URL, "--json")
+	var added struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := json.Unmarshal([]byte(addLitOut), &added); err != nil {
+		t.Fatalf("key add --json invalid: %v\n%s", err, addLitOut)
+	}
+	if added.ID != "key_2" || added.Title != "desktop" || added.Fingerprint != "SHA256:def456" {
+		t.Fatalf("unexpected key add --json output: %+v", added)
+	}
+	mu.Lock()
+	addLitReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if addLitReq.Body["title"] != "desktop" || addLitReq.Body["public_key"] != litKey {
+		t.Fatalf("unexpected key add literal body: %+v", addLitReq.Body)
+	}
+
+	// Remove a key: handles 204 No Content in both JSON and human modes.
+	rmJSON := mustFurl(t, bin, tmp, env, "hub", "key", "rm", "key_1", "--host", ts.URL, "--json")
+	var removed map[string]any
+	if err := json.Unmarshal([]byte(rmJSON), &removed); err != nil || removed["id"] != "key_1" || removed["deleted"] != true {
+		t.Fatalf("key rm --json invalid: err=%v out=%s", err, rmJSON)
+	}
+	mu.Lock()
+	rmReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if rmReq.Method != http.MethodDelete || rmReq.Path != "/api/v1/user/keys/key_1" || rmReq.Auth != "Bearer key-token" {
+		t.Fatalf("unexpected key rm request: %+v", rmReq)
+	}
+	rmHuman := mustFurl(t, bin, tmp, env, "hub", "key", "delete", "key_1", "--host", ts.URL)
+	if !strings.Contains(rmHuman, "deleted SSH key key_1") {
+		t.Fatalf("unexpected key delete human output: %q", rmHuman)
+	}
+	mu.Lock()
+	delReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if delReq.Method != http.MethodDelete || delReq.Path != "/api/v1/user/keys/key_1" {
+		t.Fatalf("unexpected key delete alias request: %+v", delReq)
+	}
+
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "onlytitle", "--host", ts.URL); err == nil || !strings.Contains(stderr, "requires <title> <pubkey-or-file>") {
+		t.Fatalf("expected missing key argument error, err=%v stderr=%s", err, stderr)
+	}
+}
+
+func TestBlackBoxHubKeyAddRejectsLocalFailures(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"),
+		[]byte("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	reqCount := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqCount++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	env := []string{"FURL_HUB_TOKEN=key-token", "HOME=" + home}
+
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "~/.ssh/id_ed25519", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "refusing to upload a private key; pass the .pub public key file instead") {
+		t.Fatalf("expected private key rejection, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "~/missing.pub", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "not found") {
+		t.Fatalf("expected missing key file error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "not-a-real-key", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "invalid SSH public key") {
+		t.Fatalf("expected invalid key error, err=%v stderr=%s", err, stderr)
+	}
+	// Literal long PEM private key (> PATH_MAX) must refuse cleanly without echoing secret bytes.
+	longPriv := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + strings.Repeat("SECRETBYTE", 120) + "\n-----END OPENSSH PRIVATE KEY-----"
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "--host", ts.URL, "--", longPriv); err == nil ||
+		!strings.Contains(stderr, "refusing to upload a private key") || strings.Contains(stderr, "SECRETBYTE") {
+		t.Fatalf("expected safe literal private key refusal without secret echo, err=%v stderr=%s", err, stderr)
+	}
+	// Literal SSH public key with a comment ending in .pub must resolve directly (not fail as missing file).
+	litPub := testSSHPublicKey(t, "laptop.pub")
+	if gotKey, err := resolveHubPublicKey(litPub); err != nil || gotKey != litPub {
+		t.Fatalf("resolveHubPublicKey(literal with .pub comment) = (%q, %v)", gotKey, err)
+	}
+	mu.Lock()
+	got := reqCount
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("expected 0 HTTP requests on local validation failures, got %d", got)
+	}
+}
+
+func TestBlackBoxHubPRCloseReopenCLI(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+
+	var mu sync.Mutex
+	var reqs []hubRecordedRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		mu.Lock()
+		reqs = append(reqs, hubRecordedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		const prefix = "/api/v1/repos/taylor/reef/pulls/1/"
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == prefix+"close":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 1, "state": "closed", "url": "http://" + r.Host + "/taylor/reef/pull/1",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == prefix+"reopen":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 1, "state": "open", "url": "http://" + r.Host + "/taylor/reef/pull/1",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+		}
+	}))
+	defer ts.Close()
+
+	env := []string{"FURL_HUB_TOKEN=pr-token"}
+	mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
+
+	closeHuman := mustFurl(t, bin, dir, env, "hub", "pr", "close", "1", "--remote", "hub")
+	if !strings.Contains(closeHuman, "closed pull request #1") || !strings.Contains(closeHuman, ts.URL+"/taylor/reef/pull/1") {
+		t.Fatalf("unexpected hub pr close output: %q", closeHuman)
+	}
+	mu.Lock()
+	closeReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if closeReq.Method != http.MethodPost || closeReq.Path != "/api/v1/repos/taylor/reef/pulls/1/close" || closeReq.Auth != "Bearer pr-token" {
+		t.Fatalf("unexpected hub pr close request: %+v", closeReq)
+	}
+
+	reopenJSON := mustFurl(t, bin, dir, env, "pr", "reopen", "1", "--remote", "hub", "--json")
+	var reopened struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		URL    string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(reopenJSON), &reopened); err != nil || reopened.Number != 1 || reopened.State != "open" {
+		t.Fatalf("pr reopen --json invalid: err=%v out=%s", err, reopenJSON)
+	}
+	mu.Lock()
+	reopenReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if reopenReq.Method != http.MethodPost || reopenReq.Path != "/api/v1/repos/taylor/reef/pulls/1/reopen" || reopenReq.Auth != "Bearer pr-token" {
+		t.Fatalf("unexpected pr reopen request: %+v", reopenReq)
+	}
+
+	closeJSON := mustFurl(t, bin, dir, env, "pr", "close", "1", "--remote", "hub", "--json")
+	var closed struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(closeJSON), &closed); err != nil || closed.Number != 1 || closed.State != "closed" {
+		t.Fatalf("pr close --json invalid: err=%v out=%s", err, closeJSON)
+	}
+	mu.Lock()
+	closeShortcutReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if closeShortcutReq.Method != http.MethodPost || closeShortcutReq.Path != "/api/v1/repos/taylor/reef/pulls/1/close" {
+		t.Fatalf("unexpected pr close shortcut request: %+v", closeShortcutReq)
+	}
+
+	reopenHuman := mustFurl(t, bin, dir, env, "hub", "pr", "reopen", "1", "--remote", "hub")
+	if !strings.Contains(reopenHuman, "reopened pull request #1") {
+		t.Fatalf("unexpected hub pr reopen output: %q", reopenHuman)
+	}
+	mu.Lock()
+	reopenShortcutReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if reopenShortcutReq.Method != http.MethodPost || reopenShortcutReq.Path != "/api/v1/repos/taylor/reef/pulls/1/reopen" {
+		t.Fatalf("unexpected hub pr reopen shortcut request: %+v", reopenShortcutReq)
+	}
+
+	if _, stderr, err := runFurl(t, bin, dir, env, "pr", "close", "bogus", "--remote", "hub"); err == nil || !strings.Contains(stderr, "invalid pull request number") {
+		t.Fatalf("expected invalid PR number error, err=%v stderr=%s", err, stderr)
+	}
+}
+
+func TestBlackBoxHubHelpListsSubcommands(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+
+	hubHelp := mustFurl(t, bin, dir, nil, "hub", "--help")
+	for _, want := range []string{"login", "logout", "whoami", "pr", "repo", "key", "status", "diff"} {
+		if !strings.Contains(hubHelp, want) {
+			t.Fatalf("hub --help missing %q:\n%s", want, hubHelp)
+		}
+	}
+	repoHelp := mustFurl(t, bin, dir, nil, "hub", "repo", "--help")
+	for _, want := range []string{"ls", "create", "view"} {
+		if !strings.Contains(repoHelp, want) {
+			t.Fatalf("hub repo --help missing %q:\n%s", want, repoHelp)
+		}
+	}
+	keyHelp := mustFurl(t, bin, dir, nil, "hub", "key", "--help")
+	for _, want := range []string{"ls", "add", "rm"} {
+		if !strings.Contains(keyHelp, want) {
+			t.Fatalf("hub key --help missing %q:\n%s", want, keyHelp)
+		}
+	}
+	prHelp := mustFurl(t, bin, dir, nil, "pr", "--help")
+	for _, want := range []string{"close", "reopen"} {
+		if !strings.Contains(prHelp, want) {
+			t.Fatalf("pr --help missing %q:\n%s", want, prHelp)
+		}
+	}
+	leafHelps := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"hub", "repo", "ls", "--help"}, "furl hub repo ls"},
+		{[]string{"hub", "key", "ls", "--help"}, "furl hub key ls"},
+		{[]string{"hub", "key", "add", "--help"}, "furl hub key add"},
+		{[]string{"hub", "key", "rm", "--help"}, "furl hub key rm"},
+		{[]string{"pr", "close", "--help"}, "furl hub pr close"},
+		{[]string{"pr", "reopen", "--help"}, "furl hub pr reopen"},
+		{[]string{"help", "hub", "key", "rm"}, "furl hub key rm"},
+		{[]string{"help", "pr", "reopen"}, "furl hub pr reopen"},
+	}
+	for _, tc := range leafHelps {
+		out := mustFurl(t, bin, dir, nil, tc.args...)
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("furl %v missing %q:\n%s", tc.args, tc.want, out)
+		}
 	}
 }
 
