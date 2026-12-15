@@ -150,6 +150,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdExport(rest))
 	case "git":
 		return handleHelpErr(cmdGit(rest))
+	case "mcp":
+		return handleHelpErr(cmdMCP(normalizeSubcommandHelp(rest)))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -209,6 +211,9 @@ Branches & Workspaces:
   branch rm <name> [-D]              remove forked folder (-D also deletes branch ref)
   cd [name] [--new]                  shorthand for 'furl branch cd' (via 'furl shell-init')
   shell-init <zsh|bash|fish>         print shell wrapper enabling 'furl cd'
+
+AI & Automation:
+  mcp [--dir PATH]                   run a stdio Model Context Protocol (MCP) server for AI agents
 
 Git Migration & Coexistence:
   import git <git-dir>               import full Git history (branches, tags, merges, --resolve-lfs, --incremental)
