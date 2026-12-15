@@ -15,6 +15,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 type BrowseBranch struct {
@@ -546,41 +548,79 @@ func streamEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry,
 }
 
 func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{}) (map[string]chunk.Location, error) {
+	if len(needed) == 0 {
+		return map[string]chunk.Location{}, nil
+	}
 	infos, err := st.List(ctx, "indexes/")
 	if err != nil {
 		return nil, err
 	}
 	found := make(map[string]chunk.Location, len(needed))
+	if len(infos) == 0 {
+		return found, nil
+	}
+
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+
 	for _, info := range infos {
-		if len(found) == len(needed) {
-			break
-		}
-		rc, _, err := st.Get(ctx, info.Key)
-		if err != nil {
-			return nil, err
-		}
-		data, rerr := io.ReadAll(rc)
-		_ = rc.Close()
-		if rerr != nil {
-			return nil, rerr
-		}
-		idx, err := chunk.ParseIndex(data)
-		if err != nil {
-			continue
-		}
-		for _, p := range idx.Packs {
-			for _, c := range p.Chunks {
-				if _, want := needed[c.Hash]; want {
-					found[c.Hash] = chunk.Location{
-						PackHash:    p.PackHash,
-						Offset:      c.Offset,
-						StoredLen:   c.StoredLen,
-						RawLen:      c.RawLen,
-						Compression: c.Compression,
+		key := info.Key
+		g.Go(func() error {
+			mu.Lock()
+			done := len(found) == len(needed)
+			mu.Unlock()
+			if done {
+				return nil
+			}
+			rc, _, err := st.Get(gctx, key)
+			if err != nil {
+				return err
+			}
+			data, rerr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rerr != nil {
+				return rerr
+			}
+			idx, err := chunk.ParseIndex(data)
+			if err != nil {
+				return nil
+			}
+			var local []struct {
+				hash string
+				loc  chunk.Location
+			}
+			for _, p := range idx.Packs {
+				for _, c := range p.Chunks {
+					if _, want := needed[c.Hash]; want {
+						local = append(local, struct {
+							hash string
+							loc  chunk.Location
+						}{
+							hash: c.Hash,
+							loc: chunk.Location{
+								PackHash:    p.PackHash,
+								Offset:      c.Offset,
+								StoredLen:   c.StoredLen,
+								RawLen:      c.RawLen,
+								Compression: c.Compression,
+							},
+						})
 					}
 				}
 			}
-		}
+			if len(local) > 0 {
+				mu.Lock()
+				for _, it := range local {
+					found[it.hash] = it.loc
+				}
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return found, nil
 }

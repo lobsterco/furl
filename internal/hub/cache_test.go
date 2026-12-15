@@ -1,0 +1,184 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+type countingStore struct {
+	base     store.Store
+	getCalls atomic.Int64
+	mu       sync.Mutex
+	getsByK  map[string]int
+}
+
+func newCountingStore(base store.Store) *countingStore {
+	return &countingStore{base: base, getsByK: map[string]int{}}
+}
+
+func (c *countingStore) Unwrap() store.Store { return c.base }
+
+func (c *countingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	c.getCalls.Add(1)
+	c.mu.Lock()
+	c.getsByK[key]++
+	c.mu.Unlock()
+	return c.base.Get(ctx, key)
+}
+
+func (c *countingStore) GetRange(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
+	return c.base.GetRange(ctx, key, off, length)
+}
+
+func (c *countingStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
+	return c.base.PutIfAbsent(ctx, key, r)
+}
+
+func (c *countingStore) CompareAndSwap(ctx context.Context, key, expectedETag string, r io.Reader) (string, error) {
+	return c.base.CompareAndSwap(ctx, key, expectedETag, r)
+}
+
+func (c *countingStore) Delete(ctx context.Context, key string) error {
+	return c.base.Delete(ctx, key)
+}
+
+func (c *countingStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	return c.base.List(ctx, prefix)
+}
+
+func (c *countingStore) ListAfter(ctx context.Context, prefix, startAfter string) ([]store.ObjectInfo, error) {
+	return c.base.ListAfter(ctx, prefix, startAfter)
+}
+
+func TestCachedImmutableStoreCachesOnlyImmutableKeysAndEvictsLRU(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := newCountingStore(fs)
+	// Tiny 32-byte cache to exercise eviction deterministically.
+	lru := newByteLRU(32)
+	wrapped := &cachedImmutableStore{base: cs, namespace: "repo-1", cache: lru}
+
+	// Put immutable snapshot + manifest + index + mutable ref.
+	if _, err := wrapped.PutIfAbsent(ctx, "snapshots/aaa.json", bytes.NewReader([]byte("0123456789abcdef"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrapped.PutIfAbsent(ctx, "manifests/bbb", bytes.NewReader([]byte("fedcba9876543210"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrapped.PutIfAbsent(ctx, "indexes/ccc.idx", bytes.NewReader([]byte("zzzzzzzzzzzzzzzz"))); err != nil {
+		t.Fatal(err)
+	}
+	refETag, err := wrapped.PutIfAbsent(ctx, "refs/heads/main", bytes.NewReader([]byte("ref-v1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readAll := func(k string) string {
+		t.Helper()
+		rc, _, err := wrapped.Get(ctx, k)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		return string(b)
+	}
+
+	// First read populates cache; second read must NOT hit underlying store.
+	if got := readAll("snapshots/aaa.json"); got != "0123456789abcdef" {
+		t.Fatalf("got %q", got)
+	}
+	if got := readAll("snapshots/aaa.json"); got != "0123456789abcdef" {
+		t.Fatalf("got %q", got)
+	}
+	if cs.getsByK["snapshots/aaa.json"] != 1 {
+		t.Fatalf("immutable snapshot Get count = %d, want 1", cs.getsByK["snapshots/aaa.json"])
+	}
+
+	// Mutable refs must NEVER be cached (updated ref must be visible immediately).
+	if got := readAll("refs/heads/main"); got != "ref-v1" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := wrapped.CompareAndSwap(ctx, "refs/heads/main", refETag, bytes.NewReader([]byte("ref-v2"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := readAll("refs/heads/main"); got != "ref-v2" {
+		t.Fatalf("stale ref read: got %q, want ref-v2", got)
+	}
+	if cs.getsByK["refs/heads/main"] != 2 {
+		t.Fatalf("mutable ref Get count = %d, want 2", cs.getsByK["refs/heads/main"])
+	}
+
+	// Loading two more 16-byte objects evicts snapshots/aaa.json from the 32-byte LRU.
+	_ = readAll("manifests/bbb")
+	_ = readAll("indexes/ccc.idx")
+	if lru.curBytes > 32 {
+		t.Fatalf("LRU exceeded maxBytes: curBytes=%d", lru.curBytes)
+	}
+	_ = readAll("snapshots/aaa.json")
+	if cs.getsByK["snapshots/aaa.json"] != 2 {
+		t.Fatalf("expected evicted snapshot to re-fetch from base store, gets=%d", cs.getsByK["snapshots/aaa.json"])
+	}
+}
+
+func TestCompareLRUClonesIsolatedPerRequestStateUnderConcurrency(t *testing.T) {
+	cache := newCompareLRU(8, 1<<20)
+	orig := &CompareResult{
+		BaseRef:      "main",
+		HeadRef:      "exp",
+		BaseSnapshot: "aaaa",
+		HeadSnapshot: "bbbb",
+		MergeStatus:  "clean-3way",
+		Commits:      []BrowseCommit{{Hash: "bbbb", Message: "feat"}},
+		Files: []WebDiffFile{
+			{Path: "src/train.py", Slug: diffFileSlug("src/train.py"), Adapter: "text", RawTextHunks: []WebDiffHunk{{}}},
+		},
+	}
+	cache.Put("repo:a:b", orig)
+
+	// Concurrently read from compareLRU and mutate InlineComments/Statuses — must be 100% -race clean!
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hit, ok := cache.Get("repo:a:b", "main", "exp")
+			if !ok || len(hit.Files) != 1 {
+				t.Errorf("cache miss or corrupt hit: ok=%v", ok)
+				return
+			}
+			attachInlineComments(hit.Files, []db.PRComment{{
+				ID:         "c1",
+				FilePath:   "src/train.py",
+				AnchorKind: "line",
+				Side:       "new",
+				LineStart:  1,
+				LineEnd:    1,
+			}})
+			hit.Commits[0].Statuses = []db.CommitStatus{{Context: "ci", State: "success"}}
+			if len(hit.Files[0].InlineComments) != 1 || hit.Files[0].RawLineCommentCount != 1 {
+				t.Errorf("expected isolated inline comments, got %+v", hit.Files[0])
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Fresh read after concurrent mutations must still have clean zeroed per-request fields.
+	clean, ok := cache.Get("repo:a:b", "main", "exp")
+	if !ok {
+		t.Fatal("expected cache hit")
+	}
+	if clean.Files[0].InlineComments != nil || clean.Files[0].RawLineCommentCount != 0 || len(clean.Commits[0].Statuses) != 0 {
+		t.Fatalf("cached entry mutated across requests: %+v", clean)
+	}
+}

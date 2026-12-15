@@ -68,13 +68,29 @@ func (s *Server) validateBYOBSConfig(rawURI, endpoint string) error {
 }
 
 // repoStoreFor resolves the isolated blob Store for a repository without
-// duplicating S3/R2 clients on managed repositories.
+// duplicating S3/R2 clients on managed repositories. Immutable content-addressed
+// keys (snapshots/*, manifests/*, indexes/*) are served through the server's
+// bounded in-memory LRU cache.
 func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, error) {
+	wrap := func(st store.Store) store.Store {
+		if s.objCache == nil {
+			return st
+		}
+		return &cachedImmutableStore{
+			base:      st,
+			namespace: rp.ID,
+			cache:     s.objCache,
+		}
+	}
 	if rp.StorageMode == "managed" {
 		if s.managedStore == nil {
 			return nil, fmt.Errorf("hub: managed blob store not configured")
 		}
-		return store.SubStore(s.managedStore, rp.StoragePrefix)
+		sub, err := store.SubStore(s.managedStore, rp.StoragePrefix)
+		if err != nil {
+			return nil, err
+		}
+		return wrap(sub), nil
 	}
 	if err := s.validateBYOBSConfig(rp.StorageURI, rp.StorageEndpoint); err != nil {
 		return nil, fmt.Errorf("hub: %w", err)
@@ -86,19 +102,19 @@ func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, er
 		if err != nil {
 			return nil, err
 		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+		return wrap(store.WithRetry(st, store.DefaultRetryPolicy())), nil
 	case strings.HasPrefix(uri, "r2://"):
 		st, err := store.NewR2(ctx, uri, rp.StorageEndpoint)
 		if err != nil {
 			return nil, err
 		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+		return wrap(store.WithRetry(st, store.DefaultRetryPolicy())), nil
 	case strings.HasPrefix(uri, "gs://"):
 		st, err := store.NewGCS(ctx, uri, rp.StorageEndpoint)
 		if err != nil {
 			return nil, err
 		}
-		return store.WithRetry(st, store.DefaultRetryPolicy()), nil
+		return wrap(store.WithRetry(st, store.DefaultRetryPolicy())), nil
 	default:
 		return nil, fmt.Errorf("hub: unsupported BYOBS storage URI %q", uri)
 	}
