@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -126,6 +128,82 @@ func NewDeviceCodes() (deviceSecret, deviceHash, userCode string) {
 	}
 	userCode = string(chars[:4]) + "-" + string(chars[4:])
 	return deviceSecret, deviceHash, userCode
+}
+
+const sealedSecretPrefix = "enc:v1:"
+
+// integrationSealKey uses the configured secret key when provided, falling
+// back to the server's generated key.
+func (s *Server) integrationSealKey() []byte {
+	if s != nil && len(s.cfg.SecretKey) > 0 {
+		return s.cfg.SecretKey
+	}
+	if s != nil {
+		return s.secretKey
+	}
+	return nil
+}
+
+// SealSecret encrypts plaintext with AES-256-GCM using sha256(key) as the
+// 32-byte key, returning "enc:v1:" + base64url(nonce || ciphertext). Empty
+// plaintext is returned unchanged as "" so optional secrets stay empty.
+func SealSecret(key []byte, plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	sum := sha256.Sum256(key)
+	block, err := aes.NewCipher(sum[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nil, nonce, []byte(plaintext), nil)
+	out := make([]byte, 0, len(nonce)+len(sealed))
+	out = append(out, nonce...)
+	out = append(out, sealed...)
+	return sealedSecretPrefix + base64.RawURLEncoding.EncodeToString(out), nil
+}
+
+// OpenSecret decrypts a value produced by SealSecret. Tampered, wrongly-keyed,
+// or malformed ciphertexts return an error.
+func OpenSecret(key []byte, sealed string) (string, error) {
+	if sealed == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(sealed, sealedSecretPrefix) {
+		return "", errors.New("sealed secret: missing enc:v1 prefix")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(sealed, sealedSecretPrefix))
+	if err != nil {
+		return "", fmt.Errorf("sealed secret: invalid base64: %w", err)
+	}
+	sum := sha256.Sum256(key)
+	block, err := aes.NewCipher(sum[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(raw) < nonceSize+gcm.Overhead() {
+		return "", errors.New("sealed secret: ciphertext too short")
+	}
+	nonce := raw[:nonceSize]
+	ciphertext := raw[nonceSize:]
+	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", fmt.Errorf("sealed secret: decrypt failed: %w", err)
+	}
+	return string(plain), nil
 }
 
 // SignBlobToken mints an HMAC-SHA256 signature for fallback localfs blob URLs

@@ -9,24 +9,23 @@
       Send private single-use email invites, or generate a shareable invite link for teammates joining the private alpha.
     </p>
 
-    {{if and .NewCode (not .Flash)}}
-      <div class="alert alert-ok">
-        <div style="margin-bottom:6px;">New invite link ready to share:</div>
-        <div class="cmd-box">
-          <span>{{.BaseURL}}/invite/{{.NewCode}}</span>
-          <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{.BaseURL}}/invite/{{.NewCode}}', this)">Copy Link</button>
-        </div>
-      </div>
-    {{end}}
-
     <form method="POST" action="/admin/invites" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
       <input name="send_email" type="text" placeholder="teammate@company.com (or comma-separated emails)" style="flex:2;min-width:240px;" required />
       <input name="note" type="text" placeholder="Optional note (e.g. Reef team)" style="flex:1;min-width:160px;" />
       <button type="submit" class="btn btn-primary">Send Invite</button>
     </form>
 
-    <details style="margin-bottom:18px;">
+    <details {{if and .NewCode (not .Flash)}}open{{end}} style="margin-bottom:18px;">
       <summary style="cursor:pointer;font-size:13px;font-weight:700;">Generate a shareable invite link</summary>
+      {{if and .NewCode (not .Flash)}}
+        <div class="alert alert-ok" style="margin-top:10px;">
+          <div style="margin-bottom:6px;">New invite link ready to share:</div>
+          <div class="cmd-box">
+            <span>{{.BaseURL}}/invite/{{.NewCode}}</span>
+            <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{.BaseURL}}/invite/{{.NewCode}}', this)">Copy Link</button>
+          </div>
+        </div>
+      {{end}}
       <form method="POST" action="/admin/invites" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
         <input name="note" type="text" placeholder="Note (e.g. Reef team)" style="flex:2;min-width:180px;" />
         <input name="max_uses" type="number" value="1" min="1" max="100" style="width:90px;" />

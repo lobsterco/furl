@@ -1517,6 +1517,7 @@ func (s *Server) executePRMerge(ctx context.Context, rp *db.Repo, pr *db.PullReq
 	fields := pullRequestWebhookFields(updated)
 	fields["sender"] = actor.Handle
 	s.emitWebhook(rp, "pull_request", "merged", fields)
+	s.emitPRLinearSync(rp, updated, "merged")
 	return headSnap, baseSnap, mergedSnap, nil
 }
 
@@ -1601,6 +1602,7 @@ func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 		"OpenCount":   openCnt,
 		"MergedCount": mergedCnt,
 		"ClosedCount": closedCnt,
+		"Linear":      s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab":   "pulls",
 	})
 }
@@ -1742,6 +1744,7 @@ func (s *Server) handleRepoPullCreate(w http.ResponseWriter, r *http.Request) {
 	openedFields := pullRequestWebhookFields(pr)
 	openedFields["sender"] = u.Handle
 	s.emitWebhook(rp, "pull_request", "opened", openedFields)
+	s.emitPRLinearSync(rp, pr, "opened")
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
 
@@ -2017,6 +2020,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"CurrentPath":    r.URL.RequestURI(),
 		"Flash":          r.URL.Query().Get("msg"),
 		"Error":          r.URL.Query().Get("err"),
+		"Linear":         s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab":      "pulls",
 	}
 	if rp.Visibility == "public" && !s.cfg.PrivateAlpha {
@@ -2252,6 +2256,7 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 		"CurrentPath":    r.URL.RequestURI(),
 		"Flash":          r.URL.Query().Get("msg"),
 		"Error":          r.URL.Query().Get("err"),
+		"Linear":         s.linearConfigForRepo(r.Context(), rp.ID),
 	})
 }
 
@@ -2306,6 +2311,7 @@ func (s *Server) handleRepoPullEdit(w http.ResponseWriter, r *http.Request) {
 	pr.Body = body
 	// Only notify handles newly added in this edit so typo fixes never re-email.
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "mentioned you in an updated pull request", "", false, prevMentions)
+	s.emitPRLinearSync(rp, pr, "edited")
 	http.Redirect(w, r, prURL+"?msg=Pull+request+updated", http.StatusSeeOther)
 }
 
@@ -2695,6 +2701,7 @@ func (s *Server) handleRepoPullClose(w http.ResponseWriter, r *http.Request) {
 		pr.State = "closed"
 		fields := pullRequestWebhookFields(pr)
 		s.emitWebhook(rp, "pull_request", "closed", fields)
+		s.emitPRLinearSync(rp, pr, "closed")
 	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
@@ -2722,6 +2729,7 @@ func (s *Server) handleRepoPullReopen(w http.ResponseWriter, r *http.Request) {
 		pr.State = "open"
 		fields := pullRequestWebhookFields(pr)
 		s.emitWebhook(rp, "pull_request", "reopened", fields)
+		s.emitPRLinearSync(rp, pr, "reopened")
 	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number), http.StatusSeeOther)
 }
@@ -2827,6 +2835,7 @@ func (s *Server) handleAPICreatePull(w http.ResponseWriter, r *http.Request) {
 	openedFields := pullRequestWebhookFields(pr)
 	openedFields["sender"] = u.Handle
 	s.emitWebhook(rp, "pull_request", "opened", openedFields)
+	s.emitPRLinearSync(rp, pr, "opened")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":          pr.ID,
 		"number":      pr.Number,

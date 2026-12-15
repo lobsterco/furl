@@ -29,7 +29,7 @@
                     <a href="{{$.PRBackURL}}#comment-{{$c.ID}}"{{if not $.PRBackURL}} onclick="return jumpToConversationComment(event, '{{$c.ID}}')"{{end}} style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                   </div>
                 </div>
-                <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
               </div>
             {{end}}
           </td></tr>

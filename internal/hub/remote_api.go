@@ -674,20 +674,18 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.db.TouchRepoPush(r.Context(), rp.ID)
-	if strings.TrimSpace(rp.WebhookURL) != "" {
-		var refData any = string(body)
-		if json.Valid(body) {
-			refData = json.RawMessage(body)
-		}
-		fields := map[string]any{
-			"ref":      "refs/" + refPath,
-			"ref_data": refData,
-		}
-		if strings.HasPrefix(refPath, "branches/") {
-			fields["branch"] = strings.TrimPrefix(refPath, "branches/")
-		}
-		s.emitWebhook(rp, "push", "push", fields)
+	var refData any = string(body)
+	if json.Valid(body) {
+		refData = json.RawMessage(body)
 	}
+	fields := map[string]any{
+		"ref":      "refs/" + refPath,
+		"ref_data": refData,
+	}
+	if strings.HasPrefix(refPath, "branches/") {
+		fields["branch"] = strings.TrimPrefix(refPath, "branches/")
+	}
+	s.emitWebhook(rp, "push", "push", fields)
 	if newETag != "" {
 		w.Header().Set("ETag", `"`+newETag+`"`)
 	}
@@ -943,6 +941,12 @@ func (s *Server) handleAPIPostStatus(w http.ResponseWriter, r *http.Request) {
 		fields["sender"] = u.Handle
 	}
 	s.emitWebhook(rp, "commit_status", st.State, fields)
+	if openPRs, err := s.db.ListOpenPullRequestsByHeadSnapshot(r.Context(), rp.ID, snap); err == nil {
+		for i := range openPRs {
+			pr := openPRs[i]
+			s.emitPRLinearSync(rp, &pr, "commit_status")
+		}
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 

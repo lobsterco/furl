@@ -23,20 +23,23 @@
         <label class="field-label" for="default_branch">Default Branch</label>
         <input id="default_branch" name="default_branch" type="text" class="mono" value="{{.Repo.DefaultBranch}}" />
       </div>
-      <div class="form-row">
-        <label class="field-label" for="webhook_url">Webhook URL (optional)</label>
-        <input id="webhook_url" name="webhook_url" type="url" class="mono" value="{{.Repo.WebhookURL}}" placeholder="https://..." />
-      </div>
-      <div class="form-row">
-        <label class="field-label" for="webhook_secret">Webhook Signing Secret (optional)</label>
-        <input id="webhook_secret" name="webhook_secret" type="password" class="mono" value="" autocomplete="off"
-          placeholder="{{if .Repo.WebhookSecret}}configured — leave blank to keep{{else}}HMAC-SHA256 secret{{end}}" />
-        {{if .Repo.WebhookSecret}}
-          <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
-            <input type="checkbox" name="clear_webhook_secret" style="width:auto;" /> Clear stored webhook secret
-          </label>
-        {{end}}
-      </div>
+      <details style="margin:12px 0 14px;padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--cream);" {{if or .Repo.WebhookURL .Repo.WebhookSecret}}open{{end}}>
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;">Legacy single webhook (signed JSON)</summary>
+        <div class="form-row" style="margin-top:10px;">
+          <label class="field-label" for="webhook_url">Webhook URL (optional)</label>
+          <input id="webhook_url" name="webhook_url" type="url" class="mono" value="{{.Repo.WebhookURL}}" placeholder="https://..." />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="webhook_secret">Webhook Signing Secret (optional)</label>
+          <input id="webhook_secret" name="webhook_secret" type="password" class="mono" value="" autocomplete="off"
+            placeholder="{{if .Repo.WebhookSecret}}configured — leave blank to keep{{else}}HMAC-SHA256 secret{{end}}" />
+          {{if .Repo.WebhookSecret}}
+            <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
+              <input type="checkbox" name="clear_webhook_secret" style="width:auto;" /> Clear stored webhook secret
+            </label>
+          {{end}}
+        </div>
+      </details>
       <button type="submit" class="btn btn-primary btn-sm">Save settings</button>
     </form>
   </section>
@@ -72,6 +75,133 @@
       <p class="muted" style="font-size:13px;margin:0;">No collaborators added yet.</p>
     {{end}}
   </section>
+</div>
+
+<div class="card" style="margin-bottom:20px;">
+  <h2 class="display" style="margin:0 0 6px;font-size:22px;">Integrations</h2>
+  <p class="muted" style="margin:0 0 16px;font-size:12.5px;">Send events to Slack or signed webhooks, and link issues in pull requests and commits to Linear.</p>
+
+  <div class="grid-2">
+    <section style="padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <h3 class="display" style="margin:0;font-size:17px;">Linear</h3>
+        {{if .Linear}}
+          {{if .Linear.LastSyncStatus}}<span class="pill {{if eq .Linear.LastSyncStatus "Synced 0 issue(s)"}}pill-yellow{{else}}pill-teal{{end}}">{{.Linear.LastSyncStatus}}</span>{{end}}
+        {{else}}
+          <span class="pill">not configured</span>
+        {{end}}
+      </div>
+      <p class="muted" style="margin:0 0 12px;font-size:12px;">Autolink <code>ENG-123</code> references in issues, comments, and commits. Providing an API key verifies it, discovers your workspace/teams, attaches PRs, and moves issues to In Review / Done.</p>
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear">
+        <div class="form-row">
+          <label class="field-label" for="linear_api_key">Linear API Key (optional for autolinks-only)</label>
+          <input id="linear_api_key" name="api_key" type="password" class="mono" value="" autocomplete="off"
+            placeholder="{{if .LinearHasKey}}configured — leave blank to keep{{else}}lin_api_...{{end}}" />
+          {{if .LinearHasKey}}
+            <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
+              <input type="checkbox" name="clear_api_key" style="width:auto;" /> Clear stored API key
+            </label>
+          {{end}}
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="linear_workspace">Workspace Slug</label>
+          <input id="linear_workspace" name="workspace_slug" type="text" class="mono" value="{{if .Linear}}{{.Linear.WorkspaceSlug}}{{end}}" placeholder="acme" />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="linear_teams">Team Keys (comma-separated)</label>
+          <input id="linear_teams" name="team_keys" type="text" class="mono" value="{{if .Linear}}{{join .Linear.TeamKeys ", "}}{{end}}" placeholder="ENG, OPS" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12.5px;">
+          <label><input type="checkbox" name="auto_attach_pr" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.AutoAttachPR}}checked{{end}}{{else}}checked{{end}} /> Attach PR links to Linear issues</label>
+          <label><input type="checkbox" name="transition_on_open" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnOpen}}checked{{end}}{{else}}checked{{end}} /> Move issues to In Review when a PR opens</label>
+          <label><input type="checkbox" name="transition_on_merge" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnMerge}}checked{{end}}{{else}}checked{{end}} /> Move issues to Done when a PR merges</label>
+          <label><input type="checkbox" name="only_closing_words" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.OnlyClosingWords}}checked{{end}}{{end}} /> Only transition to Done for closing keywords (closes/fixes/resolves)</label>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="submit" class="btn btn-primary btn-sm">Save Linear</button>
+          {{if .Linear}}{{if .Linear.LastSyncAt}}<span class="muted" style="font-size:11.5px;">last sync {{timeAgo .Linear.LastSyncAt}}</span>{{end}}{{end}}
+        </div>
+      </form>
+      {{if .Linear}}
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear/delete" style="margin:10px 0 0;">
+          <button type="submit" class="btn btn-sm btn-danger">Remove Linear</button>
+        </form>
+      {{end}}
+    </section>
+
+    <section style="padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
+      <h3 class="display" style="margin:0 0 8px;font-size:17px;">Slack &amp; Webhooks</h3>
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations" style="margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+        <div class="form-row">
+          <label class="field-label" for="integ_kind">Type</label>
+          <select id="integ_kind" name="kind">
+            <option value="slack">Slack Incoming Webhook (Block Kit)</option>
+            <option value="webhook">Custom Signed Webhook</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="integ_name">Name (optional)</label>
+          <input id="integ_name" name="name" type="text" placeholder="e.g. #eng-alerts" />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="integ_target">Target URL</label>
+          <input id="integ_target" name="target_url" type="url" class="mono" placeholder="https://hooks.slack.com/..." required />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="integ_secret">Signing Secret (custom webhook only)</label>
+          <input id="integ_secret" name="secret" type="password" class="mono" value="" autocomplete="off" placeholder="optional HMAC-SHA256 secret" />
+        </div>
+        <div class="form-row">
+          <label class="field-label">Events</label>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;">
+            <label><input type="checkbox" name="events" value="push" checked style="width:auto;margin-right:5px;" />push</label>
+            <label><input type="checkbox" name="events" value="pull_request" checked style="width:auto;margin-right:5px;" />pull_request</label>
+            <label><input type="checkbox" name="events" value="pull_request_comment" checked style="width:auto;margin-right:5px;" />pull_request_comment</label>
+            <label><input type="checkbox" name="events" value="commit_status" checked style="width:auto;margin-right:5px;" />commit_status</label>
+          </div>
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="integ_branch">Branch Filter (optional glob, e.g. main or release/*)</label>
+          <input id="integ_branch" name="branch_filter" type="text" class="mono" placeholder="main or release/*" />
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Add Integration</button>
+      </form>
+
+      {{if .Integrations}}
+        <table class="tbl">
+          <tbody>
+            {{range .Integrations}}
+              <tr>
+                <td>
+                  <span class="pill {{if eq .Kind "slack"}}pill-sky{{else}}pill-yellow{{end}}">{{.Kind}}</span>
+                  {{if .Name}}<strong style="margin-left:6px;">{{.Name}}</strong>{{end}}
+                  <div class="mono muted" style="font-size:11px;overflow-wrap:anywhere;">{{.TargetURL}}</div>
+                  <div class="muted" style="font-size:11px;">events: {{join .Events ", "}}{{if .BranchFilter}} · branch: <code>{{.BranchFilter}}</code>{{end}}</div>
+                </td>
+                <td style="text-align:right;white-space:nowrap;">
+                  <div style="display:inline-flex;gap:6px;justify-content:flex-end;align-items:center;flex-wrap:wrap;">
+                    {{if .Enabled}}<span class="pill pill-teal">enabled</span>{{else}}<span class="pill pill-coral">disabled</span>{{end}}
+                    <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/test" style="margin:0;">
+                      <button type="submit" class="btn btn-sm btn-accent">Test</button>
+                    </form>
+                    <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/toggle" style="margin:0;">
+                      <input type="hidden" name="enabled" value="{{if .Enabled}}off{{else}}on{{end}}" />
+                      <button type="submit" class="btn btn-sm">{{if .Enabled}}Disable{{else}}Enable{{end}}</button>
+                    </form>
+                    <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/delete" style="margin:0;">
+                      <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      {{else}}
+        <p class="muted" style="font-size:13px;margin:0;">No Slack or webhook integrations configured yet.</p>
+      {{end}}
+    </section>
+  </div>
 </div>
 
 <div class="grid-2">
@@ -156,12 +286,14 @@
 
 <section class="card" style="margin-top:20px;">
   <h2 class="display" style="margin:0 0 8px;font-size:20px;">Webhook Deliveries</h2>
-  <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Most recent 20 outbound webhook attempts (signed with <code>X-Furl-Signature-256</code> when a secret is configured).</p>
+  <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Most recent 20 outbound integration attempts (custom webhooks are signed with <code>X-Furl-Signature-256</code> when a secret is configured).</p>
   {{if .WebhookDeliveries}}
     <table class="tbl">
       <thead>
         <tr>
+          <th>Kind</th>
           <th>Event</th>
+          <th>Target</th>
           <th>Status</th>
           <th>Latency</th>
           <th>Delivered</th>
@@ -172,7 +304,9 @@
       <tbody>
         {{range .WebhookDeliveries}}
           <tr>
+            <td><span class="pill {{if eq .Kind "slack"}}pill-sky{{else}}pill-yellow{{end}}">{{if .Kind}}{{.Kind}}{{else}}webhook{{end}}</span></td>
             <td class="mono" style="font-weight:700;">{{.EventType}}</td>
+            <td class="mono" style="font-size:11.5px;max-width:220px;overflow-wrap:anywhere;">{{.TargetURL}}</td>
             <td>
               {{if gt .StatusCode 0}}
                 {{if lt .StatusCode 400}}

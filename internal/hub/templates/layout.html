@@ -115,6 +115,17 @@
     .pill-teal { background: var(--teal); }
     .pill-coral { background: var(--coral); color: #fff; }
     .pill-sky { background: var(--sky); }
+    .linear-link {
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 0 5px; border-radius: 5px;
+      border: 1.5px solid var(--navy); background: var(--sky);
+      color: var(--navy); font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 0.88em; font-weight: 700; line-height: 1.45;
+      white-space: nowrap; text-decoration: none;
+      box-shadow: 1px 1px 0 var(--navy);
+      vertical-align: baseline;
+    }
+    .linear-link:hover { background: var(--teal); transform: translate(-0.5px, -0.5px); }
     .alert {
       padding: 12px 14px; border-radius: 10px; border: 2px solid var(--navy);
       font-size: 13px; font-weight: 600; margin-bottom: 16px;

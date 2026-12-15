@@ -34,11 +34,11 @@
             {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="margin-left:4px;">🏷 {{.}}</a>{{end}}
           </td>
           <td style="font-weight:600;">
-            <div>{{.Subject}}</div>
+            <div>{{autolinkText .Subject $.Linear}}</div>
             {{if .Body}}
               <details style="margin-top:4px;">
                 <summary class="mono muted" style="cursor:pointer;font-size:11px;display:inline-block;padding:0 6px;border-radius:5px;border:1px solid rgba(20,33,61,0.2);background:var(--cream);">…</summary>
-                <pre class="mono" style="margin:6px 0 0;padding:8px 10px;border-radius:7px;background:var(--cream);border:1px solid rgba(20,33,61,0.14);font-size:12px;line-height:1.5;white-space:pre-wrap;font-weight:400;">{{.Body}}</pre>
+                <pre class="mono" style="margin:6px 0 0;padding:8px 10px;border-radius:7px;background:var(--cream);border:1px solid rgba(20,33,61,0.14);font-size:12px;line-height:1.5;white-space:pre-wrap;font-weight:400;">{{autolinkText .Body $.Linear}}</pre>
               </details>
             {{end}}
           </td>
