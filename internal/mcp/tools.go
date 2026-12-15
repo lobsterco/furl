@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/repo"
 )
@@ -597,16 +597,14 @@ func parseDiffAdapterConfig(data []byte) map[string]string {
 	return out
 }
 
-// guardNoPlugins refuses to run furl_diff when any diff adapter configuration
-// points at an external executable, guaranteeing the MCP tool only ever runs
-// furl's compiled-in adapters.
+// guardNoPlugins refuses to run furl_diff when repository-local diff adapter
+// configuration points at an external executable. Personal CLI configs
+// (~/.config/furl/diff.toml) are ignored rather than rejected: toolDiff also
+// sets DiffOptions.DisablePlugins so no plugin can execute regardless.
 func guardNoPlugins(r *repo.Repo) error {
 	paths := []string{
 		filepath.Join(r.RepoRoot, ".furl", "diff.toml"),
 		filepath.Join(r.RepoRoot, ".furl", "local-diff.toml"),
-	}
-	if dir := furlconfig.GlobalDir(); dir != "" {
-		paths = append(paths, filepath.Join(dir, "diff.toml"))
 	}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
@@ -646,9 +644,10 @@ func (s *Server) toolDiff(ctx context.Context, rawArgs json.RawMessage) ToolResu
 		return toolError("%v", err)
 	}
 	report, err := r.Diff(ctx, repo.DiffOptions{
-		From:  strings.TrimSpace(args.From),
-		To:    strings.TrimSpace(args.To),
-		Paths: paths,
+		From:           strings.TrimSpace(args.From),
+		To:             strings.TrimSpace(args.To),
+		Paths:          paths,
+		DisablePlugins: true,
 	})
 	if err != nil {
 		return toolError("diff: %v", err)
@@ -760,6 +759,7 @@ func resolveRepoPaths(r *repo.Repo, raw []string) ([]string, error) {
 		}
 		p = strings.TrimPrefix(p, "./")
 		p = strings.Trim(p, "/")
+		p = path.Clean(p)
 		if p == "" || p == "." {
 			return nil, nil
 		}

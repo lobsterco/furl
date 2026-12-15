@@ -166,6 +166,9 @@ func (s *Server) resolveHubClient(dir, remote, explicitURL string) (*hubClient, 
 		}
 		ref = parsed
 	}
+	if ref.Owner == "." || ref.Owner == ".." || ref.Repo == "." || ref.Repo == ".." {
+		return nil, fmt.Errorf("invalid hub url: owner (%q) and repo (%q) must not be %q or %q", ref.Owner, ref.Repo, ".", "..")
+	}
 	return &hubClient{
 		baseURL: ref.BaseURL,
 		owner:   ref.Owner,

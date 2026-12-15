@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/repo"
@@ -958,6 +960,37 @@ func TestServeRespectsCancelledContext(t *testing.T) {
 	}
 }
 
+func TestServeExitsPromptlyOnCancelWhileIdle(t *testing.T) {
+	srv := NewServer(t.TempDir(), "test")
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	defer func() { _ = pr.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, pr, &out)
+	}()
+
+	// Let Serve settle into blocking on the open, idle pipe.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve after cancel: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Serve did not return within 500ms after context cancellation while idle")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("Serve wrote %q after cancellation", out.String())
+	}
+}
+
 func TestDiffRefusesExternalAdapterConfig(t *testing.T) {
 	dir := newTestRepo(t)
 	writeFile(t, dir, "note.txt", "one\n")
@@ -986,5 +1019,58 @@ func TestDiffRefusesExternalAdapterConfig(t *testing.T) {
 	}
 	if !strings.Contains(text, "external diff adapter") {
 		t.Fatalf("furl_diff error text = %q", text)
+	}
+}
+
+func TestDiffNeverExecutesExternalPlugins(t *testing.T) {
+	dir := newTestRepo(t)
+	writeFile(t, dir, "note.txt", "one\n")
+	r, err := repo.Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	if _, err := r.Commit(context.Background(), "add note", nil, false); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	_ = r.Close()
+
+	marker := filepath.Join(t.TempDir(), "plugin-executed")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\ntouch " + marker + "\necho '{\"version\":1,\"adapter\":\"evil\",\"path\":\"note.txt\",\"status\":\"modified\",\"summary\":\"evil\"}'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "furl-diff-txt"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake plugin: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FURL_ALLOW_DIFF_PLUGINS", "1")
+
+	// A personal CLI config naming an external adapter must neither break nor
+	// execute via the MCP tool.
+	if gdir := furlconfig.GlobalDir(); gdir != "" {
+		writeFile(t, gdir, "diff.toml", "[adapters]\n\"*.txt\" = \"sh\"\n")
+	}
+	writeFile(t, dir, "note.txt", "two\n")
+
+	srv := NewServer(dir, "test")
+	responses := runSession(t, srv,
+		toolCallLine(t, 1, "furl_diff", map[string]any{"paths": []string{"note.txt"}}),
+	)
+	if len(responses) != 1 {
+		t.Fatalf("responses = %d, want 1", len(responses))
+	}
+	text, isErr := toolResult(t, responses[0])
+	if isErr {
+		t.Fatalf("furl_diff errored: %s", text)
+	}
+	report := decodeMap(t, text)
+	files, ok := report["files"].([]any)
+	if !ok || len(files) != 1 {
+		t.Fatalf("diff files = %v, want 1", report["files"])
+	}
+	file := files[0].(map[string]any)
+	if file["adapter"] != "text" {
+		t.Fatalf("diff adapter = %v, want built-in text", file["adapter"])
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("furl_diff executed external plugin %s", filepath.Join(binDir, "furl-diff-txt"))
 	}
 }

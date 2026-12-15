@@ -36,6 +36,9 @@ type DiffOptions struct {
 	MaxRemoteBytes int64 // override DefaultMaxRemoteDiffBytes (<= 0 uses default)
 	Timeout        time.Duration
 	ScratchDir     string // optional caller-owned dir for generated diff assets (kept alive for --web)
+	// DisablePlugins forces all external diff plugins off regardless of
+	// environment, config, or PATH: only compiled-in adapters may run.
+	DisablePlugins bool
 }
 
 func envAllowsDiffPlugins() bool {
@@ -212,12 +215,15 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 	}
 
 	cfg := r.loadDiffConfig()
+	if opts.DisablePlugins {
+		cfg = disableDiffPlugins(cfg)
+	}
 	maxRemote := opts.MaxRemoteBytes
 	if maxRemote <= 0 {
 		maxRemote = DefaultMaxRemoteDiffBytes
 	}
 	for _, change := range changes {
-		fd, err := r.diffOne(ctx, change, toWorking, scratch, cfg, opts.DownloadRemote, maxRemote)
+		fd, err := r.diffOne(ctx, change, toWorking, scratch, cfg, opts.DownloadRemote, maxRemote, opts.DisablePlugins)
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +233,22 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 	return &report, nil
 }
 
-func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorking bool, scratch string, cfg diff.Config, downloadRemote bool, maxRemote int64) (*diff.FileDiff, error) {
+// disableDiffPlugins strips every non-builtin adapter and clears both plugin
+// flags so only furl's compiled-in adapters can be selected.
+func disableDiffPlugins(cfg diff.Config) diff.Config {
+	cfg.AllowPlugins = false
+	cfg.AllowPathPlugins = false
+	clean := make(map[string]string, len(cfg.Commands))
+	for pattern, cmd := range cfg.Commands {
+		if diff.IsBuiltinAdapter(cmd) {
+			clean[pattern] = cmd
+		}
+	}
+	cfg.Commands = clean
+	return cfg
+}
+
+func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorking bool, scratch string, cfg diff.Config, downloadRemote bool, maxRemote int64, disablePlugins bool) (*diff.FileDiff, error) {
 	var oldPath, newPath string
 
 	if toWorking && change.New != nil {
@@ -244,7 +265,7 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	// .npy files when no custom/external adapter overrides them and neither side
 	// is a symlink. Fetches only the leading header chunks instead of
 	// downloading multi-GB tensor weights.
-	headerKind := headerOnlyAdapterKind(change.Path, cfg)
+	headerKind := headerOnlyAdapterKind(change.Path, cfg, disablePlugins)
 	usedHeaderPrefix := false
 	eitherSymlink := (change.Old != nil && change.Old.IsSymlink()) || (change.New != nil && change.New.IsSymlink())
 	if headerKind != "" && !downloadRemote && !eitherSymlink {
@@ -385,7 +406,7 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 
 // headerOnlyAdapterKind returns "safetensors" or "npy" when path uses one of
 // furl's built-in header-only adapters (and no custom plugin overrides it).
-func headerOnlyAdapterKind(path string, cfg diff.Config) string {
+func headerOnlyAdapterKind(path string, cfg diff.Config, disablePlugins bool) string {
 	lower := strings.ToLower(path)
 	var kind string
 	switch {
@@ -414,11 +435,14 @@ func headerOnlyAdapterKind(path string, cfg diff.Config) string {
 			}
 			continue
 		}
-		if diff.IsBuiltinAdapter(cmd) || cfg.AllowPlugins {
+		if diff.IsBuiltinAdapter(cmd) {
+			return ""
+		}
+		if !disablePlugins && cfg.AllowPlugins {
 			return ""
 		}
 	}
-	if cfg.AllowPathPlugins {
+	if !disablePlugins && cfg.AllowPathPlugins {
 		if _, err := exec.LookPath("furl-diff-" + kind); err == nil {
 			return ""
 		}

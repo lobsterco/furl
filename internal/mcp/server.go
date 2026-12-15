@@ -89,39 +89,67 @@ type initializeResult struct {
 	ServerInfo      serverInfo     `json:"serverInfo"`
 }
 
+type scanEvent struct {
+	line []byte
+	err  error
+	done bool
+}
+
 // Serve reads newline-delimited JSON-RPC requests from in and writes responses
-// to out until in reaches EOF or ctx is cancelled.
+// to out until in reaches EOF or ctx is cancelled. Reading happens in a
+// separate goroutine so cancellation is observed even while idle on an open
+// pipe (e.g. SIGTERM on a quiet stdio session).
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	if s.Log == nil {
 		s.Log = os.Stderr
 	}
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64*1024), MaxScanTokenSize)
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
+	events := make(chan scanEvent)
+	go func() {
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 0, 64*1024), MaxScanTokenSize)
+		for scanner.Scan() {
+			line := append([]byte(nil), scanner.Bytes()...)
+			select {
+			case events <- scanEvent{line: line}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		ev := scanEvent{err: scanner.Err(), done: true}
+		select {
+		case events <- ev:
+		case <-ctx.Done():
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
-		}
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		resp := s.handleMessage(ctx, line)
-		if len(resp) == 0 {
-			continue
-		}
-		resp = append(resp, '\n')
-		if _, err := out.Write(resp); err != nil {
-			return err
+		case ev := <-events:
+			if err := ctx.Err(); err != nil {
+				return nil
+			}
+			if ev.done {
+				if ev.err != nil {
+					s.logf("furl mcp: input read error: %v", ev.err)
+					return fmt.Errorf("mcp: read input: %w", ev.err)
+				}
+				return nil
+			}
+			line := bytes.TrimSpace(ev.line)
+			if len(line) == 0 {
+				continue
+			}
+			resp := s.handleMessage(ctx, line)
+			if len(resp) == 0 {
+				continue
+			}
+			resp = append(resp, '\n')
+			if _, err := out.Write(resp); err != nil {
+				return err
+			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		s.logf("furl mcp: input read error: %v", err)
-		return fmt.Errorf("mcp: read input: %w", err)
-	}
-	return nil
 }
 
 func (s *Server) handleMessage(ctx context.Context, line []byte) []byte {
