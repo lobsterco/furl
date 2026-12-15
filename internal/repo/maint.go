@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -331,6 +332,18 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		if r.Info.Head != "" {
 			queue = append(queue, r.Info.Head)
 		}
+		for _, m := range r.Info.Merging {
+			if m.Snapshot != "" {
+				queue = append(queue, m.Snapshot)
+			}
+		}
+	}
+
+	// Ancestry may extend into remote-only snapshots on a cloned repo. Walk it
+	// through the read-through Content store rather than the local tier alone.
+	ancestryStore := st
+	if !isRemote {
+		ancestryStore = r.Content
 	}
 
 	for len(queue) > 0 {
@@ -341,8 +354,12 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		}
 		liveSnaps[snapHash] = struct{}{}
 
-		snap, err := manifest.ReadSnapshotSealed(ctx, st, snapHash, r.Cipher)
+		snap, err := manifest.ReadSnapshotSealed(ctx, ancestryStore, snapHash, r.Cipher)
 		if err != nil {
+			if !isRemote && r.Remote != nil && errors.Is(err, store.ErrNotFound) {
+				// Local GC never aborts because history extends beyond local data.
+				continue
+			}
 			return nil, fmt.Errorf("clean: aborting before delete (unreadable snapshot %s): %w", snapHash, err)
 		}
 		for _, p := range snap.Parents {
@@ -356,7 +373,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		}
 		liveManifests[snap.Manifest] = struct{}{}
 
-		root, err := manifest.LoadSealed(ctx, st, snap.Manifest, r.Cipher)
+		root, err := manifest.LoadSealed(ctx, ancestryStore, snap.Manifest, r.Cipher)
 		if err != nil {
 			return nil, fmt.Errorf("clean: aborting before delete (unreadable manifest %s): %w", snap.Manifest, err)
 		}
@@ -366,7 +383,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		} else {
 			for _, page := range root.Pages {
 				liveManifests[page.Hash] = struct{}{}
-				leaf, lerr := manifest.LoadSealed(ctx, st, page.Hash, r.Cipher)
+				leaf, lerr := manifest.LoadSealed(ctx, ancestryStore, page.Hash, r.Cipher)
 				if lerr != nil {
 					return nil, fmt.Errorf("clean: aborting before delete (unreadable leaf %s): %w", page.Hash, lerr)
 				}

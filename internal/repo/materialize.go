@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -377,19 +378,33 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	// before writes prevents BOTH file<->directory collisions AND case-only
 	// rename clobbering (e.g. readme.md -> README.md) on case-insensitive
 	// filesystems like macOS APFS.
-	newEntries, err := manifest.EntriesSealed(ctx, r.Content, newManifest, r.Cipher)
-	if err != nil {
-		return err
-	}
-	keepSet := make(map[string]struct{}, len(newEntries))
-	for _, e := range newEntries {
-		if newMatcher.Match(e.Path) {
-			keepSet[e.Path] = struct{}{}
+	//
+	// Same-view moves need no full manifest walk: every old path absent from
+	// the target snapshot is already reported as a deletion change.
+	var prune []string
+	if !reflect.DeepEqual(r.Info.View, spec) {
+		newEntries, err := manifest.EntriesSealed(ctx, r.Content, newManifest, r.Cipher)
+		if err != nil {
+			return err
 		}
-	}
-	oldEntries, err := manifest.EntriesSealed(ctx, r.Content, oldManifest, r.Cipher)
-	if err != nil {
-		return err
+		keepSet := make(map[string]struct{}, len(newEntries))
+		for _, e := range newEntries {
+			if newMatcher.Match(e.Path) {
+				keepSet[e.Path] = struct{}{}
+			}
+		}
+		oldEntries, err := manifest.EntriesSealed(ctx, r.Content, oldManifest, r.Cipher)
+		if err != nil {
+			return err
+		}
+		for _, e := range oldEntries {
+			if _, ok := keepSet[e.Path]; ok {
+				continue
+			}
+			if oldMatcher.Match(e.Path) {
+				prune = append(prune, e.Path)
+			}
+		}
 	}
 	for _, c := range changes {
 		if c.Kind == manifest.ChangeDeleted {
@@ -400,25 +415,24 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 			removeFileAndEmptyParents(r.Dir, abs)
 		}
 	}
-	for _, e := range oldEntries {
-		if _, ok := keepSet[e.Path]; ok {
-			continue
+	for _, path := range prune {
+		abs, err := safeJoinRepo(r.Dir, path)
+		if err != nil {
+			return err
 		}
-		if oldMatcher.Match(e.Path) {
-			abs, err := safeJoinRepo(r.Dir, e.Path)
-			if err != nil {
-				return err
-			}
-			removeFileAndEmptyParents(r.Dir, abs)
-		}
+		removeFileAndEmptyParents(r.Dir, abs)
 	}
 
+	var toWrite []manifest.Entry
 	for _, c := range changes {
 		switch c.Kind {
 		case manifest.ChangeAdded, manifest.ChangeModified:
-			if err := r.writeEntries(ctx, r.Dir, newMatcher, []manifest.Entry{*c.New}, srcDir); err != nil {
-				return err
-			}
+			toWrite = append(toWrite, *c.New)
+		}
+	}
+	if len(toWrite) > 0 {
+		if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, srcDir); err != nil {
+			return err
 		}
 	}
 
