@@ -68,6 +68,8 @@ type Server struct {
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
 	shareLimiter  *shareRateLimiter
+	objCache      *byteLRU
+	compareCache  *compareLRU
 }
 
 // New constructs a Hub Server.
@@ -258,6 +260,8 @@ func New(cfg Config) (*Server, error) {
 		templates:     pages,
 		mux:           http.NewServeMux(),
 		shareLimiter:  newShareRateLimiter(20, time.Hour),
+		objCache:      newByteLRU(hubObjCacheMaxBytes, hubObjCacheMaxItems),
+		compareCache:  newCompareLRU(hubCompareCacheMaxItems, hubCompareCacheMaxBytes),
 	}
 	s.routes()
 	return s, nil

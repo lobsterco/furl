@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -32,12 +33,14 @@ import (
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
 	maxDiffFiles        = 40
 	maxDiffFileBytes    = 8 << 20 // 8 MiB per file side on Cloud Run
 	maxDiffChunks       = 512
+	maxPRPrefetchBytes  = 24 << 20 // 24 MiB cap on coalesced in-memory chunk prefetch per PR diff
 	maxInlineImageBytes = 2 << 20
 	maxMentionEmails    = 10
 	maxMentionsParsed   = 30
@@ -152,6 +155,7 @@ type WebDiffFile struct {
 	RawLineCommentCount int
 	Truncated           bool
 	InlineComments      map[string][]db.PRComment
+	degraded            bool
 }
 
 type WebDiffHunk struct {
@@ -301,6 +305,7 @@ type CompareResult struct {
 	DiffTruncated bool
 	MergeStatus   string // "fast-forward" | "clean-3way" | "conflict" | "up-to-date" | "encrypted" | "missing-branch"
 	ConflictPaths []string
+	degraded      bool // true when any transient error or context cancellation occurred; never cache
 }
 
 func resolveRefOrHash(ctx context.Context, st store.Store, ref string) (string, error) {
@@ -351,12 +356,62 @@ func computeMetricDeltas(oldMeta, newMeta map[string]string) []MetricDelta {
 	return out
 }
 
+// computeCompareCached resolves the immutable (baseSnap, headSnap) pair, serves
+// rendered semantic diffs from the server's bounded compareLRU on hit (with
+// fresh Postgres commit statuses and live repo tags hydrated), and falls back
+// to parallel coalesced diff computation on miss.
+func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string) (*CompareResult, error) {
+	if isRepoEncrypted(ctx, st) {
+		return &CompareResult{
+			BaseRef:     baseRef,
+			HeadRef:     headRef,
+			Encrypted:   true,
+			MergeStatus: "encrypted",
+		}, nil
+	}
+	baseSnap := baseSnapOverride
+	if baseSnap == "" {
+		var err error
+		baseSnap, err = resolveRefOrHash(ctx, st, baseRef)
+		if err != nil {
+			return &CompareResult{BaseRef: baseRef, HeadRef: headRef, MergeStatus: "missing-branch"}, nil
+		}
+	}
+	headSnap := headSnapOverride
+	if headSnap == "" {
+		var err error
+		headSnap, err = resolveRefOrHash(ctx, st, headRef)
+		if err != nil {
+			return &CompareResult{BaseRef: baseRef, HeadRef: headRef, MergeStatus: "missing-branch"}, nil
+		}
+	}
+	cacheKey := rp.ID + ":" + rp.OwnerHandle + "/" + rp.Name + ":" + baseSnap + ":" + headSnap
+	if s.compareCache != nil {
+		if hit, ok := s.compareCache.Get(cacheKey, baseRef, headRef); ok {
+			hydrateCompareMutableState(ctx, st, s.db, rp.ID, hit)
+			return hit, nil
+		}
+	}
+	res, err := computeCompareInner(ctx, st, s.db, rp, baseRef, headRef, baseSnap, headSnap, true)
+	if err != nil {
+		return nil, err
+	}
+	if s.compareCache != nil && ctx.Err() == nil && !res.degraded {
+		s.compareCache.Put(cacheKey, res)
+	}
+	return res, nil
+}
+
 func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string) (*CompareResult, error) {
+	return computeCompareInner(ctx, st, hubDB, rp, baseRef, headRef, baseSnapOverride, headSnapOverride, false)
+}
+
+func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, baseRef, headRef, baseSnapOverride, headSnapOverride string, alreadyCheckedEncrypted bool) (*CompareResult, error) {
 	res := &CompareResult{
 		BaseRef: baseRef,
 		HeadRef: headRef,
 	}
-	if isRepoEncrypted(ctx, st) {
+	if !alreadyCheckedEncrypted && isRepoEncrypted(ctx, st) {
 		res.Encrypted = true
 		res.MergeStatus = "encrypted"
 		return res, nil
@@ -396,23 +451,41 @@ func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db
 	if baseSnap == headSnap {
 		res.MergeStatus = "up-to-date"
 		res.LCASnapshot = baseSnap
-	} else if ok, _ := manifest.IsAncestor(ctx, st, baseSnap, headSnap); ok {
-		res.MergeStatus = "fast-forward"
-		res.LCASnapshot = baseSnap
-	} else if ok, _ := manifest.IsAncestor(ctx, st, headSnap, baseSnap); ok {
-		res.MergeStatus = "up-to-date"
-		res.LCASnapshot = headSnap
-	} else if lca, lerr := manifest.FindLCA(ctx, st, baseSnap, headSnap); lerr == nil && lca != "" {
-		res.LCASnapshot = lca
-		conflicts, cerr := findThreeWayConflicts(ctx, st, lca, baseSnap, headSnap)
-		if cerr == nil && len(conflicts) == 0 {
-			res.MergeStatus = "clean-3way"
-		} else {
-			res.MergeStatus = "conflict"
-			res.ConflictPaths = conflicts
-		}
 	} else {
-		res.MergeStatus = "conflict"
+		baseAnc, err1 := manifest.IsAncestor(ctx, st, baseSnap, headSnap)
+		if err1 != nil {
+			res.degraded = true
+		}
+		if err1 == nil && baseAnc {
+			res.MergeStatus = "fast-forward"
+			res.LCASnapshot = baseSnap
+		} else {
+			headAnc, err2 := manifest.IsAncestor(ctx, st, headSnap, baseSnap)
+			if err2 != nil {
+				res.degraded = true
+			}
+			if err2 == nil && headAnc {
+				res.MergeStatus = "up-to-date"
+				res.LCASnapshot = headSnap
+			} else if lca, lerr := manifest.FindLCA(ctx, st, baseSnap, headSnap); lerr == nil && lca != "" {
+				res.LCASnapshot = lca
+				conflicts, cerr := findThreeWayConflicts(ctx, st, lca, baseSnap, headSnap)
+				if cerr != nil {
+					res.degraded = true
+					res.MergeStatus = "conflict"
+				} else if len(conflicts) == 0 {
+					res.MergeStatus = "clean-3way"
+				} else {
+					res.MergeStatus = "conflict"
+					res.ConflictPaths = conflicts
+				}
+			} else {
+				if lerr != nil {
+					res.degraded = true
+				}
+				res.MergeStatus = "conflict"
+			}
+		}
 	}
 
 	// Collect commits unique to head (walking head -> LCA/base, max 50).
@@ -420,7 +493,11 @@ func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db
 	if stopSnap == "" {
 		stopSnap = baseSnap
 	}
-	res.Commits = walkCommitsUntil(ctx, st, hubDB, rp.ID, headSnap, stopSnap, 50)
+	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp.ID, headSnap, stopSnap, 50)
+	res.Commits = commits
+	if walkDegraded {
+		res.degraded = true
+	}
 
 	// Diff base (or LCA for 3-dot PR diff) against head.
 	diffFromHash := baseSnap
@@ -446,50 +523,26 @@ func computeCompare(ctx context.Context, st store.Store, hubDB *db.Store, rp *db
 	res.Changes = changes
 	res.TotalChanged = len(changes)
 
-	// Run bounded built-in semantic diff adapters on up to maxDiffFiles files.
-	limit := len(changes)
-	if limit > maxDiffFiles {
-		limit = maxDiffFiles
-		res.DiffTruncated = true
-	}
-
-	// Pre-locate all needed chunks once across the PR so we only scan pack indexes once.
-	neededChunks := map[string]struct{}{}
-	for _, ch := range changes[:limit] {
-		if ch.Old != nil && ch.Old.Size > 0 && ch.Old.Size <= maxDiffFileBytes && len(ch.Old.Chunks) <= maxDiffChunks {
-			for _, h := range ch.Old.Chunks {
-				neededChunks[h] = struct{}{}
-			}
-		}
-		if ch.New != nil && ch.New.Size > 0 && ch.New.Size <= maxDiffFileBytes && len(ch.New.Chunks) <= maxDiffChunks {
-			for _, h := range ch.New.Chunks {
-				neededChunks[h] = struct{}{}
-			}
-		}
-	}
-	var chunkLocs map[string]chunk.Location
-	if len(neededChunks) > 0 {
-		chunkLocs, _ = locateChunks(ctx, st, neededChunks)
-	}
-
-	scratchRoot, err := os.MkdirTemp("", "furl-hub-diff-*")
+	// Run bounded built-in semantic diff adapters in parallel with coalesced
+	// pack range prefetching on up to maxDiffFiles files.
+	files, truncated, filesDegraded, err := buildDiffFilesFromChangesDetailed(ctx, st, rp, diffFromHash, headSnap, changes)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.RemoveAll(scratchRoot) }()
-
-	for i, ch := range changes[:limit] {
-		wf := buildWebFileDiff(ctx, st, rp, diffFromHash, headSnap, ch, chunkLocs, filepath.Join(scratchRoot, fmt.Sprintf("f%d", i)))
-		res.Files = append(res.Files, wf)
+	res.Files = files
+	res.DiffTruncated = truncated
+	if filesDegraded || ctx.Err() != nil {
+		res.degraded = true
 	}
 	return res, nil
 }
 
-func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repoID, headHash, stopHash string, limit int) []BrowseCommit {
+func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repoID, headHash, stopHash string, limit int) ([]BrowseCommit, bool) {
 	cur := headHash
 	seen := map[string]struct{}{}
 	_, tagsBySnap, _ := listRepoTags(ctx, st)
 	var out []BrowseCommit
+	degraded := false
 	for cur != "" && cur != stopHash && len(out) < limit {
 		if _, dup := seen[cur]; dup {
 			break
@@ -497,6 +550,7 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 		seen[cur] = struct{}{}
 		snap, err := manifest.ReadSnapshot(ctx, st, cur)
 		if err != nil {
+			degraded = true
 			break
 		}
 		statuses, _ := hubDB.ListCommitStatuses(ctx, repoID, cur)
@@ -517,7 +571,7 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 		}
 		cur = snap.Parents[0]
 	}
-	return out
+	return out, degraded
 }
 
 func hubBuiltinAdapter(name string) diff.AdapterFunc {
@@ -553,7 +607,7 @@ func hubBuiltinAdapter(name string) diff.AdapterFunc {
 	}
 }
 
-func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, ch manifest.FileChange, locs map[string]chunk.Location, workDir string) WebDiffFile {
+func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, ch manifest.FileChange, locs map[string]chunk.Location, prefetched map[string][]byte, workDir string) WebDiffFile {
 	slug := diffFileSlug(ch.Path)
 	wf := WebDiffFile{
 		Path:   ch.Path,
@@ -585,17 +639,19 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	var oldPath, newPath string
 	if ch.Old != nil {
 		oldPath = filepath.Join(workDir, "old"+filepath.Ext(ch.Path))
-		if err := materializeEntryToFile(ctx, st, *ch.Old, locs, oldPath); err != nil {
+		if err := materializeEntryToFile(ctx, st, *ch.Old, locs, prefetched, oldPath); err != nil {
 			wf.Adapter = "binary"
 			wf.Summary = fmt.Sprintf("%s → %s", formatBytes(wf.OldSize), formatBytes(wf.NewSize))
+			wf.degraded = true
 			return wf
 		}
 	}
 	if ch.New != nil {
 		newPath = filepath.Join(workDir, "new"+filepath.Ext(ch.Path))
-		if err := materializeEntryToFile(ctx, st, *ch.New, locs, newPath); err != nil {
+		if err := materializeEntryToFile(ctx, st, *ch.New, locs, prefetched, newPath); err != nil {
 			wf.Adapter = "binary"
 			wf.Summary = fmt.Sprintf("%s → %s", formatBytes(wf.OldSize), formatBytes(wf.NewSize))
+			wf.degraded = true
 			return wf
 		}
 	}
@@ -938,7 +994,93 @@ func fileLooksTextual(p string) bool {
 	return true
 }
 
-func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, dstPath string) error {
+// prefetchDiffChunks coalesces nearby chunk byte ranges per pack via
+// chunk.Coalesce and downloads + decodes them in parallel under a strict
+// maxPRPrefetchBytes memory cap, eliminating sequential per-chunk round-trips.
+func prefetchDiffChunks(ctx context.Context, st store.Store, locs map[string]chunk.Location) map[string][]byte {
+	if len(locs) == 0 {
+		return nil
+	}
+	capped := make(map[string]chunk.Location, len(locs))
+	var budgeted int64
+	hashes := make([]string, 0, len(locs))
+	for h := range locs {
+		hashes = append(hashes, h)
+	}
+	sort.Strings(hashes)
+	for _, h := range hashes {
+		loc := locs[h]
+		if loc.Offset < 0 || loc.RawLen <= 0 || loc.StoredLen <= 0 || loc.RawLen > maxDiffFileBytes || loc.StoredLen > maxDiffFileBytes {
+			continue
+		}
+		chunkCost := loc.RawLen
+		if loc.StoredLen > chunkCost {
+			chunkCost = loc.StoredLen
+		}
+		if budgeted > maxPRPrefetchBytes-chunkCost {
+			continue
+		}
+		budgeted += chunkCost
+		capped[h] = loc
+	}
+	if len(capped) == 0 {
+		return nil
+	}
+	ranges := chunk.Coalesce(capped)
+	out := make(map[string][]byte, len(capped))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+
+	for _, rng := range ranges {
+		rng := rng
+		if rng.Offset < 0 || rng.Length <= 0 || rng.Length > maxPRPrefetchBytes {
+			continue
+		}
+		g.Go(func() error {
+			rc, err := st.GetRange(gctx, "packs/"+rng.PackHash+".pack", rng.Offset, rng.Length)
+			if err != nil {
+				return nil
+			}
+			buf, rerr := io.ReadAll(io.LimitReader(rc, rng.Length+1))
+			_ = rc.Close()
+			if rerr != nil || int64(len(buf)) < rng.Length {
+				return nil
+			}
+			local := make(map[string][]byte, len(rng.Hashes))
+			for _, h := range rng.Hashes {
+				loc := capped[h]
+				relOff := loc.Offset - rng.Offset
+				if relOff < 0 || relOff > int64(len(buf)) || loc.StoredLen > int64(len(buf))-relOff {
+					continue
+				}
+				decoded, derr := chunk.DecodeChunkBytes(buf[relOff:relOff+loc.StoredLen], chunk.PackEntry{
+					Hash:        h,
+					Offset:      loc.Offset,
+					StoredLen:   loc.StoredLen,
+					RawLen:      loc.RawLen,
+					Compression: loc.Compression,
+				})
+				if derr != nil {
+					continue
+				}
+				local[h] = decoded
+			}
+			if len(local) > 0 {
+				mu.Lock()
+				for h, b := range local {
+					out[h] = b
+				}
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return out
+}
+
+func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, prefetched map[string][]byte, dstPath string) error {
 	if len(entry.Chunks) > maxDiffChunks {
 		return fmt.Errorf("file chunk count exceeds diff limit")
 	}
@@ -957,15 +1099,19 @@ func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.
 		if loc.RawLen < 0 || int64(loc.RawLen) > maxDiffFileBytes || written+int64(loc.RawLen) > maxDiffFileBytes {
 			return fmt.Errorf("file exceeds %d byte diff limit", maxDiffFileBytes)
 		}
-		raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
-			Hash:        h,
-			Offset:      loc.Offset,
-			StoredLen:   loc.StoredLen,
-			RawLen:      loc.RawLen,
-			Compression: loc.Compression,
-		})
-		if err != nil {
-			return err
+		raw, hit := prefetched[h]
+		if !hit {
+			var rerr error
+			raw, rerr = chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
+				Hash:        h,
+				Offset:      loc.Offset,
+				StoredLen:   loc.StoredLen,
+				RawLen:      loc.RawLen,
+				Compression: loc.Compression,
+			})
+			if rerr != nil {
+				return rerr
+			}
 		}
 		if written+int64(len(raw)) > maxDiffFileBytes {
 			return fmt.Errorf("file exceeds %d byte diff limit", maxDiffFileBytes)
@@ -976,7 +1122,7 @@ func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.
 		}
 		written += int64(n)
 	}
-	return nil
+	return f.Close()
 }
 
 // --- Server-Side Manifest-Only 3-Way Merge Engine ---
@@ -1591,8 +1737,14 @@ func attachInlineComments(files []WebDiffFile, comments []db.PRComment) {
 }
 
 // buildDiffFilesFromChanges materializes up to maxDiffFiles changes in one
-// pass over pack indexes and produces WebDiffFile structs.
+// parallel coalesced pass over pack indexes and produces WebDiffFile structs
+// in deterministic order.
 func buildDiffFilesFromChanges(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, changes []manifest.FileChange) ([]WebDiffFile, bool, error) {
+	files, truncated, _, err := buildDiffFilesFromChangesDetailed(ctx, st, rp, fromSnap, toSnap, changes)
+	return files, truncated, err
+}
+
+func buildDiffFilesFromChangesDetailed(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, changes []manifest.FileChange) ([]WebDiffFile, bool, bool, error) {
 	limit := len(changes)
 	truncated := false
 	if limit > maxDiffFiles {
@@ -1613,20 +1765,43 @@ func buildDiffFilesFromChanges(ctx context.Context, st store.Store, rp *db.Repo,
 		}
 	}
 	var chunkLocs map[string]chunk.Location
+	var prefetched map[string][]byte
+	degraded := false
 	if len(neededChunks) > 0 {
-		chunkLocs, _ = locateChunks(ctx, st, neededChunks)
+		var lerr error
+		chunkLocs, lerr = locateChunks(ctx, st, neededChunks)
+		if lerr != nil {
+			degraded = true
+		}
+		prefetched = prefetchDiffChunks(ctx, st, chunkLocs)
 	}
 	scratchRoot, err := os.MkdirTemp("", "furl-hub-diff-*")
 	if err != nil {
-		return nil, false, err
+		return nil, false, true, err
 	}
 	defer func() { _ = os.RemoveAll(scratchRoot) }()
-	files := make([]WebDiffFile, 0, limit)
+
+	files := make([]WebDiffFile, limit)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
 	for i, ch := range changes[:limit] {
-		wf := buildWebFileDiff(ctx, st, rp, fromSnap, toSnap, ch, chunkLocs, filepath.Join(scratchRoot, fmt.Sprintf("f%d", i)))
-		files = append(files, wf)
+		i, ch := i, ch
+		g.Go(func() error {
+			files[i] = buildWebFileDiff(gctx, st, rp, fromSnap, toSnap, ch, chunkLocs, prefetched, filepath.Join(scratchRoot, fmt.Sprintf("f%d", i)))
+			return nil
+		})
 	}
-	return files, truncated, nil
+	_ = g.Wait()
+	for _, f := range files {
+		if f.degraded {
+			degraded = true
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		degraded = true
+	}
+	return files, truncated, degraded, nil
 }
 
 // computePinnedCommitFiles computes the diff files for a specific snapshot:
@@ -1734,7 +1909,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 			baseOverride = pr.BaseSnapshot
 			headOverride = pr.HeadSnapshot
 		}
-		cmp, _ = computeCompare(r.Context(), st, s.db, rp, pr.BaseBranch, pr.HeadBranch, baseOverride, headOverride)
+		cmp, _ = s.computeCompareCached(r.Context(), st, rp, pr.BaseBranch, pr.HeadBranch, baseOverride, headOverride)
 		if cmp != nil && cmp.HeadSnapshot != "" {
 			activeDiffSnap = cmp.HeadSnapshot
 			headStatuses, _ = s.db.ListCommitStatuses(r.Context(), rp.ID, cmp.HeadSnapshot)
@@ -1980,7 +2155,8 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 
 	// Build full-context diff for text files, or full semantic diff + full-context
 	// raw diff toggle for text-backed structured adapters.
-	wf := buildWebFileDiff(r.Context(), st, rp, fromSnap, toSnap, ch, locs, workDir)
+	prefetched := prefetchDiffChunks(r.Context(), st, locs)
+	wf := buildWebFileDiff(r.Context(), st, rp, fromSnap, toSnap, ch, locs, prefetched, workDir)
 	if wf.Adapter == "text" || len(wf.RawTextHunks) > 0 {
 		oldP := ""
 		if oldEntry != nil {
@@ -2533,7 +2709,7 @@ func (s *Server) handleRepoCompare(w http.ResponseWriter, r *http.Request) {
 	}
 	var cmp *CompareResult
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
-		cmp, _ = computeCompare(r.Context(), st, s.db, rp, baseRef, headRef, "", "")
+		cmp, _ = s.computeCompareCached(r.Context(), st, rp, baseRef, headRef, "", "")
 	}
 	openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	starred := false
@@ -2683,7 +2859,7 @@ func (s *Server) handleAPIGetPull(w http.ResponseWriter, r *http.Request) {
 			baseOverride = pr.BaseSnapshot
 			headOverride = pr.HeadSnapshot
 		}
-		if cmp, cerr := computeCompare(r.Context(), st, s.db, rp, pr.BaseBranch, pr.HeadBranch, baseOverride, headOverride); cerr == nil && cmp != nil {
+		if cmp, cerr := s.computeCompareCached(r.Context(), st, rp, pr.BaseBranch, pr.HeadBranch, baseOverride, headOverride); cerr == nil && cmp != nil {
 			mergeStatus = cmp.MergeStatus
 		}
 	}

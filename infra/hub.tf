@@ -67,9 +67,9 @@ variable "hub_sql_tier" {
 }
 
 variable "hub_private_alpha" {
-  description = "Require sign-in for all hub.furl.sh web pages and API routes during internal dogfooding."
+  description = "Require sign-in for all hub.furl.sh web pages and API routes (false allows public repos and OG unfurls while HUB_INVITE_ONLY gates signups)."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "enable_hub_dns_records" {
