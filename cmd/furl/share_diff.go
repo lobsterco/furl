@@ -232,7 +232,7 @@ func shareDiffReport(report *diff.Report, opts shareDiffOptions) error {
 	if rawHub == "" {
 		rawHub = strings.TrimSpace(os.Getenv("FURL_HUB_URL"))
 	}
-	hostKey, baseURL, err := furlconfig.NormalizeHubHost(rawHub)
+	_, baseURL, err := furlconfig.NormalizeHubHost(rawHub)
 	if err != nil {
 		return fmt.Errorf("share: %w", err)
 	}
@@ -268,7 +268,7 @@ func shareDiffReport(report *diff.Report, opts shareDiffOptions) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if tok := furlconfig.LookupHubToken(hostKey); tok != "" {
+	if tok := furlconfig.LookupHubToken(baseURL); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := &http.Client{Timeout: 60 * time.Second}

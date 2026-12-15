@@ -2227,6 +2227,7 @@ func cmdKey(args []string) error {
 func cmdVerify(args []string) error {
 	fs := newFlagSet("verify")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	requireTrusted := fs.Bool("require-trusted", false, "fail unless the signature is trusted by allowed_signers")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2273,6 +2274,9 @@ func cmdVerify(args []string) error {
 	}
 	if !rep.Valid {
 		return fmt.Errorf("snapshot %s has an invalid signature: %s", short(rep.Snapshot), rep.Reason)
+	}
+	if !rep.Trusted && (rep.AllowedSignersConfigured || rep.AllowedSigners > 0 || *requireTrusted) {
+		return fmt.Errorf("snapshot %s signature is valid but not trusted: %s", short(rep.Snapshot), rep.Reason)
 	}
 	return nil
 }

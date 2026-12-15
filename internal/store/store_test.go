@@ -212,7 +212,7 @@ func TestValidateKey(t *testing.T) {
 }
 
 func TestValidateRefName(t *testing.T) {
-	for _, n := range []string{"", "/x", "x/", "a//b", ".", "..", "a b"} {
+	for _, n := range []string{"", "/x", "x/", "a//b", ".", "..", "a b", `a\b`} {
 		if err := ValidateRefName(n); err == nil {
 			t.Fatalf("ref %q should be invalid", n)
 		}
@@ -220,6 +220,41 @@ func TestValidateRefName(t *testing.T) {
 	for _, n := range []string{"main", "exp/run-14"} {
 		if err := ValidateRefName(n); err != nil {
 			t.Fatalf("ref %q should be valid: %v", n, err)
+		}
+	}
+}
+
+func TestHubRejectsUnsafePresignedRequests(t *testing.T) {
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/owner/repo/objects/sign-get":
+			w.Header().Set("Content-Type", "application/json")
+			switch mode {
+			case "bad-scheme":
+				_, _ = w.Write([]byte(`{"url":"file:///etc/passwd","method":"GET"}`))
+			case "bad-method":
+				_, _ = w.Write([]byte(`{"url":"` + "http://" + r.Host + `/blob","method":"POST"}`))
+			default:
+				_, _ = w.Write([]byte(`{"url":"` + "http://" + r.Host + `/blob","method":"GET"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []string{"bad-scheme", "bad-method"} {
+		mode = tc
+		if _, _, err := h.Get(context.Background(), "packs/x.pack"); err == nil {
+			t.Fatalf("mode %s: expected unsafe presigned request to be rejected", tc)
+		}
+		if _, err := h.GetRange(context.Background(), "packs/x.pack", 0, 4); err == nil {
+			t.Fatalf("mode %s: expected unsafe presigned range to be rejected", tc)
 		}
 	}
 }

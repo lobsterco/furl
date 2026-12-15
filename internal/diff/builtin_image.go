@@ -2,14 +2,21 @@ package diff
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
+)
+
+const (
+	maxImageDimension = 16384
+	maxImagePixels    = 25_000_000
 )
 
 func loadImage(path string) (image.Image, string, error) {
@@ -18,6 +25,18 @@ func loadImage(path string) (image.Image, string, error) {
 		return nil, "", err
 	}
 	defer f.Close()
+	cfg, format, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, "", err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxImageDimension || cfg.Height > maxImageDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, format, fmt.Errorf("image dimensions %dx%d exceed safety limit", cfg.Width, cfg.Height)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, format, err
+	}
 	img, format, err := image.Decode(f)
 	return img, format, err
 }
@@ -37,21 +56,34 @@ func ImageAdapter(ctx context.Context, oldPath, newPath, path, scratch string) (
 	stats := map[string]any{}
 	var oldImg, newImg image.Image
 
-	if oldPath != "" {
-		if img, _, err := loadImage(oldPath); err == nil {
-			oldImg = img
-			b := img.Bounds()
-			stats["width_before"] = b.Dx()
-			stats["height_before"] = b.Dy()
+	fallback := func(cause error) (*FileDiff, error) {
+		bfd, err := BinaryAdapter(ctx, oldPath, newPath, path, scratch)
+		if err != nil {
+			return nil, err
 		}
+		bfd.Warning = fmt.Sprintf("image adapter fallback: %v", cause)
+		return bfd, nil
+	}
+
+	if oldPath != "" {
+		img, _, err := loadImage(oldPath)
+		if err != nil {
+			return fallback(err)
+		}
+		oldImg = img
+		b := img.Bounds()
+		stats["width_before"] = b.Dx()
+		stats["height_before"] = b.Dy()
 	}
 	if newPath != "" {
-		if img, _, err := loadImage(newPath); err == nil {
-			newImg = img
-			b := img.Bounds()
-			stats["width_after"] = b.Dx()
-			stats["height_after"] = b.Dy()
+		img, _, err := loadImage(newPath)
+		if err != nil {
+			return fallback(err)
 		}
+		newImg = img
+		b := img.Bounds()
+		stats["width_after"] = b.Dx()
+		stats["height_after"] = b.Dy()
 	}
 
 	section := Section{Kind: KindImage, OldFile: oldPath, NewFile: newPath}
@@ -108,8 +140,12 @@ func pixelDiff(a, b image.Image, scratch, path string) (float64, string, error) 
 	if scratch == "" {
 		return pct, "", nil
 	}
-	name := filepath.Base(path)
-	dst := filepath.Join(scratch, name+".diff.png")
+	sum := sha256.Sum256([]byte(path))
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "image"
+	}
+	dst := filepath.Join(scratch, fmt.Sprintf("%x-%s.diff.png", sum[:8], base))
 	f, err := os.Create(dst)
 	if err != nil {
 		return pct, "", err

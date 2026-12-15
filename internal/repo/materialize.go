@@ -241,15 +241,31 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 		return false
 	}
 
+	type materializeTarget struct {
+		entry manifest.Entry
+		abs   string
+	}
 	var toFetch []manifest.Entry
-	var matched []manifest.Entry
+	var targets []materializeTarget
 	for _, e := range entries {
 		if matcher != nil && !matcher.Match(e.Path) {
 			continue
 		}
-		matched = append(matched, e)
-		if !e.IsSymlink() && !canReflink(joinRepo(srcDir, e.Path), e) {
-			toFetch = append(toFetch, e)
+		abs, err := safeJoinRepo(dir, e.Path)
+		if err != nil {
+			return err
+		}
+		targets = append(targets, materializeTarget{entry: e, abs: abs})
+		if !e.IsSymlink() {
+			canClone := false
+			if srcDir != "" {
+				if srcAbs, jerr := safeJoinRepo(srcDir, e.Path); jerr == nil {
+					canClone = canReflink(srcAbs, e)
+				}
+			}
+			if !canClone {
+				toFetch = append(toFetch, e)
+			}
 		}
 	}
 
@@ -262,8 +278,8 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 		}
 	}
 
-	for _, e := range matched {
-		abs := joinRepo(dir, e.Path)
+	for _, target := range targets {
+		e, abs := target.entry, target.abs
 		if err := prepareTargetPath(dir, abs); err != nil {
 			return err
 		}
@@ -274,9 +290,11 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 			}
 			continue
 		}
-		if srcAbs := joinRepo(srcDir, e.Path); canReflink(srcAbs, e) {
-			if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
-				continue
+		if srcDir != "" {
+			if srcAbs, err := safeJoinRepo(srcDir, e.Path); err == nil && canReflink(srcAbs, e) {
+				if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
+					continue
+				}
 			}
 		}
 		if err := r.writeBlobWithMem(ctx, abs, e, prefetched); err != nil {
@@ -318,9 +336,9 @@ func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entr
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	mode := os.FileMode(e.Mode)
-	if mode == 0 {
-		mode = 0o644
+	mode := os.FileMode(0o644)
+	if e.Mode&0o111 != 0 {
+		mode = 0o755
 	}
 	if err := os.Chmod(name, mode); err != nil {
 		return err
@@ -375,7 +393,11 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	}
 	for _, c := range changes {
 		if c.Kind == manifest.ChangeDeleted {
-			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, c.Path))
+			abs, err := safeJoinRepo(r.Dir, c.Path)
+			if err != nil {
+				return err
+			}
+			removeFileAndEmptyParents(r.Dir, abs)
 		}
 	}
 	for _, e := range oldEntries {
@@ -383,7 +405,11 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 			continue
 		}
 		if oldMatcher.Match(e.Path) {
-			removeFileAndEmptyParents(r.Dir, joinRepo(r.Dir, e.Path))
+			abs, err := safeJoinRepo(r.Dir, e.Path)
+			if err != nil {
+				return err
+			}
+			removeFileAndEmptyParents(r.Dir, abs)
 		}
 	}
 

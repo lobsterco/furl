@@ -19,6 +19,7 @@ const DefaultHubHost = "hub.furl.sh"
 type HubCredential struct {
 	Token     string    `json:"token"`
 	Handle    string    `json:"handle,omitempty"`
+	Scheme    string    `json:"scheme,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -80,12 +81,13 @@ func NormalizeHubHost(raw string) (hostKey string, baseURL string, err error) {
 }
 
 // LookupHubToken returns the bearer token for host, preferring FURL_HUB_TOKEN
-// over ~/.config/furl/credentials.json.
+// over ~/.config/furl/credentials.json. A token saved for https:// is never
+// returned for an http:// request on a non-loopback host.
 func LookupHubToken(host string) string {
 	if tok := trimWS(os.Getenv("FURL_HUB_TOKEN")); tok != "" {
 		return tok
 	}
-	key, _, err := NormalizeHubHost(host)
+	key, baseURL, err := NormalizeHubHost(host)
 	if err != nil {
 		return ""
 	}
@@ -93,12 +95,35 @@ func LookupHubToken(host string) string {
 	if err != nil {
 		return ""
 	}
-	return trimWS(cf.Hosts[key].Token)
+	cred := cf.Hosts[key]
+	credScheme := strings.ToLower(trimWS(cred.Scheme))
+	if credScheme == "" {
+		credScheme = "https"
+	}
+	reqScheme := strings.ToLower(strings.TrimSpace(strings.SplitN(baseURL, "://", 2)[0]))
+	if reqScheme == "http" && !isLoopbackHubKey(key) && credScheme != "http" {
+		return ""
+	}
+	return trimWS(cred.Token)
+}
+
+func isLoopbackHubKey(key string) bool {
+	host := key
+	if h, _, err := net.SplitHostPort(key); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(key, "[]")
+	}
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // SaveHubCredential persists a Hub bearer token with 0600 permissions.
 func SaveHubCredential(host, token, handle string) error {
-	key, _, err := NormalizeHubHost(host)
+	key, baseURL, err := NormalizeHubHost(host)
 	if err != nil {
 		return err
 	}
@@ -113,9 +138,11 @@ func SaveHubCredential(host, token, handle string) error {
 	if cf.Hosts == nil {
 		cf.Hosts = map[string]HubCredential{}
 	}
+	scheme := strings.ToLower(strings.TrimSpace(strings.SplitN(baseURL, "://", 2)[0]))
 	cf.Hosts[key] = HubCredential{
 		Token:     token,
 		Handle:    trimWS(handle),
+		Scheme:    scheme,
 		UpdatedAt: time.Now().UTC(),
 	}
 	return writeCredentialsFile(cf)

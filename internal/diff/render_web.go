@@ -55,12 +55,14 @@ func WebHandler(report Report) (http.Handler, error) {
 		if path == "" {
 			return ""
 		}
-		if _, err := os.Stat(path); err != nil {
+		clean := filepath.Clean(path)
+		fi, err := os.Lstat(clean)
+		if err != nil || !fi.Mode().IsRegular() {
 			return ""
 		}
 		nextID++
 		id := fmt.Sprintf("img-%d", nextID)
-		assets[id] = path
+		assets[id] = clean
 		return "/assets/" + id
 	}
 
@@ -95,6 +97,10 @@ func WebHandler(report Report) (http.Handler, error) {
 	})
 	mux.HandleFunc("/assets/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/assets/")
+		if id == "" || strings.ContainsAny(id, `/\`) {
+			http.NotFound(w, r)
+			return
+		}
 		path, ok := assets[id]
 		if !ok {
 			http.NotFound(w, r)
@@ -111,7 +117,31 @@ func WebHandler(report Report) (http.Handler, error) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = tmpl.Execute(w, template.JS(payload))
 	})
-	return mux, nil
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHostHeader(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}), nil
+}
+
+// isLocalHostHeader reports whether an HTTP Host header targets the local
+// loopback viewer (localhost, 127.0.0.1, or [::1], optionally with a port).
+func isLocalHostHeader(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	switch strings.ToLower(h) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // ServeWeb starts a local viewer, opens it in the default browser, and blocks
