@@ -957,7 +957,7 @@
         var eIdx = scoped.indexOf(rows[endIdx]);
         if (sIdx < 0) sIdx = 0;
         if (eIdx < 0) eIdx = sIdx;
-        applyVisualLineSelection(slug, target.dataset.filePath, resolvedSec, target.dataset.secTitle || '', sIdx, eIdx, startSide, endSide, true, false);
+        applyVisualLineSelection(slug, target.dataset.filePath, resolvedSec, target.dataset.secTitle || '', sIdx, eIdx, startSide, endSide, false, false);
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     } else {
@@ -968,7 +968,7 @@
         var rS = Math.min(rA, rB), rE = Math.max(rA, rB);
         var rEl = document.getElementById('diff-' + rSlug + '-row-' + rS);
         if (rEl) {
-          applyRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, true, false);
+          applyRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, false, false);
           rEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
       }

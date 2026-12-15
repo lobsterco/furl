@@ -140,17 +140,19 @@ type TensorRow struct {
 }
 
 type NotebookCellView struct {
-	Index     int
-	CellType  string // "markdown"|"code"|"raw"
-	ExecCount string
-	Markdown  template.HTML
-	Source    string
-	Outputs   []NotebookOutputView
+	Index       int
+	CellType    string // "markdown"|"code"|"raw"
+	ExecCount   string
+	Markdown    template.HTML
+	Source      string
+	SourceLines []string
+	Outputs     []NotebookOutputView
 }
 
 type NotebookOutputView struct {
 	Kind       string // "stream"|"image"|"audio"|"json"|"text"|"error"
 	Text       string
+	Lines      []string
 	ImageURI   template.URL
 	AudioURI   template.URL
 	PrettyJSON string
@@ -979,9 +981,10 @@ func buildNotebookView(ctx context.Context, st store.Store, entry manifest.Entry
 	for i, c := range nb.Cells {
 		src := joinNotebookSource(c.Source)
 		cv := NotebookCellView{
-			Index:    i + 1,
-			CellType: c.CellType,
-			Source:   src,
+			Index:       i + 1,
+			CellType:    c.CellType,
+			Source:      src,
+			SourceLines: splitPreviewLines(src),
 		}
 		if c.ExecutionCount != nil {
 			cv.ExecCount = strconv.Itoa(*c.ExecutionCount)
@@ -995,14 +998,18 @@ func buildNotebookView(ctx context.Context, st store.Store, entry manifest.Entry
 			for _, out := range c.Outputs {
 				switch out.OutputType {
 				case "stream":
+					txt := joinNotebookSource(out.Text)
 					cv.Outputs = append(cv.Outputs, NotebookOutputView{
-						Kind: "stream",
-						Text: joinNotebookSource(out.Text),
+						Kind:  "stream",
+						Text:  txt,
+						Lines: splitPreviewLines(txt),
 					})
 				case "error":
+					txt := strings.TrimSpace(out.Ename + ": " + out.Evalue)
 					cv.Outputs = append(cv.Outputs, NotebookOutputView{
-						Kind: "error",
-						Text: strings.TrimSpace(out.Ename + ": " + out.Evalue),
+						Kind:  "error",
+						Text:  txt,
+						Lines: splitPreviewLines(txt),
 					})
 				case "display_data", "execute_result":
 					added := false
@@ -1038,18 +1045,22 @@ func buildNotebookView(ctx context.Context, st store.Store, entry manifest.Entry
 					if jsonRaw, ok := out.Data["application/json"]; ok {
 						var pretty bytes.Buffer
 						if json.Indent(&pretty, jsonRaw, "", "  ") == nil {
+							ps := pretty.String()
 							cv.Outputs = append(cv.Outputs, NotebookOutputView{
 								Kind:       "json",
-								PrettyJSON: pretty.String(),
+								PrettyJSON: ps,
+								Lines:      splitPreviewLines(ps),
 							})
 							added = true
 						}
 					}
 					if !added {
 						if txtRaw, ok := out.Data["text/plain"]; ok {
+							txt := joinNotebookSource(txtRaw)
 							cv.Outputs = append(cv.Outputs, NotebookOutputView{
-								Kind: "text",
-								Text: joinNotebookSource(txtRaw),
+								Kind:  "text",
+								Text:  txt,
+								Lines: splitPreviewLines(txt),
 							})
 						}
 					}
@@ -1076,6 +1087,8 @@ func buildImageView(ctx context.Context, st store.Store, entry manifest.Entry, e
 			raw = trimIncompleteUTF8(raw, trunc)
 			if utf8.Valid(raw) {
 				v.TextPreview = string(raw)
+				v.Lines = splitPreviewLines(v.TextPreview)
+				v.LineCount = len(v.Lines)
 				v.Truncated = trunc
 			}
 		}
@@ -1264,6 +1277,10 @@ func buildPDFView(ctx context.Context, st store.Store, entry manifest.Entry) *Bl
 		v.PDFMeta = append(v.PDFMeta, KVBadge{Key: "Producer", Value: unescapeHubPDFStr(string(m[1]))})
 	}
 	v.PDFText = extractHubPDFText(raw)
+	if v.PDFText != "" {
+		v.Lines = splitPreviewLines(v.PDFText)
+		v.LineCount = len(v.Lines)
+	}
 	v.Summary = fmt.Sprintf("PDF %s · %d page(s) · %d image(s)", ver, pages, images)
 	return v
 }

@@ -38,10 +38,24 @@ func resolvePRClient(r *repo.Repo, remoteName string) (*prClient, error) {
 		if strings.TrimSpace(remoteName) != "" {
 			return nil, fmt.Errorf("unknown remote %q (run `furl remote` to list remotes)", remoteName)
 		}
+		// Distinguish between no remotes at all, multiple Hub remotes, and raw bucket remotes.
+		var hubNames []string
+		for n, c := range r.Cfg.Remotes {
+			if store.IsHubURI(c.URI) {
+				hubNames = append(hubNames, n)
+			}
+		}
+		if len(hubNames) > 1 {
+			sort.Strings(hubNames)
+			return nil, fmt.Errorf("multiple Hub remotes configured (%s); pass --remote <name>", strings.Join(hubNames, ", "))
+		}
+		if def, defName, found := r.Cfg.LookupRemote(""); found && def.URI != "" {
+			return nil, fmt.Errorf("pull requests require a furl Hub remote (remote %q points to %s); for raw buckets use `furl merge <branch>` or `furl diff --share`", defName, def.URI)
+		}
 		return nil, fmt.Errorf("no remote configured (run `furl remote add origin <hub-url>`)")
 	}
 	if !store.IsHubURI(rc.URI) {
-		return nil, fmt.Errorf("remote %q (%s) is not a furl Hub remote", remoteNameOrDefault(remoteName), rc.URI)
+		return nil, fmt.Errorf("pull requests require a furl Hub remote (remote %q points to %s); for raw buckets use `furl merge <branch>` or `furl diff --share`", remoteNameOrDefault(remoteName), rc.URI)
 	}
 	ref, err := store.ParseHubURI(rc.URI)
 	if err != nil {
@@ -206,6 +220,30 @@ func printJSONData(data []byte) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func cmdHub(args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdHub([]string{args[1], "--help"})
+		}
+		printCommandHelpTo(os.Stdout, "hub")
+		return nil
+	}
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+	switch sub {
+	case "login":
+		return cmdLogin(rest)
+	case "logout":
+		return cmdLogout(rest)
+	case "whoami":
+		return cmdWhoami(rest)
+	case "pr":
+		return cmdPr(rest)
+	default:
+		printCommandHelpTo(os.Stderr, "hub")
+		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, or pr)", sub)
+	}
 }
 
 func cmdPr(args []string) error {

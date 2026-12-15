@@ -129,6 +129,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdCD(normalizeSubcommandHelp(rest)))
 	case "shell-init":
 		return handleHelpErr(cmdShellInit(normalizeSubcommandHelp(rest)))
+	case "hub":
+		return handleHelpErr(cmdHub(rest))
 	case "login":
 		return handleHelpErr(cmdLogin(normalizeSubcommandHelp(rest)))
 	case "logout":
@@ -165,12 +167,9 @@ Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
-  login [host]                       authenticate with a furl Hub (browser device flow or password)
-  logout [host]                      remove saved furl Hub credentials
-  whoami [host]                      show the authenticated furl Hub user
-  pr [ls|create|view|comment|merge]  list, open, inspect, comment, and merge Hub pull requests
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
+  hub <login|logout|whoami|pr>       authenticate & manage pull requests on furl Hub
 
 Current branch:
   status                             working-tree changes, active view, pending merge links

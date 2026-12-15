@@ -275,6 +275,10 @@ func TestSharedDiffSharePageAssetsOGAndLimits(t *testing.T) {
 		`csv ×1`,
 		`/d/` + out.ID + `/asset/pixel.png`,
 		`<h1>Notes</h1>`,
+		`data-diff-line="1"`,
+		`data-diff-row="1"`,
+		`openSharedFileNote`,
+		`encodeNoteB64`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("share page missing %q\n%s", want, page)

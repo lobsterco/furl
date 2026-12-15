@@ -98,16 +98,16 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 		{"configs/hyperparams.json", []string{"JSON", "warmup_steps", "Formatted", `id="L1"`, `>Raw</a>`}},
 		{"metrics/eval.csv", []string{"CSV", "0.051", "Server preview", `id="R1"`, `id="L1"`, `tabular-tab-raw`, `>Raw</a>`}},
 		{"data/eval.parquet", []string{"Parquet", "vision", "audio", "Server preview", `id="R1"`, `>Download</a>`}},
-		{"state/runs.sqlite", []string{"SQLite", "checkpoints", "cosine-warmup-fp8", "Schema DDL", `>Download</a>`}},
+		{"state/runs.sqlite", []string{"SQLite", "checkpoints", "cosine-warmup-fp8", "Schema DDL", `id="T0-R1"`, `>Download</a>`}},
 		{"figures/loss_curve.png", []string{"PNG", "480 × 260", "img-stage-light", `>Raw</a>`}},
-		{"brand/mascot.svg", []string{"SVG", "SVG Source", "img-stage-check", `>Raw</a>`}},
+		{"brand/mascot.svg", []string{"SVG", "SVG Source", "img-stage-check", `id="L1"`, `svg-tab-source`, `>Raw</a>`}},
 		{"audio/chime.wav", []string{"WAV Audio", "16000 Hz", "<audio controls", `>Raw</a>`}},
-		{"notebooks/experiment.ipynb", []string{"Jupyter Notebook", "Speech + Vision Ablation", "data:image/png;base64,", "data:audio/wav;base64,", "cosine_decay", `>Raw</a>`}},
-		{"weights/model.safetensors", []string{"Safetensors", "header-only byte-range inspect", "F8_E4M3", "layers.0.mlp.down_proj", "post-train-fp8", `>Download</a>`}},
-		{"tensors/embeddings.npz", []string{"NumPy NPZ", "vecs", "norms", "[2048, 1024]", `>Download</a>`}},
-		{"dist/bundle.zip", []string{"ZIP Archive", "checksums.txt", "bin/eval.sh", `>Download</a>`}},
-		{"releases/artifact.tar.gz", []string{"tar.gz Archive", "manifest.txt", "metrics.json", `>Download</a>`}},
-		{"paper/report.pdf", []string{"PDF", "Furl Multimodal Training Report v2 - FP8", "-39 percent relative", `>Raw</a>`}},
+		{"notebooks/experiment.ipynb", []string{"Jupyter Notebook", "Speech + Vision Ablation", "data:image/png;base64,", "data:audio/wav;base64,", "cosine_decay", `id="C1"`, `id="C2-L1"`, `id="C2-O1-L1"`, `>Raw</a>`}},
+		{"weights/model.safetensors", []string{"Safetensors", "header-only byte-range inspect", "F8_E4M3", "layers.0.mlp.down_proj", "post-train-fp8", `id="R1"`, `data-unit="Tensor"`, `>Download</a>`}},
+		{"tensors/embeddings.npz", []string{"NumPy NPZ", "vecs", "norms", "[2048, 1024]", `id="R1"`, `>Download</a>`}},
+		{"dist/bundle.zip", []string{"ZIP Archive", "checksums.txt", "bin/eval.sh", `id="R1"`, `data-unit="Entry"`, `>Download</a>`}},
+		{"releases/artifact.tar.gz", []string{"tar.gz Archive", "manifest.txt", "metrics.json", `id="R1"`, `>Download</a>`}},
+		{"paper/report.pdf", []string{"PDF", "Furl Multimodal Training Report v2 - FP8", "-39 percent relative", `id="L1"`, `>Raw</a>`}},
 	}
 
 	for _, tc := range cases {
@@ -127,30 +127,32 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 
 	// Verify /raw/ inline rendering for text/CSV/JSON/PDF vs forced attachment for binary & ?download=1!
 	for _, tc := range []struct {
-		path   string
-		wantCT string
-		inline bool
+		path      string
+		wantCT    string
+		inline    bool
+		wantCSP   string
+		wantCDPre string
 	}{
-		{"/taylor/ml-workbench/raw/" + ref + "/src/train.py", "text/plain; charset=utf-8", true},
-		{"/taylor/ml-workbench/raw/" + ref + "/metrics/eval.csv", "text/plain; charset=utf-8", true},
-		{"/taylor/ml-workbench/raw/" + ref + "/configs/hyperparams.json", "text/plain; charset=utf-8", true},
-		{"/taylor/ml-workbench/raw/" + ref + "/paper/report.pdf", "application/pdf", true},
-		{"/taylor/ml-workbench/raw/" + ref + "/data/eval.parquet", "application/octet-stream", false},
-		{"/taylor/ml-workbench/raw/" + ref + "/src/train.py?download=1", "application/octet-stream", false},
+		{"/taylor/ml-workbench/raw/" + ref + "/src/train.py", "text/plain; charset=utf-8", true, "sandbox", ""},
+		{"/taylor/ml-workbench/raw/" + ref + "/metrics/eval.csv", "text/plain; charset=utf-8", true, "sandbox", ""},
+		{"/taylor/ml-workbench/raw/" + ref + "/configs/hyperparams.json", "text/plain; charset=utf-8", true, "sandbox", ""},
+		{"/taylor/ml-workbench/raw/" + ref + "/paper/report.pdf", "application/pdf", true, "frame-ancestors 'self'", "inline;"},
+		{"/taylor/ml-workbench/raw/" + ref + "/data/eval.parquet", "application/octet-stream", false, "sandbox", "attachment;"},
+		{"/taylor/ml-workbench/raw/" + ref + "/src/train.py?download=1", "application/octet-stream", false, "sandbox", "attachment;"},
 	} {
 		_, hdr := getPage(tc.path)
 		if ct := hdr.Get("Content-Type"); ct != tc.wantCT {
 			t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, ct, tc.wantCT)
 		}
-		if csp := hdr.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
-			t.Fatalf("GET %s missing sandbox CSP: %q", tc.path, csp)
+		if csp := hdr.Get("Content-Security-Policy"); !strings.Contains(csp, tc.wantCSP) {
+			t.Fatalf("GET %s CSP = %q, want substring %q", tc.path, csp, tc.wantCSP)
 		}
 		cd := hdr.Get("Content-Disposition")
-		if tc.inline && cd != "" {
+		if tc.wantCDPre == "" && cd != "" {
 			t.Fatalf("GET %s Content-Disposition = %q, want empty (inline)", tc.path, cd)
 		}
-		if !tc.inline && !strings.HasPrefix(cd, "attachment;") {
-			t.Fatalf("GET %s Content-Disposition = %q, want attachment", tc.path, cd)
+		if tc.wantCDPre != "" && !strings.HasPrefix(cd, tc.wantCDPre) {
+			t.Fatalf("GET %s Content-Disposition = %q, want prefix %q", tc.path, cd, tc.wantCDPre)
 		}
 	}
 

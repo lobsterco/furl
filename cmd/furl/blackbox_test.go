@@ -1543,6 +1543,22 @@ func TestBlackBoxPRCLIWorkflow(t *testing.T) {
 	if len(lsParsed.Pulls) != 0 {
 		t.Fatalf("expected no open pulls after merge, got %+v", lsParsed.Pulls)
 	}
+
+	// Canonical `furl hub pr ...` namespace works identically, and raw bucket remotes
+	// degrade gracefully with an explicit hint instead of "no remote configured".
+	hubMergedOut := mustFurl(t, bin, dir, nil, "hub", "pr", "ls", "--state", "merged", "--json")
+	if err := json.Unmarshal([]byte(hubMergedOut), &lsParsed); err != nil || len(lsParsed.Pulls) != 1 {
+		t.Fatalf("furl hub pr ls --state merged failed: err=%v out=%s", err, hubMergedOut)
+	}
+	rawRepo := t.TempDir()
+	rawBucket := t.TempDir()
+	mustFurl(t, bin, rawRepo, nil, "init", "file://"+rawBucket)
+	rawCmd := exec.Command(bin, "hub", "pr", "ls")
+	rawCmd.Dir = rawRepo
+	rawErrOut, rawErr := rawCmd.CombinedOutput()
+	if rawErr == nil || !strings.Contains(string(rawErrOut), "pull requests require a furl Hub remote") || !strings.Contains(string(rawErrOut), "furl diff --share") {
+		t.Fatalf("expected helpful raw-bucket error for `furl hub pr ls`, got err=%v out=%q", rawErr, string(rawErrOut))
+	}
 }
 
 func testSharePNG(t *testing.T, r, g, b uint8) []byte {

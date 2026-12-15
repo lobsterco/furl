@@ -91,12 +91,28 @@ func New(cfg Config) (*Server, error) {
 		marketingURL = "https://furl.sh"
 	}
 	funcs := template.FuncMap{
-		"year":             func() int { return time.Now().UTC().Year() },
-		"marketingURL":     func() string { return marketingURL },
-		"formatBytes":      formatBytes,
-		"formatParams":     formatParamCount,
-		"add":              func(a, b int) int { return a + b },
-		"shortHash":        shortHash,
+		"year":         func() int { return time.Now().UTC().Year() },
+		"marketingURL": func() string { return marketingURL },
+		"formatBytes":  formatBytes,
+		"formatParams": formatParamCount,
+		"add":          func(a, b int) int { return a + b },
+		"shortHash":    shortHash,
+		"shortRef": func(ref string) string {
+			if len(ref) == 64 {
+				isHex := true
+				for i := 0; i < len(ref); i++ {
+					c := ref[i]
+					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+						isHex = false
+						break
+					}
+				}
+				if isHex {
+					return shortHash(ref)
+				}
+			}
+			return ref
+		},
 		"timeAgo":          timeAgo,
 		"pathEscape":       url.PathEscape,
 		"pathSegments":     escapePathSegments,
@@ -802,25 +818,16 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 			actualSize += loc.RawLen
 		}
 	}
-	// Sandbox every /raw/ response so untrusted repository files can never run
-	// scripts same-origin against the authenticated Hub control plane.
+	forceDownload := r.URL.Query().Get("download") == "1"
+	contentType, inline := rawContentTypeForPath(filePath)
+	const maxRangeBuffer = 16 << 20
+
+	// Sandbox every non-PDF /raw/ response so untrusted repository files can
+	// never run scripts same-origin against the authenticated Hub control plane.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=60")
 
-	forceDownload := r.URL.Query().Get("download") == "1"
-	contentType, inline := rawContentTypeForPath(filePath)
-	if forceDownload || !inline {
-		safeName := sanitizeAttachmentName(path.Base(filePath))
-		if forceDownload {
-			contentType = "application/octet-stream"
-		}
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
-	} else {
-		w.Header().Set("Content-Type", contentType)
-	}
-	const maxRangeBuffer = 16 << 20
 	if actualSize <= maxRangeBuffer {
 		bw := &boundedBuffer{limit: maxRangeBuffer}
 		if err := streamEntryBytes(r.Context(), st, *entry, locs, bw); err != nil {
@@ -832,8 +839,43 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to read file bytes", http.StatusInternalServerError)
 			return
 		}
-		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(bw.buf.Bytes()))
+		payload := bw.buf.Bytes()
+		// Real PDFs verified by %PDF- magic bytes use a non-sandbox CSP so built-in
+		// Chrome/Safari/Firefox PDF viewers render inline inside same-origin <iframe>s.
+		if !forceDownload && inline && contentType == "application/pdf" {
+			if bytes.HasPrefix(payload, []byte("%PDF-")) {
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; object-src 'self'")
+				w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+				w.Header().Set("Content-Type", "application/pdf")
+				w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, sanitizeAttachmentName(path.Base(filePath))))
+			} else {
+				inline = false
+				contentType = "application/octet-stream"
+			}
+		}
+		if forceDownload || !inline {
+			safeName := sanitizeAttachmentName(path.Base(filePath))
+			if forceDownload {
+				contentType = "application/octet-stream"
+			}
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+		} else if contentType != "application/pdf" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(payload))
 		return
+	}
+
+	if forceDownload || !inline || contentType == "application/pdf" {
+		safeName := sanitizeAttachmentName(path.Base(filePath))
+		if forceDownload || contentType == "application/pdf" {
+			contentType = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	} else {
+		w.Header().Set("Content-Type", contentType)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(actualSize, 10))
 	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {

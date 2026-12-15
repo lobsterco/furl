@@ -564,10 +564,14 @@ type sharedFormatCount struct {
 type sharedSectionView struct {
 	Kind      string
 	Title     string
+	SecKey    string
 	Hunks     []diff.TextHunk
+	TextHunks []WebDiffHunk
 	Items     []diff.KVItem
+	KVRows    []WebDiffKVRow
 	Columns   []string
 	Rows      [][]string
+	TableRows []WebDiffRow
 	Truncated bool
 	OldURL    string
 	NewURL    string
@@ -580,6 +584,7 @@ type sharedSectionView struct {
 
 type sharedFileView struct {
 	Path     string
+	Slug     string
 	Status   string
 	Adapter  string
 	Summary  string
@@ -651,13 +656,23 @@ func buildSharedDiffView(shortID string, sd *db.SharedDiff, report *diff.Report,
 		view.ExpiresAtLabel = "No expiry"
 	}
 	for _, f := range report.Files {
+		slug := diffFileSlug(f.Path)
 		fv := sharedFileView{
 			Path:    f.Path,
+			Slug:    slug,
 			Status:  f.Status,
 			Adapter: f.Adapter,
 			Summary: f.Summary,
 			Warning: f.Warning,
 		}
+		textSecTotal := 0
+		for _, sec := range f.Sections {
+			if sec.Kind == diff.KindText {
+				textSecTotal++
+			}
+		}
+		textSecIdx := 0
+		rowCursor := 1
 		for _, sec := range f.Sections {
 			sv := sharedSectionView{
 				Kind:      sec.Kind,
@@ -673,6 +688,21 @@ func buildSharedDiffView(shortID string, sd *db.SharedDiff, report *diff.Report,
 				Width:     sec.Width,
 				Height:    sec.Height,
 				Body:      sec.Body,
+			}
+			if sec.Kind == diff.KindText {
+				if textSecTotal > 1 {
+					sv.SecKey = fmt.Sprintf("s%d", textSecIdx)
+				}
+				textSecIdx++
+				sv.TextHunks = buildWebTextHunks(slug, sv.SecKey, sec.Hunks)
+			}
+			if sec.Kind == diff.KindKV {
+				sv.KVRows = buildWebKVRows(slug, sec.Items, rowCursor)
+				rowCursor += len(sv.KVRows)
+			}
+			if sec.Kind == diff.KindTable {
+				sv.TableRows = buildWebTableRows(slug, sec.Rows, rowCursor)
+				rowCursor += len(sv.TableRows)
 			}
 			var meta []string
 			if sec.Width > 0 && sec.Height > 0 {
