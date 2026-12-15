@@ -1234,7 +1234,7 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	pinHTML2Bytes, _ := io.ReadAll(pinResp2.Body)
 	_ = pinResp2.Body.Close()
 	pinHTML2 := string(pinHTML2Bytes)
-	for _, want := range []string{"Nice script!", "train.py · L1", "in conversation", "diff-quote-box", "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot} {
+	for _, want := range []string{"Nice script!", "train.py · L1", "in conversation", "diff-quote-tbl-wrap", "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot} {
 		if !strings.Contains(pinHTML2, want) {
 			t.Fatalf("PR page with inline comment missing %q", want)
 		}
@@ -1242,6 +1242,105 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	if strings.Contains(pinHTML2, "<script>bad()</script>") {
 		t.Fatalf("inline comment XSS not escaped")
 	}
+
+	// 3d-bis. Zero-reload JSON inline comment create (file-level + cell-scoped), edit, and delete.
+	fileForm := url.Values{
+		"body":          {"Looks clean:\n```python\ndef ok(): return 1\n```"},
+		"snapshot_hash": {prEdited.HeadSnapshot},
+		"file_path":     {"train.py"},
+		"anchor_kind":   {"file"},
+	}
+	fReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments", strings.NewReader(fileForm.Encode()))
+	fReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	fReq.Header.Set("Accept", "application/json")
+	fReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	fResp, err := ts.Client().Do(fReq)
+	if err != nil || fResp.StatusCode != http.StatusCreated {
+		t.Fatalf("JSON file comment create = (%v, %v), want 201", err, fResp.StatusCode)
+	}
+	var fPayload struct {
+		ID          string `json:"id"`
+		AnchorLabel string `json:"anchor_label"`
+		BodyHTML    string `json:"body_html"`
+		CanEdit     bool   `json:"can_edit"`
+	}
+	if err := json.NewDecoder(fResp.Body).Decode(&fPayload); err != nil {
+		t.Fatalf("decode JSON file comment: %v", err)
+	}
+	_ = fResp.Body.Close()
+	if fPayload.ID == "" || fPayload.AnchorLabel != "File" || !fPayload.CanEdit || !strings.Contains(fPayload.BodyHTML, `class="hl-kw">def</span>`) {
+		t.Fatalf("unexpected JSON file comment payload: %+v", fPayload)
+	}
+
+	// Cell-scoped inline line comment (side=new:s1) returns -s1-R fragment and colored quote_html.
+	cellForm := url.Values{
+		"body":          {"Cell note"},
+		"snapshot_hash": {prEdited.HeadSnapshot},
+		"file_path":     {"train.py"},
+		"anchor_kind":   {"line"},
+		"side":          {"new:s1"},
+		"line_start":    {"1"},
+		"line_end":      {"1"},
+		"quote":         {"+print('hello reef')"},
+	}
+	cellReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments", strings.NewReader(cellForm.Encode()))
+	cellReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cellReq.Header.Set("Accept", "application/json")
+	cellReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	cellResp, err := ts.Client().Do(cellReq)
+	if err != nil || cellResp.StatusCode != http.StatusCreated {
+		t.Fatalf("JSON cell comment create = (%v, %v), want 201", err, cellResp.StatusCode)
+	}
+	var cPayload struct {
+		ID             string `json:"id"`
+		AnchorFragment string `json:"anchor_fragment"`
+		QuoteHTML      string `json:"quote_html"`
+	}
+	if err := json.NewDecoder(cellResp.Body).Decode(&cPayload); err != nil {
+		t.Fatalf("decode JSON cell comment: %v", err)
+	}
+	_ = cellResp.Body.Close()
+	if !strings.Contains(cPayload.AnchorFragment, "-s1-R1") || !strings.Contains(cPayload.QuoteHTML, `class="diff-add"`) {
+		t.Fatalf("unexpected JSON cell comment payload: %+v", cPayload)
+	}
+
+	// JSON edit + JSON delete on the file-level comment.
+	editJSONReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments/"+fPayload.ID+"/edit", strings.NewReader(url.Values{"body": {"Updated **inline**"}}.Encode()))
+	editJSONReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	editJSONReq.Header.Set("Accept", "application/json")
+	editJSONReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	editJSONResp, err := ts.Client().Do(editJSONReq)
+	if err != nil || editJSONResp.StatusCode != http.StatusOK {
+		t.Fatalf("JSON comment edit = (%v, %v), want 200", err, editJSONResp.StatusCode)
+	}
+	var ePayload struct {
+		Body     string `json:"body"`
+		BodyHTML string `json:"body_html"`
+	}
+	_ = json.NewDecoder(editJSONResp.Body).Decode(&ePayload)
+	_ = editJSONResp.Body.Close()
+	if ePayload.Body != "Updated **inline**" || !strings.Contains(ePayload.BodyHTML, "<strong>inline</strong>") {
+		t.Fatalf("unexpected JSON edit payload: %+v", ePayload)
+	}
+
+	delJSONReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments/"+fPayload.ID+"/delete", nil)
+	delJSONReq.Header.Set("Accept", "application/json")
+	delJSONReq.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: aSess})
+	delJSONResp, err := ts.Client().Do(delJSONReq)
+	if err != nil || delJSONResp.StatusCode != http.StatusOK {
+		t.Fatalf("JSON comment delete = (%v, %v), want 200", err, delJSONResp.StatusCode)
+	}
+	_ = delJSONResp.Body.Close()
+
+	// Unauthenticated JSON comment POST returns 401 JSON (not HTML 303 redirect).
+	unauthJSONReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/reef/pull/1/comments", strings.NewReader(url.Values{"body": {"anon"}}.Encode()))
+	unauthJSONReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	unauthJSONReq.Header.Set("Accept", "application/json")
+	unauthJSONResp, err := noRedir.Do(unauthJSONReq)
+	if err != nil || unauthJSONResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth JSON comment = (%v, %v), want 401", err, unauthJSONResp.StatusCode)
+	}
+	_ = unauthJSONResp.Body.Close()
 
 	// 3e. Dedicated full-screen PR file page (/pull/1/file/<path> and commit-pinned /commits/<snap>/file/<path>).
 	fullReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/reef/pull/1/file/train.py", nil)

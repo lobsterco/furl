@@ -30,7 +30,15 @@
     </div>
   {{end}}
 
-  <h2 class="display" style="margin:0 0 12px;font-size:20px;">Files Changed <span class="pill">{{.Compare.TotalChanged}}</span></h2>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 12px;">
+    <h2 class="display" style="margin:0;font-size:20px;">Files Changed <span class="pill">{{.Compare.TotalChanged}}</span></h2>
+    {{if .Compare.Files}}
+      <div style="display:flex;gap:6px;">
+        <button type="button" id="diff-expand-all-btn" class="btn btn-sm" style="display:none;" onclick="setAllCompareFiles(true)">Expand all</button>
+        <button type="button" id="diff-collapse-all-btn" class="btn btn-sm" onclick="setAllCompareFiles(false)">Collapse all</button>
+      </div>
+    {{end}}
+  </div>
   {{range .Compare.Files}}
     <details class="card-flat diff-file" open style="margin-bottom:14px;">
       <summary style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:var(--cream-dark);border-bottom:2px solid var(--navy);">
@@ -40,10 +48,17 @@
           {{.Path}}
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
+          {{if .RawTextHunks}}
+            <div class="diff-mode-tabs">
+              <button type="button" id="diff-tab-structured-{{.Slug}}" class="diff-mode-btn active" onclick="event.preventDefault();event.stopPropagation();setCompareFileMode('{{.Slug}}','structured')">Structured</button>
+              <button type="button" id="diff-tab-raw-{{.Slug}}" class="diff-mode-btn" onclick="event.preventDefault();event.stopPropagation();setCompareFileMode('{{.Slug}}','raw')">Raw diff</button>
+            </div>
+          {{end}}
           <span class="pill pill-sky">{{.Adapter}}</span>
           <span class="muted mono" style="font-size:12px;">{{.Summary}}</span>
         </div>
       </summary>
+      <div id="diff-pane-structured-{{.Slug}}">
       {{range .Sections}}
         {{if .Title}}
           <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;font-weight:700;" class="mono">
@@ -85,9 +100,50 @@
       {{else}}
         <div style="padding:12px 14px;font-size:13px;" class="muted mono">{{.Summary}}</div>
       {{end}}
+      </div>
+      {{if .RawTextHunks}}
+        <div id="diff-pane-raw-{{.Slug}}" class="diff-pre" style="display:none;">
+          {{range .RawTextHunks}}
+            <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
+            {{range .Lines}}<span class="diff-line {{.Class}}">{{.Text}}</span>{{end}}
+          {{end}}
+        </div>
+      {{end}}
     </details>
   {{else}}
     <div class="card"><p class="muted" style="margin:0;">No file differences.</p></div>
   {{end}}
+  <script>
+    function setCompareFileMode(slug, mode) {
+      var sp = document.getElementById('diff-pane-structured-' + slug);
+      var rp = document.getElementById('diff-pane-raw-' + slug);
+      var sb = document.getElementById('diff-tab-structured-' + slug);
+      var rb = document.getElementById('diff-tab-raw-' + slug);
+      if (!sp || !rp) return;
+      var showRaw = (mode === 'raw');
+      sp.style.display = showRaw ? 'none' : '';
+      rp.style.display = showRaw ? '' : 'none';
+      if (sb) sb.classList.toggle('active', !showRaw);
+      if (rb) rb.classList.toggle('active', showRaw);
+    }
+    function syncCompareToggleButtons() {
+      var expBtn = document.getElementById('diff-expand-all-btn');
+      var colBtn = document.getElementById('diff-collapse-all-btn');
+      if (!expBtn || !colBtn) return;
+      var files = document.querySelectorAll('details.diff-file');
+      var openCount = 0;
+      files.forEach(function(el) { if (el.open) openCount++; });
+      expBtn.style.display = openCount < files.length ? '' : 'none';
+      colBtn.style.display = openCount > 0 ? '' : 'none';
+    }
+    function setAllCompareFiles(open) {
+      document.querySelectorAll('details.diff-file').forEach(function(el) { el.open = open; });
+      syncCompareToggleButtons();
+    }
+    document.querySelectorAll('details.diff-file').forEach(function(el) {
+      el.addEventListener('toggle', syncCompareToggleButtons);
+    });
+    syncCompareToggleButtons();
+  </script>
 {{end}}
 {{end}}

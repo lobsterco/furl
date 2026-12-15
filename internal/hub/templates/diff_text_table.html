@@ -1,10 +1,10 @@
 {{define "diff_text_table"}}
-<table class="diff-code-tbl" data-file-slug="{{.File.Slug}}" data-file-path="{{.File.Path}}">
+<table class="diff-code-tbl" data-file-slug="{{.File.Slug}}" data-file-path="{{.File.Path}}" data-sec-key="{{.SecKey}}">
   <tbody>
     {{range $h := .Hunks}}
       <tr><td colspan="3" class="diff-hunk-hdr">@@ -{{$h.OldStart}},{{$h.OldLines}} +{{$h.NewStart}},{{$h.NewLines}} @@</td></tr>
       {{range $ln := $h.Lines}}
-        <tr id="{{$ln.AnchorID}}" class="{{$ln.Class}}" data-diff-line="1" data-file-slug="{{$.File.Slug}}" data-file-path="{{$.File.Path}}" data-side="{{$ln.Side}}" data-old-num="{{$ln.OldNum}}" data-new-num="{{$ln.NewNum}}" data-line-num="{{$ln.LineNum}}" data-line-text="{{$ln.Text}}" onmousedown="startDiffLineDrag(this, event)" onmouseenter="extendDiffLineDrag(this)">
+        <tr id="{{$ln.AnchorID}}" class="{{$ln.Class}}" data-diff-line="1" data-file-slug="{{$.File.Slug}}" data-file-path="{{$.File.Path}}" data-sec-key="{{$.SecKey}}" data-sec-title="{{$.SecTitle}}" data-side="{{$ln.Side}}" data-old-num="{{$ln.OldNum}}" data-new-num="{{$ln.NewNum}}" data-line-num="{{$ln.LineNum}}" data-line-text="{{$ln.Text}}" onmousedown="startDiffLineDrag(this, event)" onmouseenter="extendDiffLineDrag(this)">
           <td class="diff-ln" data-col-side="old">{{if $ln.OldNum}}{{$ln.OldNum}}{{end}}</td>
           <td class="diff-ln" data-col-side="new">{{if $ln.NewNum}}{{$ln.NewNum}}{{end}}</td>
           <td class="diff-code-cell">{{$ln.Text}}</td>
@@ -13,16 +13,23 @@
         {{if $lineCmts}}
           <tr class="diff-inline-row"><td colspan="3" class="diff-inline-thread">
             {{range $c := $lineCmts}}
-              <div class="card-flat" style="margin-bottom:8px;">
+              {{$canEditCmt := and $.User (or $.IsAdmin (eq $c.AuthorID $.User.ID))}}
+              <div class="card-flat inline-cmt-card" data-inline-cmt-id="{{$c.ID}}" data-raw-body="{{$c.Body}}" style="margin-bottom:8px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
                   <div>
                     <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
                     {{if $c.AnchorLabel}} <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>{{end}}
                     · {{timeAgo $c.CreatedAt}}
                   </div>
-                  <a href="{{$.PRBackURL}}#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    {{if $canEditCmt}}
+                      <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
+                      <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
+                    {{end}}
+                    <a href="{{$.PRBackURL}}#comment-{{$c.ID}}"{{if not $.PRBackURL}} onclick="return jumpToConversationComment(event, '{{$c.ID}}')"{{end}} style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                  </div>
                 </div>
-                <div class="md-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
               </div>
             {{end}}
           </td></tr>

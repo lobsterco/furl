@@ -255,6 +255,8 @@ func (c PRComment) IsInline() bool {
 // AnchorLabel returns a concise human-readable range badge such as "L12–15", "old L8", or "Row 3".
 func (c PRComment) AnchorLabel() string {
 	switch c.AnchorKind {
+	case "file":
+		return "File"
 	case "row":
 		if c.LineEnd > c.LineStart && c.LineStart > 0 {
 			return fmt.Sprintf("Rows %d–%d", c.LineStart, c.LineEnd)
@@ -265,7 +267,7 @@ func (c PRComment) AnchorLabel() string {
 		return "Table"
 	case "line":
 		prefix := "L"
-		if c.Side == "old" {
+		if strings.HasPrefix(c.Side, "old") {
 			prefix = "old L"
 		}
 		if c.LineEnd > c.LineStart && c.LineStart > 0 {

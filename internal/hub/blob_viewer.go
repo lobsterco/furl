@@ -62,6 +62,7 @@ type BlobView struct {
 	Summary    string // concise 1-line summary shown in header bar
 	Warning    string // optional non-fatal notice (e.g. file too large for server preview)
 	Truncated  bool
+	RawInline  bool // true when /raw/ renders inline in-browser (label "Raw"); false renders as "Download"
 
 	// Code / Text / Markdown / JSON
 	TextPreview  string
@@ -163,9 +164,60 @@ type ArchiveEntryView struct {
 	IsDir          bool
 }
 
+// rawContentTypeForPath returns the safe Content-Type and whether /raw/ should
+// render inline in the browser (false forces Content-Disposition: attachment).
+// HTML/XML/JS-active markup files intentionally remain attachment-only to
+// eliminate same-origin active-content risk alongside the sandbox CSP.
+func rawContentTypeForPath(filePath string) (contentType string, inline bool) {
+	base := strings.ToLower(path.Base(filePath))
+	switch base {
+	case "makefile", "justfile", "dockerfile", "license", "version", "readme", "changelog",
+		".gitignore", ".furlignore", ".gitattributes", ".editorconfig", "allowed_signers":
+		return "text/plain; charset=utf-8", true
+	}
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".png":
+		return "image/png", true
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".webp":
+		return "image/webp", true
+	case ".gif":
+		return "image/gif", true
+	case ".svg":
+		return "image/svg+xml", true
+	case ".wav":
+		return "audio/wav", true
+	case ".mp3":
+		return "audio/mpeg", true
+	case ".ogg":
+		return "audio/ogg", true
+	case ".flac":
+		return "audio/flac", true
+	case ".m4a":
+		return "audio/mp4", true
+	case ".pdf":
+		return "application/pdf", true
+	case ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".ipynb",
+		".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".rs", ".c", ".h", ".cpp", ".hpp",
+		".java", ".kt", ".rb", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".sql",
+		".css", ".tf", ".hcl", ".view", ".ini", ".cfg", ".conf", ".proto", ".mod", ".sum", ".log":
+		return "text/plain; charset=utf-8", true
+	default:
+		return "application/octet-stream", false
+	}
+}
+
 // buildBlobView inspects one file entry at ref and returns a structured,
 // XSS-safe BlobView for blob.html.
 func buildBlobView(ctx context.Context, st store.Store, entry manifest.Entry, filePath string, enableDuckDB bool) *BlobView {
+	_, rawInline := rawContentTypeForPath(filePath)
+	v := buildBlobViewInner(ctx, st, entry, filePath, enableDuckDB)
+	v.RawInline = rawInline
+	return v
+}
+
+func buildBlobViewInner(ctx context.Context, st store.Store, entry manifest.Entry, filePath string, enableDuckDB bool) *BlobView {
 	if entry.IsSymlink() {
 		return &BlobView{
 			Kind:       "symlink",
@@ -416,6 +468,11 @@ func buildDelimitedView(ctx context.Context, st store.Store, entry manifest.Entr
 	v.TotalRows = totalRows
 	v.RowCountExact = !truncated
 	v.SampleTruncated = truncated || totalRows > int64(len(v.Rows))
+	rawClean := trimIncompleteUTF8(raw, truncated)
+	if !bytes.ContainsRune(rawClean, 0) && utf8.Valid(rawClean) {
+		v.Lines = splitPreviewLines(string(rawClean))
+		v.LineCount = len(v.Lines)
+	}
 	if v.RowCountExact {
 		v.Summary = fmt.Sprintf("%d column(s) · %d row(s)", len(v.Columns), v.TotalRows)
 	} else {
@@ -484,6 +541,11 @@ func buildJSONLView(ctx context.Context, st store.Store, entry manifest.Entry, b
 	v.TotalRows = totalRows
 	v.RowCountExact = !truncated
 	v.SampleTruncated = truncated || totalRows > int64(len(v.Rows))
+	rawClean := trimIncompleteUTF8(raw, truncated)
+	if !bytes.ContainsRune(rawClean, 0) && utf8.Valid(rawClean) {
+		v.Lines = splitPreviewLines(string(rawClean))
+		v.LineCount = len(v.Lines)
+	}
 	v.Summary = fmt.Sprintf("%d field(s) · %d record(s)", len(v.Columns), v.TotalRows)
 	return v
 }

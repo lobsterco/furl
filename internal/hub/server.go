@@ -102,6 +102,7 @@ func New(cfg Config) (*Server, error) {
 		"pathSegments":     escapePathSegments,
 		"renderMentions":   renderMentionsHTML,
 		"renderMarkdown":   renderMarkdownHTML,
+		"renderDiffQuote":  renderDiffQuote,
 		"join":             strings.Join,
 		"commentPermalink": commentDiffPermalink,
 		"inlineCommentsAt": func(f WebDiffFile, key string) []db.PRComment {
@@ -111,12 +112,16 @@ func New(cfg Config) (*Server, error) {
 			return f.InlineComments[key]
 		},
 		"inlineCommentsForLine": inlineCommentsForLine,
-		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, canComment bool, prBackURL string) map[string]any {
+		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, user *db.User, isAdmin bool, prBackURL string, secKey string, secTitle string) map[string]any {
 			return map[string]any{
 				"File":       f,
 				"Hunks":      hunks,
-				"CanComment": canComment,
+				"CanComment": user != nil,
+				"User":       user,
+				"IsAdmin":    isAdmin,
 				"PRBackURL":  prBackURL,
+				"SecKey":     secKey,
+				"SecTitle":   secTitle,
 			}
 		},
 		"lineClass": func(line string) string {
@@ -803,31 +808,17 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=60")
 
-	switch strings.ToLower(path.Ext(filePath)) {
-	case ".png":
-		w.Header().Set("Content-Type", "image/png")
-	case ".jpg", ".jpeg":
-		w.Header().Set("Content-Type", "image/jpeg")
-	case ".webp":
-		w.Header().Set("Content-Type", "image/webp")
-	case ".gif":
-		w.Header().Set("Content-Type", "image/gif")
-	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
-	case ".wav":
-		w.Header().Set("Content-Type", "audio/wav")
-	case ".mp3":
-		w.Header().Set("Content-Type", "audio/mpeg")
-	case ".ogg":
-		w.Header().Set("Content-Type", "audio/ogg")
-	case ".flac":
-		w.Header().Set("Content-Type", "audio/flac")
-	case ".m4a":
-		w.Header().Set("Content-Type", "audio/mp4")
-	default:
+	forceDownload := r.URL.Query().Get("download") == "1"
+	contentType, inline := rawContentTypeForPath(filePath)
+	if forceDownload || !inline {
 		safeName := sanitizeAttachmentName(path.Base(filePath))
-		w.Header().Set("Content-Type", "application/octet-stream")
+		if forceDownload {
+			contentType = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	} else {
+		w.Header().Set("Content-Type", contentType)
 	}
 	const maxRangeBuffer = 16 << 20
 	if actualSize <= maxRangeBuffer {

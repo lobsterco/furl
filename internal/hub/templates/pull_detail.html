@@ -250,10 +250,11 @@
   <section id="conversation" style="margin-bottom:28px;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin:0 0 12px;">
       <h2 class="display" style="margin:0;font-size:21px;">
-        Conversation <span class="pill">{{len .Comments}}</span>
+        Conversation <span id="conversation-count" class="pill">{{len .Comments}}</span>
       </h2>
     </div>
 
+    <div id="conversation-list">
     {{range .Comments}}
       {{$canEditCmt := and $.User (or $.IsAdmin (eq .AuthorID $.User.ID))}}
       <div id="comment-{{.ID}}" class="card-flat" style="margin-bottom:12px;">
@@ -262,7 +263,7 @@
             <strong class="mono" style="color:var(--navy);">@{{.AuthorHandle}}</strong>
             {{if .IsInline}}
               <span>commented on</span>
-              <a href="{{commentPermalink $.Repo $.PR .}}" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored diff selection">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
+              <a href="{{commentPermalink $.Repo $.PR .}}" data-jump-comment="{{.ID}}" onclick="return jumpToCommentInDiff(event, this)" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored comment in diff">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
               {{if and .SnapshotHash $.Compare (ne .SnapshotHash $.Compare.HeadSnapshot)}}
                 <span class="pill pill-yellow" style="font-size:10px;">pinned {{shortHash .SnapshotHash}}</span>
               {{end}}
@@ -274,7 +275,7 @@
           {{if $canEditCmt}}
             <div id="cmt-actions-{{.ID}}" style="display:flex;gap:6px;align-items:center;">
               <button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;" onclick="toggleCommentEdit('{{.ID}}', true)">Edit</button>
-              <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirm('Delete this comment?')">
+              <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirmCommentFormDelete(event, this)">
                 <button type="submit" class="btn btn-sm btn-del-subtle" style="padding:3px 9px;font-size:11.5px;">Delete</button>
               </form>
             </div>
@@ -282,7 +283,7 @@
         </div>
         <div style="padding:14px 16px;">
           {{if and .IsInline .Quote}}
-            <pre class="diff-quote-box"><code>{{.Quote}}</code></pre>
+            {{if $.Compare}}{{renderDiffQuote . $.Compare.Files}}{{else}}{{renderDiffQuote . nil}}{{end}}
           {{end}}
           <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{renderMarkdown .Body}}</div>
         </div>
@@ -307,15 +308,34 @@
         {{end}}
       </div>
     {{end}}
+    </div>
 
     {{if .User}}
       <div class="card-flat pr-composer" data-md-editor="new-comment">
         <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;">
           <input type="hidden" name="return_to" value="{{.CurrentPath}}" />
           <div class="pr-composer-head">
-            <div class="md-tab-group">
-              <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('new-comment', false)">Write</button>
-              <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('new-comment', true)">Preview</button>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="md-tab-group">
+                <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('new-comment', false)">Write</button>
+                <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('new-comment', true)">Preview</button>
+              </div>
+              <select class="code-lang-pick" data-native-select="1" aria-label="Insert fenced code block" onchange="insertCodeFence('new-comment', this)">
+                <option value="">+ Code block…</option>
+                <option value="auto">Auto-detect</option>
+                <option value="python">Python</option>
+                <option value="go">Go</option>
+                <option value="json">JSON</option>
+                <option value="javascript">JavaScript</option>
+                <option value="typescript">TypeScript</option>
+                <option value="rust">Rust</option>
+                <option value="sql">SQL</option>
+                <option value="bash">Bash / Shell</option>
+                <option value="diff">Diff</option>
+                <option value="yaml">YAML</option>
+                <option value="toml">TOML</option>
+                <option value="xml">HTML / SVG</option>
+              </select>
             </div>
             <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code> supported</span>
           </div>
@@ -347,8 +367,8 @@
     </div>
     {{if .Compare.Files}}
       <div style="display:flex;gap:6px;">
-        <button type="button" class="btn btn-sm" onclick="setAllDiffFiles(true)">Expand all</button>
-        <button type="button" class="btn btn-sm" onclick="setAllDiffFiles(false)">Collapse all</button>
+        <button type="button" id="diff-expand-all-btn" class="btn btn-sm" style="display:none;" onclick="setAllDiffFiles(true)">Expand all</button>
+        <button type="button" id="diff-collapse-all-btn" class="btn btn-sm" onclick="setAllDiffFiles(false)">Collapse all</button>
       </div>
     {{end}}
   </div>
@@ -366,14 +386,24 @@
           <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}{{if $.PinnedSnapshot}}/commits/{{$.PinnedSnapshot}}{{end}}/file/{{pathSegments $f.Path}}{{if $.PinnedScopeAll}}?scope=all{{end}}" onclick="event.stopPropagation()" style="text-decoration:underline;text-underline-offset:3px;" title="Open full file view">{{$f.Path}}</a>
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
+          {{if $f.RawTextHunks}}
+            <div class="diff-mode-tabs">
+              <button type="button" id="diff-tab-structured-{{$f.Slug}}" class="diff-mode-btn active" onclick="event.preventDefault();event.stopPropagation();setDiffFileMode('{{$f.Slug}}','structured')">Structured</button>
+              <button type="button" id="diff-tab-raw-{{$f.Slug}}" class="diff-mode-btn" onclick="event.preventDefault();event.stopPropagation();setDiffFileMode('{{$f.Slug}}','raw')">Raw diff{{if $f.RawLineCommentCount}} ({{$f.RawLineCommentCount}}){{end}}</button>
+            </div>
+          {{end}}
           <span class="pill pill-sky">{{$f.Adapter}}</span>
           <span class="muted mono" style="font-size:12px;">{{$f.Summary}}</span>
+          {{if $.User}}
+            <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="event.preventDefault();event.stopPropagation();openFileCommentComposer('{{$f.Slug}}', '{{$f.Path}}')" title="Comment on this file">Comment</button>
+          {{end}}
           {{if $.ActiveDiffSnap}}
             <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="event.preventDefault();event.stopPropagation();copyPermalink('{{$.PermalinkPath}}#diff-{{$f.Slug}}', this)" title="Copy commit-pinned link to this file">Link</button>
           {{end}}
         </div>
       </summary>
 
+      <div id="diff-pane-structured-{{$f.Slug}}">
       {{range $sec := $f.Sections}}
         {{if $sec.Title}}
           <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:var(--cream);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;font-weight:700;" class="mono">
@@ -384,22 +414,50 @@
 
         {{if eq $sec.Kind "text"}}
           <div class="diff-text-wrap" data-text-wrap="{{$f.Slug}}" style="overflow-x:auto;">
-            {{template "diff_text_table" (diffTableData $f $sec.TextHunks (ne $.User nil) "")}}
+            {{template "diff_text_table" (diffTableData $f $sec.TextHunks $.User $.IsAdmin "" $sec.SecKey $sec.Title)}}
           </div>
         {{else if eq $sec.Kind "kv"}}
-          <table class="tbl">
-            <thead><tr><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
-            <tbody>
-              {{range $sec.Items}}
-                <tr class="{{kvOpClass .Op}}">
-                  <td class="mono">{{.Op}}</td>
-                  <td class="mono" style="font-weight:700;">{{.Key}}</td>
-                  <td class="mono muted">{{.OldValue}}</td>
-                  <td class="mono">{{.Value}}</td>
-                </tr>
-              {{end}}
-            </tbody>
-          </table>
+          <div class="diff-table-scroll">
+            <table class="tbl">
+              <thead><tr><th style="width:44px;text-align:center;">#</th><th>Op</th><th>Key</th><th>Old</th><th>New</th></tr></thead>
+              <tbody>
+                {{range $row := $sec.KVRows}}
+                  <tr id="{{$row.AnchorID}}" class="{{$row.RowClass}}" data-diff-row="1" data-file-slug="{{$f.Slug}}" data-file-path="{{$f.Path}}" data-row-num="{{$row.RowNum}}" data-row-quote="{{$row.Quote}}" onmousedown="startDiffRowDrag(this, event)" onmouseenter="extendDiffRowDrag(this)">
+                    <td class="mono muted" style="font-size:11px;white-space:nowrap;text-align:center;">{{$row.RowNum}}</td>
+                    <td class="mono">{{$row.Item.Op}}</td>
+                    <td class="mono" style="font-weight:700;">{{$row.Item.Key}}</td>
+                    <td class="mono muted">{{$row.Item.OldValue}}</td>
+                    <td class="mono">{{$row.Item.Value}}</td>
+                  </tr>
+                  {{$rowCmts := inlineCommentsAt $f $row.AnchorKey}}
+                  {{if $rowCmts}}
+                    <tr class="diff-inline-row"><td colspan="99" class="diff-inline-thread">
+                      {{range $c := $rowCmts}}
+                        {{$canEditCmt := and $.User (or $.IsAdmin (eq $c.AuthorID $.User.ID))}}
+                        <div class="card-flat inline-cmt-card" data-inline-cmt-id="{{$c.ID}}" data-raw-body="{{$c.Body}}" style="margin-bottom:8px;">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
+                            <div>
+                              <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
+                              <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>
+                              · {{timeAgo $c.CreatedAt}}
+                            </div>
+                            <div style="display:flex;align-items:center;gap:8px;">
+                              {{if $canEditCmt}}
+                                <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
+                                <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
+                              {{end}}
+                              <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                            </div>
+                          </div>
+                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                        </div>
+                      {{end}}
+                    </td></tr>
+                  {{end}}
+                {{end}}
+              </tbody>
+            </table>
+          </div>
         {{else if eq $sec.Kind "table"}}
           <div class="diff-table-scroll">
             <table class="tbl">
@@ -419,16 +477,23 @@
                   {{if $rowCmts}}
                     <tr class="diff-inline-row"><td colspan="99" class="diff-inline-thread">
                       {{range $c := $rowCmts}}
-                        <div class="card-flat" style="margin-bottom:8px;">
+                        {{$canEditCmt := and $.User (or $.IsAdmin (eq $c.AuthorID $.User.ID))}}
+                        <div class="card-flat inline-cmt-card" data-inline-cmt-id="{{$c.ID}}" data-raw-body="{{$c.Body}}" style="margin-bottom:8px;">
                           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
                             <div>
                               <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
                               <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>
                               · {{timeAgo $c.CreatedAt}}
                             </div>
-                            <a href="#comment-{{$c.ID}}" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                            <div style="display:flex;align-items:center;gap:8px;">
+                              {{if $canEditCmt}}
+                                <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
+                                <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
+                              {{end}}
+                              <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                            </div>
                           </div>
-                          <div class="md-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+                          <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
                         </div>
                       {{end}}
                     </td></tr>
@@ -465,6 +530,35 @@
       {{else}}
         <div style="padding:12px 14px;font-size:13px;" class="muted mono">{{$f.Summary}}</div>
       {{end}}
+      </div>
+      {{if $f.RawTextHunks}}
+        <div id="diff-pane-raw-{{$f.Slug}}" style="display:none;overflow-x:auto;">
+          {{template "diff_text_table" (diffTableData $f $f.RawTextHunks $.User $.IsAdmin "" "" "")}}
+        </div>
+      {{end}}
+      {{$fileCmts := inlineCommentsAt $f "file"}}
+      <div id="file-comments-{{$f.Slug}}" class="diff-inline-thread file-comments-wrap" style="{{if not $fileCmts}}display:none;{{end}}border-bottom:none;">
+        {{range $c := $fileCmts}}
+          {{$canEditCmt := and $.User (or $.IsAdmin (eq $c.AuthorID $.User.ID))}}
+          <div class="card-flat inline-cmt-card" data-inline-cmt-id="{{$c.ID}}" data-raw-body="{{$c.Body}}" style="margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
+              <div>
+                <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
+                <span class="pill" style="font-size:10px;padding:0 6px;">File</span>
+                · {{timeAgo $c.CreatedAt}}
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                {{if $canEditCmt}}
+                  <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
+                  <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
+                {{end}}
+                <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+              </div>
+            </div>
+            <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{renderMarkdown $c.Body}}</div>
+          </div>
+        {{end}}
+      </div>
     </details>
   {{else}}
     <div class="card"><p class="muted" style="margin:0;">No file differences between these snapshots.</p></div>
@@ -524,6 +618,22 @@
                 <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('inline-active', false)">Write</button>
                 <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('inline-active', true)">Preview</button>
               </div>
+              <select class="code-lang-pick" data-native-select="1" aria-label="Insert fenced code block" onchange="insertCodeFence('inline-active', this)">
+                <option value="">+ Code block…</option>
+                <option value="auto">Auto-detect</option>
+                <option value="python">Python</option>
+                <option value="go">Go</option>
+                <option value="json">JSON</option>
+                <option value="javascript">JavaScript</option>
+                <option value="typescript">TypeScript</option>
+                <option value="rust">Rust</option>
+                <option value="sql">SQL</option>
+                <option value="bash">Bash / Shell</option>
+                <option value="diff">Diff</option>
+                <option value="yaml">YAML</option>
+                <option value="toml">TOML</option>
+                <option value="xml">HTML / SVG</option>
+              </select>
               <span class="pill pill-sky inline-target-label" style="font-size:11px;"></span>
             </div>
             <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
@@ -543,6 +653,7 @@
 <script>
   var PR_PERMALINK_BASE = "{{.PermalinkPath}}";
   var PR_CAN_COMMENT = {{if .User}}true{{else}}false{{end}};
+  var PR_COMMENTS_URL = '/{{pathEscape .Repo.OwnerHandle}}/{{pathEscape .Repo.Name}}/pull/{{.PR.Number}}/comments';
   var diffSel = null; // { kind: 'line'|'row', slug, path, side, anchor, start, end }
   var isDraggingDiff = false;
 
@@ -555,14 +666,36 @@
     }
   }
 
+  function syncDiffToggleButtons() {
+    var expBtn = document.getElementById('diff-expand-all-btn');
+    var colBtn = document.getElementById('diff-collapse-all-btn');
+    if (!expBtn || !colBtn) return;
+    var files = document.querySelectorAll('details.diff-file');
+    if (!files.length) {
+      expBtn.style.display = 'none';
+      colBtn.style.display = 'none';
+      return;
+    }
+    var openCount = 0;
+    files.forEach(function(el) { if (el.open) openCount++; });
+    expBtn.style.display = openCount < files.length ? '' : 'none';
+    colBtn.style.display = openCount > 0 ? '' : 'none';
+  }
+
   function setAllDiffFiles(open) {
     document.querySelectorAll('details.diff-file').forEach(function(el) { el.open = open; });
+    syncDiffToggleButtons();
   }
 
   function openDiffFile(id) {
     var el = document.getElementById(id);
-    if (el) { el.open = true; }
+    if (el) { el.open = true; syncDiffToggleButtons(); }
   }
+
+  document.querySelectorAll('details.diff-file').forEach(function(el) {
+    el.addEventListener('toggle', syncDiffToggleButtons);
+  });
+  syncDiffToggleButtons();
 
   function openCommitInfoModal(btn) {
     var dlg = document.getElementById('commit-info-modal');
@@ -609,6 +742,87 @@
 
   function closeInlineComposer() {
     document.querySelectorAll('.diff-inline-composer-row').forEach(function(el) { el.remove(); });
+    document.querySelectorAll('.file-composer-slot').forEach(function(el) {
+      var wrap = el.parentElement;
+      el.remove();
+      if (wrap && wrap.classList.contains('file-comments-wrap') && !wrap.querySelector('.inline-cmt-card')) {
+        wrap.style.display = 'none';
+      }
+    });
+  }
+
+  function openFileCommentComposer(slug, filePath) {
+    openDiffFile('diff-' + slug);
+    closeInlineComposer();
+    var wrap = document.getElementById('file-comments-' + slug);
+    var tpl = document.getElementById('inline-cmt-template');
+    if (!wrap || !tpl) return;
+    var frag = tpl.content.cloneNode(true);
+    var composer = frag.querySelector('.pr-composer');
+    if (!composer) return;
+    var slot = document.createElement('div');
+    slot.className = 'file-composer-slot';
+    slot.style.marginTop = '8px';
+    slot.appendChild(composer);
+
+    var form = composer.querySelector('form');
+    form.querySelector('input[name="file_path"]').value = filePath || '';
+    form.querySelector('input[name="anchor_kind"]').value = 'file';
+    form.querySelector('input[name="side"]').value = '';
+    form.querySelector('input[name="line_start"]').value = '0';
+    form.querySelector('input[name="line_end"]').value = '0';
+    form.querySelector('input[name="quote"]').value = '';
+    composer.querySelector('.inline-target-label').textContent = filePath + ' · File';
+
+    form.addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      var ta = form.querySelector('textarea[name="body"]');
+      if (!ta || !ta.value.trim()) return;
+      var submitBtn = form.querySelector('button[type="submit"]');
+      var oldLabel = submitBtn ? submitBtn.textContent : '';
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Posting…'; }
+      var oldErr = composer.querySelector('.inline-cmt-err');
+      if (oldErr) oldErr.remove();
+
+      fetch(form.action, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(new FormData(form)).toString()
+      }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+          if (!resp.ok) throw new Error(data.error || ('Could not post comment (HTTP ' + resp.status + ')'));
+          return data;
+        });
+      }).then(function(data) {
+        slot.remove();
+        wrap.style.display = '';
+        wrap.appendChild(buildInlineCommentCard(data, '#comment-' + data.id));
+        appendConversationCard(data);
+      }).catch(function(err) {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = oldLabel; }
+        var alertEl = document.createElement('div');
+        alertEl.className = 'alert alert-err inline-cmt-err';
+        alertEl.style.margin = '8px 12px 0';
+        alertEl.textContent = (err && err.message) ? err.message : 'Could not post comment.';
+        form.insertBefore(alertEl, form.firstChild);
+      });
+    });
+
+    wrap.style.display = '';
+    wrap.appendChild(slot);
+    var ta = composer.querySelector('textarea');
+    if (ta) {
+      ta.placeholder = 'Comment on ' + filePath + '...';
+      ta.addEventListener('keydown', function(e) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          if (form.requestSubmit) form.requestSubmit();
+        }
+      });
+      ta.focus();
+      slot.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }
 
   function lineNumForSide(tr, side) {
@@ -629,40 +843,61 @@
     return null;
   }
 
+  function diffLinesForScope(slug, secKey) {
+    secKey = secKey || '';
+    var out = [];
+    document.querySelectorAll('tr[data-diff-line="1"][data-file-slug="' + slug + '"]').forEach(function(row) {
+      if ((row.dataset.secKey || '') === secKey) out.push(row);
+    });
+    return out;
+  }
+
+  function rowAnchorSideNum(tr, preferredSide) {
+    var oldN = parseInt(tr.dataset.oldNum, 10) || 0;
+    var newN = parseInt(tr.dataset.newNum, 10) || 0;
+    if (preferredSide === 'old' && oldN > 0) return { side: 'old', num: oldN };
+    if (preferredSide === 'new' && newN > 0) return { side: 'new', num: newN };
+    if (newN > 0) return { side: 'new', num: newN };
+    if (oldN > 0) return { side: 'old', num: oldN };
+    return null;
+  }
+
   function startDiffLineDrag(tr, ev) {
     if (!tr || (ev && ev.button !== 0)) return;
     if (ev) ev.preventDefault();
     var slug = tr.dataset.fileSlug;
     var path = tr.dataset.filePath;
+    var secKey = tr.dataset.secKey || '';
+    var secTitle = tr.dataset.secTitle || '';
     if (!slug) return;
 
+    var rows = diffLinesForScope(slug, secKey);
+    var idx = rows.indexOf(tr);
+    if (idx < 0) return;
+
     var colSide = (ev && ev.target && ev.target.dataset && ev.target.dataset.colSide) ? ev.target.dataset.colSide : (tr.dataset.side || 'new');
-
-    // If Shift+click and we already have a line selection in this file, prefer continuing its side when available.
-    if (ev && ev.shiftKey && diffSel && diffSel.kind === 'line' && diffSel.slug === slug) {
-      var nSame = lineNumForSide(tr, diffSel.side);
-      if (nSame > 0) {
-        var s = Math.min(diffSel.anchor, nSame);
-        var e = Math.max(diffSel.anchor, nSame);
-        applyLineSelection(slug, path, diffSel.side, diffSel.anchor, s, e, true, true);
-        return;
-      }
-    }
-
     var resolved = resolveSideAndNum(tr, colSide);
     if (!resolved) return;
+
+    // Shift+click extends cleanly across any rows (including across deleted '-' and added '+' lines!).
+    if (ev && ev.shiftKey && diffSel && diffSel.kind === 'line' && diffSel.slug === slug && (diffSel.secKey || '') === secKey && typeof diffSel.anchorIdx === 'number') {
+      applyVisualLineSelection(slug, path, secKey, secTitle, diffSel.anchorIdx, idx, diffSel.anchorSide, resolved.side, true, true);
+      return;
+    }
+
     isDraggingDiff = true;
-    applyLineSelection(slug, path, resolved.side, resolved.num, resolved.num, resolved.num, false, false);
+    applyVisualLineSelection(slug, path, secKey, secTitle, idx, idx, resolved.side, resolved.side, false, false);
   }
 
   function extendDiffLineDrag(tr) {
     if (!isDraggingDiff || !tr || !diffSel || diffSel.kind !== 'line') return;
     if (tr.dataset.fileSlug !== diffSel.slug) return;
-    var n = lineNumForSide(tr, diffSel.side);
-    if (n <= 0) return;
-    var s = Math.min(diffSel.anchor, n);
-    var e = Math.max(diffSel.anchor, n);
-    applyLineSelection(diffSel.slug, diffSel.path, diffSel.side, diffSel.anchor, s, e, false, false);
+    if ((tr.dataset.secKey || '') !== (diffSel.secKey || '')) return;
+    var rows = diffLinesForScope(diffSel.slug, diffSel.secKey || '');
+    var idx = rows.indexOf(tr);
+    if (idx < 0) return;
+    var cur = rowAnchorSideNum(tr, diffSel.anchorSide);
+    applyVisualLineSelection(diffSel.slug, diffSel.path, diffSel.secKey || '', diffSel.secTitle || '', diffSel.anchorIdx, idx, diffSel.anchorSide, cur ? cur.side : diffSel.anchorSide, false, false);
   }
 
   function startDiffRowDrag(tr, ev) {
@@ -698,49 +933,98 @@
     isDraggingDiff = false;
     if (!diffSel) return;
     if (diffSel.kind === 'line') {
-      applyLineSelection(diffSel.slug, diffSel.path, diffSel.side, diffSel.anchor, diffSel.start, diffSel.end, true, true);
+      applyVisualLineSelection(diffSel.slug, diffSel.path, diffSel.secKey || '', diffSel.secTitle || '', diffSel.anchorIdx, diffSel.endIdx, diffSel.anchorSide, diffSel.endSide, true, true);
     } else if (diffSel.kind === 'row') {
       applyRowSelection(diffSel.slug, diffSel.path, diffSel.anchor, diffSel.start, diffSel.end, true, true);
     }
   });
 
-  function applyLineSelection(slug, path, side, anchor, start, end, showBar, updateHash) {
+  function applyVisualLineSelection(slug, path, secKey, secTitle, anchorIdx, endIdx, anchorSide, endSide, showBar, updateHash) {
+    secKey = secKey || '';
+    secTitle = secTitle || '';
     document.querySelectorAll('.diff-line-selected').forEach(function(el) { el.classList.remove('diff-line-selected'); });
     document.querySelectorAll('.diff-row-selected').forEach(function(el) { el.classList.remove('diff-row-selected'); });
     document.querySelectorAll('.diff-sel-bar-row').forEach(function(el) { el.remove(); });
     if (showBar) closeInlineComposer();
 
-    diffSel = { kind: 'line', slug: slug, path: path, side: side, anchor: anchor, start: start, end: end };
+    var rows = diffLinesForScope(slug, secKey);
+    if (!rows.length) return;
+    var lo = Math.max(0, Math.min(anchorIdx, endIdx));
+    var hi = Math.min(rows.length - 1, Math.max(anchorIdx, endIdx));
+    if (lo > hi) return;
 
-    var lastRow = null;
+    diffSel = {
+      kind: 'line', slug: slug, path: path, secKey: secKey, secTitle: secTitle,
+      anchorIdx: anchorIdx, endIdx: endIdx, anchorSide: anchorSide, endSide: endSide
+    };
+
     var quoted = [];
-    document.querySelectorAll('tr[data-diff-line="1"][data-file-slug="' + slug + '"]').forEach(function(row) {
-      var n = lineNumForSide(row, side);
-      if (n >= start && n <= end) {
-        row.classList.add('diff-line-selected');
-        lastRow = row;
-        quoted.push(row.dataset.lineText || '');
-      }
-    });
-    if (!lastRow) return;
+    var hasDel = false, hasAdd = false;
+    var oldNums = [], newNums = [];
+    for (var i = lo; i <= hi; i++) {
+      var row = rows[i];
+      row.classList.add('diff-line-selected');
+      quoted.push(row.dataset.lineText || '');
+      if (row.classList.contains('diff-del')) hasDel = true;
+      if (row.classList.contains('diff-add')) hasAdd = true;
+      var oN = parseInt(row.dataset.oldNum, 10) || 0;
+      var nN = parseInt(row.dataset.newNum, 10) || 0;
+      if (oN > 0) oldNums.push(oN);
+      if (nN > 0) newNums.push(nN);
+    }
 
-    var prefix = side === 'old' ? 'L' : 'R';
-    var frag = 'diff-' + slug + '-' + prefix + start + (end > start ? '-' + prefix + end : '');
+    var firstRow = rows[lo];
+    var lastRow = rows[hi];
+    var firstPref = anchorIdx <= endIdx ? anchorSide : endSide;
+    var lastPref = anchorIdx <= endIdx ? endSide : anchorSide;
+    var startAnc = rowAnchorSideNum(firstRow, firstPref);
+    var endAnc = rowAnchorSideNum(lastRow, lastPref);
+    if (!startAnc || !endAnc) return;
+
+    var secPart = secKey ? ('-' + secKey) : '';
+    var sPref = startAnc.side === 'old' ? 'L' : 'R';
+    var ePref = endAnc.side === 'old' ? 'L' : 'R';
+    var frag = (lo === hi)
+      ? ('diff-' + slug + secPart + '-' + sPref + startAnc.num)
+      : ('diff-' + slug + secPart + '-' + sPref + startAnc.num + '-' + ePref + endAnc.num);
     if (updateHash && window.history && window.history.replaceState) {
       window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + frag);
     }
     if (!showBar) return;
 
-    var label = (side === 'old' ? 'old L' : 'L') + start + (end > start ? '–' + end : '');
-    insertSelectionBar(lastRow, 3, path + ' · ' + label, frag, function() {
+    // Choose comment anchor side/range so inline comment threads land cleanly right below lastRow.
+    var cmtSide = endAnc.side;
+    var cmtStart = endAnc.num, cmtEnd = endAnc.num;
+    if (cmtSide === 'new' && newNums.length) {
+      cmtStart = newNums[0];
+      cmtEnd = newNums[newNums.length - 1];
+    } else if (cmtSide === 'old' && oldNums.length) {
+      cmtStart = oldNums[0];
+      cmtEnd = oldNums[oldNums.length - 1];
+    }
+
+    var label;
+    if (hasDel && hasAdd) {
+      var leftPart = oldNums.length ? ('old L' + oldNums[0] + (oldNums[oldNums.length - 1] > oldNums[0] ? '–' + oldNums[oldNums.length - 1] : '')) : '';
+      var rightPart = newNums.length ? ('L' + newNums[0] + (newNums[newNums.length - 1] > newNums[0] ? '–' + newNums[newNums.length - 1] : '')) : '';
+      label = (leftPart && rightPart) ? (leftPart + ' → ' + rightPart) : (rightPart || leftPart);
+    } else if (cmtSide === 'old') {
+      label = 'old L' + cmtStart + (cmtEnd > cmtStart ? '–' + cmtEnd : '');
+    } else {
+      label = 'L' + cmtStart + (cmtEnd > cmtStart ? '–' + cmtEnd : '');
+    }
+
+    var titlePrefix = path + (secKey && secTitle ? (' · ' + secTitle) : '');
+    var storedSide = secKey ? (cmtSide + ':' + secKey) : cmtSide;
+    insertSelectionBar(lastRow, 3, titlePrefix + ' · ' + label, frag, function() {
       openInlineComposerAfter(lastRow, {
         filePath: path,
         anchorKind: 'line',
-        side: side,
-        lineStart: start,
-        lineEnd: end,
+        side: storedSide,
+        lineStart: cmtStart,
+        lineEnd: cmtEnd,
         quote: quoted.join('\n'),
-        label: path + ' · ' + label
+        label: titlePrefix + ' · ' + label
       });
     }, '+ Comment on ' + label);
   }
@@ -833,6 +1117,331 @@
     lastRow.insertAdjacentElement('afterend', barRow);
   }
 
+  function buildInlineCommentCard(data, convHref) {
+    var card = document.createElement('div');
+    card.className = 'card-flat inline-cmt-card';
+    card.dataset.inlineCmtId = data.id || '';
+    card.dataset.rawBody = data.body || '';
+    card.style.marginBottom = '8px';
+
+    var hdr = document.createElement('div');
+    hdr.className = 'muted';
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;';
+
+    var left = document.createElement('div');
+    var author = document.createElement('strong');
+    author.className = 'mono';
+    author.style.color = 'var(--navy)';
+    author.textContent = '@' + (data.author_handle || '');
+    left.appendChild(author);
+    if (data.anchor_label) {
+      left.appendChild(document.createTextNode(' '));
+      var pill = document.createElement('span');
+      pill.className = 'pill';
+      pill.style.cssText = 'font-size:10px;padding:0 6px;';
+      pill.textContent = data.anchor_label;
+      left.appendChild(pill);
+    }
+    left.appendChild(document.createTextNode(' · just now'));
+
+    var right = document.createElement('div');
+    right.style.cssText = 'display:flex;align-items:center;gap:8px;';
+    if (data.can_edit) {
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-sm';
+      editBtn.style.cssText = 'padding:1px 7px;font-size:11px;';
+      editBtn.textContent = 'Edit';
+      editBtn.onclick = function() { openInlineCommentEdit(editBtn); };
+      right.appendChild(editBtn);
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-sm';
+      delBtn.style.cssText = 'padding:1px 7px;font-size:11px;';
+      delBtn.textContent = 'Delete';
+      delBtn.onclick = function() { deleteInlineComment(delBtn); };
+      right.appendChild(delBtn);
+    }
+
+    var convLink = document.createElement('a');
+    convLink.href = convHref;
+    convLink.onclick = function(ev) { return jumpToConversationComment(ev, data.id || ''); };
+    convLink.style.cssText = 'text-decoration:underline;font-size:11.5px;';
+    convLink.textContent = 'in conversation';
+    right.appendChild(convLink);
+
+    hdr.appendChild(left);
+    hdr.appendChild(right);
+
+    var body = document.createElement('div');
+    body.className = 'md-body inline-cmt-body';
+    body.style.cssText = 'padding:10px 12px;font-size:13.5px;line-height:1.55;';
+    body.innerHTML = data.body_html || '';
+
+    card.appendChild(hdr);
+    card.appendChild(body);
+    return card;
+  }
+
+  function openInlineCommentEdit(btn) {
+    var card = btn && btn.closest ? btn.closest('.inline-cmt-card') : null;
+    if (!card || card.querySelector('.inline-cmt-edit-form')) return;
+    var id = card.dataset.inlineCmtId;
+    if (!id) return;
+    var bodyEl = card.querySelector('.inline-cmt-body');
+    if (!bodyEl) return;
+
+    var form = document.createElement('form');
+    form.className = 'inline-cmt-edit-form';
+    form.style.cssText = 'padding:10px 12px;background:#fff;';
+
+    var ta = document.createElement('textarea');
+    ta.name = 'body';
+    ta.rows = 3;
+    ta.className = 'mono';
+    ta.style.cssText = 'font-size:13px;margin-bottom:8px;';
+    ta.required = true;
+    ta.value = card.dataset.rawBody || '';
+
+    var foot = document.createElement('div');
+    foot.style.cssText = 'display:flex;justify-content:flex-end;gap:6px;';
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-sm';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = function() {
+      form.remove();
+      bodyEl.style.display = '';
+    };
+
+    var saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'btn btn-primary btn-sm';
+    saveBtn.textContent = 'Save';
+
+    foot.appendChild(cancelBtn);
+    foot.appendChild(saveBtn);
+    form.appendChild(ta);
+    form.appendChild(foot);
+
+    form.addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      var val = ta.value.trim();
+      if (!val) return;
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+      var oldErr = form.querySelector('.inline-cmt-err');
+      if (oldErr) oldErr.remove();
+
+      var params = new URLSearchParams();
+      params.set('body', val);
+      fetch(PR_COMMENTS_URL + '/' + encodeURIComponent(id) + '/edit', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString()
+      }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+          if (!resp.ok) throw new Error(data.error || ('Could not save comment (HTTP ' + resp.status + ')'));
+          return data;
+        });
+      }).then(function(data) {
+        card.dataset.rawBody = data.body || val;
+        bodyEl.innerHTML = data.body_html || '';
+        form.remove();
+        bodyEl.style.display = '';
+        // Keep Conversation view in sync!
+        var convView = document.getElementById('cmt-view-' + id);
+        if (convView) {
+          convView.innerHTML = data.body_html || '';
+        }
+        var convForm = document.getElementById('cmt-form-' + id);
+        if (convForm) {
+          var convTA = convForm.querySelector('textarea[name="body"]');
+          if (convTA) convTA.value = data.body || val;
+        }
+      }).catch(function(err) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save';
+        var alertEl = document.createElement('div');
+        alertEl.className = 'alert alert-err inline-cmt-err';
+        alertEl.style.margin = '0 0 8px';
+        alertEl.textContent = (err && err.message) ? err.message : 'Could not update comment.';
+        form.insertBefore(alertEl, form.firstChild);
+      });
+    });
+
+    ta.addEventListener('keydown', function(e) {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (form.requestSubmit) form.requestSubmit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        form.remove();
+        bodyEl.style.display = '';
+      }
+    });
+
+    bodyEl.style.display = 'none';
+    card.appendChild(form);
+    ta.focus();
+  }
+
+  function confirmCommentFormDelete(ev, form) {
+    ev.preventDefault();
+    furlConfirm({
+      title: 'Delete comment?',
+      message: 'This comment will be permanently removed from the pull request.',
+      confirmLabel: 'Delete comment',
+      danger: true
+    }).then(function(ok) {
+      if (ok) form.submit();
+    });
+    return false;
+  }
+
+  function deleteInlineComment(btn) {
+    var card = btn && btn.closest ? btn.closest('.inline-cmt-card') : null;
+    if (!card) return;
+    var id = card.dataset.inlineCmtId;
+    if (!id) return;
+    furlConfirm({
+      title: 'Delete comment?',
+      message: 'This comment will be permanently removed from the pull request.',
+      confirmLabel: 'Delete comment',
+      danger: true
+    }).then(function(ok) {
+      if (!ok) return;
+      btn.disabled = true;
+      btn.textContent = 'Deleting…';
+
+      fetch(PR_COMMENTS_URL + '/' + encodeURIComponent(id) + '/delete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' }
+      }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+          if (!resp.ok) throw new Error(data.error || ('Could not delete comment (HTTP ' + resp.status + ')'));
+          return data;
+        });
+      }).then(function() {
+        var threadCell = card.parentElement;
+        card.remove();
+        if (threadCell && !threadCell.querySelector('.inline-cmt-card')) {
+          if (threadCell.classList.contains('file-comments-wrap')) {
+            if (!threadCell.querySelector('.file-composer-slot')) threadCell.style.display = 'none';
+          } else {
+            var inlineRow = threadCell.closest('tr.diff-inline-row');
+            if (inlineRow) inlineRow.remove();
+          }
+        }
+        var convCard = document.getElementById('comment-' + id);
+        if (convCard) convCard.remove();
+        var cnt = document.getElementById('conversation-count');
+        if (cnt) {
+          var cur = parseInt(cnt.textContent, 10) || 0;
+          cnt.textContent = String(Math.max(0, cur - 1));
+        }
+      }).catch(function(err) {
+        btn.disabled = false;
+        btn.textContent = 'Delete';
+        var alertEl = document.createElement('div');
+        alertEl.className = 'alert alert-err';
+        alertEl.style.margin = '8px 12px';
+        alertEl.textContent = (err && err.message) ? err.message : 'Could not delete comment.';
+        card.appendChild(alertEl);
+      });
+    });
+  }
+
+  function appendConversationCard(data) {
+    var list = document.getElementById('conversation-list');
+    if (!list) return;
+    var wrap = document.createElement('div');
+    wrap.id = 'comment-' + data.id;
+    wrap.className = 'card-flat';
+    wrap.style.marginBottom = '12px';
+
+    var hdr = document.createElement('div');
+    hdr.className = 'muted';
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12.5px;padding:8px 14px;background:var(--cream-dark);border-bottom:1.5px solid rgba(20,33,61,0.16);';
+
+    var left = document.createElement('div');
+    left.style.cssText = 'display:flex;align-items:center;flex-wrap:wrap;gap:6px;';
+    var author = document.createElement('strong');
+    author.className = 'mono';
+    author.style.color = 'var(--navy)';
+    author.textContent = '@' + (data.author_handle || '');
+    left.appendChild(author);
+    if (data.file_path) {
+      var sp = document.createElement('span');
+      sp.textContent = 'commented on';
+      left.appendChild(sp);
+      var fl = document.createElement('a');
+      fl.href = '#' + (data.anchor_fragment || '');
+      fl.dataset.jumpComment = data.id || '';
+      fl.onclick = function(ev) { return jumpToCommentInDiff(ev, fl); };
+      fl.className = 'pill pill-sky mono';
+      fl.style.cssText = 'font-size:11px;text-decoration:none;';
+      fl.textContent = data.file_path + (data.anchor_label ? (' · ' + data.anchor_label) : '');
+      left.appendChild(fl);
+    }
+    var ts = document.createElement('span');
+    ts.textContent = '· just now';
+    left.appendChild(ts);
+    hdr.appendChild(left);
+
+    var inner = document.createElement('div');
+    inner.style.padding = '14px 16px';
+    if (data.quote_html) {
+      var qWrap = document.createElement('div');
+      qWrap.innerHTML = data.quote_html;
+      inner.appendChild(qWrap);
+    } else if (data.quote) {
+      var pre = document.createElement('pre');
+      pre.className = 'diff-quote-box';
+      pre.textContent = data.quote;
+      inner.appendChild(pre);
+    }
+    var body = document.createElement('div');
+    body.id = 'cmt-view-' + data.id;
+    body.className = 'md-body';
+    body.style.cssText = 'font-size:14px;line-height:1.6;';
+    body.innerHTML = data.body_html || '';
+    inner.appendChild(body);
+
+    wrap.appendChild(hdr);
+    wrap.appendChild(inner);
+    list.appendChild(wrap);
+
+    var cnt = document.getElementById('conversation-count');
+    if (cnt) {
+      var cur = parseInt(cnt.textContent, 10) || 0;
+      cnt.textContent = String(cur + 1);
+    }
+  }
+
+  function appendInlineCommentAfterRow(targetRow, colSpan, data) {
+    var existing = targetRow.nextElementSibling;
+    if (existing && existing.classList.contains('diff-inline-row')) {
+      var td = existing.querySelector('td.diff-inline-thread');
+      if (td) {
+        td.appendChild(buildInlineCommentCard(data, '#comment-' + data.id));
+        return;
+      }
+    }
+    var tr = document.createElement('tr');
+    tr.className = 'diff-inline-row';
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    td.className = 'diff-inline-thread';
+    td.appendChild(buildInlineCommentCard(data, '#comment-' + data.id));
+    tr.appendChild(td);
+    targetRow.insertAdjacentElement('afterend', tr);
+  }
+
   function openInlineComposerAfter(targetRow, opts) {
     closeInlineComposer();
     var tpl = document.getElementById('inline-cmt-template');
@@ -848,13 +1457,59 @@
     form.querySelector('input[name="quote"]').value = opts.quote || '';
     row.querySelector('.inline-target-label').textContent = opts.label || opts.filePath;
 
+    var colSpan = opts.anchorKind === 'row' ? 99 : 3;
+    form.addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      var ta = form.querySelector('textarea[name="body"]');
+      if (!ta || !ta.value.trim()) return;
+      var submitBtn = form.querySelector('button[type="submit"]');
+      var oldLabel = submitBtn ? submitBtn.textContent : '';
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Posting…'; }
+      var oldErr = row.querySelector('.inline-cmt-err');
+      if (oldErr) oldErr.remove();
+
+      fetch(form.action, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: new URLSearchParams(new FormData(form)).toString()
+      }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+          if (!resp.ok) throw new Error(data.error || ('Could not post comment (HTTP ' + resp.status + ')'));
+          return data;
+        });
+      }).then(function(data) {
+        clearDiffSelection();
+        appendInlineCommentAfterRow(targetRow, colSpan, data);
+        appendConversationCard(data);
+      }).catch(function(err) {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = oldLabel; }
+        var alertEl = document.createElement('div');
+        alertEl.className = 'alert alert-err inline-cmt-err';
+        alertEl.style.margin = '8px 12px 0';
+        alertEl.textContent = (err && err.message) ? err.message : 'Could not post comment.';
+        form.insertBefore(alertEl, form.firstChild);
+      });
+    });
+
     var insertAfter = targetRow;
     if (insertAfter.nextElementSibling && insertAfter.nextElementSibling.classList.contains('diff-sel-bar-row')) {
       insertAfter = insertAfter.nextElementSibling;
     }
     insertAfter.insertAdjacentElement('afterend', row);
     var ta = row.querySelector('textarea');
-    if (ta) ta.focus();
+    if (ta) {
+      ta.addEventListener('keydown', function(e) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          if (form.requestSubmit) form.requestSubmit();
+        }
+      });
+      ta.focus();
+    }
   }
 
   function toggleCommentEdit(id, editing) {
@@ -902,47 +1557,167 @@
     }
   }
 
-  // Restore #diff-<slug>-R10-R14 or #diff-<slug>-row-2-4 selections on load (auto-expanding Full File if target line is outside hunk context!), and bind `y` hotkey.
+  function setDiffFileMode(slug, mode) {
+    var sp = document.getElementById('diff-pane-structured-' + slug);
+    var rp = document.getElementById('diff-pane-raw-' + slug);
+    var sb = document.getElementById('diff-tab-structured-' + slug);
+    var rb = document.getElementById('diff-tab-raw-' + slug);
+    if (!sp || !rp) return;
+    var showRaw = (mode === 'raw');
+    sp.style.display = showRaw ? 'none' : '';
+    rp.style.display = showRaw ? '' : 'none';
+    if (sb) sb.classList.toggle('active', !showRaw);
+    if (rb) rb.classList.toggle('active', showRaw);
+  }
+
+  function jumpToConversationComment(ev, cmtId) {
+    if (!cmtId) return true;
+    var el = document.getElementById('comment-' + cmtId);
+    if (!el) return true;
+    if (ev) ev.preventDefault();
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('inline-cmt-flash');
+    void el.offsetWidth;
+    el.classList.add('inline-cmt-flash');
+    setTimeout(function() { el.classList.remove('inline-cmt-flash'); }, 1500);
+    return false;
+  }
+
+  function jumpToCommentInDiff(ev, linkEl) {
+    if (!linkEl) return true;
+    var cmtId = linkEl.dataset ? linkEl.dataset.jumpComment : '';
+    var href = linkEl.getAttribute('href') || '';
+    var hashIdx = href.indexOf('#');
+    var frag = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
+
+    // 1. Prefer scrolling directly to the rendered inline comment card on this page (zero reload!).
+    var card = cmtId ? document.querySelector('.inline-cmt-card[data-inline-cmt-id="' + cmtId + '"]') : null;
+    if (card) {
+      if (ev) ev.preventDefault();
+      var details = card.closest ? card.closest('details.diff-file') : null;
+      if (details) {
+        details.open = true;
+        syncDiffToggleButtons();
+        var slug = details.dataset.fileSlug || '';
+        var rawPane = slug ? document.getElementById('diff-pane-raw-' + slug) : null;
+        var structPane = slug ? document.getElementById('diff-pane-structured-' + slug) : null;
+        if (rawPane && rawPane.contains(card)) {
+          setDiffFileMode(slug, 'raw');
+        } else if (structPane && structPane.contains(card)) {
+          setDiffFileMode(slug, 'structured');
+        }
+      }
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.remove('inline-cmt-flash');
+      void card.offsetWidth;
+      card.classList.add('inline-cmt-flash');
+      setTimeout(function() { card.classList.remove('inline-cmt-flash'); }, 1500);
+      return false;
+    }
+
+    // 2. Fallback: if the anchored file drawer is on this page (e.g. legacy anchor), open & scroll to it cleanly.
+    var mSlug = frag.match(/^diff-([0-9a-f]{8})/);
+    if (mSlug) {
+      var fileEl = document.getElementById('diff-' + mSlug[1]);
+      if (fileEl) {
+        if (ev) ev.preventDefault();
+        openDiffFile('diff-' + mSlug[1]);
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + frag);
+        }
+        if (typeof window._applyDiffHash === 'function') {
+          window._applyDiffHash(frag, false);
+        } else {
+          fileEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Restore #diff-<slug>-R10-R14, #diff-<slug>-L4-R6, #diff-<slug>-s1-R1-R2, or #diff-<slug>-row-2-4 selections on load (auto-expanding Full File if target line is outside hunk context!), and bind `y` hotkey.
   (function() {
-    function highlightLineFromHash(slug, side, start, end) {
-      var target = null;
-      document.querySelectorAll('tr[data-diff-line="1"][data-file-slug="' + slug + '"]').forEach(function(row) {
-        if (!target && lineNumForSide(row, side) === start) target = row;
-      });
-      if (!target) return false;
-      applyLineSelection(slug, target.dataset.filePath, side, start, start, end, true, false);
+    function highlightLineFromHash(slug, startSide, startNum, endSide, endNum, secKey) {
+      secKey = secKey || '';
+      if (!secKey && document.getElementById('diff-pane-raw-' + slug)) {
+        setDiffFileMode(slug, 'raw');
+      }
+      var rows = diffLinesForScope(slug, secKey);
+      if (!rows.length && !secKey) {
+        // Legacy multi-section (e.g. notebook) comments created before per-cell scoping: search across cells.
+        rows = Array.prototype.slice.call(document.querySelectorAll('tr[data-diff-line="1"][data-file-slug="' + slug + '"]'));
+      }
+      var startIdx = -1, endIdx = -1;
+      for (var i = 0; i < rows.length; i++) {
+        if (startIdx < 0 && lineNumForSide(rows[i], startSide) === startNum) startIdx = i;
+        if (lineNumForSide(rows[i], endSide) === endNum) endIdx = i;
+      }
+      if (startIdx < 0) return false;
+      if (endIdx < 0) endIdx = startIdx;
+      var target = rows[startIdx];
+      var resolvedSec = target.dataset.secKey || secKey;
+      var scoped = diffLinesForScope(slug, resolvedSec);
+      var sIdx = scoped.indexOf(target);
+      var eIdx = scoped.indexOf(rows[endIdx]);
+      if (sIdx < 0) sIdx = 0;
+      if (eIdx < 0) eIdx = sIdx;
+      applyVisualLineSelection(slug, target.dataset.filePath, resolvedSec, target.dataset.secTitle || '', sIdx, eIdx, startSide, endSide, true, false);
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return true;
     }
 
-    var hash = (window.location.hash || '').replace(/^#/, '');
-    var mLine = hash.match(/^diff-([0-9a-f]{8})-([LR])(\d+)(?:-[LR](\d+))?$/);
-    if (mLine) {
-      var slug = mLine[1], side = mLine[2] === 'L' ? 'old' : 'new';
-      var a = parseInt(mLine[3], 10), b = mLine[4] ? parseInt(mLine[4], 10) : a;
-      var s = Math.min(a, b), e = Math.max(a, b);
-      openDiffFile('diff-' + slug);
-      if (!highlightLineFromHash(slug, side, s, e)) {
-        // Line is outside the compact 3-line hunk context -> jump to the dedicated full-file page!
-        var fileLink = document.querySelector('#diff-' + slug + ' > summary a');
-        if (fileLink && fileLink.href) {
-          window.location.replace(fileLink.href + '#' + hash);
+    function applyDiffHash(hash, allowRedirect) {
+      hash = (hash || '').replace(/^#/, '');
+      if (!hash) return;
+      var mLine = hash.match(/^diff-([0-9a-f]{8})(?:-(s\d+))?-([LR])(\d+)(?:-([LR])(\d+))?$/);
+      if (mLine) {
+        var slug = mLine[1], secKey = mLine[2] || '';
+        var startSide = mLine[3] === 'L' ? 'old' : 'new';
+        var startNum = parseInt(mLine[4], 10);
+        var endSide = mLine[5] ? (mLine[5] === 'L' ? 'old' : 'new') : startSide;
+        var endNum = mLine[6] ? parseInt(mLine[6], 10) : startNum;
+        openDiffFile('diff-' + slug);
+        if (!highlightLineFromHash(slug, startSide, startNum, endSide, endNum, secKey)) {
+          if (allowRedirect) {
+            var fileLink = document.querySelector('#diff-' + slug + ' > summary a');
+            if (fileLink && fileLink.href) {
+              window.location.replace(fileLink.href + '#' + hash);
+            }
+          } else {
+            var fEl = document.getElementById('diff-' + slug);
+            if (fEl) fEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
         }
+        return;
       }
-    } else {
       var mRow = hash.match(/^diff-([0-9a-f]{8})-row-(\d+)(?:-(\d+))?$/);
       if (mRow) {
         var rSlug = mRow[1];
         var rA = parseInt(mRow[2], 10), rB = mRow[3] ? parseInt(mRow[3], 10) : rA;
         var rS = Math.min(rA, rB), rE = Math.max(rA, rB);
         openDiffFile('diff-' + rSlug);
+        if (document.getElementById('diff-pane-raw-' + rSlug)) {
+          setDiffFileMode(rSlug, 'structured');
+        }
         var rEl = document.getElementById('diff-' + rSlug + '-row-' + rS);
         if (rEl) {
           applyRowSelection(rSlug, rEl.dataset.filePath, rS, rS, rE, true, false);
           rEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
+        return;
+      }
+      var mFile = hash.match(/^diff-([0-9a-f]{8})$/);
+      if (mFile) {
+        openDiffFile('diff-' + mFile[1]);
+        var fd = document.getElementById('diff-' + mFile[1]);
+        if (fd) fd.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     }
+
+    window._applyDiffHash = applyDiffHash;
+    applyDiffHash(window.location.hash, true);
+    window.addEventListener('hashchange', function() { applyDiffHash(window.location.hash, false); });
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape' && diffSel) {
