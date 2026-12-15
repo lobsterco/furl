@@ -475,6 +475,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/preflight", s.handleAPIPreflightPush)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-put", s.handleAPISignPut)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-batch", s.handleAPISignBatch)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/objects/blob", s.handleAPIBlob)
 	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/objects/blob", s.handleAPIBlob)
 	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/objects/cas/{key...}", s.handleAPIObjectCAS)

@@ -10,10 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
+	"golang.org/x/sync/errgroup"
 )
 
 // Clone initializes a repository from a remote and materializes a branch.
@@ -211,9 +213,39 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 			src = r.Content
 		}
 	}
-	for _, prefix := range []string{"keys/", "packs/", "indexes/", "manifests/", "snapshots/"} {
-		if _, err := copyPrefixConcurrent(ctx, src, dst, prefix, conc, "push"); err != nil {
-			return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
+	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
+	includeKeys := r.Cipher != nil
+	if !includeKeys {
+		if keyInfos, lerr := r.Local.List(ctx, "keys/"); lerr != nil || len(keyInfos) > 0 {
+			includeKeys = true
+		}
+	}
+	if includeKeys {
+		prefixes = append([]string{"keys/"}, prefixes...)
+	}
+	remoteInfosByPrefix := make([][]store.ObjectInfo, len(prefixes))
+	uploadGroup, uploadCtx := errgroup.WithContext(ctx)
+	for i, prefix := range prefixes {
+		i, prefix := i, prefix
+		uploadGroup.Go(func() error {
+			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, conc, "push")
+			if err != nil {
+				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
+			}
+			remoteInfosByPrefix[i] = listing
+			return nil
+		})
+	}
+	// All packs, indexes, manifests, and snapshots must finish uploading before
+	// the remote branch ref is CAS-updated below.
+	if err := uploadGroup.Wait(); err != nil {
+		return err
+	}
+	var remoteIndexInfos []store.ObjectInfo
+	for i, prefix := range prefixes {
+		if prefix == "indexes/" {
+			remoteIndexInfos = remoteInfosByPrefix[i]
+			break
 		}
 	}
 	// If localRef or any newly pushed ancestor commit references chunks pulled
@@ -222,6 +254,8 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	if err := r.copyReferencedSecondaryPacks(ctx, dst, dstName, localRef.Snapshot, beforeSnap, conc); err != nil {
 		return err
 	}
+	// Best-effort additive compaction of remote indexes (never fails a push).
+	r.maybeCompactRemoteIndexes(ctx, dst, remoteIndexInfos)
 
 	ref := manifest.Ref{Snapshot: localRef.Snapshot, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -267,6 +301,83 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 		}
 	}
 	return fmt.Errorf("repo: remote branch %q kept changing; retry", branch)
+}
+
+// compactIndexThreshold is the number of uncompacted remote .idx objects that
+// triggers a best-effort compacted multi-pack index write during push.
+const compactIndexThreshold = 16
+
+// maybeCompactRemoteIndexes merges remote indexes/*.idx objects into a single
+// deterministic indexes/c-<hash>.idx once at least compactIndexThreshold
+// uncompacted indexes are newer than any existing compacted index. It is
+// strictly best-effort: every failure is ignored so compaction never fails a
+// push. Compaction only writes a new object and never deletes existing .idx
+// files, keeping concurrent readers and older clients fully compatible.
+func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, infos []store.ObjectInfo) {
+	if dst == nil || len(infos) == 0 {
+		return
+	}
+	indexInfos := make([]store.ObjectInfo, 0, len(infos))
+	var (
+		hasCompacted    bool
+		newestCompacted time.Time
+	)
+	for _, info := range infos {
+		if !strings.HasPrefix(info.Key, "indexes/") || !strings.HasSuffix(info.Key, ".idx") {
+			continue
+		}
+		indexInfos = append(indexInfos, info)
+		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
+			hasCompacted = true
+			if info.LastModified.After(newestCompacted) {
+				newestCompacted = info.LastModified
+			}
+		}
+	}
+	newUncompacted := 0
+	for _, info := range indexInfos {
+		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
+			continue
+		}
+		if !hasCompacted || info.LastModified.After(newestCompacted) {
+			newUncompacted++
+		}
+	}
+	if newUncompacted < compactIndexThreshold {
+		return
+	}
+	var entries []chunk.IndexEntry
+	for _, info := range indexInfos {
+		rc, _, err := dst.Get(ctx, info.Key)
+		if err != nil {
+			return
+		}
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return
+		}
+		idx, perr := chunk.ParseIndexWithCipher(data, r.Cipher)
+		if perr != nil {
+			return
+		}
+		for _, p := range idx.Packs {
+			for _, c := range p.Chunks {
+				entries = append(entries, chunk.IndexEntry{
+					ChunkHash:   c.Hash,
+					PackHash:    p.PackHash,
+					Offset:      c.Offset,
+					StoredLen:   c.StoredLen,
+					RawLen:      c.RawLen,
+					Compression: c.Compression,
+				})
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return
+	}
+	_, _ = chunk.WriteCompactedIndexWithCipher(ctx, dst, entries, r.Cipher)
 }
 
 // copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until

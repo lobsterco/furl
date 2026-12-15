@@ -116,6 +116,15 @@ func copyPrefix(ctx context.Context, src, dst store.Store, prefix string) (int, 
 }
 
 func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string) (int, error) {
+	copied, _, err := copyPrefixConcurrentListing(ctx, src, dst, prefix, concurrency, phase)
+	return copied, err
+}
+
+// copyPrefixConcurrentListing behaves like copyPrefixConcurrent and also
+// returns the destination object list after a successful copy (existing
+// destination objects unioned with newly uploaded source objects) so callers
+// can inspect it without an extra remote List round-trip.
+func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string) (int, []store.ObjectInfo, error) {
 	if concurrency <= 0 {
 		concurrency = workspace.DefaultConcurrency
 	}
@@ -135,7 +144,7 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 		return err
 	})
 	if err := listGroup.Wait(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	have := make(map[string]struct{}, len(dstInfos))
@@ -155,8 +164,9 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 		missing = append(missing, info)
 		totalBytes += info.Size
 	}
+	remoteInfos := append([]store.ObjectInfo(nil), dstInfos...)
 	if len(missing) == 0 {
-		return 0, nil
+		return 0, remoteInfos, nil
 	}
 
 	label := strings.TrimSuffix(prefix, "/")
@@ -168,6 +178,16 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 			TotalItems: totalItems,
 			TotalBytes: totalBytes,
 		})
+	}
+
+	// Batch-presign upcoming immutable PutIfAbsent keys in as few control-plane
+	// round-trips as possible when the destination supports it (Hub).
+	if pf := store.AsPutPrefetcher(dst); pf != nil {
+		keys := make([]string, len(missing))
+		for i := range missing {
+			keys[i] = missing[i].Key
+		}
+		_ = pf.PrefetchPutURLs(ctx, keys)
 	}
 
 	var (
@@ -211,8 +231,9 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return int(copied.Load()), err
+		return int(copied.Load()), nil, err
 	}
+	remoteInfos = append(remoteInfos, missing...)
 	if phase != "" {
 		reportProgress(ctx, ProgressEvent{
 			Phase:      phase,
@@ -224,5 +245,5 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 			Done:       true,
 		})
 	}
-	return int(copied.Load()), nil
+	return int(copied.Load()), remoteInfos, nil
 }
