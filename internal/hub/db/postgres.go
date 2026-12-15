@@ -659,11 +659,13 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 	if u.SuspendedAt != nil {
 		return nil, nil, ErrNotFound
 	}
-	_, _ = s.pool.Exec(ctx, `
-		UPDATE api_tokens SET last_used_at = now()
-		WHERE id = $1
-		  AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
-	`, tok.ID)
+	if tok.LastUsedAt == nil || time.Since(*tok.LastUsedAt) >= 5*time.Minute {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE api_tokens SET last_used_at = now()
+			WHERE id = $1
+			  AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+		`, tok.ID)
+	}
 	return &u, &tok, nil
 }
 

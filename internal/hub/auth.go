@@ -559,7 +559,9 @@ func (s *Server) handleVerifyEmailSubmit(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !parseAuthForm(w, r) {
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
 	if token == "" {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -732,7 +734,9 @@ func (s *Server) handleMagicLoginSubmit(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	_ = r.ParseForm()
+	if !parseAuthForm(w, r) {
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
 	userID, email, err := s.db.ConsumeEmailToken(r.Context(), HashToken(token), "magic_login")
 	if err != nil {

@@ -351,7 +351,7 @@ func isNoStorePath(p string) bool {
 	case "/login", "/register", "/reset-password", "/forgot-password", "/verify-email", "/device":
 		return true
 	}
-	for _, prefix := range []string{"/auth/", "/verify-email/", "/settings/tokens", "/admin/"} {
+	for _, prefix := range []string{"/auth/", "/api/v1/auth/", "/api/v1/whoami", "/verify-email/", "/settings/tokens", "/admin/"} {
 		if strings.HasPrefix(p, prefix) {
 			return true
 		}

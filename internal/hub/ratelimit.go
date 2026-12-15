@@ -4,6 +4,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,9 +70,14 @@ func (l *rateLimiter) Allow(key string) (bool, time.Duration) {
 func (l *rateLimiter) allowAt(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.cleanupLocked(now)
 	b, ok := l.buckets[key]
+	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= time.Minute {
+		l.sweepStaleLocked(now)
+	}
 	if !ok {
+		if len(l.buckets) >= l.maxBuckets {
+			l.evictAtCapacityLocked(now)
+		}
 		b = &rateBucket{tokens: l.capacity, last: now}
 		l.buckets[key] = b
 	}
@@ -94,35 +100,57 @@ func (l *rateLimiter) allowAt(key string, now time.Time) (bool, time.Duration) {
 	return true, 0
 }
 
-func (l *rateLimiter) cleanupLocked(now time.Time) {
-	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Minute && len(l.buckets) < l.maxBuckets {
-		return
-	}
+// sweepStaleLocked removes buckets untouched for staleAfter. It runs on a
+// 1-minute cadence from allowAt.
+func (l *rateLimiter) sweepStaleLocked(now time.Time) {
 	l.lastSweep = now
-	var oldestKey string
-	var oldestTime time.Time
 	for k, b := range l.buckets {
 		if now.Sub(b.last) > l.staleAfter {
 			delete(l.buckets, k)
-			continue
 		}
-		if oldestKey == "" || b.last.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = b.last
-		}
-	}
-	if len(l.buckets) >= l.maxBuckets && oldestKey != "" {
-		delete(l.buckets, oldestKey)
 	}
 }
 
-// clientIP resolves the best-effort client IP for rate limiting. Cloud Run and
-// other reverse proxies populate X-Forwarded-For; fall back to RemoteAddr.
+// evictAtCapacityLocked frees room when the map is full by sweeping stale
+// buckets and, if still full, deleting the oldest 10% of entries (minimum 1).
+func (l *rateLimiter) evictAtCapacityLocked(now time.Time) {
+	l.sweepStaleLocked(now)
+	if len(l.buckets) < l.maxBuckets {
+		return
+	}
+	batch := l.maxBuckets / 10
+	if batch < 1 {
+		batch = 1
+	}
+	type entry struct {
+		key  string
+		last time.Time
+	}
+	entries := make([]entry, 0, len(l.buckets))
+	for k, b := range l.buckets {
+		entries = append(entries, entry{key: k, last: b.last})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].last.Before(entries[j].last) })
+	for i := 0; i < batch && i < len(entries); i++ {
+		delete(l.buckets, entries[i].key)
+	}
+}
+
+// clientIP resolves the best-effort client IP for rate limiting. Cloud Run's
+// front end appends the real client IP to the right end of X-Forwarded-For, so
+// take the rightmost valid IP across every header value; fall back to
+// RemoteAddr.
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		first = strings.TrimSpace(first)
-		if ip := parseClientIP(first); ip != "" {
+	var candidates []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if ip := parseClientIP(candidates[i]); ip != "" {
 			return ip
 		}
 	}

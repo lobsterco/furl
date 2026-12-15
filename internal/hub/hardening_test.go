@@ -69,6 +69,7 @@ func TestRateLimiterTokenBucketAndCleanup(t *testing.T) {
 
 	// Concurrent access is race-safe and does not exceed capacity.
 	concurrent := newRateLimiter(25, time.Minute)
+	concurrent.now = func() time.Time { return now }
 	var allowed atomic.Int64
 	var wg sync.WaitGroup
 	for i := 0; i < 100; i++ {
@@ -83,6 +84,78 @@ func TestRateLimiterTokenBucketAndCleanup(t *testing.T) {
 	wg.Wait()
 	if got := allowed.Load(); got != 25 {
 		t.Fatalf("concurrent allowed = %d, want 25", got)
+	}
+}
+
+func TestRateLimiterAtCapacityPreservesActiveBucket(t *testing.T) {
+	base := time.Now()
+	l := newRateLimiter(1, time.Minute)
+	l.maxBuckets = 2
+	if ok, _ := l.allowAt("victim", base); !ok {
+		t.Fatalf("initial allow for victim = false, want true")
+	}
+	if ok, _ := l.allowAt("other", base.Add(time.Second)); !ok {
+		t.Fatalf("initial allow for other = false, want true")
+	}
+	// Retrying an already-present exhausted key must not trigger eviction that
+	// resets its own bucket while the map is at capacity.
+	if ok, _ := l.allowAt("victim", base.Add(2*time.Second)); ok {
+		t.Fatalf("active exhausted bucket was reset at capacity; want denied")
+	}
+	if got := len(l.buckets); got != 2 {
+		t.Fatalf("bucket map size = %d, want 2", got)
+	}
+}
+
+func TestClientIPUsesRightmostForwardedFor(t *testing.T) {
+	reqA := httptest.NewRequest(http.MethodPost, "/login", nil)
+	reqA.Header.Add("X-Forwarded-For", "198.51.100.1, 203.0.113.10")
+	reqA.RemoteAddr = "10.0.0.1:1234"
+	if got := clientIP(reqA); got != "203.0.113.10" {
+		t.Fatalf("clientIP = %q, want 203.0.113.10", got)
+	}
+
+	reqB := httptest.NewRequest(http.MethodPost, "/login", nil)
+	reqB.Header.Add("X-Forwarded-For", "198.51.100.2, 203.0.113.10")
+	reqB.RemoteAddr = "10.0.0.2:1234"
+	if got := clientIP(reqB); got != "203.0.113.10" {
+		t.Fatalf("clientIP = %q, want 203.0.113.10", got)
+	}
+
+	// Multiple header values are inspected in order; the rightmost valid IP wins.
+	reqMulti := httptest.NewRequest(http.MethodPost, "/login", nil)
+	reqMulti.Header.Add("X-Forwarded-For", "198.51.100.1")
+	reqMulti.Header.Add("X-Forwarded-For", "203.0.113.10, not-an-ip")
+	if got := clientIP(reqMulti); got != "203.0.113.10" {
+		t.Fatalf("clientIP multi-header = %q, want 203.0.113.10", got)
+	}
+
+	// Callers with different left-hand chains but the same rightmost IP share a
+	// single rate-limit bucket.
+	srv, _ := newHardeningTestServer(t)
+	now := time.Now()
+	srv.loginIPLimiter = newRateLimiter(2, time.Minute)
+	srv.loginIPLimiter.now = func() time.Time { return now }
+
+	loginReq := func(xff string) *http.Request {
+		form := url.Values{"username": {"nobody"}, "password": {"wrong-password-123"}}
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Forwarded-For", xff)
+		req.RemoteAddr = "10.0.0.1:4321"
+		return req
+	}
+	for i, xff := range []string{"198.51.100.1, 203.0.113.10", "198.51.100.2, 203.0.113.10"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, loginReq(xff))
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("request #%d was rate limited too early", i+1)
+		}
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, loginReq("198.51.100.3, 203.0.113.10"))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("third request with same rightmost IP status = %d, want 429 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
 
