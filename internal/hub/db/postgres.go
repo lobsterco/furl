@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +36,13 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("hub db: parse database url: %w", err)
 	}
-	cfg.MaxConns = 16
+	maxConns := 5
+	if raw := strings.TrimSpace(os.Getenv("HUB_DB_MAX_CONNS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			maxConns = n
+		}
+	}
+	cfg.MaxConns = int32(maxConns)
 	cfg.MinConns = 1
 	cfg.MaxConnLifetime = 30 * time.Minute
 
@@ -387,6 +395,9 @@ func (s *Store) UpdateUserPasswordAndInvalidateSessions(ctx context.Context, use
 	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, userID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -648,7 +659,13 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 	if u.SuspendedAt != nil {
 		return nil, nil, ErrNotFound
 	}
-	_, _ = s.pool.Exec(ctx, `UPDATE api_tokens SET last_used_at = now() WHERE id = $1`, tok.ID)
+	if tok.LastUsedAt == nil || time.Since(*tok.LastUsedAt) >= 5*time.Minute {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE api_tokens SET last_used_at = now()
+			WHERE id = $1
+			  AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+		`, tok.ID)
+	}
 	return &u, &tok, nil
 }
 
@@ -834,6 +851,12 @@ func (s *Store) ListReposForUser(ctx context.Context, userID string) ([]Repo, er
 		out = append(out, *r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CountReposByOwner(ctx context.Context, userID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM repos WHERE owner_id = $1`, userID).Scan(&n)
+	return n, err
 }
 
 func (s *Store) ListPublicRepos(ctx context.Context, limit int) ([]Repo, error) {

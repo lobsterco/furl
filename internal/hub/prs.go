@@ -38,14 +38,58 @@ import (
 
 const (
 	maxDiffFiles        = 40
-	maxDiffFileBytes    = 8 << 20 // 8 MiB per file side on Cloud Run
+	maxDiffFileBytes    = 8 << 20  // 8 MiB per file side on Cloud Run
+	maxDiffTotalBytes   = 64 << 20 // 64 MiB total materialized diff bytes per request on Cloud Run
 	maxDiffChunks       = 512
 	maxPRPrefetchBytes  = 24 << 20 // 24 MiB cap on coalesced in-memory chunk prefetch per PR diff
 	maxInlineImageBytes = 2 << 20
 	maxMentionEmails    = 10
 	maxMentionsParsed   = 30
 	maxPRFormBytes      = 128 << 10
+	maxConcurrentDiffs  = 3
 )
+
+// diffSem bounds concurrent server-side diff materializations so public PR and
+// compare requests cannot exhaust Cloud Run's RAM-backed /tmp.
+var diffSem = make(chan struct{}, maxConcurrentDiffs)
+
+// acquireDiffSem waits for a diff slot or returns ctx.Err() if the request is
+// canceled/expires while queued.
+func acquireDiffSem(ctx context.Context) (func(), error) {
+	select {
+	case diffSem <- struct{}{}:
+		return func() { <-diffSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// diffByteBudget tracks the total bytes materialized to disk for one diff
+// request across all files and both old/new sides.
+type diffByteBudget struct {
+	mu        sync.Mutex
+	remaining int64
+}
+
+func newDiffByteBudget(limit int64) *diffByteBudget {
+	return &diffByteBudget{remaining: limit}
+}
+
+func (b *diffByteBudget) reserve(n int64) bool {
+	if b == nil {
+		return true
+	}
+	if n < 0 {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.remaining {
+		return false
+	}
+	b.remaining -= n
+	return true
+}
 
 // --- @Mention Parsing, Safe Rendering & Authorized Email Delivery ---
 
@@ -549,6 +593,11 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 
 	// Run bounded built-in semantic diff adapters in parallel with coalesced
 	// pack range prefetching on up to maxDiffFiles files.
+	release, aerr := acquireDiffSem(ctx)
+	if aerr != nil {
+		return nil, aerr
+	}
+	defer release()
 	files, truncated, filesDegraded, err := buildDiffFilesFromChangesDetailed(ctx, st, rp, diffFromHash, headSnap, changes)
 	if err != nil {
 		return nil, err
@@ -640,7 +689,7 @@ func hubBuiltinAdapter(name string) diff.AdapterFunc {
 	}
 }
 
-func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, ch manifest.FileChange, locs map[string]chunk.Location, prefetched map[string][]byte, workDir string) WebDiffFile {
+func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap, toSnap string, ch manifest.FileChange, locs map[string]chunk.Location, prefetched map[string][]byte, workDir string, budget *diffByteBudget) WebDiffFile {
 	slug := diffFileSlug(ch.Path)
 	wf := WebDiffFile{
 		Path:   ch.Path,
@@ -672,7 +721,7 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	var oldPath, newPath string
 	if ch.Old != nil {
 		oldPath = filepath.Join(workDir, "old"+filepath.Ext(ch.Path))
-		if err := materializeEntryToFile(ctx, st, *ch.Old, locs, prefetched, oldPath); err != nil {
+		if err := materializeEntryToFile(ctx, st, *ch.Old, locs, prefetched, oldPath, budget); err != nil {
 			wf.Adapter = "binary"
 			wf.Summary = fmt.Sprintf("%s → %s", formatBytes(wf.OldSize), formatBytes(wf.NewSize))
 			wf.degraded = true
@@ -681,7 +730,7 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	}
 	if ch.New != nil {
 		newPath = filepath.Join(workDir, "new"+filepath.Ext(ch.Path))
-		if err := materializeEntryToFile(ctx, st, *ch.New, locs, prefetched, newPath); err != nil {
+		if err := materializeEntryToFile(ctx, st, *ch.New, locs, prefetched, newPath, budget); err != nil {
 			wf.Adapter = "binary"
 			wf.Summary = fmt.Sprintf("%s → %s", formatBytes(wf.OldSize), formatBytes(wf.NewSize))
 			wf.degraded = true
@@ -1113,7 +1162,7 @@ func prefetchDiffChunks(ctx context.Context, st store.Store, locs map[string]chu
 	return out
 }
 
-func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, prefetched map[string][]byte, dstPath string) error {
+func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, prefetched map[string][]byte, dstPath string, budget *diffByteBudget) error {
 	if len(entry.Chunks) > maxDiffChunks {
 		return fmt.Errorf("file chunk count exceeds diff limit")
 	}
@@ -1148,6 +1197,9 @@ func materializeEntryToFile(ctx context.Context, st store.Store, entry manifest.
 		}
 		if written+int64(len(raw)) > maxDiffFileBytes {
 			return fmt.Errorf("file exceeds %d byte diff limit", maxDiffFileBytes)
+		}
+		if budget != nil && !budget.reserve(int64(len(raw))) {
+			return fmt.Errorf("diff request exceeds %d byte total materialization budget", maxDiffTotalBytes)
 		}
 		n, err := f.Write(raw)
 		if err != nil {
@@ -1818,12 +1870,13 @@ func buildDiffFilesFromChangesDetailed(ctx context.Context, st store.Store, rp *
 	defer func() { _ = os.RemoveAll(scratchRoot) }()
 
 	files := make([]WebDiffFile, limit)
+	budget := newDiffByteBudget(maxDiffTotalBytes)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(8)
 	for i, ch := range changes[:limit] {
 		i, ch := i, ch
 		g.Go(func() error {
-			files[i] = buildWebFileDiff(gctx, st, rp, fromSnap, toSnap, ch, chunkLocs, prefetched, filepath.Join(scratchRoot, fmt.Sprintf("f%d", i)))
+			files[i] = buildWebFileDiff(gctx, st, rp, fromSnap, toSnap, ch, chunkLocs, prefetched, filepath.Join(scratchRoot, fmt.Sprintf("f%d", i)), budget)
 			return nil
 		})
 	}
@@ -1885,6 +1938,11 @@ func computePinnedCommitFiles(ctx context.Context, st store.Store, rp *db.Repo, 
 	if err != nil {
 		return nil, 0, false, commitMsg, err
 	}
+	release, aerr := acquireDiffSem(ctx)
+	if aerr != nil {
+		return nil, 0, false, commitMsg, aerr
+	}
+	defer release()
 	files, diffTruncated, err = buildDiffFilesFromChanges(ctx, st, rp, diffFrom, pinnedSnap, changes)
 	return files, len(changes), diffTruncated, commitMsg, err
 }
@@ -2167,6 +2225,13 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 		ch.Kind = manifest.ChangeDeleted
 	}
 
+	release, aerr := acquireDiffSem(r.Context())
+	if aerr != nil {
+		http.Error(w, "request canceled", http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
+
 	needed := map[string]struct{}{}
 	if oldEntry != nil && oldEntry.Size <= maxDiffFileBytes && len(oldEntry.Chunks) <= maxDiffChunks {
 		for _, h := range oldEntry.Chunks {
@@ -2193,7 +2258,8 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 	// Build full-context diff for text files, or full semantic diff + full-context
 	// raw diff toggle for text-backed structured adapters.
 	prefetched := prefetchDiffChunks(r.Context(), st, locs)
-	wf := buildWebFileDiff(r.Context(), st, rp, fromSnap, toSnap, ch, locs, prefetched, workDir)
+	budget := newDiffByteBudget(maxDiffTotalBytes)
+	wf := buildWebFileDiff(r.Context(), st, rp, fromSnap, toSnap, ch, locs, prefetched, workDir, budget)
 	if wf.Adapter == "text" || len(wf.RawTextHunks) > 0 {
 		oldP := ""
 		if oldEntry != nil {
