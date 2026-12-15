@@ -520,6 +520,17 @@ func TestBlackBoxHubKeyAddRejectsLocalFailures(t *testing.T) {
 		!strings.Contains(stderr, "invalid SSH public key") {
 		t.Fatalf("expected invalid key error, err=%v stderr=%s", err, stderr)
 	}
+	// Literal long PEM private key (> PATH_MAX) must refuse cleanly without echoing secret bytes.
+	longPriv := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + strings.Repeat("SECRETBYTE", 120) + "\n-----END OPENSSH PRIVATE KEY-----"
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "--host", ts.URL, "--", longPriv); err == nil ||
+		!strings.Contains(stderr, "refusing to upload a private key") || strings.Contains(stderr, "SECRETBYTE") {
+		t.Fatalf("expected safe literal private key refusal without secret echo, err=%v stderr=%s", err, stderr)
+	}
+	// Literal SSH public key with a comment ending in .pub must resolve directly (not fail as missing file).
+	litPub := testSSHPublicKey(t, "laptop.pub")
+	if gotKey, err := resolveHubPublicKey(litPub); err != nil || gotKey != litPub {
+		t.Fatalf("resolveHubPublicKey(literal with .pub comment) = (%q, %v)", gotKey, err)
+	}
 	mu.Lock()
 	got := reqCount
 	mu.Unlock()

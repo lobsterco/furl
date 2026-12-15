@@ -436,6 +436,14 @@ func resolveHubPublicKey(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("SSH public key is required")
 	}
+	if strings.Contains(raw, "PRIVATE KEY") || strings.HasPrefix(raw, "-----BEGIN ") {
+		return "", errors.New("refusing to upload a private key; pass the .pub public key file instead")
+	}
+	if len(raw) <= maxHubPublicKeyBytes {
+		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(raw)); err == nil {
+			return raw, nil
+		}
+	}
 	candidate := raw
 	if candidate == "~" || strings.HasPrefix(candidate, "~/") {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
