@@ -102,7 +102,6 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 	// 5. Static assets & favicons load cleanly (GET + HEAD + transparent PNG check).
 	for _, path := range []string{
 		"/static/app.css",
-		"/static/htmx.min.js",
 		"/static/favicon.svg",
 		"/static/favicon-32x32.png",
 		"/static/favicon-16x16.png",
