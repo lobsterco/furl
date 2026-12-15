@@ -116,25 +116,38 @@ func shortHash(h string) string {
 	return h
 }
 
-func isRepoEncrypted(ctx context.Context, st store.Store) bool {
+// checkRepoEncrypted reads config.json and reports whether client-side
+// encryption is enabled. store.ErrNotFound means unencrypted (no error); any
+// other storage or JSON decode error is returned so callers never cache a
+// degraded "unencrypted" result on transient backend errors.
+func checkRepoEncrypted(ctx context.Context, st store.Store) (bool, error) {
 	rc, _, err := st.Get(ctx, "config.json")
 	if err != nil {
-		return false
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
 	}
 	defer func() { _ = rc.Close() }()
 	var cfg struct {
 		Encryption json.RawMessage `json:"encryption"`
 	}
 	if err := json.NewDecoder(io.LimitReader(rc, 64<<10)).Decode(&cfg); err != nil {
-		return false
+		return false, err
 	}
 	raw := strings.TrimSpace(string(cfg.Encryption))
-	return raw != "" && raw != "null"
+	return raw != "" && raw != "null", nil
+}
+
+// isRepoEncrypted returns true if the repo has client-side encryption configured.
+func isRepoEncrypted(ctx context.Context, st store.Store) bool {
+	enc, err := checkRepoEncrypted(ctx, st)
+	return err == nil && enc
 }
 
 // getRepoMeta returns a repo's branches, tags, and encryption flag from the
 // server's short-TTL write-through-invalidated metaCache, fetching all three in
-// parallel on miss.
+// parallel on miss. Transient config/tag errors never poison metaCache.
 func (s *Server) getRepoMeta(ctx context.Context, st store.Store, rp *db.Repo) (cachedRepoMeta, error) {
 	if s.metaCache != nil {
 		if hit, ok := s.metaCache.Get(rp.ID); ok {
@@ -143,13 +156,15 @@ func (s *Server) getRepoMeta(ctx context.Context, st store.Store, rp *db.Repo) (
 	}
 	var (
 		encrypted bool
+		encErr    error
 		branches  map[string]manifest.Ref
-		tags      map[string]manifest.Ref
 		brErr     error
+		tags      map[string]manifest.Ref
+		tagErr    error
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		encrypted = isRepoEncrypted(gctx, st)
+		encrypted, encErr = checkRepoEncrypted(gctx, st)
 		return nil
 	})
 	g.Go(func() error {
@@ -163,9 +178,11 @@ func (s *Server) getRepoMeta(ctx context.Context, st store.Store, rp *db.Repo) (
 	})
 	g.Go(func() error {
 		refs, err := manifest.ListTags(gctx, st)
-		if err == nil {
-			tags = refs
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			tagErr = err
+			return nil
 		}
+		tags = refs
 		return nil
 	})
 	if err := g.Wait(); err != nil && brErr != nil {
@@ -176,7 +193,7 @@ func (s *Server) getRepoMeta(ctx context.Context, st store.Store, rp *db.Repo) (
 		Branches:  branches,
 		Tags:      tags,
 	}
-	if s.metaCache != nil && ctx.Err() == nil {
+	if s.metaCache != nil && ctx.Err() == nil && encErr == nil && tagErr == nil {
 		ttl := hubMetaTTLManaged
 		if rp.StorageMode != "managed" {
 			ttl = hubMetaTTLBYOBS
@@ -348,6 +365,9 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 	// Load root README preview when viewing repo root (cached by immutable FileHash).
 	if state.DirPath == "" {
 		for _, e := range rawEntries {
+			if e.IsSymlink() {
+				continue
+			}
 			low := strings.ToLower(e.Path)
 			if low == "readme.md" || low == "readme" || low == "readme.txt" {
 				cacheKey := ""

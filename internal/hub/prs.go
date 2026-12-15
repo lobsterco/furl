@@ -405,7 +405,10 @@ func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *d
 			return &CompareResult{BaseRef: baseRef, HeadRef: headRef, MergeStatus: "missing-branch"}, nil
 		}
 	}
-	_, tagsBySnap := tagsFromRefs(meta.Tags)
+	var tagsBySnap map[string][]string
+	if merr == nil {
+		_, tagsBySnap = tagsFromRefs(meta.Tags)
+	}
 	cacheKey := rp.ID + ":" + rp.OwnerHandle + "/" + rp.Name + ":" + baseSnap + ":" + headSnap
 	if s.compareCache != nil {
 		if hit, ok := s.compareCache.Get(cacheKey, baseRef, headRef); ok {

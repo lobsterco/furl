@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -342,5 +343,61 @@ func TestRepoMetaLRUTTLWriteThroughInvalidationAndBatchedStatuses(t *testing.T) 
 	}
 	if len(got["snap1"]) != 2 || len(got["snap2"]) != 1 || len(got["snap3"]) != 0 {
 		t.Fatalf("unexpected batched statuses: %+v", got)
+	}
+}
+
+type failingMetaStore struct {
+	store.Store
+	failConfig bool
+	failTags   bool
+}
+
+func (f *failingMetaStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if f.failConfig && key == "config.json" {
+		return nil, "", fmt.Errorf("transient 503 reading config.json")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+func (f *failingMetaStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	if f.failTags && strings.HasPrefix(prefix, "refs/tags/") {
+		return nil, fmt.Errorf("transient 503 listing tags")
+	}
+	return f.Store.List(ctx, prefix)
+}
+
+func TestGetRepoMetaDoesNotCacheTransientConfigOrTagErrors(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{metaCache: newRepoMetaLRU(16)}
+	rp := &db.Repo{ID: "repo-err", StorageMode: "managed"}
+
+	// Transient config.json read error must NOT poison metaCache with Encrypted=false.
+	cfgFail := &failingMetaStore{Store: fs, failConfig: true}
+	if _, err := srv.getRepoMeta(ctx, cfgFail, rp); err != nil {
+		t.Fatalf("getRepoMeta(failConfig): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); cached {
+		t.Fatal("transient config.json error poisoned metaCache")
+	}
+
+	// Transient ListTags error must NOT poison metaCache with empty Tags.
+	tagFail := &failingMetaStore{Store: fs, failTags: true}
+	if _, err := srv.getRepoMeta(ctx, tagFail, rp); err != nil {
+		t.Fatalf("getRepoMeta(failTags): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); cached {
+		t.Fatal("transient ListTags error poisoned metaCache")
+	}
+
+	// Clean call (with missing config.json == store.ErrNotFound) DOES cache cleanly.
+	if _, err := srv.getRepoMeta(ctx, fs, rp); err != nil {
+		t.Fatalf("getRepoMeta(clean): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); !cached {
+		t.Fatal("expected clean getRepoMeta to populate metaCache")
 	}
 }
