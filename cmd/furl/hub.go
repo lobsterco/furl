@@ -9,12 +9,40 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/repo"
 )
+
+func printHubUsage(w io.Writer) {
+	fmt.Fprint(w, `usage: furl hub <login|logout|whoami|pr|repo|key|status|diff> [args...]
+
+Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.
+
+Examples:
+  furl hub login https://hub.furl.sh
+  furl hub whoami
+  furl hub logout
+  furl hub repo ls
+  furl hub repo create reef --private
+  furl hub repo view taylor/reef
+  furl hub key ls
+  furl hub key add laptop ~/.ssh/id_ed25519.pub
+  furl hub status set ci/unit success --description "all green"
+  furl hub status ls
+  furl hub pr ls
+  furl hub pr create --title "FP8 cosine schedule" --head exp --base main
+  furl hub pr view 1
+  furl hub pr close 1
+  furl hub pr reopen 1
+  furl hub pr merge 1 --delete-branch -y
+  furl hub diff share main exp --ttl 7d
+`)
+}
 
 func cmdHub(args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
@@ -23,7 +51,7 @@ func cmdHub(args []string) error {
 			next = append(next, "--help")
 			return cmdHub(next)
 		}
-		printCommandHelpTo(os.Stdout, "hub")
+		printHubUsage(os.Stdout)
 		return nil
 	}
 	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
@@ -38,13 +66,15 @@ func cmdHub(args []string) error {
 		return cmdPr(rest)
 	case "repo":
 		return cmdHubRepo(rest)
+	case "key":
+		return cmdHubKey(rest)
 	case "status":
 		return cmdHubStatus(rest)
 	case "diff":
 		return cmdHubDiff(rest)
 	default:
-		printCommandHelpTo(os.Stderr, "hub")
-		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, status, or diff)", sub)
+		printHubUsage(os.Stderr)
+		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, key, status, or diff)", sub)
 	}
 }
 
@@ -117,28 +147,97 @@ func (c *hubAPIClient) do(method, path string, body any) ([]byte, error) {
 	return data, nil
 }
 
+func printHubRepoUsage(w io.Writer) {
+	fmt.Fprint(w, `usage: furl hub repo <ls|create|view> [args...]
+
+List, create, or inspect repositories hosted on a furl Hub server using the Hub API.
+
+Examples:
+  furl hub repo ls
+  furl hub repo ls --json
+  furl hub repo create reef --description "Reef experiments" --private
+  furl hub repo view taylor/reef
+`)
+}
+
 func cmdHubRepo(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
 			return cmdHubRepo([]string{args[1], "--help"})
 		}
-		printCommandHelpTo(os.Stdout, "hub repo")
+		printHubRepoUsage(os.Stdout)
 		return nil
 	}
 	if len(args) == 0 {
-		printCommandHelpTo(os.Stdout, "hub repo")
+		printHubRepoUsage(os.Stdout)
 		return nil
+	}
+	if strings.HasPrefix(args[0], "-") {
+		return cmdHubRepoLS(args)
 	}
 	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
 	switch sub {
+	case "ls", "list":
+		return cmdHubRepoLS(rest)
 	case "create", "new":
 		return cmdHubRepoCreate(rest)
 	case "view", "show", "get":
 		return cmdHubRepoView(rest)
 	default:
-		printCommandHelpTo(os.Stderr, "hub repo")
-		return fmt.Errorf("unknown hub repo subcommand %q (expected create or view)", sub)
+		printHubRepoUsage(os.Stderr)
+		return fmt.Errorf("unknown hub repo subcommand %q (expected ls, create, or view)", sub)
 	}
+}
+
+func cmdHubRepoLS(args []string) error {
+	fs := newFlagSet("hub repo ls")
+	host := fs.String("host", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("hub repo ls takes no positional arguments (got %q)", pos[0])
+	}
+	client, err := newHubAPIClient(*host)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodGet, "/api/v1/repos", nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Repos []struct {
+			Owner       string `json:"owner"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Visibility  string `json:"visibility"`
+			StorageMode string `json:"storage_mode"`
+		} `json:"repos"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if len(out.Repos) == 0 {
+		fmt.Println("no repositories")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "OWNER/REPO\tVISIBILITY\tSTORAGE\tDESCRIPTION")
+	for _, rp := range out.Repos {
+		label := rp.Name
+		if rp.Owner != "" {
+			label = rp.Owner + "/" + rp.Name
+		}
+		desc := strings.Join(strings.Fields(rp.Description), " ")
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", label, rp.Visibility, rp.StorageMode, desc)
+	}
+	return tw.Flush()
 }
 
 func parseHubOwnerRepo(raw string) (string, string, error) {
@@ -281,6 +380,212 @@ func cmdHubRepoView(args []string) error {
 	if strings.TrimSpace(out.Description) != "" {
 		fmt.Printf("description: %s\n", strings.TrimSpace(out.Description))
 	}
+	return nil
+}
+
+func printHubKeyUsage(w io.Writer) {
+	fmt.Fprint(w, `usage: furl hub key <ls|add|rm> [args...]
+
+List, add, and remove SSH signing keys registered on your furl Hub account.
+
+Examples:
+  furl hub key ls
+  furl hub key ls --json
+  furl hub key add laptop ~/.ssh/id_ed25519.pub
+  furl hub key add desktop "ssh-ed25519 AAAA... desktop@example"
+  furl hub key rm key_abc123
+`)
+}
+
+func cmdHubKey(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdHubKey([]string{args[1], "--help"})
+		}
+		printHubKeyUsage(os.Stdout)
+		return nil
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return cmdHubKeyList(args)
+	}
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+	switch sub {
+	case "ls", "list":
+		return cmdHubKeyList(rest)
+	case "add":
+		return cmdHubKeyAdd(rest)
+	case "rm", "remove", "delete":
+		return cmdHubKeyRM(rest)
+	default:
+		printHubKeyUsage(os.Stderr)
+		return fmt.Errorf("unknown hub key subcommand %q (expected ls, add, or rm)", sub)
+	}
+}
+
+func cmdHubKeyList(args []string) error {
+	fs := newFlagSet("hub key ls")
+	host := fs.String("host", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("hub key ls takes no positional arguments (got %q)", pos[0])
+	}
+	client, err := newHubAPIClient(*host)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodGet, "/api/v1/user/keys", nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Keys []struct {
+			ID          string    `json:"id"`
+			Title       string    `json:"title"`
+			Fingerprint string    `json:"fingerprint"`
+			CreatedAt   time.Time `json:"created_at"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if len(out.Keys) == 0 {
+		fmt.Println("no SSH keys")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tTITLE\tFINGERPRINT\tCREATED_AT")
+	for _, k := range out.Keys {
+		created := ""
+		if !k.CreatedAt.IsZero() {
+			created = k.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k.ID, k.Title, k.Fingerprint, created)
+	}
+	return tw.Flush()
+}
+
+func resolveHubPublicKey(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("SSH public key is required")
+	}
+	candidate := raw
+	if candidate == "~" || strings.HasPrefix(candidate, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if candidate == "~" {
+				candidate = home
+			} else {
+				candidate = filepath.Join(home, candidate[2:])
+			}
+		}
+	}
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		b, err := os.ReadFile(candidate)
+		if err != nil {
+			return "", err
+		}
+		key := strings.TrimSpace(string(b))
+		if key == "" {
+			return "", fmt.Errorf("public key file %q is empty", candidate)
+		}
+		return key, nil
+	}
+	return raw, nil
+}
+
+func cmdHubKeyAdd(args []string) error {
+	fs := newFlagSet("hub key add")
+	host := fs.String("host", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("hub key add requires <title> <pubkey-or-file>")
+	}
+	title := strings.TrimSpace(pos[0])
+	if title == "" {
+		return fmt.Errorf("hub key add requires a non-empty title")
+	}
+	pubKey, err := resolveHubPublicKey(strings.Join(pos[1:], " "))
+	if err != nil {
+		return err
+	}
+	client, err := newHubAPIClient(*host)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodPost, "/api/v1/user/keys", map[string]string{
+		"title":      title,
+		"public_key": pubKey,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	label := out.Title
+	if label == "" {
+		label = title
+	}
+	fmt.Printf("added SSH key %s (%s)\n", out.ID, label)
+	if out.Fingerprint != "" {
+		fmt.Printf("fingerprint: %s\n", out.Fingerprint)
+	}
+	return nil
+}
+
+func cmdHubKeyRM(args []string) error {
+	fs := newFlagSet("hub key rm")
+	host := fs.String("host", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("hub key rm requires <id>")
+	}
+	id := strings.TrimSpace(pos[0])
+	if id == "" {
+		return fmt.Errorf("hub key rm requires a key id")
+	}
+	client, err := newHubAPIClient(*host)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodDelete, "/api/v1/user/keys/"+url.PathEscape(id), nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if len(bytes.TrimSpace(data)) > 0 {
+			return printJSONData(data)
+		}
+		summary, err := json.Marshal(map[string]any{"id": id, "deleted": true})
+		if err != nil {
+			return err
+		}
+		return printJSONData(summary)
+	}
+	fmt.Printf("deleted SSH key %s\n", id)
 	return nil
 }
 
