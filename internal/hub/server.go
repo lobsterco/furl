@@ -753,7 +753,7 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	const maxDirectDownload = 64 << 20
-	if entry.Size > maxDirectDownload {
+	if entry.Size < 0 || entry.Size > maxDirectDownload {
 		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -761,6 +761,16 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "could not locate file chunks", http.StatusInternalServerError)
 		return
+	}
+	var actualSize int64
+	for _, h := range entry.Chunks {
+		if loc, ok := locs[h]; ok {
+			if loc.RawLen < 0 || actualSize > maxDirectDownload-loc.RawLen {
+				http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
+				return
+			}
+			actualSize += loc.RawLen
+		}
 	}
 	// Sandbox every /raw/ response so untrusted repository files can never run
 	// scripts same-origin against the authenticated Hub control plane.
@@ -795,20 +805,38 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	}
 	const maxRangeBuffer = 16 << 20
-	if entry.Size <= maxRangeBuffer {
-		var buf bytes.Buffer
-		if err := streamEntryBytes(r.Context(), st, *entry, locs, &buf); err != nil {
+	if actualSize <= maxRangeBuffer {
+		bw := &boundedBuffer{limit: maxRangeBuffer}
+		if err := streamEntryBytes(r.Context(), st, *entry, locs, bw); err != nil {
 			log.Printf("hub: read raw %s: %v", filePath, err)
+			if errors.Is(err, errBufferLimitExceeded) {
+				http.Error(w, "file exceeds direct browser preview limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "failed to read file bytes", http.StatusInternalServerError)
 			return
 		}
-		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(buf.Bytes()))
+		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(bw.buf.Bytes()))
 		return
 	}
-	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(actualSize, 10))
 	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
 		log.Printf("hub: stream raw %s: %v", filePath, err)
 	}
+}
+
+var errBufferLimitExceeded = errors.New("hub: response buffer limit exceeded")
+
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		return 0, errBufferLimitExceeded
+	}
+	return b.buf.Write(p)
 }
 
 func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {

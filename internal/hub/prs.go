@@ -604,15 +604,19 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 			ws.TableRows = buildWebTableRows(slug, sec.Rows)
 		}
 		if sec.Kind == diff.KindImage {
-			if sec.OldFile != "" && sec.OldFile != oldPath {
-				ws.OldImgURL = inlineMediaDataURI(sec.OldFile, "image/png")
-			} else if ch.Old != nil {
-				ws.OldImgURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(fromSnap), escapePathSegments(ch.Path)))
+			if sec.OldFile != "" {
+				if sec.OldFile != oldPath {
+					ws.OldImgURL = inlineMediaDataURI(sec.OldFile, "image/png")
+				} else if ch.Old != nil {
+					ws.OldImgURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(fromSnap), escapePathSegments(ch.Path)))
+				}
 			}
-			if sec.NewFile != "" && sec.NewFile != newPath {
-				ws.NewImgURL = inlineMediaDataURI(sec.NewFile, "image/png")
-			} else if ch.New != nil {
-				ws.NewImgURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(toSnap), escapePathSegments(ch.Path)))
+			if sec.NewFile != "" {
+				if sec.NewFile != newPath {
+					ws.NewImgURL = inlineMediaDataURI(sec.NewFile, "image/png")
+				} else if ch.New != nil {
+					ws.NewImgURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(toSnap), escapePathSegments(ch.Path)))
+				}
 			}
 			if sec.DiffFile != "" {
 				ws.DiffImgData = inlineMediaDataURI(sec.DiffFile, "image/png")
@@ -622,15 +626,22 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 			}
 		}
 		if sec.Kind == diff.KindAudio {
-			if sec.OldFile != "" && sec.OldFile != oldPath {
-				ws.OldAudioURL = inlineMediaDataURI(sec.OldFile, "audio/wav")
-			} else if ch.Old != nil {
-				ws.OldAudioURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(fromSnap), escapePathSegments(ch.Path)))
+			if sec.OldFile != "" {
+				if sec.OldFile != oldPath {
+					ws.OldAudioURL = inlineMediaDataURI(sec.OldFile, "audio/wav")
+				} else if ch.Old != nil {
+					ws.OldAudioURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(fromSnap), escapePathSegments(ch.Path)))
+				}
 			}
-			if sec.NewFile != "" && sec.NewFile != newPath {
-				ws.NewAudioURL = inlineMediaDataURI(sec.NewFile, "audio/wav")
-			} else if ch.New != nil {
-				ws.NewAudioURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(toSnap), escapePathSegments(ch.Path)))
+			if sec.NewFile != "" {
+				if sec.NewFile != newPath {
+					ws.NewAudioURL = inlineMediaDataURI(sec.NewFile, "audio/wav")
+				} else if ch.New != nil {
+					ws.NewAudioURL = template.URL(fmt.Sprintf("/%s/%s/raw/%s/%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(toSnap), escapePathSegments(ch.Path)))
+				}
+			}
+			if sec.DiffFile != "" {
+				ws.DiffImgData = inlineMediaDataURI(sec.DiffFile, "image/png")
 			}
 		}
 		wf.Sections = append(wf.Sections, ws)
@@ -656,6 +667,8 @@ func inlineMediaDataURI(filePath, defaultMIME string) template.URL {
 		mime = "image/webp"
 	case ".gif":
 		mime = "image/gif"
+	case ".svg":
+		mime = "image/svg+xml"
 	case ".wav":
 		mime = "audio/wav"
 	case ".mp3":
