@@ -427,7 +427,7 @@ func recordScannedEntry(
 	parent, inParent := parentByPath[rel]
 	materialized := matcher.Match(rel)
 	if inParent && !materialized {
-		if parent.FileHash != entry.FileHash || parent.Kind != entry.Kind {
+		if parent.FileHash != entry.FileHash || parent.NormalizedKind() != entry.NormalizedKind() {
 			out.collisions = append(out.collisions, rel)
 			out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusCollision})
 			if needEntries {
@@ -447,7 +447,7 @@ func recordScannedEntry(
 		if !materialized {
 			out.addedOutsideView = append(out.addedOutsideView, rel)
 		}
-	case parent.FileHash != entry.FileHash || parent.Kind != entry.Kind || parent.Mode != entry.Mode:
+	case parent.FileHash != entry.FileHash || parent.NormalizedKind() != entry.NormalizedKind() || parent.Mode != entry.Mode:
 		out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusModified})
 	}
 	if needEntries {

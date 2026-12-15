@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/storetest"
 	"github.com/lobsterco/furl/internal/view"
@@ -360,5 +361,31 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 	_, _ = ambStore.PutIfAbsent(ctx, "snapshots/"+hB+".json", strings.NewReader("{}"))
 	if _, matched, err := resolveSnapshotPrefix(ctx, ambStore, "aaaa", "aaaa"); !matched || err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("expected ambiguity error for 'aaaa', got matched=%v err=%v", matched, err)
+	}
+}
+
+func TestRecordScannedEntryAndSameFinalEntryTreatEmptyKindAsFile(t *testing.T) {
+	parentEmpty := manifest.Entry{Path: "README.md", Kind: "", Mode: 0o644, Size: 10, FileHash: "h1"}
+	diskFile := manifest.Entry{Path: "README.md", Kind: "file", Mode: 0o644, Size: 10, FileHash: "h1"}
+	parentView := manifest.Entry{Path: ".furl/views/code.view", Kind: "", Mode: 0o644, Size: 8, FileHash: "h2"}
+	diskView := manifest.Entry{Path: ".furl/views/code.view", Kind: "file", Mode: 0o644, Size: 8, FileHash: "h2"}
+
+	if !sameFinalEntry(&parentEmpty, &diskFile) {
+		t.Fatal("sameFinalEntry must treat Kind:\"\" and Kind:\"file\" as equal")
+	}
+
+	m, err := view.NewMatcher(t.TempDir(), view.ViewSpec{Include: []string{"README.md"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentByPath := map[string]manifest.Entry{
+		parentEmpty.Path: parentEmpty,
+		parentView.Path:  parentView,
+	}
+	var out scanWorkerOut
+	recordScannedEntry(diskFile.Path, diskFile, parentByPath, m, false, &out)
+	recordScannedEntry(diskView.Path, diskView, parentByPath, m, false, &out)
+	if len(out.changes) != 0 || len(out.collisions) != 0 {
+		t.Fatalf("expected 0 changes/collisions when parent Kind is empty and disk Kind is 'file', got changes=%+v collisions=%v", out.changes, out.collisions)
 	}
 }

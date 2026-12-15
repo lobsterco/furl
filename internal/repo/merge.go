@@ -421,7 +421,7 @@ func sameFinalEntry(a, b *manifest.Entry) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Kind == b.Kind && a.Mode == b.Mode && a.FileHash == b.FileHash && a.LinkTarget == b.LinkTarget
+	return a.NormalizedKind() == b.NormalizedKind() && a.Mode == b.Mode && a.FileHash == b.FileHash && a.LinkTarget == b.LinkTarget
 }
 
 func pathMatchesArg(arg, path string) bool {
