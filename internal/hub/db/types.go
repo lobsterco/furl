@@ -158,6 +158,7 @@ type Repo struct {
 	StoragePathStyle bool
 	DefaultBranch    string
 	WebhookURL       string
+	WebhookSecret    string
 	StarCount        int
 	LogicalBytes     int64
 	PhysicalBytes    int64
@@ -198,39 +199,52 @@ type CommitStatus struct {
 }
 
 type PullRequest struct {
-	ID             string
-	RepoID         string
-	Number         int
-	Title          string
-	Body           string
-	AuthorID       string
-	AuthorHandle   string
-	HeadBranch     string
-	BaseBranch     string
-	HeadSnapshot   string
-	BaseSnapshot   string
-	State          string // "open" | "merged" | "closed"
-	MergedSnapshot string
-	MergedBy       string
-	MergedAt       *time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID             string     `json:"id"`
+	RepoID         string     `json:"repo_id"`
+	Number         int        `json:"number"`
+	Title          string     `json:"title"`
+	Body           string     `json:"body"`
+	AuthorID       string     `json:"author_id,omitempty"`
+	AuthorHandle   string     `json:"author"`
+	HeadBranch     string     `json:"head_branch"`
+	BaseBranch     string     `json:"base_branch"`
+	HeadSnapshot   string     `json:"head_snapshot"`
+	BaseSnapshot   string     `json:"base_snapshot"`
+	State          string     `json:"state"` // "open" | "merged" | "closed"
+	MergedSnapshot string     `json:"merged_snapshot,omitempty"`
+	MergedBy       string     `json:"merged_by,omitempty"`
+	MergedAt       *time.Time `json:"merged_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type PRComment struct {
-	ID           string
-	PRID         string
-	AuthorID     string
-	AuthorHandle string
-	Body         string
-	SnapshotHash string // immutable snapshot pinned when comment was written (empty for general comments)
-	FilePath     string // non-empty for inline diff comments
-	AnchorKind   string // "" | "line" | "row"
-	Side         string // "" | "old" | "new"
-	LineStart    int
-	LineEnd      int
-	Quote        string // optional code/row excerpt for display in Conversation timeline
-	CreatedAt    time.Time
+	ID           string    `json:"id"`
+	PRID         string    `json:"pr_id"`
+	AuthorID     string    `json:"author_id,omitempty"`
+	AuthorHandle string    `json:"author"`
+	Body         string    `json:"body"`
+	SnapshotHash string    `json:"snapshot_hash,omitempty"` // immutable snapshot pinned when comment was written (empty for general comments)
+	FilePath     string    `json:"file_path,omitempty"`     // non-empty for inline diff comments
+	AnchorKind   string    `json:"anchor_kind,omitempty"`   // "" | "line" | "row"
+	Side         string    `json:"side,omitempty"`          // "" | "old" | "new"
+	LineStart    int       `json:"line_start,omitempty"`
+	LineEnd      int       `json:"line_end,omitempty"`
+	Quote        string    `json:"quote,omitempty"` // optional code/row excerpt for display in Conversation timeline
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type WebhookDelivery struct {
+	ID              string    `json:"id"`
+	RepoID          string    `json:"repo_id"`
+	EventType       string    `json:"event_type"`
+	TargetURL       string    `json:"target_url"`
+	PayloadJSON     string    `json:"payload_json"`
+	StatusCode      int       `json:"status_code"`
+	ResponseExcerpt string    `json:"response_excerpt"`
+	ErrorText       string    `json:"error_text"`
+	DurationMS      int64     `json:"duration_ms"`
+	DeliveredAt     time.Time `json:"delivered_at"`
 }
 
 // IsInline reports whether this comment is anchored to a file/selection in the diff.

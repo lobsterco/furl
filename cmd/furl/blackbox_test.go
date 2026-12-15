@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1368,6 +1368,179 @@ func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(parentDir, ".furl")); !os.IsNotExist(err) {
 		t.Fatalf("clone leaked .furl/ into current directory! err=%v", err)
+	}
+}
+
+// TestBlackBoxPRCLIWorkflow exercises `furl pr create/ls/view/comment/merge`
+// end-to-end via the compiled CLI binary against a real httptest Hub server.
+func TestBlackBoxPRCLIWorkflow(t *testing.T) {
+	bin := furlBinary(t)
+	ctx := context.Background()
+
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "pr-cli-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("blackbox-pr-cli-secret-key-32-byte!!"),
+		InviteOnly:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	pwHash, _ := hub.HashPassword("password1234")
+	admin, err := pg.CreateUser(ctx, db.CreateUserParams{
+		Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rp, err := pg.CreateRepo(ctx, db.Repo{
+		OwnerID: admin.ID, Name: "reef", Visibility: "private", StorageMode: "managed",
+	})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	tok, prefix, hash := hub.NewAPIToken()
+	if _, err := pg.CreateAPIToken(ctx, db.APIToken{
+		UserID: admin.ID, Name: "blackbox-cli", TokenPrefix: prefix, TokenHash: hash, Scopes: "repo:write",
+	}); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	t.Setenv("FURL_HUB_TOKEN", tok)
+
+	remoteURI := ts.URL + "/taylor/reef"
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init", remoteURI)
+	writeDemoFile(t, dir, "README.md", "# Reef\n")
+	mustFurl(t, bin, dir, nil, "commit", "initial")
+	mustFurl(t, bin, dir, nil, "push")
+
+	// Fork feat-model, commit, and push.
+	featDir := strings.Trim(mustFurl(t, bin, dir, nil, "branch", "fork", "feat-model"), " \t\r\n\v\f")
+	writeDemoFile(t, featDir, "train.py", "print('hello reef')\n")
+	mustFurl(t, bin, featDir, nil, "commit", "add train script")
+	mustFurl(t, bin, featDir, nil, "push")
+
+	// `furl pr create` defaults --head to the current checkout branch (feat-model).
+	createOut := mustFurl(t, bin, featDir, nil, "pr", "create", "--title", "Add training script", "--body", "Please review", "--json")
+	var created struct {
+		Number     int    `json:"number"`
+		Title      string `json:"title"`
+		State      string `json:"state"`
+		HeadBranch string `json:"head_branch"`
+		BaseBranch string `json:"base_branch"`
+		URL        string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil {
+		t.Fatalf("pr create --json invalid: %v\n%s", err, createOut)
+	}
+	if created.Number != 1 || created.Title != "Add training script" || created.State != "open" || created.HeadBranch != "feat-model" || created.BaseBranch != "main" || !strings.Contains(created.URL, "/pull/1") {
+		t.Fatalf("unexpected pr create output: %+v", created)
+	}
+
+	// `furl pr ls` (json and human output).
+	lsOut := mustFurl(t, bin, dir, nil, "pr", "ls", "--json")
+	var lsParsed struct {
+		Pulls []struct {
+			Number int    `json:"number"`
+			Title  string `json:"title"`
+			State  string `json:"state"`
+		} `json:"pulls"`
+	}
+	if err := json.Unmarshal([]byte(lsOut), &lsParsed); err != nil {
+		t.Fatalf("pr ls --json invalid: %v\n%s", err, lsOut)
+	}
+	if len(lsParsed.Pulls) != 1 || lsParsed.Pulls[0].Number != 1 || lsParsed.Pulls[0].Title != "Add training script" || lsParsed.Pulls[0].State != "open" {
+		t.Fatalf("unexpected pr ls output: %+v", lsParsed)
+	}
+	lsHuman := mustFurl(t, bin, dir, nil, "pr", "ls")
+	if !strings.Contains(lsHuman, "#1") || !strings.Contains(lsHuman, "Add training script") {
+		t.Fatalf("unexpected human pr ls output:\n%s", lsHuman)
+	}
+
+	// `furl pr view 1` before and after comment.
+	viewOut := mustFurl(t, bin, dir, nil, "pr", "view", "1", "--json")
+	var viewParsed struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		State       string `json:"state"`
+		MergeStatus string `json:"merge_status"`
+		Comments    []struct {
+			Author string `json:"author"`
+			Body   string `json:"body"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal([]byte(viewOut), &viewParsed); err != nil {
+		t.Fatalf("pr view --json invalid: %v\n%s", err, viewOut)
+	}
+	if viewParsed.Number != 1 || viewParsed.State != "open" || viewParsed.MergeStatus != "fast-forward" || len(viewParsed.Comments) != 0 {
+		t.Fatalf("unexpected pr view output: %+v", viewParsed)
+	}
+	viewHuman := mustFurl(t, bin, dir, nil, "pr", "view", "1")
+	if !strings.Contains(viewHuman, "#1 Add training script") || !strings.Contains(viewHuman, "feat-model -> main") {
+		t.Fatalf("unexpected human pr view output:\n%s", viewHuman)
+	}
+
+	// `furl pr comment 1 ... --json`.
+	commentOut := mustFurl(t, bin, dir, nil, "pr", "comment", "1", "LGTM", "--json")
+	var commentParsed struct {
+		Author string `json:"author"`
+		Body   string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(commentOut), &commentParsed); err != nil {
+		t.Fatalf("pr comment --json invalid: %v\n%s", err, commentOut)
+	}
+	if commentParsed.Author != "taylor" || commentParsed.Body != "LGTM" {
+		t.Fatalf("unexpected pr comment output: %+v", commentParsed)
+	}
+	viewAfter := mustFurl(t, bin, dir, nil, "pr", "view", "1", "--json")
+	if err := json.Unmarshal([]byte(viewAfter), &viewParsed); err != nil {
+		t.Fatalf("pr view after comment invalid: %v\n%s", err, viewAfter)
+	}
+	if len(viewParsed.Comments) != 1 || viewParsed.Comments[0].Body != "LGTM" || viewParsed.Comments[0].Author != "taylor" {
+		t.Fatalf("comment not reflected in pr view: %+v", viewParsed)
+	}
+
+	// `furl pr merge 1 -y --delete-branch --json`.
+	mergeOut := mustFurl(t, bin, dir, nil, "pr", "merge", "1", "-y", "--delete-branch", "--json")
+	var mergeParsed struct {
+		Number         int    `json:"number"`
+		State          string `json:"state"`
+		BaseBranch     string `json:"base_branch"`
+		MergedSnapshot string `json:"merged_snapshot"`
+	}
+	if err := json.Unmarshal([]byte(mergeOut), &mergeParsed); err != nil {
+		t.Fatalf("pr merge --json invalid: %v\n%s", err, mergeOut)
+	}
+	if mergeParsed.Number != 1 || mergeParsed.State != "merged" || mergeParsed.BaseBranch != "main" || mergeParsed.MergedSnapshot == "" {
+		t.Fatalf("unexpected pr merge output: %+v", mergeParsed)
+	}
+	mergedPR, err := pg.GetPullRequestByNumber(ctx, rp.ID, 1)
+	if err != nil || mergedPR.State != "merged" || mergedPR.MergedSnapshot != mergeParsed.MergedSnapshot {
+		t.Fatalf("PR state after CLI merge = %+v (err=%v)", mergedPR, err)
+	}
+
+	// `furl pr ls --state merged` shows the merged PR; open is empty.
+	mergedOut := mustFurl(t, bin, dir, nil, "pr", "ls", "--state", "merged", "--json")
+	if err := json.Unmarshal([]byte(mergedOut), &lsParsed); err != nil {
+		t.Fatalf("pr ls --state merged invalid: %v\n%s", err, mergedOut)
+	}
+	if len(lsParsed.Pulls) != 1 || lsParsed.Pulls[0].State != "merged" {
+		t.Fatalf("unexpected merged pr ls: %+v", lsParsed)
+	}
+	openOut := mustFurl(t, bin, dir, nil, "pr", "ls", "--state", "open", "--json")
+	if err := json.Unmarshal([]byte(openOut), &lsParsed); err != nil {
+		t.Fatalf("pr ls --state open invalid: %v\n%s", err, openOut)
+	}
+	if len(lsParsed.Pulls) != 0 {
+		t.Fatalf("expected no open pulls after merge, got %+v", lsParsed.Pulls)
 	}
 }
 

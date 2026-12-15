@@ -455,6 +455,59 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl watch --branch 'exp/*' --exec 'echo $FURL_EVENT_BRANCH $FURL_EVENT_AFTER'",
 		},
 	},
+	"pr": {
+		Synopsis: "furl pr [ls|list|create|view|comment|merge] [flags]",
+		Summary:  "List, open, inspect, comment on, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN).",
+		Examples: []string{
+			"furl pr                              # list open pull requests",
+			"furl pr ls --state all --json",
+			"furl pr create --title \"Add training script\" --head feat-model --base main",
+			"furl pr view 1",
+			"furl pr comment 1 Looks good to me",
+			"furl pr merge 1 --delete-branch -y",
+		},
+	},
+	"pr ls": {
+		Synopsis: "furl pr [ls|list] [--state open|merged|closed|all] [--remote name] [--json]",
+		Summary:  "List pull requests on the repository's configured furl Hub remote.",
+		Examples: []string{
+			"furl pr ls",
+			"furl pr ls --state all",
+			"furl pr list --state merged --json",
+		},
+	},
+	"pr create": {
+		Synopsis: "furl pr create --title \"...\" [--body \"...\"] [--head branch] [--base main] [--remote name] [--json]",
+		Summary:  "Open a pull request on the Hub. --head defaults to the current checkout branch.",
+		Examples: []string{
+			"furl pr create --title \"Add training script\"",
+			"furl pr create --title \"Fix loss\" --body \"Details\" --head fix/loss --base main",
+		},
+	},
+	"pr view": {
+		Synopsis: "furl pr view <number> [--remote name] [--json]",
+		Summary:  "Show pull request details, merge status, and comments.",
+		Examples: []string{
+			"furl pr view 1",
+			"furl pr view 1 --json",
+		},
+	},
+	"pr comment": {
+		Synopsis: "furl pr comment <number> <body...> [--remote name] [--json]",
+		Summary:  "Add a comment to a pull request.",
+		Examples: []string{
+			"furl pr comment 1 Looks good to me",
+			"furl pr comment 1 --json \"Ship it\"",
+		},
+	},
+	"pr merge": {
+		Synopsis: "furl pr merge <number> [--delete-branch] [-y|--yes] [--remote name] [--json]",
+		Summary:  "Merge an open pull request via the Hub API (respects write role and branch protection rules). Prompts for confirmation unless -y/--yes is passed.",
+		Examples: []string{
+			"furl pr merge 1",
+			"furl pr merge 1 --delete-branch -y",
+		},
+	},
 	"import": {
 		Synopsis: "furl import git <git-dir> [flags]",
 		Summary:  "Import full commit history from an external VCS into the current furl repository.",

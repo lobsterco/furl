@@ -654,8 +654,19 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.db.TouchRepoPush(r.Context(), rp.ID)
-	if rp.WebhookURL != "" {
-		go s.firePushWebhook(rp.WebhookURL, rp.OwnerHandle, rp.Name, refPath, body)
+	if strings.TrimSpace(rp.WebhookURL) != "" {
+		var refData any = string(body)
+		if json.Valid(body) {
+			refData = json.RawMessage(body)
+		}
+		fields := map[string]any{
+			"ref":      "refs/" + refPath,
+			"ref_data": refData,
+		}
+		if strings.HasPrefix(refPath, "branches/") {
+			fields["branch"] = strings.TrimPrefix(refPath, "branches/")
+		}
+		s.emitWebhook(rp, "push", "push", fields)
 	}
 	if newETag != "" {
 		w.Header().Set("ETag", `"`+newETag+`"`)
@@ -749,32 +760,6 @@ func matchBranchPattern(pattern, branch string) bool {
 	}
 	ok, err := path.Match(pattern, branch)
 	return err == nil && ok
-}
-
-func (s *Server) firePushWebhook(webhookURL, owner, repoName, refPath string, refBody []byte) {
-	if err := validateExternalHTTPSURL(webhookURL); err != nil {
-		return
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"event":     "push",
-		"owner":     owner,
-		"repo":      repoName,
-		"ref":       "refs/" + refPath,
-		"ref_data":  json.RawMessage(refBody),
-		"timestamp": time.Now().UTC(),
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "furl-hub-webhook/1")
-	resp, err := newSafeHTTPClient(5 * time.Second).Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-	}
 }
 
 // --- Repo & Commit Status JSON APIs ---
@@ -920,6 +905,24 @@ func (s *Server) handleAPIPostStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "could not record commit status")
 		return
 	}
+	fields := map[string]any{
+		"snapshot": snap,
+		"status": map[string]any{
+			"id":          st.ID,
+			"snapshot":    snap,
+			"context":     st.Context,
+			"state":       st.State,
+			"description": st.Description,
+			"target_url":  st.TargetURL,
+			"creator":     st.CreatorID,
+			"created_at":  st.CreatedAt,
+			"updated_at":  st.UpdatedAt,
+		},
+	}
+	if u != nil {
+		fields["sender"] = u.Handle
+	}
+	s.emitWebhook(rp, "commit_status", st.State, fields)
 	writeJSON(w, http.StatusOK, st)
 }
 

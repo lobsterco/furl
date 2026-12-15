@@ -688,13 +688,13 @@ func (s *Store) CreateRepo(ctx context.Context, r Repo) (*Repo, error) {
 		INSERT INTO repos (
 			id, owner_id, name, description, visibility, storage_mode,
 			storage_prefix, storage_uri, storage_endpoint, storage_path_style,
-			default_branch, webhook_url
+			default_branch, webhook_url, webhook_secret
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		RETURNING created_at, updated_at
 	`, r.ID, r.OwnerID, r.Name, r.Description, r.Visibility, r.StorageMode,
 		r.StoragePrefix, r.StorageURI, r.StorageEndpoint, r.StoragePathStyle,
-		r.DefaultBranch, r.WebhookURL).Scan(&r.CreatedAt, &r.UpdatedAt)
+		r.DefaultBranch, r.WebhookURL, r.WebhookSecret).Scan(&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
@@ -704,7 +704,7 @@ func (s *Store) CreateRepo(ctx context.Context, r Repo) (*Repo, error) {
 const repoSelect = `
 	SELECT r.id, r.owner_id, u.handle, r.name, r.description, r.visibility,
 	       r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
-	       r.default_branch, r.webhook_url, r.star_count, r.logical_bytes, r.physical_bytes,
+	       r.default_branch, r.webhook_url, r.webhook_secret, r.star_count, r.logical_bytes, r.physical_bytes,
 	       r.last_push_at, r.created_at, r.updated_at
 	FROM repos r
 	JOIN users u ON u.id = r.owner_id
@@ -715,7 +715,7 @@ func scanRepo(row pgx.Row) (*Repo, error) {
 	err := row.Scan(
 		&r.ID, &r.OwnerID, &r.OwnerHandle, &r.Name, &r.Description, &r.Visibility,
 		&r.StorageMode, &r.StoragePrefix, &r.StorageURI, &r.StorageEndpoint, &r.StoragePathStyle,
-		&r.DefaultBranch, &r.WebhookURL, &r.StarCount, &r.LogicalBytes, &r.PhysicalBytes,
+		&r.DefaultBranch, &r.WebhookURL, &r.WebhookSecret, &r.StarCount, &r.LogicalBytes, &r.PhysicalBytes,
 		&r.LastPushAt, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
@@ -815,6 +815,85 @@ func (s *Store) UpdateRepoSettings(ctx context.Context, repoID, description, vis
 		WHERE id = $1
 	`, repoID, description, visibility, defaultBranch, webhookURL)
 	return err
+}
+
+func (s *Store) UpdateRepoWebhookSecret(ctx context.Context, repoID, secret string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE repos
+		SET webhook_secret = $2,
+		    updated_at = now()
+		WHERE id = $1
+	`, repoID, strings.TrimSpace(secret))
+	return err
+}
+
+func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) (*WebhookDelivery, error) {
+	if d.ID == "" {
+		d.ID = NewID("whd")
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO webhook_deliveries (
+			id, repo_id, event_type, target_url, payload_json,
+			status_code, response_excerpt, error_text, duration_ms
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING delivered_at
+	`, d.ID, d.RepoID, d.EventType, d.TargetURL, d.PayloadJSON,
+		d.StatusCode, d.ResponseExcerpt, d.ErrorText, d.DurationMS).Scan(&d.DeliveredAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &d, nil
+}
+
+func (s *Store) ListWebhookDeliveries(ctx context.Context, repoID string, limit int) ([]WebhookDelivery, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, repo_id, event_type, target_url, payload_json,
+		       status_code, response_excerpt, error_text, duration_ms, delivered_at
+		FROM webhook_deliveries
+		WHERE repo_id = $1
+		ORDER BY delivered_at DESC, id DESC
+		LIMIT $2
+	`, repoID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WebhookDelivery
+	for rows.Next() {
+		var d WebhookDelivery
+		if err := rows.Scan(
+			&d.ID, &d.RepoID, &d.EventType, &d.TargetURL, &d.PayloadJSON,
+			&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetWebhookDelivery(ctx context.Context, repoID, deliveryID string) (*WebhookDelivery, error) {
+	var d WebhookDelivery
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, repo_id, event_type, target_url, payload_json,
+		       status_code, response_excerpt, error_text, duration_ms, delivered_at
+		FROM webhook_deliveries
+		WHERE repo_id = $1 AND id = $2
+	`, repoID, deliveryID).Scan(
+		&d.ID, &d.RepoID, &d.EventType, &d.TargetURL, &d.PayloadJSON,
+		&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &d, nil
 }
 
 func (s *Store) TouchRepoPush(ctx context.Context, repoID string) error {

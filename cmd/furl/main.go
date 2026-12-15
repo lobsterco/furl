@@ -68,7 +68,7 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
 		}
 		target = append(target, "--help")
@@ -135,6 +135,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdLogout(normalizeSubcommandHelp(rest)))
 	case "whoami":
 		return handleHelpErr(cmdWhoami(normalizeSubcommandHelp(rest)))
+	case "pr":
+		return handleHelpErr(cmdPr(normalizeSubcommandHelp(rest)))
 	case "import":
 		return handleHelpErr(cmdImport(rest))
 	case "export":
@@ -166,6 +168,7 @@ Setup & Remotes:
   login [host]                       authenticate with a furl Hub (browser device flow or password)
   logout [host]                      remove saved furl Hub credentials
   whoami [host]                      show the authenticated furl Hub user
+  pr [ls|create|view|comment|merge]  list, open, inspect, comment, and merge Hub pull requests
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
 

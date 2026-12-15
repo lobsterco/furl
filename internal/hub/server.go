@@ -47,6 +47,12 @@ type Config struct {
 	GitHubClientSecret   string
 	DevAuth              bool // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
 	EnableDuckDB         bool // experimental opt-in: show in-browser DuckDB-WASM SQL panel on tabular blobs (default false)
+	// WebhookURLValidator and WebhookHTTPClient are optional test hooks for
+	// exercising outbound webhooks against local httptest servers. When nil,
+	// production uses validateExternalHTTPSURL and newSafeHTTPClient (strict
+	// SSRF protection). Never set these in production wiring.
+	WebhookURLValidator func(string) error
+	WebhookHTTPClient   *http.Client
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -356,6 +362,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
 	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/files", s.handleAPIRepoFiles)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/preflight", s.handleAPIPreflightPush)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-put", s.handleAPISignPut)
@@ -370,6 +377,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}", s.handleAPIGetPull)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/comments", s.handleAPIAddPullComment)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/merge", s.handleAPIMergePull)
 
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
 	s.mux.HandleFunc("POST /markdown/preview", s.handleMarkdownPreview)
@@ -414,6 +424,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators/{userID}/remove", s.handleRepoCollabRemove)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches", s.handleRepoBranchRuleAdd)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/webhooks/{deliveryID}/replay", s.handleRepoWebhookReplay)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/create", s.handleRepoBranchCreate)
 	s.mux.HandleFunc("POST /{owner}/{repo}/branches/delete", s.handleRepoBranchDelete)
 }
@@ -767,7 +778,7 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	const maxDirectDownload = 64 << 20
-	if entry.Size > maxDirectDownload {
+	if entry.Size < 0 || entry.Size > maxDirectDownload {
 		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -775,6 +786,16 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "could not locate file chunks", http.StatusInternalServerError)
 		return
+	}
+	var actualSize int64
+	for _, h := range entry.Chunks {
+		if loc, ok := locs[h]; ok {
+			if loc.RawLen < 0 || actualSize > maxDirectDownload-loc.RawLen {
+				http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
+				return
+			}
+			actualSize += loc.RawLen
+		}
 	}
 	// Sandbox every /raw/ response so untrusted repository files can never run
 	// scripts same-origin against the authenticated Hub control plane.
@@ -808,9 +829,39 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	}
+	const maxRangeBuffer = 16 << 20
+	if actualSize <= maxRangeBuffer {
+		bw := &boundedBuffer{limit: maxRangeBuffer}
+		if err := streamEntryBytes(r.Context(), st, *entry, locs, bw); err != nil {
+			log.Printf("hub: read raw %s: %v", filePath, err)
+			if errors.Is(err, errBufferLimitExceeded) {
+				http.Error(w, "file exceeds direct browser preview limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "failed to read file bytes", http.StatusInternalServerError)
+			return
+		}
+		http.ServeContent(w, r, path.Base(filePath), time.Time{}, bytes.NewReader(bw.buf.Bytes()))
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(actualSize, 10))
 	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
 		log.Printf("hub: stream raw %s: %v", filePath, err)
 	}
+}
+
+var errBufferLimitExceeded = errors.New("hub: response buffer limit exceeded")
+
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		return 0, errBufferLimitExceeded
+	}
+	return b.buf.Write(p)
 }
 
 func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
@@ -896,6 +947,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	collabs, _ := s.db.ListCollaborators(r.Context(), rp.ID)
 	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	var branches []BrowseBranch
 	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
 		branches, _ = listRepoBranches(r.Context(), st, rules)
@@ -906,18 +958,19 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "repo_settings.html", map[string]any{
-		"Title":         fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
-		"Repo":          rp,
-		"Role":          role,
-		"IsAdmin":       true,
-		"Starred":       starred,
-		"Collaborators": collabs,
-		"BranchRules":   rules,
-		"Branches":      branches,
-		"OpenCount":     openPRs,
-		"Flash":         r.URL.Query().Get("msg"),
-		"Error":         r.URL.Query().Get("err"),
-		"ActiveTab":     "settings",
+		"Title":             fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
+		"Repo":              rp,
+		"Role":              role,
+		"IsAdmin":           true,
+		"Starred":           starred,
+		"Collaborators":     collabs,
+		"BranchRules":       rules,
+		"Branches":          branches,
+		"WebhookDeliveries": deliveries,
+		"OpenCount":         openPRs,
+		"Flash":             r.URL.Query().Get("msg"),
+		"Error":             r.URL.Query().Get("err"),
+		"ActiveTab":         "settings",
 	})
 }
 
@@ -945,7 +998,39 @@ func (s *Server) handleRepoSettingsSave(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	_ = s.db.UpdateRepoSettings(r.Context(), rp.ID, strings.TrimSpace(r.FormValue("description")), vis, defBranch, webhookURL)
+	if r.FormValue("clear_webhook_secret") == "on" {
+		_ = s.db.UpdateRepoWebhookSecret(r.Context(), rp.ID, "")
+	} else if secret := strings.TrimSpace(r.FormValue("webhook_secret")); secret != "" {
+		_ = s.db.UpdateRepoWebhookSecret(r.Context(), rp.ID, secret)
+	}
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Settings+saved", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
+}
+
+func (s *Server) handleRepoWebhookReplay(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	deliveryID := r.PathValue("deliveryID")
+	del, err := s.db.GetWebhookDelivery(r.Context(), rp.ID, deliveryID)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Webhook delivery not found")), http.StatusSeeOther)
+		return
+	}
+	rec, err := s.replayWebhook(r.Context(), rp, del)
+	if err != nil {
+		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Replay failed: "+err.Error())), http.StatusSeeOther)
+		return
+	}
+	msg := fmt.Sprintf("Replayed webhook delivery (%d)", rec.StatusCode)
+	if rec.ErrorText != "" {
+		msg = "Replayed webhook delivery: " + rec.ErrorText
+	}
+	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(msg)), http.StatusSeeOther)
 }
 
 func (s *Server) handleRepoCollabAdd(w http.ResponseWriter, r *http.Request) {
