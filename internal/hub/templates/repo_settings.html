@@ -219,6 +219,10 @@
         <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>) — signers must register their key at <a href="/settings/keys">/settings/keys</a></label>
         <label><input type="checkbox" name="allow_force_push" style="width:auto;margin-right:6px;" /> Allow non-fast-forward force pushes</label>
       </div>
+      <div class="form-row">
+        <label class="field-label" for="required_approvals">Required approvals (0–10)</label>
+        <input id="required_approvals" name="required_approvals" type="number" min="0" max="10" value="0" style="width:110px;" />
+      </div>
       <button type="submit" class="btn btn-primary btn-sm">Add / Update Rule</button>
     </form>
 
@@ -230,6 +234,7 @@
               <td class="mono" style="font-weight:700;">{{.Pattern}}</td>
               <td>
                 {{if .RequirePR}}<span class="pill pill-yellow">require PR</span>{{end}}
+                {{if gt .RequiredApprovals 0}}<span class="pill pill-sky">{{.RequiredApprovals}} approvals</span>{{end}}
                 {{if not .AllowForcePush}}<span class="pill pill-teal">no force</span>{{end}}
                 {{if .RequireSigned}}<span class="pill pill-sky">signed</span>{{end}}
               </td>

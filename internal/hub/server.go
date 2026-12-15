@@ -434,6 +434,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
 	s.mux.HandleFunc("POST /register", s.handleRegisterSubmit)
+	s.mux.HandleFunc("POST /waitlist", s.handleWaitlistSubmit)
 	s.mux.HandleFunc("GET /verify-email", s.handleVerifyEmailPage)
 	s.mux.HandleFunc("POST /verify-email", s.handleVerifyEmailSubmit)
 	s.mux.HandleFunc("POST /verify-email/resend", s.handleResendVerifyEmail)
@@ -488,6 +489,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}", s.handleAPIGetPull)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", s.handleAPIListPullReviews)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", s.handleAPIAddPullReview)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/comments", s.handleAPIAddPullComment)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/merge", s.handleAPIMergePull)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls/{number}/close", s.handleAPIClosePull)
@@ -509,6 +512,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /admin/invites", s.handleAdminInviteCreate)
 	s.mux.HandleFunc("POST /admin/invites/{code}/resend", s.handleAdminInviteResend)
 	s.mux.HandleFunc("POST /admin/invites/{code}/revoke", s.handleAdminInviteRevoke)
+	s.mux.HandleFunc("POST /admin/waitlist/{id}/invite", s.handleAdminWaitlistInvite)
+	s.mux.HandleFunc("POST /admin/waitlist/{id}/dismiss", s.handleAdminWaitlistDismiss)
 	s.mux.HandleFunc("POST /admin/users/{id}/admin", s.handleAdminUserToggle)
 	s.mux.HandleFunc("POST /admin/users/{id}/suspend", s.handleAdminUserSuspend)
 	// POST /admin/users/{id}/delete is dispatched in ServeHTTP because its
@@ -531,6 +536,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{owner}/{repo}/pull/{number}/file/{path...}", s.handleRepoPullFilePage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/edit", s.handleRepoPullEdit)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments", s.handleRepoPullComment)
+	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/reviews", s.handleRepoPullReview)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments/{commentID}/edit", s.handleRepoPullCommentEdit)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/comments/{commentID}/delete", s.handleRepoPullCommentDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/merge", s.handleRepoPullMerge)
@@ -604,6 +610,14 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 	}
 	if _, ok := data["User"]; !ok {
 		data["User"] = userFromContext(r.Context())
+	}
+	if page == "register.html" {
+		if _, ok := data["Flash"]; !ok {
+			data["Flash"] = r.URL.Query().Get("msg")
+		}
+		if _, ok := data["Error"]; !ok {
+			data["Error"] = r.URL.Query().Get("err")
+		}
 	}
 	data["BaseURL"] = s.baseURL(r)
 	t, ok := s.templates[page]
@@ -1276,12 +1290,21 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Branch+pattern+is+required", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
 		return
 	}
+	requiredApprovals, err := strconv.Atoi(strings.TrimSpace(r.FormValue("required_approvals")))
+	if err != nil || requiredApprovals < 0 {
+		requiredApprovals = 0
+	}
+	if requiredApprovals > 10 {
+		requiredApprovals = 10
+	}
+	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0
 	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
-		RepoID:         rp.ID,
-		Pattern:        pattern,
-		RequirePR:      r.FormValue("require_pr") == "on",
-		AllowForcePush: r.FormValue("allow_force_push") == "on",
-		RequireSigned:  r.FormValue("require_signed") == "on",
+		RepoID:            rp.ID,
+		Pattern:           pattern,
+		RequirePR:         requirePR,
+		AllowForcePush:    r.FormValue("allow_force_push") == "on",
+		RequireSigned:     r.FormValue("require_signed") == "on",
+		RequiredApprovals: requiredApprovals,
 	})
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Saved branch rule "+pattern)), http.StatusSeeOther)
 }
@@ -1461,13 +1484,21 @@ func (s *Server) handleAdminInvitesPage(w http.ResponseWriter, r *http.Request) 
 	}
 	invites, _ := s.db.ListInvites(r.Context())
 	users, _ := s.db.ListUsers(r.Context())
+	allWaitlist, _ := s.db.ListWaitlistRequests(r.Context())
+	var pendingWaitlist []db.WaitlistRequest
+	for _, req := range allWaitlist {
+		if req.Status == "pending" {
+			pendingWaitlist = append(pendingWaitlist, req)
+		}
+	}
 	s.render(w, r, "admin_invites.html", map[string]any{
-		"Title":   "Admin · furl hub",
-		"Invites": invites,
-		"Users":   users,
-		"NewCode": r.URL.Query().Get("new"),
-		"Flash":   r.URL.Query().Get("msg"),
-		"Error":   r.URL.Query().Get("err"),
+		"Title":    "Admin · furl hub",
+		"Invites":  invites,
+		"Users":    users,
+		"Waitlist": pendingWaitlist,
+		"NewCode":  r.URL.Query().Get("new"),
+		"Flash":    r.URL.Query().Get("msg"),
+		"Error":    r.URL.Query().Get("err"),
 	})
 }
 

@@ -1388,14 +1388,15 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 		return nil, ErrInvalidInput
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (repo_id, pattern) DO UPDATE
 		SET require_pr = EXCLUDED.require_pr,
 		    allow_force_push = EXCLUDED.allow_force_push,
-		    require_signed = EXCLUDED.require_signed
+		    require_signed = EXCLUDED.require_signed,
+		    required_approvals = EXCLUDED.required_approvals
 		RETURNING id, created_at
-	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned).
+	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned, rule.RequiredApprovals).
 		Scan(&rule.ID, &rule.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -1405,7 +1406,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 
 func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRule, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, created_at
+		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals, created_at
 		FROM branch_rules
 		WHERE repo_id = $1
 		ORDER BY pattern ASC
@@ -1417,7 +1418,7 @@ func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRul
 	var out []BranchRule
 	for rows.Next() {
 		var r BranchRule
-		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.RequiredApprovals, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1848,4 +1849,250 @@ func (s *Store) DeletePRComment(ctx context.Context, prID, commentID string) err
 		return ErrNotFound
 	}
 	return nil
+}
+
+// --- PR Reviews ---
+
+func (s *Store) CreatePRReview(ctx context.Context, rev PRReview) (*PRReview, error) {
+	if strings.TrimSpace(rev.PRID) == "" || strings.TrimSpace(rev.ReviewerID) == "" {
+		return nil, ErrInvalidInput
+	}
+	switch rev.State {
+	case "approved", "changes_requested", "commented":
+	default:
+		return nil, ErrInvalidInput
+	}
+	if rev.ID == "" {
+		rev.ID = NewID("prv")
+	}
+	rev.Body = strings.TrimSpace(rev.Body)
+	rev.SnapshotHash = strings.TrimSpace(rev.SnapshotHash)
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO pr_reviews (id, pr_id, reviewer_id, state, body, snapshot_hash)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING created_at
+	`, rev.ID, rev.PRID, rev.ReviewerID, rev.State, rev.Body, rev.SnapshotHash).Scan(&rev.CreatedAt); err != nil {
+		return nil, mapPGError(err)
+	}
+	if u, err := s.GetUserByID(ctx, rev.ReviewerID); err == nil {
+		rev.ReviewerHandle = u.Handle
+	}
+	return &rev, nil
+}
+
+func (s *Store) ListPRReviews(ctx context.Context, prID string) ([]PRReview, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.pr_id, r.reviewer_id, coalesce(u.handle, 'deleted'), r.state, r.body, r.snapshot_hash, r.created_at
+		FROM pr_reviews r
+		LEFT JOIN users u ON u.id = r.reviewer_id
+		WHERE r.pr_id = $1
+		ORDER BY r.created_at ASC, r.id ASC
+		LIMIT 500
+	`, prID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRReview
+	for rows.Next() {
+		var r PRReview
+		var reviewerID *string
+		if err := rows.Scan(
+			&r.ID, &r.PRID, &reviewerID, &r.ReviewerHandle, &r.State, &r.Body, &r.SnapshotHash, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.ReviewerID = derefString(reviewerID)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListBindingPRReviews returns the latest binding (approved or
+// changes_requested) verdict per reviewer for a pull request. It excludes
+// commented reviews, the PR author, suspended users, deleted reviewers, and
+// reviewers who no longer hold write/admin access to the repository. There is
+// intentionally no LIMIT so merge gating can never be truncated.
+func (s *Store) ListBindingPRReviews(ctx context.Context, repoID, prID string) ([]PRReview, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (r.reviewer_id)
+		       r.id, r.pr_id, r.reviewer_id, coalesce(u.handle, 'deleted'), r.state, r.body, r.snapshot_hash, r.created_at
+		FROM pr_reviews r
+		JOIN users u ON u.id = r.reviewer_id
+		JOIN pull_requests p ON p.id = r.pr_id
+		JOIN repos rp ON rp.id = p.repo_id
+		WHERE p.repo_id = $1
+		  AND r.pr_id = $2
+		  AND r.state IN ('approved', 'changes_requested')
+		  AND u.suspended_at IS NULL
+		  AND r.reviewer_id IS NOT NULL
+		  AND r.reviewer_id <> coalesce(p.author_id, '')
+		  AND (
+			rp.owner_id = u.id
+			OR u.is_admin = TRUE
+			OR EXISTS (
+				SELECT 1 FROM repo_collaborators c
+				WHERE c.repo_id = $1
+				  AND c.user_id = u.id
+				  AND c.role IN ('write', 'admin')
+			)
+		  )
+		ORDER BY r.reviewer_id, r.created_at DESC, r.id DESC
+	`, repoID, prID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRReview
+	for rows.Next() {
+		var r PRReview
+		var reviewerID *string
+		if err := rows.Scan(
+			&r.ID, &r.PRID, &reviewerID, &r.ReviewerHandle, &r.State, &r.Body, &r.SnapshotHash, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.ReviewerID = derefString(reviewerID)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Early-Access Waitlist ---
+
+func (s *Store) UpsertWaitlistRequest(ctx context.Context, email, note string) (*WaitlistRequest, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, ErrInvalidInput
+	}
+	note = strings.TrimSpace(note)
+	var req WaitlistRequest
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO waitlist_requests (id, email, note, status)
+		VALUES ($1, $2, $3, 'pending')
+		ON CONFLICT (lower(email)) DO UPDATE
+		SET note = CASE WHEN waitlist_requests.status = 'pending' THEN EXCLUDED.note ELSE waitlist_requests.note END
+		RETURNING id, email, note, status, created_at, invited_at
+	`, NewID("wl"), email, note).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &req, nil
+}
+
+func (s *Store) GetWaitlistRequest(ctx context.Context, id string) (*WaitlistRequest, error) {
+	var req WaitlistRequest
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, email, note, status, created_at, invited_at
+		FROM waitlist_requests
+		WHERE id = $1
+	`, id).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &req, nil
+}
+
+func (s *Store) ListWaitlistRequests(ctx context.Context) ([]WaitlistRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, email, note, status, created_at, invited_at
+		FROM waitlist_requests
+		ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+		LIMIT 500
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WaitlistRequest
+	for rows.Next() {
+		var req WaitlistRequest
+		if err := rows.Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, req)
+	}
+	return out, rows.Err()
+}
+
+// MarkWaitlistStatus transitions a pending waitlist request to a new status.
+// It returns ErrConflict when the row is no longer pending (so stale admin
+// tabs can never overwrite an invited request to dismissed) and ErrNotFound
+// when the row does not exist.
+func (s *Store) MarkWaitlistStatus(ctx context.Context, id, status string) error {
+	switch status {
+	case "pending", "invited", "dismissed":
+	default:
+		return ErrInvalidInput
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE waitlist_requests
+		SET status = $2,
+		    invited_at = CASE WHEN $2 = 'invited' THEN now() ELSE invited_at END
+		WHERE id = $1 AND status = 'pending'
+	`, id, status)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM waitlist_requests WHERE id = $1)`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrConflict
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkWaitlistDismissed dismisses a still-pending waitlist request.
+func (s *Store) MarkWaitlistDismissed(ctx context.Context, id string) error {
+	return s.MarkWaitlistStatus(ctx, id, "dismissed")
+}
+
+// ApproveWaitlistAndCreateInvite atomically transitions a pending waitlist
+// request to 'invited' and inserts a single-use invite in the same DB
+// transaction. It returns ErrConflict if the request is no longer pending, so
+// concurrent approvals can never mint duplicate invites.
+func (s *Store) ApproveWaitlistAndCreateInvite(ctx context.Context, waitlistID, createdByUserID, note string) (*WaitlistRequest, *Invite, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var req WaitlistRequest
+	err = tx.QueryRow(ctx, `
+		UPDATE waitlist_requests
+		SET status = 'invited', invited_at = now()
+		WHERE id = $1 AND status = 'pending'
+		RETURNING id, email, note, status, created_at, invited_at
+	`, waitlistID).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrConflict
+		}
+		return nil, nil, mapPGError(err)
+	}
+	inv := Invite{
+		Code:       NewID("inv"),
+		CreatedBy:  createdByUserID,
+		Note:       strings.TrimSpace(note),
+		TargetHint: req.Email,
+		MaxUses:    1,
+	}
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO invites (code, created_by, note, target_hint, max_uses, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING uses, created_at
+	`, inv.Code, nullString(inv.CreatedBy), inv.Note, inv.TargetHint, inv.MaxUses, inv.ExpiresAt).
+		Scan(&inv.Uses, &inv.CreatedAt); err != nil {
+		return nil, nil, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return &req, &inv, nil
 }

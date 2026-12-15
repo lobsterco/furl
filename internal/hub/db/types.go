@@ -194,13 +194,14 @@ type Collaborator struct {
 }
 
 type BranchRule struct {
-	ID             string
-	RepoID         string
-	Pattern        string
-	RequirePR      bool
-	AllowForcePush bool
-	RequireSigned  bool
-	CreatedAt      time.Time
+	ID                string
+	RepoID            string
+	Pattern           string
+	RequirePR         bool
+	AllowForcePush    bool
+	RequireSigned     bool
+	RequiredApprovals int
+	CreatedAt         time.Time
 }
 
 type CommitStatus struct {
@@ -250,6 +251,26 @@ type PRComment struct {
 	LineEnd      int       `json:"line_end,omitempty"`
 	Quote        string    `json:"quote,omitempty"` // optional code/row excerpt for display in Conversation timeline
 	CreatedAt    time.Time `json:"created_at"`
+}
+
+type PRReview struct {
+	ID             string    `json:"id"`
+	PRID           string    `json:"pr_id"`
+	ReviewerID     string    `json:"reviewer_id,omitempty"`
+	ReviewerHandle string    `json:"reviewer"`
+	State          string    `json:"state"` // "approved" | "changes_requested" | "commented"
+	Body           string    `json:"body"`
+	SnapshotHash   string    `json:"snapshot_hash,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type WaitlistRequest struct {
+	ID        string     `json:"id"`
+	Email     string     `json:"email"`
+	Note      string     `json:"note"`
+	Status    string     `json:"status"` // "pending" | "invited" | "dismissed"
+	CreatedAt time.Time  `json:"created_at"`
+	InvitedAt *time.Time `json:"invited_at,omitempty"`
 }
 
 type WebhookDelivery struct {

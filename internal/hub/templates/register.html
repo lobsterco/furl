@@ -12,6 +12,7 @@
       </p>
     {{end}}
 
+    {{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
     {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
     {{if .InviteValid}}
@@ -61,5 +62,25 @@
       Already have an account? <a href="/login" style="font-weight:700;text-decoration:underline;">Sign in →</a>
     </div>
   </div>
+
+  {{if and .InviteOnly (not .InviteValid)}}
+    <div id="early-access" class="card" style="margin-top:18px;">
+      <h2 class="display" style="margin:0 0 6px;font-size:20px;">Don't have an invite? Request early access</h2>
+      <p class="muted" style="margin:0 0 14px;font-size:13px;">
+        Join the waitlist and we'll email you an invite when a spot opens up.
+      </p>
+      <form method="POST" action="/waitlist">
+        <div class="form-row">
+          <label class="field-label" for="waitlist-email">Email</label>
+          <input id="waitlist-email" name="email" type="email" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+        <div class="form-row">
+          <label class="field-label" for="waitlist-note">What are you building? (optional)</label>
+          <textarea id="waitlist-note" name="note" rows="2" maxlength="500" placeholder="A quick note for the team (optional)"></textarea>
+        </div>
+        <button type="submit" class="btn btn-accent" style="width:100%;">Request early access</button>
+      </form>
+    </div>
+  {{end}}
 </div>
 {{end}}
