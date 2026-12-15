@@ -9,7 +9,7 @@
       Send private single-use email invites, or generate a shareable invite link for teammates joining the private alpha.
     </p>
 
-    {{if .NewCode}}
+    {{if and .NewCode (not .Flash)}}
       <div class="alert alert-ok">
         <div style="margin-bottom:6px;">New invite link ready to share:</div>
         <div class="cmd-box">
@@ -34,41 +34,44 @@
       </form>
     </details>
 
+    <div style="overflow-x:auto;">
     <table class="tbl">
       <thead>
-        <tr><th>Recipient</th><th>Code</th><th>Note</th><th>Uses</th><th>Status</th><th></th></tr>
+        <tr><th>Recipient</th><th>Note</th><th style="white-space:nowrap;text-align:center;">Uses</th><th style="text-align:center;white-space:nowrap;">Status</th><th></th></tr>
       </thead>
       <tbody>
         {{range .Invites}}
           <tr>
             <td>{{if .TargetHint}}<span class="mono" style="font-size:12.5px;">{{.TargetHint}}</span>{{else}}<span class="muted">Shareable link</span>{{end}}</td>
-            <td class="mono" style="font-weight:700;">{{.Code}}</td>
             <td>{{.Note}}</td>
-            <td class="mono">{{.Uses}} / {{.MaxUses}}</td>
-            <td>
+            <td class="mono" style="white-space:nowrap;text-align:center;">{{.Uses}} / {{.MaxUses}}</td>
+            <td style="text-align:center;white-space:nowrap;">
               {{if .RevokedAt}}<span class="pill pill-coral">revoked</span>
               {{else if ge .Uses .MaxUses}}<span class="pill">used</span>
               {{else}}<span class="pill pill-teal">active</span>{{end}}
             </td>
             <td style="text-align:right;white-space:nowrap;">
-              {{if and (not .RevokedAt) (lt .Uses .MaxUses)}}
-                {{if isEmail .TargetHint}}
-                  <form method="POST" action="/admin/invites/{{.Code}}/resend" style="display:inline;margin:0;">
-                    <button type="submit" class="btn btn-sm btn-primary">Resend</button>
+              <div style="display:inline-flex;gap:6px;justify-content:flex-end;flex-wrap:nowrap;align-items:center;">
+                {{if and (not .RevokedAt) (lt .Uses .MaxUses)}}
+                  {{if isEmail .TargetHint}}
+                    <form method="POST" action="/admin/invites/{{.Code}}/resend" style="display:inline;margin:0;">
+                      <button type="submit" class="btn btn-sm btn-primary">Resend</button>
+                    </form>
+                  {{end}}
+                  <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{$.BaseURL}}/invite/{{.Code}}', this)">Copy Link</button>
+                  <form method="POST" action="/admin/invites/{{.Code}}/revoke" style="display:inline;margin:0;">
+                    <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
                   </form>
                 {{end}}
-                <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{$.BaseURL}}/invite/{{.Code}}', this)">Copy Link</button>
-                <form method="POST" action="/admin/invites/{{.Code}}/revoke" style="display:inline;margin:0;">
-                  <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
-                </form>
-              {{end}}
+              </div>
             </td>
           </tr>
         {{else}}
-          <tr><td colspan="6" class="muted">No invites created yet.</td></tr>
+          <tr><td colspan="5" class="muted">No invites created yet.</td></tr>
         {{end}}
       </tbody>
     </table>
+    </div>
   </div>
 
   <div class="card">
@@ -77,9 +80,10 @@
       Grant or revoke Hub admin permissions for registered users.
     </p>
 
+    <div style="overflow-x:auto;">
     <table class="tbl">
       <thead>
-        <tr><th>Handle</th><th>Email</th><th>Role</th><th>Joined</th><th></th></tr>
+        <tr><th>Handle</th><th>Email</th><th style="text-align:center;white-space:nowrap;">Role</th><th>Joined</th><th></th></tr>
       </thead>
       <tbody>
         {{range .Users}}
@@ -88,21 +92,36 @@
             <td class="muted" style="font-size:12.5px;">
               {{if .Email}}{{.Email}}{{if .EmailVerifiedAt}} <span class="pill pill-teal">verified</span>{{end}}{{else}}—{{end}}
             </td>
-            <td>
-              {{if .IsAdmin}}<span class="pill pill-yellow">admin</span>{{else}}<span class="pill">member</span>{{end}}
+            <td style="text-align:center;white-space:nowrap;">
+              {{if .SuspendedAt}}<span class="pill pill-coral">frozen</span>{{else if .IsAdmin}}<span class="pill pill-yellow">admin</span>{{else}}<span class="pill">member</span>{{end}}
             </td>
             <td class="muted" style="font-size:12px;">{{timeAgo .CreatedAt}}</td>
-            <td style="text-align:right;">
+            <td style="text-align:right;white-space:nowrap;">
               {{if ne .ID $.User.ID}}
-                <form method="POST" action="/admin/users/{{.ID}}/admin" style="display:inline;margin:0;">
-                  {{if .IsAdmin}}
-                    <input type="hidden" name="is_admin" value="false" />
-                    <button type="submit" class="btn btn-sm btn-danger">Remove Admin</button>
-                  {{else}}
-                    <input type="hidden" name="is_admin" value="true" />
-                    <button type="submit" class="btn btn-sm btn-accent">Make Admin</button>
-                  {{end}}
-                </form>
+                <div style="display:inline-flex;gap:6px;justify-content:flex-end;flex-wrap:nowrap;align-items:center;">
+                  <form method="POST" action="/admin/users/{{.ID}}/admin" style="display:inline;margin:0;">
+                    {{if .IsAdmin}}
+                      <input type="hidden" name="is_admin" value="false" />
+                      <button type="submit" class="btn btn-sm btn-danger">Remove Admin</button>
+                    {{else}}
+                      <input type="hidden" name="is_admin" value="true" />
+                      <button type="submit" class="btn btn-sm btn-accent">Make Admin</button>
+                    {{end}}
+                  </form>
+                  <form method="POST" action="/admin/users/{{.ID}}/suspend" style="display:inline;margin:0;">
+                    {{if .SuspendedAt}}
+                      <input type="hidden" name="suspend" value="false" />
+                      <button type="submit" class="btn btn-sm btn-accent">Unfreeze</button>
+                    {{else}}
+                      <input type="hidden" name="suspend" value="true" />
+                      <button type="submit" class="btn btn-sm">Freeze</button>
+                    {{end}}
+                  </form>
+                  <form method="POST" action="/admin/users/{{.ID}}/delete" style="display:inline;margin:0;"
+                    onsubmit="event.preventDefault(); var form = this; furlConfirm({ title: 'Delete @{{.Handle}}?', message: 'This permanently deletes @{{.Handle}}, their sessions, API tokens, and any repositories they own. This cannot be undone.', confirmLabel: 'Delete user', danger: true }).then(function(ok) { if (ok) form.submit(); });">
+                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                  </form>
+                </div>
               {{else}}
                 <span class="muted" style="font-size:12px;">you</span>
               {{end}}
@@ -113,6 +132,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
   </div>
 </div>
 {{end}}

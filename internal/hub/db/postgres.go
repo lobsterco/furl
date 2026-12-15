@@ -225,7 +225,7 @@ func scanUser(row pgx.Row) (*User, error) {
 	)
 	err := row.Scan(
 		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
-		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
+		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy, &u.SuspendedAt,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
@@ -238,7 +238,7 @@ func scanUser(row pgx.Row) (*User, error) {
 	return &u, nil
 }
 
-const userColumns = `id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, created_at, updated_at`
+const userColumns = `id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, suspended_at, created_at, updated_at`
 
 func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id))
@@ -296,6 +296,48 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 
 func (s *Store) SetUserAdmin(ctx context.Context, userID string, isAdmin bool) error {
 	tag, err := s.pool.Exec(ctx, `UPDATE users SET is_admin = $2, updated_at = now() WHERE id = $1`, userID, isAdmin)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetUserSuspended freezes or unfreezes an account. Freezing also revokes all
+// active browser sessions so the user is logged out immediately.
+func (s *Store) SetUserSuspended(ctx context.Context, userID string, suspended bool) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var tag pgconn.CommandTag
+	if suspended {
+		tag, err = tx.Exec(ctx, `UPDATE users SET suspended_at = now(), updated_at = now() WHERE id = $1`, userID)
+	} else {
+		tag, err = tx.Exec(ctx, `UPDATE users SET suspended_at = NULL, updated_at = now() WHERE id = $1`, userID)
+	}
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if suspended {
+		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteUser removes a user row; foreign keys cascade or null out dependent
+// records according to the schema.
+func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
 	if err != nil {
 		return err
 	}
@@ -529,14 +571,21 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash, userID, userAgent 
 }
 
 func (s *Store) GetUserBySessionHash(ctx context.Context, tokenHash string) (*User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `
+	u, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
 		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
-		       u.created_at, u.updated_at
+		       u.suspended_at, u.created_at, u.updated_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.expires_at > now()
 	`, tokenHash))
+	if err != nil {
+		return nil, err
+	}
+	if u.SuspendedAt != nil {
+		return nil, ErrNotFound
+	}
+	return u, nil
 }
 
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
@@ -574,7 +623,7 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
 		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
-		       u.created_at, u.updated_at,
+		       u.suspended_at, u.created_at, u.updated_at,
 		       t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scopes,
 		       t.last_used_at, t.expires_at, t.revoked_at, t.created_at
 		FROM api_tokens t
@@ -584,7 +633,7 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 		  AND (t.expires_at IS NULL OR t.expires_at > now())
 	`, tokenHash).Scan(
 		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
-		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy,
+		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy, &u.SuspendedAt,
 		&u.CreatedAt, &u.UpdatedAt,
 		&tok.ID, &tok.UserID, &tok.Name, &tok.TokenPrefix, &tok.TokenHash, &tok.Scopes,
 		&tok.LastUsedAt, &tok.ExpiresAt, &tok.RevokedAt, &tok.CreatedAt,
@@ -596,6 +645,9 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 	u.PasswordHash = derefString(pwHash)
 	u.GitHubLogin = derefString(ghLogin)
 	u.InvitedBy = derefString(invitedBy)
+	if u.SuspendedAt != nil {
+		return nil, nil, ErrNotFound
+	}
 	_, _ = s.pool.Exec(ctx, `UPDATE api_tokens SET last_used_at = now() WHERE id = $1`, tok.ID)
 	return &u, &tok, nil
 }

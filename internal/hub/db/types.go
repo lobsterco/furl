@@ -72,6 +72,7 @@ type User struct {
 	GitHubLogin     string
 	IsAdmin         bool
 	InvitedBy       string
+	SuspendedAt     *time.Time
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
