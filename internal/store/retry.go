@@ -322,6 +322,17 @@ func (s *RetryStore) Sub(prefix string) (Store, error) {
 	return WithRetry(sub, s.policy), nil
 }
 
+// PrefetchPutURLs forwards to the underlying store when it implements PutPrefetcher.
+func (s *RetryStore) PrefetchPutURLs(ctx context.Context, keys []string) error {
+	pf := AsPutPrefetcher(s.base)
+	if pf == nil {
+		return nil
+	}
+	return s.do(ctx, func(int) error {
+		return pf.PrefetchPutURLs(ctx, keys)
+	})
+}
+
 // PreflightPush forwards to the underlying store when it implements PushPreflighter.
 func (s *RetryStore) PreflightPush(ctx context.Context, branch string, signed bool) error {
 	if pf, ok := s.base.(PushPreflighter); ok {

@@ -20,11 +20,13 @@ import (
 )
 
 const (
-	presignTTL       = 15 * time.Minute
-	maxReposPerUser  = 100
-	maxPackPutBytes  = 32 << 20
-	maxSmallPutBytes = 4 << 20
-	maxCASBytes      = 4 << 20
+	presignTTL           = 15 * time.Minute
+	maxReposPerUser      = 100
+	maxPackPutBytes      = 32 << 20
+	maxSmallPutBytes     = 4 << 20
+	maxCASBytes          = 4 << 20
+	maxSignBatchKeys     = 100
+	maxSignBatchBodySize = 64 << 10
 )
 
 // maxPutBytesForKey caps immutable objects: packs may be up to 32 MiB while
@@ -381,6 +383,113 @@ func (s *Server) handleAPISignPut(w http.ResponseWriter, r *http.Request) {
 			"If-None-Match": "*",
 		},
 	})
+}
+
+// handleAPISignBatch batch-presigns up to 100 immutable object keys in one
+// control-plane round-trip so clients can transfer immutable objects directly
+// to/from blob storage without one presign RTT per key.
+func (s *Server) handleAPISignBatch(w http.ResponseWriter, r *http.Request) {
+	rp, u, role, ok := s.lookupRepoAuth(w, r, "read")
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSignBatchBodySize)
+	var body struct {
+		Op   string   `json:"op"`
+		Keys []string `json:"keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if body.Op != "get" && body.Op != "put" {
+		writeJSONError(w, http.StatusBadRequest, "op must be 'get' or 'put'")
+		return
+	}
+	if len(body.Keys) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "keys required")
+		return
+	}
+	if len(body.Keys) > maxSignBatchKeys {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many keys (max %d)", maxSignBatchKeys))
+		return
+	}
+	if body.Op == "put" {
+		if !roleAtLeast(role, "write") {
+			if u == nil {
+				writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			} else {
+				writeJSONError(w, http.StatusForbidden, "insufficient permissions for repository")
+			}
+			return
+		}
+		if rp.StorageMode == "byobs" {
+			writeJSONError(w, http.StatusForbidden, "connected BYOBS repositories are read-only on this Hub tier")
+			return
+		}
+	}
+	for _, key := range body.Keys {
+		if err := store.ValidateKey(key); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid object key")
+			return
+		}
+		if body.Op == "put" && !isImmutableKey(key) {
+			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed object key")
+			return
+		}
+	}
+	st, err := s.repoStoreFor(r.Context(), rp)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ps, hasPresign := store.AsPresigner(st)
+	exp := time.Now().UTC().Add(presignTTL).Unix()
+	urls := make(map[string]store.PresignedRequest, len(body.Keys))
+	for _, key := range body.Keys {
+		if hasPresign {
+			var (
+				pr  store.PresignedRequest
+				err error
+			)
+			if body.Op == "get" {
+				pr, err = ps.PresignGet(r.Context(), key, presignTTL)
+			} else {
+				pr, err = ps.PresignPutIfAbsent(r.Context(), key, presignTTL)
+			}
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "presign "+body.Op+" failed")
+				return
+			}
+			urls[key] = pr
+			continue
+		}
+		method := http.MethodGet
+		var headers map[string]string
+		if body.Op == "put" {
+			method = http.MethodPut
+			headers = map[string]string{"If-None-Match": "*"}
+		}
+		sig := SignBlobToken(s.secretKey, rp.ID, method, key, exp)
+		q := url.Values{}
+		q.Set("key", key)
+		q.Set("exp", strconv.FormatInt(exp, 10))
+		q.Set("sig", sig)
+		urls[key] = store.PresignedRequest{
+			URL:     fmt.Sprintf("%s/api/v1/repos/%s/%s/objects/blob?%s", s.baseURL(r), url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), q.Encode()),
+			Method:  method,
+			Headers: headers,
+		}
+	}
+	if body.Op == "put" && s.metaCache != nil {
+		for _, key := range body.Keys {
+			if key == "config.json" {
+				s.metaCache.Delete(rp.ID)
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"urls": urls})
 }
 
 // handleAPIBlob serves HMAC-signed fallback GET / Range GET / PUT-if-absent

@@ -15,7 +15,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -655,6 +654,32 @@ func streamEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry,
 	return nil
 }
 
+func isCompactedIndexKey(key string) bool {
+	return strings.HasPrefix(key, "indexes/c-")
+}
+
+// sortIndexInfosForLookup orders indexes for chunk lookup: compacted
+// indexes/c-* objects first (newest LastModified, then largest Size), then
+// small uncompacted .idx objects newest first.
+func sortIndexInfosForLookup(infos []store.ObjectInfo) []store.ObjectInfo {
+	out := append([]store.ObjectInfo(nil), infos...)
+	sort.SliceStable(out, func(i, j int) bool {
+		ci := isCompactedIndexKey(out[i].Key)
+		cj := isCompactedIndexKey(out[j].Key)
+		if ci != cj {
+			return ci
+		}
+		if !out[i].LastModified.Equal(out[j].LastModified) {
+			return out[i].LastModified.After(out[j].LastModified)
+		}
+		if ci && out[i].Size != out[j].Size {
+			return out[i].Size > out[j].Size
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
 func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{}) (map[string]chunk.Location, error) {
 	if len(needed) == 0 {
 		return map[string]chunk.Location{}, nil
@@ -668,67 +693,42 @@ func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{
 		return found, nil
 	}
 
-	var mu sync.Mutex
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(8)
-
-	for _, info := range infos {
-		key := info.Key
-		g.Go(func() error {
-			mu.Lock()
-			done := len(found) == len(needed)
-			mu.Unlock()
-			if done {
-				return nil
-			}
-			rc, _, err := st.Get(gctx, key)
-			if err != nil {
-				return err
-			}
-			data, rerr := io.ReadAll(rc)
-			_ = rc.Close()
-			if rerr != nil {
-				return rerr
-			}
-			idx, err := chunk.ParseIndex(data)
-			if err != nil {
-				return nil
-			}
-			var local []struct {
-				hash string
-				loc  chunk.Location
-			}
-			for _, p := range idx.Packs {
-				for _, c := range p.Chunks {
-					if _, want := needed[c.Hash]; want {
-						local = append(local, struct {
-							hash string
-							loc  chunk.Location
-						}{
-							hash: c.Hash,
-							loc: chunk.Location{
-								PackHash:    p.PackHash,
-								Offset:      c.Offset,
-								StoredLen:   c.StoredLen,
-								RawLen:      c.RawLen,
-								Compression: c.Compression,
-							},
-						})
-					}
+	// Read compacted indexes first and stop as soon as every needed chunk is
+	// located, avoiding hundreds of cold GETs against old uncompacted indexes.
+	for _, info := range sortIndexInfosForLookup(infos) {
+		if len(found) == len(needed) {
+			break
+		}
+		rc, _, err := st.Get(ctx, info.Key)
+		if err != nil {
+			return nil, err
+		}
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		idx, err := chunk.ParseIndex(data)
+		if err != nil {
+			continue
+		}
+		for _, p := range idx.Packs {
+			for _, c := range p.Chunks {
+				if _, want := needed[c.Hash]; !want {
+					continue
+				}
+				if _, exists := found[c.Hash]; exists {
+					continue
+				}
+				found[c.Hash] = chunk.Location{
+					PackHash:    p.PackHash,
+					Offset:      c.Offset,
+					StoredLen:   c.StoredLen,
+					RawLen:      c.RawLen,
+					Compression: c.Compression,
 				}
 			}
-			if len(local) > 0 {
-				mu.Lock()
-				for _, it := range local {
-					found[it.hash] = it.loc
-				}
-				mu.Unlock()
-			}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
+		}
 	}
 	return found, nil
 }
