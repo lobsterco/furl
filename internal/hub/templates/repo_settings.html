@@ -24,8 +24,18 @@
         <input id="default_branch" name="default_branch" type="text" class="mono" value="{{.Repo.DefaultBranch}}" />
       </div>
       <div class="form-row">
-        <label class="field-label" for="webhook_url">Push Webhook URL (optional)</label>
+        <label class="field-label" for="webhook_url">Webhook URL (optional)</label>
         <input id="webhook_url" name="webhook_url" type="url" class="mono" value="{{.Repo.WebhookURL}}" placeholder="https://..." />
+      </div>
+      <div class="form-row">
+        <label class="field-label" for="webhook_secret">Webhook Signing Secret (optional)</label>
+        <input id="webhook_secret" name="webhook_secret" type="password" class="mono" value="" autocomplete="off"
+          placeholder="{{if .Repo.WebhookSecret}}configured — leave blank to keep{{else}}HMAC-SHA256 secret{{end}}" />
+        {{if .Repo.WebhookSecret}}
+          <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
+            <input type="checkbox" name="clear_webhook_secret" style="width:auto;" /> Clear stored webhook secret
+          </label>
+        {{end}}
       </div>
       <button type="submit" class="btn btn-primary btn-sm">Save settings</button>
     </form>
@@ -143,4 +153,53 @@
     {{end}}
   </section>
 </div>
+
+<section class="card" style="margin-top:20px;">
+  <h2 class="display" style="margin:0 0 8px;font-size:20px;">Webhook Deliveries</h2>
+  <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Most recent 20 outbound webhook attempts (signed with <code>X-Furl-Signature-256</code> when a secret is configured).</p>
+  {{if .WebhookDeliveries}}
+    <table class="tbl">
+      <thead>
+        <tr>
+          <th>Event</th>
+          <th>Status</th>
+          <th>Latency</th>
+          <th>Delivered</th>
+          <th>Response / Error</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .WebhookDeliveries}}
+          <tr>
+            <td class="mono" style="font-weight:700;">{{.EventType}}</td>
+            <td>
+              {{if gt .StatusCode 0}}
+                {{if lt .StatusCode 400}}
+                  <span class="pill pill-teal">{{.StatusCode}}</span>
+                {{else}}
+                  <span class="pill pill-coral">{{.StatusCode}}</span>
+                {{end}}
+              {{else}}
+                <span class="pill pill-coral">error</span>
+              {{end}}
+            </td>
+            <td class="mono">{{.DurationMS}}ms</td>
+            <td>{{timeAgo .DeliveredAt}}</td>
+            <td class="mono" style="font-size:12px;">
+              {{if .ErrorText}}{{.ErrorText}}{{else}}{{if .ResponseExcerpt}}{{.ResponseExcerpt}}{{else}}—{{end}}{{end}}
+            </td>
+            <td style="text-align:right;">
+              <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/webhooks/{{.ID}}/replay" style="margin:0;">
+                <button type="submit" class="btn btn-sm btn-accent">Replay</button>
+              </form>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p class="muted" style="font-size:13px;margin:0;">No webhook deliveries yet.</p>
+  {{end}}
+</section>
 {{end}}
