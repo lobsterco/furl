@@ -1,6 +1,6 @@
 -- +goose Up
 ALTER TABLE branch_rules
-    ADD COLUMN required_approvals INTEGER NOT NULL DEFAULT 0;
+    ADD COLUMN required_approvals INTEGER NOT NULL DEFAULT 0 CHECK (required_approvals >= 0);
 
 CREATE TABLE pr_reviews (
     id            TEXT PRIMARY KEY,

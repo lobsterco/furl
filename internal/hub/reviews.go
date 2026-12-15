@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -52,6 +53,13 @@ func summarizePRReviews(reviews []db.PRReview) PRReviewSummary {
 	return summary
 }
 
+// ruleRequiresPR reports whether a branch rule permits direct pushes. A rule
+// with required_approvals > 0 implicitly requires a pull request so direct
+// pushes can never bypass approval gating.
+func ruleRequiresPR(rule db.BranchRule) bool {
+	return rule.RequirePR || rule.RequiredApprovals > 0
+}
+
 func requiredApprovalsForBranch(rules []db.BranchRule, branch string) int {
 	maxApprovals := 0
 	for _, rule := range rules {
@@ -82,7 +90,7 @@ func (s *Server) handleRepoPullReview(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
-	rp, u, _, ok := s.lookupRepoWeb(w, r, "read")
+	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
 		return
 	}
@@ -107,9 +115,15 @@ func (s *Server) handleRepoPullReview(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, prURL+"?err="+url.QueryEscape("Invalid review state"), http.StatusSeeOther)
 		return
 	}
-	if pr.AuthorID == u.ID && state == "approved" {
-		http.Redirect(w, r, prURL+"?err="+url.QueryEscape("You cannot approve your own pull request"), http.StatusSeeOther)
-		return
+	if state == "approved" || state == "changes_requested" {
+		if pr.AuthorID == u.ID {
+			http.Redirect(w, r, prURL+"?err="+url.QueryEscape("You cannot approve or request changes on your own pull request"), http.StatusSeeOther)
+			return
+		}
+		if !roleAtLeast(role, "write") {
+			http.Redirect(w, r, prURL+"?err="+url.QueryEscape("Only collaborators with write access can approve or request changes"), http.StatusSeeOther)
+			return
+		}
 	}
 	body := strings.TrimSpace(r.FormValue("body"))
 	if state == "commented" && body == "" {
@@ -158,15 +172,20 @@ func (s *Server) handleAPIListPullReviews(w http.ResponseWriter, r *http.Request
 	if reviews == nil {
 		reviews = []db.PRReview{}
 	}
+	binding, err := s.db.ListBindingPRReviews(r.Context(), rp.ID, pr.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list pull request reviews")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reviews": reviews,
-		"summary": summarizePRReviews(reviews),
+		"summary": summarizePRReviews(binding),
 	})
 }
 
 // handleAPIAddPullReview records a review verdict through the JSON API.
 func (s *Server) handleAPIAddPullReview(w http.ResponseWriter, r *http.Request) {
-	rp, u, _, ok := s.lookupRepoAuth(w, r, "read")
+	rp, u, role, ok := s.lookupRepoAuth(w, r, "read")
 	if !ok {
 		return
 	}
@@ -198,9 +217,15 @@ func (s *Server) handleAPIAddPullReview(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "state must be approved, changes_requested, or commented")
 		return
 	}
-	if pr.AuthorID == u.ID && state == "approved" {
-		writeJSONError(w, http.StatusForbidden, "You cannot approve your own pull request")
-		return
+	if state == "approved" || state == "changes_requested" {
+		if pr.AuthorID == u.ID {
+			writeJSONError(w, http.StatusForbidden, "You cannot approve or request changes on your own pull request")
+			return
+		}
+		if !roleAtLeast(role, "write") {
+			writeJSONError(w, http.StatusForbidden, "Only collaborators with write access can approve or request changes")
+			return
+		}
 	}
 	commentBody := strings.TrimSpace(body.Body)
 	if state == "commented" && commentBody == "" {
@@ -275,23 +300,23 @@ func (s *Server) handleAdminWaitlistInvite(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape(req.Email+" already has a Hub account"), http.StatusSeeOther)
 		return
 	}
-	inv, err := s.db.CreateInvite(r.Context(), db.Invite{
-		CreatedBy:  u.ID,
-		TargetHint: req.Email,
-		MaxUses:    1,
-	})
+	_, inv, err := s.db.ApproveWaitlistAndCreateInvite(r.Context(), req.ID, u.ID, "")
 	if err != nil {
-		http.Error(w, "could not create invite", http.StatusInternalServerError)
+		if errors.Is(err, db.ErrConflict) {
+			http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Waitlist request is no longer pending"), http.StatusSeeOther)
+			return
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Waitlist request not found"), http.StatusSeeOther)
+			return
+		}
+		http.Error(w, "could not approve waitlist request", http.StatusInternalServerError)
 		return
 	}
 	deliveryFailed := false
 	if err := s.sendInviteEmail(r.Context(), s.baseURL(r), req.Email, u.Handle, inv.Code, ""); err != nil {
 		log.Printf("hub: send waitlist invite email to %s: %v", req.Email, err)
 		deliveryFailed = true
-	}
-	if err := s.db.MarkWaitlistStatus(r.Context(), req.ID, "invited"); err != nil {
-		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Invite created, but could not update waitlist status"), http.StatusSeeOther)
-		return
 	}
 	if deliveryFailed {
 		http.Redirect(w, r, "/admin/invites?new="+url.QueryEscape(inv.Code)+"&err="+url.QueryEscape("Invite created, but email delivery failed"), http.StatusSeeOther)
@@ -311,7 +336,11 @@ func (s *Server) handleAdminWaitlistDismiss(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if err := s.db.MarkWaitlistStatus(r.Context(), id, "dismissed"); err != nil {
+	if err := s.db.MarkWaitlistDismissed(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Waitlist request is no longer pending"), http.StatusSeeOther)
+			return
+		}
 		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Waitlist request not found"), http.StatusSeeOther)
 		return
 	}

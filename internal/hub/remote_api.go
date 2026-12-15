@@ -241,10 +241,10 @@ func (s *Server) handleAPIPreflightPush(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	// Only inspect blob storage for branch existence when a RequirePR rule matches.
+	// Only inspect blob storage for branch existence when a PR-requiring rule matches.
 	needExists := false
 	for _, rule := range matched {
-		if rule.RequirePR {
+		if ruleRequiresPR(rule) {
 			needExists = true
 			break
 		}
@@ -268,7 +268,7 @@ func (s *Server) handleAPIPreflightPush(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	for _, rule := range matched {
-		if rule.RequirePR && branchExists {
+		if ruleRequiresPR(rule) && branchExists {
 			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("branch %q is protected (rule %q): direct pushes are disabled; open a pull request", branch, rule.Pattern))
 			return
 		}
@@ -780,7 +780,7 @@ func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st st
 	}
 
 	for _, rule := range matched {
-		if rule.RequirePR && branchExists {
+		if ruleRequiresPR(rule) && branchExists {
 			return http.StatusForbidden, fmt.Errorf("branch %q is protected (rule %q): direct pushes are disabled; open a pull request", branch, rule.Pattern)
 		}
 		if !rule.AllowForcePush && branchExists && existingRef.Snapshot != incoming.Snapshot {

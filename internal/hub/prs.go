@@ -1396,7 +1396,7 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 	}
 
 	if maxRequiredApprovals > 0 {
-		reviews, rerr := s.db.ListPRReviews(ctx, pr.ID)
+		reviews, rerr := s.db.ListBindingPRReviews(ctx, rp.ID, pr.ID)
 		if rerr != nil {
 			return "", "", "", errors.New("could not verify pull request reviews")
 		}
@@ -2017,7 +2017,8 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	comments, _ := s.db.ListPRComments(r.Context(), pr.ID)
 	reviews, _ := s.db.ListPRReviews(r.Context(), pr.ID)
-	reviewSummary := summarizePRReviews(reviews)
+	bindingReviews, _ := s.db.ListBindingPRReviews(r.Context(), rp.ID, pr.ID)
+	reviewSummary := summarizePRReviews(bindingReviews)
 	requiredApprovals := 0
 	if rules, rerr := s.db.ListBranchRules(r.Context(), rp.ID); rerr == nil {
 		requiredApprovals = requiredApprovalsForBranch(rules, pr.BaseBranch)

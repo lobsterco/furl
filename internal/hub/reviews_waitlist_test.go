@@ -169,7 +169,7 @@ func TestPRReviewsVerdictsAndRequiredApprovals(t *testing.T) {
 	if err := env.pg.UpsertCollaborator(ctx, rp.ID, alice.ID, "write"); err != nil {
 		t.Fatalf("UpsertCollaborator alice: %v", err)
 	}
-	if err := env.pg.UpsertCollaborator(ctx, rp.ID, bob.ID, "read"); err != nil {
+	if err := env.pg.UpsertCollaborator(ctx, rp.ID, bob.ID, "write"); err != nil {
 		t.Fatalf("UpsertCollaborator bob: %v", err)
 	}
 	if _, err := env.pg.UpsertBranchRule(ctx, db.BranchRule{
@@ -289,24 +289,26 @@ func TestPRReviewsVerdictsAndRequiredApprovals(t *testing.T) {
 		t.Fatalf("API merge before approval error = %q, want approval requirement", apiErr.Error)
 	}
 
-	// 2. Self-approval rejected (Web and JSON API), no review persisted.
-	resp, _ = rwPostForm(t, env.client, env.ts.URL, "/taylor/reef/pull/1/reviews", tCookie, nil, url.Values{
-		"state": {"approved"},
-		"body":  {"approving my own work"},
-	})
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("self-approval web = %d, want 303", resp.StatusCode)
-	}
-	if got := rwQueryParam(t, resp, "err"); got != "You cannot approve your own pull request" {
-		t.Fatalf("self-approval web err = %q, want exact self-approval message", got)
-	}
-	resp, raw = rwPostJSON(t, env.client, env.ts.URL, "/api/v1/repos/taylor/reef/pulls/1/reviews", tTok, map[string]string{"state": "approved"})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("self-approval API = %d %s, want 403", resp.StatusCode, raw)
-	}
-	_ = json.Unmarshal(raw, &apiErr)
-	if apiErr.Error != "You cannot approve your own pull request" {
-		t.Fatalf("self-approval API error = %q", apiErr.Error)
+	// 2. Self-approval and self-changes-requested rejected (Web and JSON API), no review persisted.
+	for _, state := range []string{"approved", "changes_requested"} {
+		resp, _ = rwPostForm(t, env.client, env.ts.URL, "/taylor/reef/pull/1/reviews", tCookie, nil, url.Values{
+			"state": {state},
+			"body":  {"reviewing my own work"},
+		})
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("self-%s web = %d, want 303", state, resp.StatusCode)
+		}
+		if got := rwQueryParam(t, resp, "err"); got != "You cannot approve or request changes on your own pull request" {
+			t.Fatalf("self-%s web err = %q, want exact self-review message", state, got)
+		}
+		resp, raw = rwPostJSON(t, env.client, env.ts.URL, "/api/v1/repos/taylor/reef/pulls/1/reviews", tTok, map[string]string{"state": state})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("self-%s API = %d %s, want 403", state, resp.StatusCode, raw)
+		}
+		_ = json.Unmarshal(raw, &apiErr)
+		if apiErr.Error != "You cannot approve or request changes on your own pull request" {
+			t.Fatalf("self-%s API error = %q", state, apiErr.Error)
+		}
 	}
 	reviews, err := env.pg.ListPRReviews(ctx, mustPR(t, env.pg, rp.ID, 1).ID)
 	if err != nil {
@@ -353,14 +355,20 @@ func TestPRReviewsVerdictsAndRequiredApprovals(t *testing.T) {
 		}
 	}
 	if !strings.Contains(html, `<option value="approved">Approve</option>`) {
-		t.Fatalf("non-author review form should offer Approve option")
+		t.Fatalf("non-author write review form should offer Approve option")
+	}
+	if !strings.Contains(html, `<option value="changes_requested">Request changes</option>`) {
+		t.Fatalf("non-author write review form should offer Request changes option")
 	}
 	_, authorHTML := rwGet(t, env.client, env.ts.URL, "/taylor/reef/pull/1", tCookie, "")
 	if strings.Contains(authorHTML, `<option value="approved">Approve</option>`) {
 		t.Fatalf("PR author page should hide Approve option")
 	}
-	if !strings.Contains(authorHTML, `value="changes_requested"`) {
-		t.Fatalf("PR author page should still offer Request changes option")
+	if strings.Contains(authorHTML, `value="changes_requested"`) {
+		t.Fatalf("PR author page should hide Request changes option")
+	}
+	if !strings.Contains(authorHTML, `<option value="commented">Comment</option>`) {
+		t.Fatalf("PR author page should still offer Comment option")
 	}
 
 	resp, _ = rwPostForm(t, env.client, env.ts.URL, "/taylor/reef/pull/1/merge", tCookie, nil, nil)
@@ -454,6 +462,463 @@ func TestPRReviewsVerdictsAndRequiredApprovals(t *testing.T) {
 	pr2, err := env.pg.GetPullRequestByNumber(ctx, rp.ID, 2)
 	if err != nil || pr2.State != "merged" {
 		t.Fatalf("PR #2 after API merge = (%+v, %v), want merged", pr2, err)
+	}
+}
+
+func TestPRReviewsAccessControlAndAuthorDeadlock(t *testing.T) {
+	env := newRWEnv(t, true)
+	ctx := context.Background()
+
+	pwHash, err := hub.HashPassword("password1234")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	taylor, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true})
+	if err != nil {
+		t.Fatalf("CreateUser taylor: %v", err)
+	}
+	alice, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "alice", Email: "alice@example.com", EmailVerified: true, PasswordHash: pwHash})
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "bob", Email: "bob@example.com", EmailVerified: true, PasswordHash: pwHash})
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	eve, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "eve", Email: "eve@example.com", EmailVerified: true, PasswordHash: pwHash})
+	if err != nil {
+		t.Fatalf("CreateUser eve: %v", err)
+	}
+	rp, err := env.pg.CreateRepo(ctx, db.Repo{OwnerID: taylor.ID, Name: "pub", Visibility: "public", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	if err := env.pg.UpsertCollaborator(ctx, rp.ID, alice.ID, "write"); err != nil {
+		t.Fatalf("UpsertCollaborator alice: %v", err)
+	}
+	if err := env.pg.UpsertCollaborator(ctx, rp.ID, bob.ID, "read"); err != nil {
+		t.Fatalf("UpsertCollaborator bob: %v", err)
+	}
+	pr, err := env.pg.CreatePullRequest(ctx, db.PullRequest{
+		RepoID:       rp.ID,
+		Title:        "Auth PR",
+		AuthorID:     alice.ID,
+		HeadBranch:   "feat-auth",
+		BaseBranch:   "main",
+		HeadSnapshot: "snap-head",
+		BaseSnapshot: "snap-base",
+	})
+	if err != nil {
+		t.Fatalf("CreatePullRequest: %v", err)
+	}
+
+	makeToken := func(u *db.User) string {
+		tok, pre, hash := hub.NewAPIToken()
+		if _, err := env.pg.CreateAPIToken(ctx, db.APIToken{UserID: u.ID, Name: "cli", TokenPrefix: pre, TokenHash: hash}); err != nil {
+			t.Fatalf("CreateAPIToken %s: %v", u.Handle, err)
+		}
+		return tok
+	}
+	makeSession := func(u *db.User) *http.Cookie {
+		sess, hash := hub.NewSessionToken()
+		if err := env.pg.CreateSession(ctx, hash, u.ID, "test", time.Now().Add(24*time.Hour)); err != nil {
+			t.Fatalf("CreateSession %s: %v", u.Handle, err)
+		}
+		return &http.Cookie{Name: "furl_hub_session", Value: sess}
+	}
+	aTok := makeToken(alice)
+	bTok := makeToken(bob)
+	eTok := makeToken(eve)
+	aCookie := makeSession(alice)
+	bCookie := makeSession(bob)
+
+	reviewsPath := fmt.Sprintf("/api/v1/repos/taylor/pub/pulls/%d/reviews", pr.Number)
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+
+	// Read-only collaborator may comment, but cannot approve or request changes.
+	for _, state := range []string{"approved", "changes_requested"} {
+		resp, raw := rwPostJSON(t, env.client, env.ts.URL, reviewsPath, bTok, map[string]string{"state": state, "body": "nope"})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("read-only bob %s = %d %s, want 403", state, resp.StatusCode, raw)
+		}
+	}
+	resp, raw := rwPostJSON(t, env.client, env.ts.URL, reviewsPath, bTok, map[string]string{"state": "commented", "body": "just a note"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("read-only bob commented = %d %s, want 201", resp.StatusCode, raw)
+	}
+
+	// Public-repo non-collaborator (effective read) is likewise rejected from binding verdicts.
+	for _, state := range []string{"approved", "changes_requested"} {
+		resp, raw := rwPostJSON(t, env.client, env.ts.URL, reviewsPath, eTok, map[string]string{"state": state, "body": "nope"})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("public non-collaborator eve %s = %d %s, want 403", state, resp.StatusCode, raw)
+		}
+	}
+
+	// PR author cannot approve or request changes (prevents self-deadlock).
+	for _, state := range []string{"approved", "changes_requested"} {
+		resp, raw := rwPostJSON(t, env.client, env.ts.URL, reviewsPath, aTok, map[string]string{"state": state})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("PR author %s API = %d %s, want 403", state, resp.StatusCode, raw)
+		}
+		if err := json.Unmarshal(raw, &apiErr); err != nil || apiErr.Error != "You cannot approve or request changes on your own pull request" {
+			t.Fatalf("PR author %s API error = %q (err=%v)", state, apiErr.Error, err)
+		}
+		resp, _ = rwPostForm(t, env.client, env.ts.URL, fmt.Sprintf("/taylor/pub/pull/%d/reviews", pr.Number), aCookie, nil, url.Values{
+			"state": {state},
+			"body":  {"self review"},
+		})
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("PR author %s web = %d, want 303", state, resp.StatusCode)
+		}
+		if got := rwQueryParam(t, resp, "err"); got != "You cannot approve or request changes on your own pull request" {
+			t.Fatalf("PR author %s web err = %q", state, got)
+		}
+	}
+
+	// Read-only web submit is rejected with a clear error.
+	for _, state := range []string{"approved", "changes_requested"} {
+		resp, _ = rwPostForm(t, env.client, env.ts.URL, fmt.Sprintf("/taylor/pub/pull/%d/reviews", pr.Number), bCookie, nil, url.Values{
+			"state": {state},
+			"body":  {"nope"},
+		})
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("read-only bob web %s = %d, want 303", state, resp.StatusCode)
+		}
+		if got := rwQueryParam(t, resp, "err"); got != "Only collaborators with write access can approve or request changes" {
+			t.Fatalf("read-only bob web %s err = %q", state, got)
+		}
+	}
+
+	// Only the commented review persisted.
+	all, err := env.pg.ListPRReviews(ctx, pr.ID)
+	if err != nil {
+		t.Fatalf("ListPRReviews: %v", err)
+	}
+	if len(all) != 1 || all[0].State != "commented" {
+		t.Fatalf("reviews after rejected attempts = %+v, want single commented review", all)
+	}
+	binding, err := env.pg.ListBindingPRReviews(ctx, rp.ID, pr.ID)
+	if err != nil {
+		t.Fatalf("ListBindingPRReviews: %v", err)
+	}
+	if len(binding) != 0 {
+		t.Fatalf("binding reviews = %+v, want 0", binding)
+	}
+
+	// Review form hides binding options for read-only viewers and the PR author.
+	for _, tc := range []struct {
+		name   string
+		cookie *http.Cookie
+	}{
+		{"read-only bob", bCookie},
+		{"author alice", aCookie},
+	} {
+		resp, html := rwGet(t, env.client, env.ts.URL, fmt.Sprintf("/taylor/pub/pull/%d", pr.Number), tc.cookie, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET pull as %s = %d, want 200", tc.name, resp.StatusCode)
+		}
+		if strings.Contains(html, `<option value="approved">`) {
+			t.Fatalf("%s page should hide Approve option", tc.name)
+		}
+		if strings.Contains(html, `value="changes_requested"`) {
+			t.Fatalf("%s page should hide Request changes option", tc.name)
+		}
+		if !strings.Contains(html, `<option value="commented">Comment</option>`) {
+			t.Fatalf("%s page should still offer Comment option", tc.name)
+		}
+	}
+}
+
+func TestPRReviewsDemotionAndSuspendedReviewersNoLongerCount(t *testing.T) {
+	env := newRWEnv(t, true)
+	ctx := context.Background()
+
+	pwHash, err := hub.HashPassword("password1234")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	taylor, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true})
+	if err != nil {
+		t.Fatalf("CreateUser taylor: %v", err)
+	}
+	users := map[string]*db.User{"taylor": taylor}
+	for _, handle := range []string{"alice", "bob", "carol", "dave"} {
+		u, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: handle, Email: handle + "@example.com", EmailVerified: true, PasswordHash: pwHash})
+		if err != nil {
+			t.Fatalf("CreateUser %s: %v", handle, err)
+		}
+		users[handle] = u
+	}
+	rp, err := env.pg.CreateRepo(ctx, db.Repo{OwnerID: taylor.ID, Name: "gate", Visibility: "private", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	for _, handle := range []string{"alice", "bob", "carol", "dave"} {
+		if err := env.pg.UpsertCollaborator(ctx, rp.ID, users[handle].ID, "write"); err != nil {
+			t.Fatalf("UpsertCollaborator %s: %v", handle, err)
+		}
+	}
+	if _, err := env.pg.UpsertBranchRule(ctx, db.BranchRule{
+		RepoID:            rp.ID,
+		Pattern:           "main",
+		RequirePR:         true,
+		RequiredApprovals: 2,
+	}); err != nil {
+		t.Fatalf("UpsertBranchRule: %v", err)
+	}
+
+	makeToken := func(u *db.User) string {
+		tok, pre, hash := hub.NewAPIToken()
+		if _, err := env.pg.CreateAPIToken(ctx, db.APIToken{UserID: u.ID, Name: "cli", TokenPrefix: pre, TokenHash: hash}); err != nil {
+			t.Fatalf("CreateAPIToken %s: %v", u.Handle, err)
+		}
+		return tok
+	}
+	tokens := map[string]string{}
+	for _, handle := range []string{"taylor", "alice", "bob", "carol", "dave"} {
+		tokens[handle] = makeToken(users[handle])
+	}
+
+	t.Setenv("FURL_HUB_TOKEN", tokens["taylor"])
+	dir := filepath.Join(t.TempDir(), "gate")
+	r, err := repo.Init(dir, env.ts.URL+"/taylor/gate", "", false)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Gate\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if _, err := r.Commit(ctx, "initial", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit main: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push main: %v", err)
+	}
+	if _, err := r.Fork(ctx, "feat-gate", "main", "", true, view.FullSpec()); err != nil {
+		t.Fatalf("Fork feat-gate: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gate.txt"), []byte("gate\n"), 0o644); err != nil {
+		t.Fatalf("write gate.txt: %v", err)
+	}
+	if _, err := r.Commit(ctx, "gate", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit feat-gate: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push feat-gate: %v", err)
+	}
+	resp, raw := rwPostJSON(t, env.client, env.ts.URL, "/api/v1/repos/taylor/gate/pulls", tokens["taylor"], map[string]string{
+		"title":       "Gate PR",
+		"head_branch": "feat-gate",
+		"base_branch": "main",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create PR = %d %s, want 201", resp.StatusCode, raw)
+	}
+	pr := mustPR(t, env.pg, rp.ID, 1)
+
+	reviewsURL := fmt.Sprintf("/api/v1/repos/taylor/gate/pulls/%d/reviews", pr.Number)
+	mergeURL := fmt.Sprintf("/api/v1/repos/taylor/gate/pulls/%d/merge", pr.Number)
+	postReview := func(handle, state string) {
+		t.Helper()
+		resp, raw := rwPostJSON(t, env.client, env.ts.URL, reviewsURL, tokens[handle], map[string]string{"state": state, "body": "verdict"})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s review %s = %d %s, want 201", handle, state, resp.StatusCode, raw)
+		}
+	}
+	getSummary := func() hub.PRReviewSummary {
+		t.Helper()
+		resp, body := rwGet(t, env.client, env.ts.URL, reviewsURL, nil, tokens["taylor"])
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET reviews = %d %s, want 200", resp.StatusCode, body)
+		}
+		var out struct {
+			Summary hub.PRReviewSummary `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(body), &out); err != nil {
+			t.Fatalf("decode reviews summary: %v", err)
+		}
+		return out.Summary
+	}
+	mergeErr := func() string {
+		t.Helper()
+		resp, raw := rwPostJSON(t, env.client, env.ts.URL, mergeURL, tokens["taylor"], nil)
+		if resp.StatusCode == http.StatusOK {
+			return ""
+		}
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("merge = %d %s, want 200 or 400", resp.StatusCode, raw)
+		}
+		var out struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		return out.Error
+	}
+
+	// Two write collaborators approve.
+	postReview("bob", "approved")
+	postReview("carol", "approved")
+	if got := getSummary(); got.ApprovedCount != 2 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary after 2 approvals = %+v, want 2 approved", got)
+	}
+
+	// Removing carol immediately drops her approval from the merge tally.
+	if err := env.pg.RemoveCollaborator(ctx, rp.ID, users["carol"].ID); err != nil {
+		t.Fatalf("RemoveCollaborator carol: %v", err)
+	}
+	if got := getSummary(); got.ApprovedCount != 1 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary after removing carol = %+v, want 1 approved", got)
+	}
+	if errMsg := mergeErr(); !strings.Contains(errMsg, "requires 2 approval(s) (have 1)") {
+		t.Fatalf("merge after removing carol err = %q, want requires 2 (have 1)", errMsg)
+	}
+
+	// Re-adding carol and re-approving restores the second approval.
+	if err := env.pg.UpsertCollaborator(ctx, rp.ID, users["carol"].ID, "write"); err != nil {
+		t.Fatalf("UpsertCollaborator carol: %v", err)
+	}
+	postReview("carol", "approved")
+	if got := getSummary(); got.ApprovedCount != 2 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary after re-approval = %+v, want 2 approved", got)
+	}
+
+	// bob requests changes -> blocks merge while he is an active collaborator.
+	postReview("bob", "changes_requested")
+	if got := getSummary(); got.ApprovedCount != 1 || got.ChangesRequestedCount != 1 {
+		t.Fatalf("summary after bob changes_requested = %+v, want 1 approved / 1 changes requested", got)
+	}
+	if errMsg := mergeErr(); errMsg != "cannot merge while changes are requested" {
+		t.Fatalf("merge while active changes_requested err = %q", errMsg)
+	}
+
+	// Suspending bob drops his changes_requested immediately (no longer blocking) and his verdict stops counting.
+	if err := env.pg.SetUserSuspended(ctx, users["bob"].ID, true); err != nil {
+		t.Fatalf("SetUserSuspended bob: %v", err)
+	}
+	if got := getSummary(); got.ApprovedCount != 1 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary after suspending bob = %+v, want 1 approved / 0 changes requested", got)
+	}
+	if errMsg := mergeErr(); !strings.Contains(errMsg, "requires 2 approval(s) (have 1)") {
+		t.Fatalf("merge after suspending bob err = %q, want requires 2 (have 1)", errMsg)
+	}
+
+	// A suspended collaborator's prior approval also stops counting on merge.
+	postReview("dave", "approved")
+	if got := getSummary(); got.ApprovedCount != 2 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary with dave approved = %+v, want 2 approved", got)
+	}
+	if err := env.pg.SetUserSuspended(ctx, users["dave"].ID, true); err != nil {
+		t.Fatalf("SetUserSuspended dave: %v", err)
+	}
+	if got := getSummary(); got.ApprovedCount != 1 || got.ChangesRequestedCount != 0 {
+		t.Fatalf("summary after suspending dave = %+v, want 1 approved", got)
+	}
+	if errMsg := mergeErr(); !strings.Contains(errMsg, "requires 2 approval(s) (have 1)") {
+		t.Fatalf("merge after suspending dave err = %q, want requires 2 (have 1)", errMsg)
+	}
+
+	// A new active write approval satisfies the requirement and merge succeeds.
+	postReview("alice", "approved")
+	if errMsg := mergeErr(); errMsg != "" {
+		t.Fatalf("merge after alice approval err = %q, want success", errMsg)
+	}
+	done := mustPR(t, env.pg, rp.ID, 1)
+	if done.State != "merged" {
+		t.Fatalf("PR state = %q, want merged", done.State)
+	}
+}
+
+func TestPRReviewsRequiredApprovalsBlockDirectPush(t *testing.T) {
+	env := newRWEnv(t, true)
+	ctx := context.Background()
+
+	pwHash, err := hub.HashPassword("password1234")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	taylor, err := env.pg.CreateUser(ctx, db.CreateUserParams{Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true})
+	if err != nil {
+		t.Fatalf("CreateUser taylor: %v", err)
+	}
+	rp, err := env.pg.CreateRepo(ctx, db.Repo{OwnerID: taylor.ID, Name: "prot", Visibility: "private", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	tTok, tPre, tHash := hub.NewAPIToken()
+	if _, err := env.pg.CreateAPIToken(ctx, db.APIToken{UserID: taylor.ID, Name: "cli", TokenPrefix: tPre, TokenHash: tHash}); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	sess, sessHash := hub.NewSessionToken()
+	if err := env.pg.CreateSession(ctx, sessHash, taylor.ID, "test", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cookie := &http.Cookie{Name: "furl_hub_session", Value: sess}
+
+	t.Setenv("FURL_HUB_TOKEN", tTok)
+	dir := filepath.Join(t.TempDir(), "prot")
+	r, err := repo.Init(dir, env.ts.URL+"/taylor/prot", "", false)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Prot\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if _, err := r.Commit(ctx, "initial", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit main: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push main: %v", err)
+	}
+
+	// A rule with required_approvals > 0 but require_pr=false must still block direct pushes.
+	if _, err := env.pg.UpsertBranchRule(ctx, db.BranchRule{
+		RepoID:            rp.ID,
+		Pattern:           "main",
+		RequirePR:         false,
+		RequiredApprovals: 1,
+	}); err != nil {
+		t.Fatalf("UpsertBranchRule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "more.txt"), []byte("more\n"), 0o644); err != nil {
+		t.Fatalf("write more.txt: %v", err)
+	}
+	if _, err := r.Commit(ctx, "direct change", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit direct change: %v", err)
+	}
+	if err := r.Push(ctx); err == nil {
+		t.Fatalf("direct push to branch with required_approvals>0 succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "direct pushes are disabled") {
+		t.Fatalf("direct push error = %v, want direct pushes are disabled", err)
+	}
+
+	// Adding a branch rule via the web form with required_approvals > 0 automatically sets require_pr.
+	resp, _ := rwPostForm(t, env.client, env.ts.URL, "/taylor/prot/settings/branches", cookie, nil, url.Values{
+		"pattern":            {"release/*"},
+		"required_approvals": {"1"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST settings/branches = %d, want 303", resp.StatusCode)
+	}
+	rules, err := env.pg.ListBranchRules(ctx, rp.ID)
+	if err != nil {
+		t.Fatalf("ListBranchRules: %v", err)
+	}
+	found := false
+	for _, rule := range rules {
+		if rule.Pattern == "release/*" {
+			found = true
+			if !rule.RequirePR || rule.RequiredApprovals != 1 {
+				t.Fatalf("saved rule = %+v, want RequirePR=true RequiredApprovals=1", rule)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("release/* rule not saved; rules = %+v", rules)
 	}
 }
 
@@ -603,6 +1068,38 @@ func TestWaitlistRequestsAndAdminOneClickInvite(t *testing.T) {
 	}
 	if !strings.Contains(sent.Text, "/invite/"+invites[0].Code) {
 		t.Fatalf("invite email missing invite link /invite/%s:\n%s", invites[0].Code, sent.Text)
+	}
+
+	// Repeated approve / dismiss-after-invite are rejected and never mint duplicate invites or overwrite 'invited'.
+	resp, _ = rwPostForm(t, env.client, env.ts.URL, "/admin/waitlist/"+first.ID+"/invite", adminCookie, nil, nil)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("second POST waitlist approve = %d, want 303", resp.StatusCode)
+	}
+	if got := rwQueryParam(t, resp, "err"); !strings.Contains(got, "no longer pending") {
+		t.Fatalf("second waitlist approve err = %q, want no longer pending", got)
+	}
+	resp, _ = rwPostForm(t, env.client, env.ts.URL, "/admin/waitlist/"+first.ID+"/dismiss", adminCookie, nil, nil)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("dismiss after invite = %d, want 303", resp.StatusCode)
+	}
+	if got := rwQueryParam(t, resp, "err"); !strings.Contains(got, "no longer pending") {
+		t.Fatalf("dismiss after invite err = %q, want no longer pending", got)
+	}
+	if _, _, err := env.pg.ApproveWaitlistAndCreateInvite(ctx, first.ID, admin.ID, ""); err != db.ErrConflict {
+		t.Fatalf("ApproveWaitlistAndCreateInvite on invited row err = %v, want ErrConflict", err)
+	}
+	if err := env.pg.MarkWaitlistDismissed(ctx, first.ID); err != db.ErrConflict {
+		t.Fatalf("MarkWaitlistDismissed on invited row err = %v, want ErrConflict", err)
+	}
+	if invites, _ := env.pg.ListInvites(ctx); len(invites) != 1 {
+		t.Fatalf("re-approve minted duplicate invites; invites = %d", len(invites))
+	}
+	if env.mailer.count() != 1 {
+		t.Fatalf("re-approve sent extra email; count = %d", env.mailer.count())
+	}
+	stillInvited, err := env.pg.GetWaitlistRequest(ctx, first.ID)
+	if err != nil || stillInvited.Status != "invited" {
+		t.Fatalf("waitlist row after stale dismiss = (%+v, %v), want invited", stillInvited, err)
 	}
 
 	// Approved request leaves the pending waitlist controls.

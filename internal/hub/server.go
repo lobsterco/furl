@@ -1296,10 +1296,11 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 	if requiredApprovals > 10 {
 		requiredApprovals = 10
 	}
+	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0
 	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
 		RepoID:            rp.ID,
 		Pattern:           pattern,
-		RequirePR:         r.FormValue("require_pr") == "on",
+		RequirePR:         requirePR,
 		AllowForcePush:    r.FormValue("allow_force_push") == "on",
 		RequireSigned:     r.FormValue("require_signed") == "on",
 		RequiredApprovals: requiredApprovals,

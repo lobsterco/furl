@@ -190,8 +190,8 @@
             <div class="form-row" style="margin-bottom:8px;">
               <label class="field-label" for="review-state" style="font-size:11px;">Review verdict</label>
               <select id="review-state" name="state" style="font-size:12.5px;padding:6px 8px;">
-                {{if not $isAuthor}}<option value="approved">Approve</option>{{end}}
-                <option value="changes_requested">Request changes</option>
+                {{if and (not $isAuthor) .CanWrite}}<option value="approved">Approve</option>{{end}}
+                {{if and (not $isAuthor) .CanWrite}}<option value="changes_requested">Request changes</option>{{end}}
                 <option value="commented">Comment</option>
               </select>
             </div>
