@@ -55,9 +55,10 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
     ]}
   ]
 }`
-	_, err = extraRB.Commit(ctx, "main", team.Owner, "add jsonl and hostile notebook", nil, seed.FileTree{}.
+	_, err = extraRB.Commit(ctx, "main", team.Owner, "add jsonl, hostile notebook, and spoofed pdf", nil, seed.FileTree{}.
 		SetString("events.jsonl", "{\"id\":1,\"kind\":\"push\",\"ok\":true}\n{\"id\":2,\"kind\":\"merge\",\"ok\":true}\n").
-		SetString("hostile.ipynb", hostileNB))
+		SetString("hostile.ipynb", hostileNB).
+		SetString("spoofed.pdf", "<html><script>alert('pdf-xss')</script></html>"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +155,23 @@ func TestRichBlobViewersAcrossAllFormatsAndXSSSafety(t *testing.T) {
 		if tc.wantCDPre != "" && !strings.HasPrefix(cd, tc.wantCDPre) {
 			t.Fatalf("GET %s Content-Disposition = %q, want prefix %q", tc.path, cd, tc.wantCDPre)
 		}
+	}
+
+	// Verify spoofed non-%PDF- file named .pdf NEVER renders an iframe on /blob/
+	// and falls back to attachment + application/octet-stream + sandbox CSP on /raw/.
+	spoofBlob, _ := getPage("/taylor/viewer-edge/blob/main/spoofed.pdf")
+	if strings.Contains(spoofBlob, "<iframe") {
+		t.Fatalf("spoofed.pdf blob page must not render an <iframe>!")
+	}
+	_, spoofRawHdr := getPage("/taylor/viewer-edge/raw/main/spoofed.pdf")
+	if ct := spoofRawHdr.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("spoofed.pdf /raw/ Content-Type = %q, want application/octet-stream", ct)
+	}
+	if cd := spoofRawHdr.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("spoofed.pdf /raw/ Content-Disposition = %q, want attachment", cd)
+	}
+	if csp := spoofRawHdr.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("spoofed.pdf /raw/ CSP = %q, want sandbox", csp)
 	}
 
 	// Verify /raw/ Content-Types + strict sandbox CSP for SVG & WAV!

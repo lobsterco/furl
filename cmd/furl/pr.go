@@ -225,7 +225,9 @@ func printJSONData(data []byte) error {
 func cmdHub(args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
-			return cmdHub([]string{args[1], "--help"})
+			next := append([]string{}, args[1:]...)
+			next = append(next, "--help")
+			return cmdHub(next)
 		}
 		printCommandHelpTo(os.Stdout, "hub")
 		return nil

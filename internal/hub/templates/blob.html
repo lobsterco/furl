@@ -173,7 +173,7 @@
           </div>
         {{end}}
       {{else if eq .View.Kind "pdf"}}
-        {{if .View.Lines}}
+        {{if and .View.PDFReady .View.Lines}}
           <div class="blob-tabs">
             <button type="button" id="pdf-tab-doc" class="blob-tab-btn active" onclick="switchBlobPane('pdf-doc','pdf-text',this)">Document</button>
             <button type="button" id="pdf-tab-text" class="blob-tab-btn" onclick="switchBlobPane('pdf-text','pdf-doc',this)">Extracted Text</button>
@@ -432,10 +432,16 @@
         {{end}}
       </div>
     {{end}}
-    <div id="pdf-doc" style="background:#525659;">
-      <iframe src="{{.RawURL}}" title="{{.Entry.Path}}" style="width:100%;height:76vh;border:none;display:block;background:#525659;"></iframe>
-    </div>
-    {{if .View.Lines}}
+    {{if .View.PDFReady}}
+      <div id="pdf-doc" style="background:#525659;">
+        <iframe src="{{.RawURL}}" title="{{.Entry.Path}}" style="width:100%;height:76vh;border:none;display:block;background:#525659;"></iframe>
+      </div>
+    {{else}}
+      <div style="padding:24px;text-align:center;" class="muted">
+        In-browser PDF preview is unavailable for this file — run <code>furl fetch {{.Entry.Path}}</code> or <a href="{{.RawURL}}?download=1" style="text-decoration:underline;font-weight:700;">download file</a>.
+      </div>
+    {{end}}
+    {{if and .View.PDFReady .View.Lines}}
       <div id="pdf-text" style="display:none;">
         <div style="padding:8px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.16);font-size:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;" class="muted">
           <strong style="text-transform:uppercase;font-size:11.5px;">Extracted PDF Text</strong>
@@ -661,9 +667,16 @@
         var src = el.querySelector('td.code-src');
         out.push(src ? src.textContent : '');
       } else if (kind === 'C') {
-        var pre = el.querySelector('pre.code');
-        var md = el.querySelector('.md-body');
-        out.push(pre ? pre.textContent : (md ? md.textContent.trim() : ''));
+        var codeCells = el.querySelectorAll('.nb-code-wrap td.code-src');
+        if (codeCells.length) {
+          var srcLines = [];
+          for (var j = 0; j < codeCells.length; j++) srcLines.push(codeCells[j].textContent);
+          out.push(srcLines.join('\n'));
+        } else {
+          var md = el.querySelector('.md-body');
+          var pre = el.querySelector('pre.code');
+          out.push(md ? md.textContent.trim() : (pre ? pre.textContent : ''));
+        }
       } else {
         var cells = el.querySelectorAll('td:not(.row-ln)');
         var vals = [];

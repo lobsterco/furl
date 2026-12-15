@@ -102,8 +102,9 @@ type BlobView struct {
 	Cells []NotebookCellView
 
 	// PDF
-	PDFMeta []KVBadge
-	PDFText string
+	PDFReady bool
+	PDFMeta  []KVBadge
+	PDFText  string
 
 	// Archives (ZIP, tar.gz, tgz)
 	ArchiveEntries    []ArchiveEntryView
@@ -1256,6 +1257,7 @@ func buildPDFView(ctx context.Context, st store.Store, entry manifest.Entry) *Bl
 		v.Warning = "Could not parse PDF preview."
 		return v
 	}
+	v.PDFReady = true
 	ver := "1.x"
 	if m := hubPDFVersionRE.FindSubmatch(raw[:min(64, len(raw))]); len(m) == 2 {
 		ver = string(m[1])

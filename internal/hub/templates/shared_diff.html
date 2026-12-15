@@ -390,6 +390,7 @@
         if (form.requestSubmit) form.requestSubmit();
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onCancel();
       }
     });

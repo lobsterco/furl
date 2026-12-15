@@ -68,8 +68,11 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr" || rest[0] == "hub") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
+			if rest[0] == "hub" && rest[1] == "pr" && len(rest) > 2 && !isHelpArg(rest[2]) {
+				target = append(target, rest[2])
+			}
 		}
 		target = append(target, "--help")
 		return handleHelpErr(run(target))
