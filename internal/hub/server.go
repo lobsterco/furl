@@ -538,12 +538,16 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		starredRepos, _ = s.db.ListStarredRepos(r.Context(), u.ID)
 	}
 	publicRepos, _ = s.db.ListPublicRepos(r.Context(), 30)
+	base := s.baseURL(r)
 	s.render(w, r, "home.html", map[string]any{
-		"Title":        "furl hub",
-		"MyRepos":      myRepos,
-		"StarredRepos": starredRepos,
-		"PublicRepos":  publicRepos,
-		"InviteOnly":   s.cfg.InviteOnly,
+		"Title":         "furl hub",
+		"OGTitle":       "furl hub",
+		"OGDescription": "Blob-native version control for code, datasets, and ML workspaces.",
+		"OGImage":       base + "/og/home.png",
+		"MyRepos":       myRepos,
+		"StarredRepos":  starredRepos,
+		"PublicRepos":   publicRepos,
+		"InviteOnly":    s.cfg.InviteOnly,
 	})
 }
 

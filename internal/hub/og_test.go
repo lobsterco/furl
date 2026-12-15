@@ -116,6 +116,14 @@ func TestRenderOGPNGVariantsAndConcurrentSafety(t *testing.T) {
 				Footer: "hub.furl.sh/lobsterco/furl-datasets",
 			},
 		},
+		{
+			name: "hub-home",
+			spec: hubHomeOGSpec("hub.furl.sh"),
+		},
+		{
+			name: "web-home",
+			spec: webHomeOGSpec(),
+		},
 	}
 
 	// Verify concurrent rendering is completely race-free and produces valid 1200x630 PNGs.

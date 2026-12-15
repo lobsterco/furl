@@ -117,6 +117,8 @@ type ogPreviewRow struct {
 }
 
 type ogCardSpec struct {
+	BrandPrefix    string // defaults to "hub.furl"
+	BrandSuffix    string // defaults to ".sh"
 	Kicker         string
 	KickerBG       color.RGBA // defaults to ogTeal when A == 0
 	KickerFG       color.RGBA // defaults to ogNavy when A == 0
@@ -237,10 +239,16 @@ func renderOGPNG(spec ogCardSpec) ([]byte, error) {
 	drawBrutalistBox(img, 54, 44, 54, 54, 12, 4, 3, ogYellow, ogNavy)
 	drawSailboatMark(img, 61, 50, 40)
 
+	brandPrefix := spec.BrandPrefix
+	brandSuffix := spec.BrandSuffix
+	if brandPrefix == "" && brandSuffix == "" {
+		brandPrefix = "hub.furl"
+		brandSuffix = ".sh"
+	}
 	brandX := 124
 	brandY := 81
-	brandX = drawTTText(img, faces.brandTitle, brandX, brandY, "hub.furl", ogNavy)
-	drawTTText(img, faces.brandTitle, brandX, brandY, ".sh", ogCoral)
+	brandX = drawTTText(img, faces.brandTitle, brandX, brandY, brandPrefix, ogNavy)
+	drawTTText(img, faces.brandTitle, brandX, brandY, brandSuffix, ogCoral)
 
 	// Right-aligned header badges (secondary CI pill + primary kicker pill).
 	rightCursor := ogWidth - 54
@@ -1084,4 +1092,80 @@ func ogChangeBadge(status string) (badge string, bg, fg color.RGBA) {
 	default:
 		return "M", ogYellow, ogNavy
 	}
+}
+
+func hubHomeOGSpec(host string) ogCardSpec {
+	if strings.TrimSpace(host) == "" {
+		host = "hub.furl.sh"
+	}
+	return ogCardSpec{
+		BrandPrefix: "hub.furl",
+		BrandSuffix: ".sh",
+		Kicker:      "BLOB-NATIVE VCS HUB",
+		KickerBG:    ogYellow,
+		KickerFG:    ogNavy,
+		Eyebrow:     "Apache-2.0 · Direct to S3 / R2 / GCS",
+		Title:       "Version control for code, datasets & ML workspaces",
+		Description: "Object-storage-native repositories, semantic PR diffs across 16 formats, and manifest-only 3-way web merge.",
+		Pills: []ogPill{
+			{Text: "S3 · R2 · GCS", BG: ogSky, FG: ogNavy},
+			{Text: "Semantic PRs", BG: ogTeal, FG: ogNavy},
+			{Text: "Zero Git LFS", BG: ogCreamDark, FG: ogNavy},
+		},
+		PreviewTitle: "MULTIMODAL DIFFS",
+		PreviewRows: []ogPreviewRow{
+			{Badge: "M", BadgeBG: ogYellow, Path: "models/weights.safetensors", Meta: "TENSORS"},
+			{Badge: "M", BadgeBG: ogYellow, Path: "data/eval_metrics.parquet", Meta: "PARQUET"},
+			{Badge: "A", BadgeBG: ogTeal, Path: "notebooks/ablation.ipynb", Meta: "IPYNB"},
+			{Badge: "M", BadgeBG: ogYellow, Path: "audio/sample_48khz.wav", Meta: "AUDIO"},
+			{Badge: "M", BadgeBG: ogYellow, Path: "plots/loss_curve.png", Meta: "IMAGE"},
+			{Badge: "A", BadgeBG: ogTeal, Path: "store/index.sqlite", Meta: "SQLITE"},
+		},
+		PreviewMore: "Presigned direct I/O · Manifest-only merge",
+		Footer:      host,
+		FooterRight: "furl.sh",
+	}
+}
+
+func webHomeOGSpec() ogCardSpec {
+	return ogCardSpec{
+		BrandPrefix: "furl",
+		BrandSuffix: ".sh",
+		Kicker:      "BLOB-NATIVE VCS",
+		KickerBG:    ogTeal,
+		KickerFG:    ogNavy,
+		Eyebrow:     "Apache-2.0 · Single Zero-CGo Binary",
+		Title:       "Git-like workspaces backed directly by S3, R2, or GCS",
+		Description: "Any file size works natively with FastCDC packs, sparse views, age/SSH encryption, and semantic diffs.",
+		Pills: []ogPill{
+			{Text: "S3 · R2 · GCS", BG: ogYellow, FG: ogNavy},
+			{Text: "Sparse views", BG: ogSky, FG: ogNavy},
+			{Text: "age encryption", BG: ogCreamDark, FG: ogNavy},
+		},
+		PreviewTitle: "WORKSPACE SNAPSHOT",
+		PreviewRows: []ogPreviewRow{
+			{Badge: "M", BadgeBG: ogYellow, Path: "models/lora_v2.safetensors", Meta: "TENSORS"},
+			{Badge: "M", BadgeBG: ogYellow, Path: "data/train_2026.parquet", Meta: "PARQUET"},
+			{Badge: "A", BadgeBG: ogTeal, Path: "notebooks/eval.ipynb", Meta: "IPYNB"},
+			{Badge: "M", BadgeBG: ogYellow, Path: "samples/voice_01.wav", Meta: "AUDIO"},
+			{Badge: "A", BadgeBG: ogTeal, Path: "figures/pr_curve.png", Meta: "IMAGE"},
+			{Badge: "F", BadgeBG: ogCreamDark, Path: "src/train.py", Meta: "PY"},
+		},
+		PreviewMore: "No server required · Straight to your bucket",
+		Footer:      "curl -fsSL https://furl.sh/install.sh | sh",
+		FooterRight: "furl.sh",
+	}
+}
+
+var (
+	hubHomeOGOnce  sync.Once
+	hubHomeOGBytes []byte
+	hubHomeOGErr   error
+)
+
+func renderDefaultHubHomeOGPNG() ([]byte, error) {
+	hubHomeOGOnce.Do(func() {
+		hubHomeOGBytes, hubHomeOGErr = renderOGPNG(hubHomeOGSpec("hub.furl.sh"))
+	})
+	return hubHomeOGBytes, hubHomeOGErr
 }

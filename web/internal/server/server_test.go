@@ -46,6 +46,20 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "furl") {
 			t.Fatalf("GET %s missing expected content", path)
 		}
+		if !strings.Contains(rec.Body.String(), `property="og:image" content="https://furl.sh/static/og-card.png"`) {
+			t.Fatalf("GET %s missing og:image meta tag", path)
+		}
+	}
+
+	// 1b. Static OpenGraph PNG card is served at /static/og-card.png as 1200x630 PNG.
+	ogRec := httptest.NewRecorder()
+	srv.ServeHTTP(ogRec, httptest.NewRequest("GET", "/static/og-card.png", nil))
+	if ogRec.Code != http.StatusOK || !strings.HasPrefix(ogRec.Header().Get("Content-Type"), "image/png") {
+		t.Fatalf("GET /static/og-card.png = %d ct=%q", ogRec.Code, ogRec.Header().Get("Content-Type"))
+	}
+	ogCfg, err := png.DecodeConfig(bytes.NewReader(ogRec.Body.Bytes()))
+	if err != nil || ogCfg.Width != 1200 || ogCfg.Height != 630 {
+		t.Fatalf("GET /static/og-card.png decode=%v dims=%dx%d, want 1200x630", err, ogCfg.Width, ogCfg.Height)
 	}
 
 	// 2. Removed public plugin marketplace routes return 404 (no unauthenticated write surface).
