@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/chunk"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
@@ -561,7 +562,7 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	if stopSnap == "" {
 		stopSnap = baseSnap
 	}
-	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp.ID, headSnap, stopSnap, 50, tagsBySnap)
+	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp, headSnap, stopSnap, 50, tagsBySnap)
 	res.Commits = commits
 	if walkDegraded {
 		res.degraded = true
@@ -610,7 +611,7 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	return res, nil
 }
 
-func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repoID, headHash, stopHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, bool) {
+func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, headHash, stopHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, bool) {
 	cur := headHash
 	seen := map[string]struct{}{}
 	if tagsBySnap == nil {
@@ -619,6 +620,7 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 	var out []BrowseCommit
 	var hashes []string
 	degraded := false
+	allowed := allowedSignersForRepo(ctx, hubDB, rp)
 	for cur != "" && cur != stopHash && len(out) < limit {
 		if _, dup := seen[cur]; dup {
 			break
@@ -630,24 +632,26 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, repo
 			break
 		}
 		hashes = append(hashes, cur)
+		signed, unverified := verifyCommitSignature(snap, allowed)
 		out = append(out, BrowseCommit{
-			Hash:      cur,
-			ShortHash: shortHash(cur),
-			Parents:   snap.Parents,
-			Message:   snap.Message,
-			Author:    snap.DisplayAuthor(),
-			CreatedAt: snap.CreatedAt,
-			Signed:    snap.Signature != nil,
-			Tags:      tagsBySnap[cur],
-			Meta:      snap.Meta,
+			Hash:             cur,
+			ShortHash:        shortHash(cur),
+			Parents:          snap.Parents,
+			Message:          snap.Message,
+			Author:           snap.DisplayAuthor(),
+			CreatedAt:        snap.CreatedAt,
+			Signed:           signed,
+			SignedUnverified: unverified,
+			Tags:             tagsBySnap[cur],
+			Meta:             snap.Meta,
 		})
 		if len(snap.Parents) == 0 {
 			break
 		}
 		cur = snap.Parents[0]
 	}
-	if hubDB != nil && len(hashes) > 0 {
-		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, repoID, hashes); serr == nil {
+	if hubDB != nil && rp != nil && len(hashes) > 0 {
+		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, rp.ID, hashes); serr == nil {
 			for i := range out {
 				out[i].Statuses = statusMap[out[i].Hash]
 			}
@@ -1367,16 +1371,25 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		return "", "", "", errors.New("could not verify branch protection rules")
 	}
 	requireSigned := false
+	allowedLoaded := false
+	var allowed []furlcrypto.AllowedSigner
 	for _, rule := range rules {
 		if matchBranchPattern(rule.Pattern, pr.BaseBranch) && rule.RequireSigned {
 			requireSigned = true
+			if !allowedLoaded {
+				allowed = allowedSignersForRepo(ctx, s.db, rp)
+				allowedLoaded = true
+			}
 			hs, serr := manifest.ReadSnapshot(ctx, st, headSnap)
 			if serr != nil {
 				return "", "", "", errors.New("cannot inspect head snapshot for signature")
 			}
-			vr := hs.Verify(nil)
+			vr := hs.Verify(allowed)
 			if !vr.Signed || !vr.Valid {
 				return "", "", "", fmt.Errorf("base branch %q requires signed commits (`furl commit -S`)", pr.BaseBranch)
+			}
+			if !vr.Trusted {
+				return "", "", "", fmt.Errorf("base branch %q: commit signature is not trusted; register your SSH signing key at /settings/keys", pr.BaseBranch)
 			}
 		}
 	}
@@ -2015,15 +2028,17 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			activeDiffSnap = pinnedSnap
+			pinnedSigned, pinnedUnverified := verifyCommitSignature(snapObj, allowedSignersForRepo(r.Context(), s.db, rp))
 			pinnedCommit = &BrowseCommit{
-				Hash:      pinnedSnap,
-				ShortHash: shortHash(pinnedSnap),
-				Parents:   snapObj.Parents,
-				Message:   snapObj.Message,
-				Author:    snapObj.DisplayAuthor(),
-				CreatedAt: snapObj.CreatedAt,
-				Signed:    snapObj.Signature != nil,
-				Meta:      snapObj.Meta,
+				Hash:             pinnedSnap,
+				ShortHash:        shortHash(pinnedSnap),
+				Parents:          snapObj.Parents,
+				Message:          snapObj.Message,
+				Author:           snapObj.DisplayAuthor(),
+				CreatedAt:        snapObj.CreatedAt,
+				Signed:           pinnedSigned,
+				SignedUnverified: pinnedUnverified,
+				Meta:             snapObj.Meta,
 			}
 			if cmp != nil && !cmp.Encrypted {
 				diffFrom := cmp.BaseSnapshot
@@ -3079,5 +3094,58 @@ func (s *Server) handleAPIMergePull(w http.ResponseWriter, r *http.Request) {
 		"merged_snapshot": mergedSnap,
 		"delete_branch":   body.DeleteBranch,
 		"url":             fmt.Sprintf("%s/%s/%s/pull/%d", s.baseURL(r), rp.OwnerHandle, rp.Name, pr.Number),
+	})
+}
+
+func (s *Server) handleAPIClosePull(w http.ResponseWriter, r *http.Request) {
+	s.handleAPIPullStateChange(w, r, "open", "closed", "closed")
+}
+
+func (s *Server) handleAPIReopenPull(w http.ResponseWriter, r *http.Request) {
+	s.handleAPIPullStateChange(w, r, "closed", "open", "reopened")
+}
+
+func (s *Server) handleAPIPullStateChange(w http.ResponseWriter, r *http.Request, expectedState, newState, event string) {
+	rp, u, _, ok := s.lookupRepoAuth(w, r, "write")
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		writeJSONError(w, http.StatusNotFound, "pull request not found")
+		return
+	}
+	pr, err := s.db.GetPullRequestByNumber(r.Context(), rp.ID, num)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "pull request not found")
+		} else {
+			writeJSONError(w, http.StatusInternalServerError, "could not load pull request")
+		}
+		return
+	}
+	if pr.State != expectedState {
+		writeJSONError(w, http.StatusConflict, "pull request is not "+expectedState)
+		return
+	}
+	if err := s.db.SetPullRequestState(r.Context(), pr.ID, expectedState, newState); err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeJSONError(w, http.StatusConflict, "pull request is not "+expectedState)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not update pull request")
+		return
+	}
+	pr.State = newState
+	fields := pullRequestWebhookFields(pr)
+	if u != nil {
+		fields["sender"] = u.Handle
+	}
+	s.emitWebhook(rp, "pull_request", event, fields)
+	s.emitPRLinearSync(rp, pr, event)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"number": pr.Number,
+		"state":  pr.State,
+		"url":    fmt.Sprintf("%s/%s/%s/pull/%d", s.baseURL(r), rp.OwnerHandle, rp.Name, pr.Number),
 	})
 }

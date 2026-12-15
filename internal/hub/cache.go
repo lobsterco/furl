@@ -443,6 +443,17 @@ func (c *compareLRU) Get(key, baseRef, headRef string) (*CompareResult, bool) {
 	return nil, false
 }
 
+func (c *compareLRU) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = make(map[string]*list.Element)
+	c.ll.Init()
+	c.curBytes = 0
+}
+
 func (c *compareLRU) Put(key string, res *CompareResult) {
 	if c == nil || res == nil || res.Encrypted || res.MergeStatus == "missing-branch" || res.degraded {
 		return

@@ -216,7 +216,7 @@
       </div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;">
         <label><input type="checkbox" name="require_pr" checked style="width:auto;margin-right:6px;" /> Require Pull Request (block direct pushes)</label>
-        <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>)</label>
+        <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>) — signers must register their key at <a href="/settings/keys">/settings/keys</a></label>
         <label><input type="checkbox" name="allow_force_push" style="width:auto;margin-right:6px;" /> Allow non-fast-forward force pushes</label>
       </div>
       <button type="submit" class="btn btn-primary btn-sm">Add / Update Rule</button>

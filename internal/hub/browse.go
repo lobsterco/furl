@@ -52,16 +52,17 @@ type BrowseEntry struct {
 }
 
 type BrowseCommit struct {
-	Hash      string
-	ShortHash string
-	Parents   []string
-	Message   string
-	Author    string
-	CreatedAt time.Time
-	Signed    bool
-	Tags      []string
-	Meta      map[string]string
-	Statuses  []db.CommitStatus
+	Hash             string
+	ShortHash        string
+	Parents          []string
+	Message          string
+	Author           string
+	CreatedAt        time.Time
+	Signed           bool
+	SignedUnverified bool
+	Tags             []string
+	Meta             map[string]string
+	Statuses         []db.CommitStatus
 }
 
 // Subject returns the first line of the commit message.
@@ -472,7 +473,7 @@ func buildBreadcrumbs(dirPath string) []Breadcrumb {
 	return out
 }
 
-func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, snapHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, []string, error) {
+func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, snapHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, []string, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
@@ -481,6 +482,7 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 	metaKeysSet := map[string]struct{}{}
 	var out []BrowseCommit
 	var hashes []string
+	allowed := allowedSignersForRepo(ctx, hubDB, rp)
 
 	if tagsBySnap == nil {
 		_, tagsBySnap, _ = listRepoTags(ctx, st)
@@ -498,16 +500,18 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 			metaKeysSet[k] = struct{}{}
 		}
 		hashes = append(hashes, cur)
+		signed, unverified := verifyCommitSignature(snap, allowed)
 		out = append(out, BrowseCommit{
-			Hash:      cur,
-			ShortHash: shortHash(cur),
-			Parents:   snap.Parents,
-			Message:   snap.Message,
-			Author:    snap.DisplayAuthor(),
-			CreatedAt: snap.CreatedAt,
-			Signed:    snap.Signature != nil,
-			Tags:      tagsBySnap[cur],
-			Meta:      snap.Meta,
+			Hash:             cur,
+			ShortHash:        shortHash(cur),
+			Parents:          snap.Parents,
+			Message:          snap.Message,
+			Author:           snap.DisplayAuthor(),
+			CreatedAt:        snap.CreatedAt,
+			Signed:           signed,
+			SignedUnverified: unverified,
+			Tags:             tagsBySnap[cur],
+			Meta:             snap.Meta,
 		})
 		if len(snap.Parents) == 0 {
 			break
@@ -515,8 +519,8 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 		cur = snap.Parents[0]
 	}
 
-	if hubDB != nil && len(hashes) > 0 {
-		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, repoID, hashes); serr == nil {
+	if hubDB != nil && rp != nil && len(hashes) > 0 {
+		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, rp.ID, hashes); serr == nil {
 			for i := range out {
 				out[i].Statuses = statusMap[out[i].Hash]
 			}
