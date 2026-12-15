@@ -68,8 +68,11 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr" || rest[0] == "hub") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
+			if rest[0] == "hub" && rest[1] == "pr" && len(rest) > 2 && !isHelpArg(rest[2]) {
+				target = append(target, rest[2])
+			}
 		}
 		target = append(target, "--help")
 		return handleHelpErr(run(target))
@@ -129,6 +132,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdCD(normalizeSubcommandHelp(rest)))
 	case "shell-init":
 		return handleHelpErr(cmdShellInit(normalizeSubcommandHelp(rest)))
+	case "hub":
+		return handleHelpErr(cmdHub(rest))
 	case "login":
 		return handleHelpErr(cmdLogin(normalizeSubcommandHelp(rest)))
 	case "logout":
@@ -165,12 +170,9 @@ Setup & Remotes:
   init [remote]                      initialize a repository (optionally bound to a remote)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
-  login [host]                       authenticate with a furl Hub (browser device flow or password)
-  logout [host]                      remove saved furl Hub credentials
-  whoami [host]                      show the authenticated furl Hub user
-  pr [ls|create|view|comment|merge]  list, open, inspect, comment, and merge Hub pull requests
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
+  hub <login|logout|whoami|pr>       authenticate & manage pull requests on furl Hub
 
 Current branch:
   status                             working-tree changes, active view, pending merge links
