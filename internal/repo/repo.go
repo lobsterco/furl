@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -332,8 +333,46 @@ func (r *Repo) syncWorkCheckouts() {
 	}
 }
 
-// Close releases local resources.
+func closeStoreIfCloser(st store.Store) {
+	if st == nil {
+		return
+	}
+	if c, ok := st.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
+// Close releases local resources and closes remote store clients.
 func (r *Repo) Close() error {
+	r.remotesMu.Lock()
+	cached := make([]store.Store, 0, len(r.remotes))
+	for _, st := range r.remotes {
+		cached = append(cached, st)
+	}
+	r.remotes = nil
+	r.remotesMu.Unlock()
+
+	seen := map[uintptr]struct{}{}
+	closeOne := func(st store.Store) {
+		if st == nil {
+			return
+		}
+		if _, ok := st.(io.Closer); !ok {
+			return
+		}
+		if v := reflect.ValueOf(st); v.Kind() == reflect.Ptr {
+			p := v.Pointer()
+			if _, dup := seen[p]; dup {
+				return
+			}
+			seen[p] = struct{}{}
+		}
+		closeStoreIfCloser(st)
+	}
+	closeOne(r.Remote)
+	for _, st := range cached {
+		closeOne(st)
+	}
 	if r.DB != nil {
 		return r.DB.Close()
 	}

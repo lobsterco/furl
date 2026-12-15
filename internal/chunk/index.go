@@ -76,12 +76,7 @@ func ParseIndexWithCipher(data []byte, cipher *furlcrypto.Cipher) (*Index, error
 	if err != nil {
 		return nil, err
 	}
-	dec, err := zstd.NewReader(nil)
-	if err != nil {
-		return nil, err
-	}
-	defer dec.Close()
-	plain, err := dec.DecodeAll(opened, nil)
+	plain, err := decodeZstd(opened)
 	if err != nil {
 		return nil, err
 	}

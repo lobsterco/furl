@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS chunk_cache (
     size        INTEGER NOT NULL,
     last_used   INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_pack_index_pack_hash ON pack_index(pack_hash);
+CREATE INDEX IF NOT EXISTS idx_pack_index_source ON pack_index(source);
+CREATE INDEX IF NOT EXISTS idx_chunk_cache_last_used ON chunk_cache(last_used);
 `
 
 // DB is the local, rebuildable state cache.

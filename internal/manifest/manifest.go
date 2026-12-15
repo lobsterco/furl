@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lobsterco/furl/internal/chunk"
@@ -276,12 +277,26 @@ func compress(data []byte) ([]byte, error) {
 	return enc.EncodeAll(data, nil), nil
 }
 
+var zstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
 func decompress(data []byte) ([]byte, error) {
-	dec, err := zstd.NewReader(nil)
-	if err != nil {
-		return nil, err
+	dec, _ := zstdDecoderPool.Get().(*zstd.Decoder)
+	if dec == nil {
+		var err error
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+		if err != nil {
+			return nil, err
+		}
 	}
-	defer dec.Close()
+	defer zstdDecoderPool.Put(dec)
 	return dec.DecodeAll(data, nil)
 }
 

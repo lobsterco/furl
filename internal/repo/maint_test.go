@@ -9,10 +9,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/storetest"
 	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
 )
+
+type closerStore struct {
+	store.Store
+	closed int
+}
+
+func (c *closerStore) Close() error {
+	c.closed++
+	return nil
+}
+
+func TestRepoCloseClosesRemoteAndCachedClosers(t *testing.T) {
+	def := &closerStore{}
+	alt := &closerStore{}
+	r := &Repo{
+		Remote:  def,
+		remotes: map[string]store.Store{"origin": def, "backup": alt},
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if def.closed != 1 {
+		t.Fatalf("default remote closed %d times, want 1", def.closed)
+	}
+	if alt.closed != 1 {
+		t.Fatalf("cached remote closed %d times, want 1", alt.closed)
+	}
+}
 
 func TestLocalFurlIgnoreNotTrackedAndAppliesToForks(t *testing.T) {
 	ctx := context.Background()
@@ -246,6 +275,121 @@ func TestCleanGraceWindowAbandonedBranchAndCache(t *testing.T) {
 	}
 	if total, err := r.Cache.Total(); err != nil || total != 0 {
 		t.Fatalf("cache total after clean = %d err=%v", total, err)
+	}
+}
+
+func TestCleanLocalClonedRepoWithRemoteAncestry(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+
+	srcDir := t.TempDir()
+	src, err := Init(srcDir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	writeFile(t, srcDir, "base.txt", []byte("base\n"))
+	mustSnap(t, src, "base")
+	writeFile(t, srcDir, "base.txt", []byte("base v2\n"))
+	mustSnap(t, src, "base v2")
+	if err := src.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	cloneDir := t.TempDir()
+	clone, err := Clone(ctx, remoteURI, cloneDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	defer clone.Close()
+
+	// Add a local commit whose ancestry extends through cloned remote snapshots.
+	writeFile(t, cloneDir, "local.txt", []byte("local change\n"))
+	mustSnap(t, clone, "local change")
+
+	// Local GC with a reachable remote walks remote-only parents via Content.
+	rep, err := clone.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatalf("local clean on clone: %v", err)
+	}
+	if rep.DeletedObjects != 0 {
+		t.Fatalf("clean deleted live objects: %+v", rep)
+	}
+	if got, err := os.ReadFile(filepath.Join(cloneDir, "local.txt")); err != nil || string(got) != "local change\n" {
+		t.Fatalf("local file after clean = %q err=%v", got, err)
+	}
+	if _, err := clone.Tree(ctx, "", ""); err != nil {
+		t.Fatalf("local tree after clean: %v", err)
+	}
+
+	// Even when the remote is removed, local GC stops gracefully at missing
+	// remote ancestors instead of aborting or deleting live local objects.
+	if err := os.RemoveAll(remoteDir); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = clone.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatalf("local clean with missing remote parent: %v", err)
+	}
+	if rep.DeletedObjects != 0 {
+		t.Fatalf("clean deleted live objects with missing remote parent: %+v", rep)
+	}
+	if _, err := clone.Tree(ctx, "", ""); err != nil {
+		t.Fatalf("local tree after second clean: %v", err)
+	}
+}
+
+func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "main.txt", []byte("main\n"))
+	mustSnap(t, r, "main")
+
+	forkDir, err := r.Fork(ctx, "merge-source", "", "", false, view.FullSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := Open(forkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, forkDir, "merged.txt", bytes.Repeat([]byte("MERGE-"), 5000))
+	mergeSnap := mustSnap(t, fork, "merge source")
+	_ = fork.Close()
+	if _, err := r.Drop(ctx, "merge-source", true, false); err != nil {
+		t.Fatalf("drop merge-source: %v", err)
+	}
+
+	r.Info.Merging = []workspace.MergeRef{{Ref: "merge-source", Snapshot: mergeSnap}}
+	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With the merge snapshot protected, none of its objects may be deleted.
+	if rep.DeletedObjects != 0 {
+		t.Fatalf("clean deleted objects referenced by in-progress merge: %+v", rep)
+	}
+
+	// Once the merge is no longer pending, the same objects become collectable.
+	r.Info.Merging = nil
+	rep, err = r.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DeletedObjects == 0 {
+		t.Fatalf("expected orphaned merge objects to be collectable after clearing merges: %+v", rep)
+	}
+	chk, err := r.Check(ctx, CheckOptions{Deep: true})
+	if err != nil || !chk.OK {
+		t.Fatalf("check --deep after clean: rep=%+v err=%v", chk, err)
 	}
 }
 

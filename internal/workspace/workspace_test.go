@@ -155,6 +155,41 @@ func TestReflinkMutationIsolation(t *testing.T) {
 	}
 }
 
+func TestStateDBCreatesIndexes(t *testing.T) {
+	root := t.TempDir()
+	db, err := OpenState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rows, err := db.SQL().Query(`SELECT name FROM sqlite_master WHERE type = 'index'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		got[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"idx_pack_index_pack_hash",
+		"idx_pack_index_source",
+		"idx_chunk_cache_last_used",
+	} {
+		if !got[want] {
+			t.Fatalf("missing index %s (have %v)", want, got)
+		}
+	}
+}
+
 func TestFindCheckoutFromNestedDir(t *testing.T) {
 	root := t.TempDir()
 	info := CheckoutInfo{

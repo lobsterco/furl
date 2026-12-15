@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	furlcrypto "github.com/lobsterco/furl/internal/crypto"
@@ -186,7 +187,38 @@ func (w *PackWriter) Flush(ctx context.Context) error {
 // Packs returns the packs written so far.
 func (w *PackWriter) Packs() []PackInfo { return w.packs }
 
-func decodeAll(dec *zstd.Decoder, data []byte) ([]byte, error) {
+// zstdDecoderPool reuses decoders across chunk, index, and footer reads.
+// Each decoder is single-threaded and bounded to 64 MiB so pooled instances
+// cannot retain unbounded memory across large or malformed frames.
+var zstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
+func acquireZstdDecoder() (*zstd.Decoder, error) {
+	if dec, _ := zstdDecoderPool.Get().(*zstd.Decoder); dec != nil {
+		return dec, nil
+	}
+	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+}
+
+func releaseZstdDecoder(dec *zstd.Decoder) {
+	if dec != nil {
+		zstdDecoderPool.Put(dec)
+	}
+}
+
+func decodeZstd(data []byte) ([]byte, error) {
+	dec, err := acquireZstdDecoder()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseZstdDecoder(dec)
 	return dec.DecodeAll(data, nil)
 }
 
@@ -222,12 +254,7 @@ func ReadPackFooterWithCipher(ctx context.Context, st store.Store, packHash stri
 	if err != nil {
 		return nil, fmt.Errorf("chunk: decrypt pack %s footer: %w", packHash, err)
 	}
-	dec, err := zstd.NewReader(nil)
-	if err != nil {
-		return nil, err
-	}
-	defer dec.Close()
-	plain, err := dec.DecodeAll(raw, nil)
+	plain, err := decodeZstd(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -267,12 +294,7 @@ func DecodeChunkBytesWithCipher(raw []byte, e PackEntry, cipher *furlcrypto.Ciph
 	case CompressionNone:
 		out = payload
 	case CompressionZstd:
-		dec, derr := zstd.NewReader(nil)
-		if derr != nil {
-			return nil, derr
-		}
-		defer dec.Close()
-		out, err = dec.DecodeAll(payload, nil)
+		out, err = decodeZstd(payload)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCorruptChunk, err)
 		}
