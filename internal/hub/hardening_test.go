@@ -159,6 +159,29 @@ func TestClientIPUsesRightmostForwardedFor(t *testing.T) {
 	}
 }
 
+func TestRateLimiterReturningStaleKeyDoesNotGrantExtraRequest(t *testing.T) {
+	rl := newRateLimiter(1, time.Minute)
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	if ok, _ := rl.allowAt("k", t0); !ok {
+		t.Fatalf("initial request should be allowed")
+	}
+	// Returning after staleAfter (3m+) triggers sweepStaleLocked; must recreate and track bucket in map.
+	t1 := t0.Add(4 * time.Minute)
+	if ok, _ := rl.allowAt("k", t1); !ok {
+		t.Fatalf("first request after stale sweep should be allowed")
+	}
+	if ok, _ := rl.allowAt("k", t1); ok {
+		t.Fatalf("second instantaneous request after stale sweep must be denied")
+	}
+	rl.mu.Lock()
+	n := len(rl.buckets)
+	rl.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("expected 1 tracked bucket after stale return, got %d", n)
+	}
+}
+
 func TestAuthRateLimit429RetryAfterAndRecovery(t *testing.T) {
 	srv, _ := newHardeningTestServer(t)
 	now := time.Now()

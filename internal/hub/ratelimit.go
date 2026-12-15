@@ -70,10 +70,10 @@ func (l *rateLimiter) Allow(key string) (bool, time.Duration) {
 func (l *rateLimiter) allowAt(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b, ok := l.buckets[key]
 	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= time.Minute {
 		l.sweepStaleLocked(now)
 	}
+	b, ok := l.buckets[key]
 	if !ok {
 		if len(l.buckets) >= l.maxBuckets {
 			l.evictAtCapacityLocked(now)
