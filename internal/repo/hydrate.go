@@ -114,7 +114,10 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		if !oldMatcher.Match(e.Path) || newMatcher.Match(e.Path) {
 			continue
 		}
-		abs := joinRepo(r.Dir, e.Path)
+		abs, err := safeJoinRepo(r.Dir, e.Path)
+		if err != nil {
+			return 0, err
+		}
 		if _, statErr := os.Lstat(abs); statErr != nil {
 			continue
 		}
@@ -175,7 +178,10 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 			continue
 		}
 		if matcher.Match(e.Path) {
-			abs := joinRepo(r.Dir, e.Path)
+			abs, err := safeJoinRepo(r.Dir, e.Path)
+			if err != nil {
+				return 0, err
+			}
 			if _, statErr := os.Lstat(abs); statErr == nil {
 				if !force {
 					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
@@ -398,7 +404,10 @@ func (r *Repo) Restore(ctx context.Context, fromRef string, paths []string) (int
 }
 
 func (r *Repo) entryMatchesDisk(e manifest.Entry, cachedStats map[string]workspace.StatRow) bool {
-	abs := joinRepo(r.Dir, e.Path)
+	abs, err := safeJoinRepo(r.Dir, e.Path)
+	if err != nil {
+		return false
+	}
 	fi, err := os.Lstat(abs)
 	if err != nil {
 		return false

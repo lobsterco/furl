@@ -375,6 +375,68 @@ func TestIgnoreTreeGitignoreFurlignoreAndPruning(t *testing.T) {
 	}
 }
 
+func TestValidateEntryPathRejectsTraversalAndReservedPaths(t *testing.T) {
+	bad := []string{
+		"",
+		"/abs/path",
+		"trailing/",
+		"a//b",
+		"../../evil",
+		"a/../../evil",
+		"a/./b",
+		`back\slash`,
+		"nul\x00byte",
+		".git",
+		".git/hooks/post-checkout",
+		".furl",
+		".furl/local.toml",
+		".furl/state.db",
+		".furl/ignore",
+		".furl/views",
+		".furl/views/",
+		".furl/views/../evil",
+		".furl/views//evil",
+	}
+	for _, p := range bad {
+		if err := ValidateEntryPath(p); err == nil {
+			t.Fatalf("ValidateEntryPath(%q) = nil, want error", p)
+		}
+	}
+	good := []string{
+		"a.txt",
+		"src/pkg/main.go",
+		".gitignore",
+		".furlignore",
+		".furl/diff.toml",
+		".furl/allowed_signers",
+		".furl/views/default.view",
+		".furl/views/nested/code.view",
+	}
+	for _, p := range good {
+		if err := ValidateEntryPath(p); err != nil {
+			t.Fatalf("ValidateEntryPath(%q) = %v, want nil", p, err)
+		}
+	}
+
+	// Build must reject malicious entries as well.
+	if _, err := Build([]Entry{{Path: "../../evil", Kind: "file", Mode: 0o644}}); err == nil {
+		t.Fatal("Build accepted traversal entry path")
+	}
+
+	// Decode must reject a tampered manifest object loaded from a remote.
+	raw, err := Encode(Manifest{
+		Version: Version,
+		Kind:    KindRoot,
+		Entries: []Entry{{Path: "../../evil", Kind: "file", Mode: 0o644}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(raw); err == nil {
+		t.Fatal("Decode accepted traversal entry path")
+	}
+}
+
 func TestNormalizedKindEquivalence(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.NewLocalFS(t.TempDir())

@@ -111,3 +111,100 @@ func TestSSHSIGSignAndVerifyWithFileAndAgent(t *testing.T) {
 		t.Fatalf("agent signature verify failed: %+v", vrAgent)
 	}
 }
+
+func TestParseAllowedSignersOptionsAndEmptyPrincipal(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := strings.TrimRight(string(ssh.MarshalAuthorizedKey(sshPub)), "\r\n")
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"version":1,"manifest":"options-test"}`)
+	sig, err := SignPayloadWithSigner(payload, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A key restricted to another namespace must be skipped entirely.
+	wrongNS, err := ParseAllowedSigners("alice@furl.sh namespaces=\"git\" " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wrongNS) != 0 {
+		t.Fatalf("namespaces=git key should be skipped, got %d entries", len(wrongNS))
+	}
+	if vr := VerifyPayload(payload, sig, wrongNS, "alice@furl.sh"); vr.Trusted {
+		t.Fatalf("wrong-namespace key trusted: %+v", vr)
+	}
+
+	// A matching or comma-list namespace including furl-snapshot is accepted.
+	for _, ns := range []string{"furl-snapshot", "git,furl-snapshot"} {
+		allowed, err := ParseAllowedSigners("alice@furl.sh namespaces=\"" + ns + "\" " + pubLine + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(allowed) != 1 {
+			t.Fatalf("namespaces=%s: got %d entries, want 1", ns, len(allowed))
+		}
+		if vr := VerifyPayload(payload, sig, allowed, "alice@furl.sh"); !vr.Valid || !vr.Trusted {
+			t.Fatalf("namespaces=%s verify failed: %+v", ns, vr)
+		}
+	}
+
+	// Expired valid-before keys are skipped; future ones are accepted.
+	expired, err := ParseAllowedSigners("alice@furl.sh valid-before=\"20000101\" " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired) != 0 {
+		t.Fatalf("expired valid-before key should be skipped, got %d", len(expired))
+	}
+	valid, err := ParseAllowedSigners("alice@furl.sh valid-before=\"29991231\" " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(valid) != 1 {
+		t.Fatalf("future valid-before key should be accepted, got %d", len(valid))
+	}
+
+	// OpenSSH UTC "Z" times are accepted for valid-before and valid-after.
+	zCases := []struct {
+		name      string
+		option    string
+		wantCount int
+	}{
+		{"future-zulu-valid-before", `valid-before="20301231Z"`, 1},
+		{"expired-zulu-valid-before", `valid-before="20200101Z"`, 0},
+		{"future-zulu-valid-after", `valid-after="20990101Z"`, 0},
+		{"past-zulu-valid-after", `valid-after="20200101Z"`, 1},
+		{"invalid-valid-after-fails-closed", `valid-after="not-a-time"`, 0},
+	}
+	for _, tc := range zCases {
+		allowed, err := ParseAllowedSigners("alice@furl.sh " + tc.option + " " + pubLine + "\n")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(allowed) != tc.wantCount {
+			t.Fatalf("%s: got %d entries, want %d", tc.name, len(allowed), tc.wantCount)
+		}
+	}
+
+	// With no expected principal, a matching key must not be treated as trusted.
+	wildcard, err := ParseAllowedSigners("* " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vr := VerifyPayload(payload, sig, wildcard, ""); !vr.Valid || vr.Trusted {
+		t.Fatalf("empty expected principal must not trust wildcard allowed signer: %+v", vr)
+	}
+	if vr := VerifyPayload(payload, sig, wildcard, "alice@furl.sh"); !vr.Valid || !vr.Trusted {
+		t.Fatalf("wildcard principal should trust non-empty expected principal: %+v", vr)
+	}
+}

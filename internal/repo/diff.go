@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/workspace"
 )
 
@@ -36,13 +38,15 @@ type DiffOptions struct {
 	ScratchDir     string // optional caller-owned dir for generated diff assets (kept alive for --web)
 }
 
-// loadDiffConfig reads the optional [adapters] table from .furl/diff.toml.
-func (r *Repo) loadDiffConfig() diff.Config {
-	cfg := diff.Config{Commands: map[string]string{}, Timeout: 30 * time.Second}
-	data, err := os.ReadFile(filepath.Join(r.RepoRoot, ".furl", "diff.toml"))
-	if err != nil {
-		return cfg
+func envAllowsDiffPlugins() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FURL_ALLOW_DIFF_PLUGINS"))) {
+	case "1", "true", "yes", "on":
+		return true
 	}
+	return false
+}
+
+func parseDiffTomlAdapters(data []byte, emit func(pattern, value string)) {
 	inAdapters := false
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.Trim(strings.TrimSuffix(raw, "\r"), " \t\r\n\v\f")
@@ -60,8 +64,70 @@ func (r *Repo) loadDiffConfig() diff.Config {
 		if !ok {
 			continue
 		}
-		cfg.Commands[strings.Trim(strings.Trim(key, " \t\r\n\v\f"), `"'`)] = strings.Trim(strings.Trim(value, " \t\r\n\v\f"), `"'`)
+		emit(strings.Trim(strings.Trim(key, " \t\r\n\v\f"), `"'`), strings.Trim(strings.Trim(value, " \t\r\n\v\f"), `"'`))
 	}
+}
+
+// loadDiffConfig reads adapter mappings from the repo-tracked .furl/diff.toml
+// plus user-local overrides (~/.config/furl/diff.toml and untracked
+// .furl/local-diff.toml). Repo-tracked configuration is untrusted: it may only
+// select built-in adapters unless FURL_ALLOW_DIFF_PLUGINS=1 is set, and commands
+// containing path separators are rejected unconditionally. User-local configs
+// are trusted and may override repo entries, but the mere presence of a
+// user-local config never unlocks non-builtin entries declared by the
+// repo-tracked .furl/diff.toml.
+func (r *Repo) loadDiffConfig() diff.Config {
+	cfg := diff.Config{Commands: map[string]string{}, Timeout: 30 * time.Second}
+	allowTracked := envAllowsDiffPlugins()
+
+	tracked := map[string]string{}
+	if data, err := os.ReadFile(filepath.Join(r.RepoRoot, ".furl", "diff.toml")); err == nil {
+		parseDiffTomlAdapters(data, func(pattern, value string) {
+			if pattern == "" || value == "" {
+				return
+			}
+			// Tracked config never gets to name a path-relative executable.
+			if strings.ContainsAny(value, `/\`) {
+				return
+			}
+			tracked[pattern] = value
+		})
+	}
+
+	user := map[string]string{}
+	userHasNonBuiltin := false
+	var userPaths []string
+	if dir := furlconfig.GlobalDir(); dir != "" {
+		userPaths = append(userPaths, filepath.Join(dir, "diff.toml"))
+	}
+	userPaths = append(userPaths, filepath.Join(r.RepoRoot, ".furl", "local-diff.toml"))
+	for _, p := range userPaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		parseDiffTomlAdapters(data, func(pattern, value string) {
+			if pattern == "" || value == "" {
+				return
+			}
+			user[pattern] = value
+			if !diff.IsBuiltinAdapter(value) {
+				userHasNonBuiltin = true
+			}
+		})
+	}
+
+	for pattern, value := range tracked {
+		if !diff.IsBuiltinAdapter(value) && !allowTracked {
+			continue
+		}
+		cfg.Commands[pattern] = value
+	}
+	for pattern, value := range user {
+		cfg.Commands[pattern] = value
+	}
+	cfg.AllowPlugins = allowTracked || userHasNonBuiltin
+	cfg.AllowPathPlugins = allowTracked
 	return cfg
 }
 
@@ -81,6 +147,7 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 	var (
 		toManifest *manifest.Manifest
 		toHash     string
+		diffStore  store.Store = r.Content
 	)
 	if toWorking {
 		res, err := r.scan(ctx, nil, nil, true)
@@ -94,9 +161,22 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 		toManifest = &built.Root
 		toHash = built.RootHash
 		if len(built.Leaves) > 0 {
-			if _, err := manifest.PersistAllSealed(ctx, r.Content, built, r.Cipher); err != nil {
+			// Never persist uncommitted working-tree manifests into
+			// r.Content/.furl/local-store: `furl push` would upload them.
+			// Persist leaves into an ephemeral store layered over r.Content.
+			tmpDir, err := os.MkdirTemp("", "furl-diff-manifests-*")
+			if err != nil {
 				return nil, err
 			}
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+			tmpStore, err := store.NewLocalFS(tmpDir)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := manifest.PersistAllSealed(ctx, tmpStore, built, r.Cipher); err != nil {
+				return nil, err
+			}
+			diffStore = &layered{local: tmpStore, remote: r.Content}
 		}
 	} else {
 		toSnap, err := r.resolveSnapshot(ctx, opts.To)
@@ -109,7 +189,7 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 		}
 	}
 
-	changes, err := manifest.DiffManifestsSealed(ctx, r.Content, fromManifest, toManifest, fromHash, toHash, r.Cipher)
+	changes, err := manifest.DiffManifestsSealed(ctx, diffStore, fromManifest, toManifest, fromHash, toHash, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +231,10 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	var oldPath, newPath string
 
 	if toWorking && change.New != nil {
-		candidate := joinRepo(r.Dir, change.Path)
+		candidate, err := safeJoinRepo(r.Dir, change.Path)
+		if err != nil {
+			return nil, err
+		}
 		if fi, statErr := os.Lstat(candidate); statErr == nil && fi.Mode().IsRegular() {
 			newPath = candidate
 		}
@@ -168,7 +251,10 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 		okHeader := true
 		var wroteOldPrefix string
 		if change.Old != nil && len(change.Old.Chunks) > 1 {
-			p := filepath.Join(scratch, "old", filepath.FromSlash(change.Path))
+			p, err := safeJoinRepo(filepath.Join(scratch, "old"), change.Path)
+			if err != nil {
+				return nil, err
+			}
 			ok, err := r.writeHeaderPrefix(ctx, p, *change.Old, headerKind)
 			if err != nil {
 				return nil, err
@@ -182,7 +268,10 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 			}
 		}
 		if okHeader && change.New != nil && newPath == "" && len(change.New.Chunks) > 1 {
-			p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
+			p, err := safeJoinRepo(filepath.Join(scratch, "new"), change.Path)
+			if err != nil {
+				return nil, err
+			}
 			ok, err := r.writeHeaderPrefix(ctx, p, *change.New, headerKind)
 			if err != nil {
 				if wroteOldPrefix != "" {
@@ -225,14 +314,20 @@ func (r *Repo) diffOne(ctx context.Context, change manifest.FileChange, toWorkin
 	}
 
 	if change.Old != nil && oldPath == "" {
-		p := filepath.Join(scratch, "old", filepath.FromSlash(change.Path))
+		p, err := safeJoinRepo(filepath.Join(scratch, "old"), change.Path)
+		if err != nil {
+			return nil, err
+		}
 		if err := r.writeBlob(ctx, p, *change.Old); err != nil {
 			return nil, err
 		}
 		oldPath = p
 	}
 	if change.New != nil && newPath == "" {
-		p := filepath.Join(scratch, "new", filepath.FromSlash(change.Path))
+		p, err := safeJoinRepo(filepath.Join(scratch, "new"), change.Path)
+		if err != nil {
+			return nil, err
+		}
 		if err := r.writeBlob(ctx, p, *change.New); err != nil {
 			return nil, err
 		}
@@ -302,13 +397,31 @@ func headerOnlyAdapterKind(path string, cfg diff.Config) string {
 		return ""
 	}
 	base := filepath.Base(path)
+	patterns := make([]string, 0, len(cfg.Commands))
 	for pattern := range cfg.Commands {
-		if ok, _ := filepath.Match(pattern, base); ok {
+		patterns = append(patterns, pattern)
+	}
+	sort.Strings(patterns)
+	for _, pattern := range patterns {
+		cmd := cfg.Commands[pattern]
+		match, _ := filepath.Match(pattern, base)
+		if !match {
+			continue
+		}
+		if strings.HasPrefix(cmd, "builtin:") {
+			if diff.IsBuiltinAdapter(cmd) {
+				return ""
+			}
+			continue
+		}
+		if diff.IsBuiltinAdapter(cmd) || cfg.AllowPlugins {
 			return ""
 		}
 	}
-	if _, err := exec.LookPath("furl-diff-" + kind); err == nil {
-		return ""
+	if cfg.AllowPathPlugins {
+		if _, err := exec.LookPath("furl-diff-" + kind); err == nil {
+			return ""
+		}
 	}
 	return kind
 }

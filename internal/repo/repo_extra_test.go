@@ -259,6 +259,8 @@ func TestDiffPluginFailureFallsBackToBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FURL_ALLOW_DIFF_PLUGINS", "1")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	writeFile(t, dir, "notes.txt", []byte("one\n"))
 	mustSnap(t, r, "base")

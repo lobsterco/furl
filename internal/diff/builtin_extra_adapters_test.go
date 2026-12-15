@@ -139,7 +139,9 @@ func TestSVGAndAudioAdaptersAndWebAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/assets/img-1", nil))
+	req := httptest.NewRequest("GET", "/assets/img-1", nil)
+	req.Host = "127.0.0.1"
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Security-Policy") != "sandbox" {
 		t.Fatalf("SVG asset response = %d csp=%q", rec.Code, rec.Header().Get("Content-Security-Policy"))
 	}

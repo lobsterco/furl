@@ -198,7 +198,9 @@ func TestWebHandlerServesImageAssets(t *testing.T) {
 
 	// /api/diff must rewrite local paths to /assets/... (zero file:// URLs).
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/diff", nil))
+	req := httptest.NewRequest("GET", "/api/diff", nil)
+	req.Host = "127.0.0.1:8080"
+	handler.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("/api/diff status = %d", rec.Code)
 	}
@@ -209,9 +211,20 @@ func TestWebHandlerServesImageAssets(t *testing.T) {
 
 	// /assets/img-1 must serve the actual PNG bytes over HTTP 200.
 	assetRec := httptest.NewRecorder()
-	handler.ServeHTTP(assetRec, httptest.NewRequest("GET", "/assets/img-1", nil))
+	assetReq := httptest.NewRequest("GET", "/assets/img-1", nil)
+	assetReq.Host = "localhost"
+	handler.ServeHTTP(assetRec, assetReq)
 	if assetRec.Code != 200 || !strings.HasPrefix(assetRec.Body.String(), "\x89PNG") {
 		t.Fatalf("/assets/img-1 status=%d len=%d", assetRec.Code, assetRec.Body.Len())
+	}
+
+	// Non-localhost Host headers are rejected to prevent DNS-rebinding access.
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest("GET", "/api/diff", nil)
+	badReq.Host = "evil.example"
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != 403 {
+		t.Fatalf("non-localhost host status = %d, want 403", badRec.Code)
 	}
 }
 
