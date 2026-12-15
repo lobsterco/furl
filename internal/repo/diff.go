@@ -73,10 +73,12 @@ func parseDiffTomlAdapters(data []byte, emit func(pattern, value string)) {
 // .furl/local-diff.toml). Repo-tracked configuration is untrusted: it may only
 // select built-in adapters unless FURL_ALLOW_DIFF_PLUGINS=1 is set, and commands
 // containing path separators are rejected unconditionally. User-local configs
-// are trusted and may override repo entries.
+// are trusted and may override repo entries, but the mere presence of a
+// user-local config never unlocks non-builtin entries declared by the
+// repo-tracked .furl/diff.toml.
 func (r *Repo) loadDiffConfig() diff.Config {
 	cfg := diff.Config{Commands: map[string]string{}, Timeout: 30 * time.Second}
-	trusted := envAllowsDiffPlugins()
+	allowTracked := envAllowsDiffPlugins()
 
 	tracked := map[string]string{}
 	if data, err := os.ReadFile(filepath.Join(r.RepoRoot, ".furl", "diff.toml")); err == nil {
@@ -93,6 +95,7 @@ func (r *Repo) loadDiffConfig() diff.Config {
 	}
 
 	user := map[string]string{}
+	userHasNonBuiltin := false
 	var userPaths []string
 	if dir := furlconfig.GlobalDir(); dir != "" {
 		userPaths = append(userPaths, filepath.Join(dir, "diff.toml"))
@@ -103,17 +106,19 @@ func (r *Repo) loadDiffConfig() diff.Config {
 		if err != nil {
 			continue
 		}
-		trusted = true
 		parseDiffTomlAdapters(data, func(pattern, value string) {
 			if pattern == "" || value == "" {
 				return
 			}
 			user[pattern] = value
+			if !diff.IsBuiltinAdapter(value) {
+				userHasNonBuiltin = true
+			}
 		})
 	}
 
 	for pattern, value := range tracked {
-		if !diff.IsBuiltinAdapter(value) && !trusted {
+		if !diff.IsBuiltinAdapter(value) && !allowTracked {
 			continue
 		}
 		cfg.Commands[pattern] = value
@@ -121,7 +126,8 @@ func (r *Repo) loadDiffConfig() diff.Config {
 	for pattern, value := range user {
 		cfg.Commands[pattern] = value
 	}
-	cfg.AllowPlugins = trusted
+	cfg.AllowPlugins = allowTracked || userHasNonBuiltin
+	cfg.AllowPathPlugins = allowTracked
 	return cfg
 }
 
@@ -412,7 +418,7 @@ func headerOnlyAdapterKind(path string, cfg diff.Config) string {
 			return ""
 		}
 	}
-	if cfg.AllowPlugins {
+	if cfg.AllowPathPlugins {
 		if _, err := exec.LookPath("furl-diff-" + kind); err == nil {
 			return ""
 		}

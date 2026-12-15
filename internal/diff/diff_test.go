@@ -394,7 +394,7 @@ func TestPluginDiscoveryAndFallback(t *testing.T) {
 
 	target := write(t, dir, "file.custom", "hello")
 
-	cfg := Config{AllowPlugins: true}
+	cfg := Config{AllowPlugins: true, AllowPathPlugins: true}
 	name, fn, plugin, builtin := Resolve(target, cfg)
 	if builtin || plugin == "" {
 		t.Fatalf("expected external plugin, got name=%q builtin=%v", name, builtin)

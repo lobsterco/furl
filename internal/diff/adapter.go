@@ -77,10 +77,14 @@ type Config struct {
 	Commands map[string]string
 	// Timeout bounds one plugin invocation.
 	Timeout time.Duration
-	// AllowPlugins permits executing external adapter executables from
-	// Commands or discovered as furl-diff-* on PATH. Repo-tracked configuration
-	// must only enable this when explicitly trusted by the user.
+	// AllowPlugins permits executing external adapter executables named
+	// explicitly in Commands. Repo-tracked configuration must only enable this
+	// when explicitly trusted by the user.
 	AllowPlugins bool
+	// AllowPathPlugins permits auto-discovering furl-diff-<ext> executables on
+	// PATH. Repo-tracked configuration must only enable this when explicitly
+	// trusted by the user; user-local config alone never enables it.
+	AllowPathPlugins bool
 }
 
 // IsBuiltinAdapter reports whether name is one of furl's compiled-in adapters.
@@ -135,7 +139,7 @@ func Resolve(path string, cfg Config) (name string, fn AdapterFunc, plugin strin
 		return filepath.Base(cmd), nil, cmd, false
 	}
 
-	if cfg.AllowPlugins {
+	if cfg.AllowPathPlugins {
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
 		if ext != "" {
 			if exe, err := exec.LookPath("furl-diff-" + ext); err == nil {

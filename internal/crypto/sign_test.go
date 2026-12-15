@@ -174,6 +174,28 @@ func TestParseAllowedSignersOptionsAndEmptyPrincipal(t *testing.T) {
 		t.Fatalf("future valid-before key should be accepted, got %d", len(valid))
 	}
 
+	// OpenSSH UTC "Z" times are accepted for valid-before and valid-after.
+	zCases := []struct {
+		name      string
+		option    string
+		wantCount int
+	}{
+		{"future-zulu-valid-before", `valid-before="20301231Z"`, 1},
+		{"expired-zulu-valid-before", `valid-before="20200101Z"`, 0},
+		{"future-zulu-valid-after", `valid-after="20990101Z"`, 0},
+		{"past-zulu-valid-after", `valid-after="20200101Z"`, 1},
+		{"invalid-valid-after-fails-closed", `valid-after="not-a-time"`, 0},
+	}
+	for _, tc := range zCases {
+		allowed, err := ParseAllowedSigners("alice@furl.sh " + tc.option + " " + pubLine + "\n")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(allowed) != tc.wantCount {
+			t.Fatalf("%s: got %d entries, want %d", tc.name, len(allowed), tc.wantCount)
+		}
+	}
+
 	// With no expected principal, a matching key must not be treated as trusted.
 	wildcard, err := ParseAllowedSigners("* " + pubLine + "\n")
 	if err != nil {

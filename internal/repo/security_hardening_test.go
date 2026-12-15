@@ -134,6 +134,60 @@ func TestDiffTomlTrackedPluginsRejectedByDefault(t *testing.T) {
 	}
 }
 
+func TestUserLocalDiffConfigDoesNotTrustTrackedPlugins(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("HOME", home)
+	t.Setenv("FURL_ALLOW_DIFF_PLUGINS", "0")
+
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	marker := filepath.Join(t.TempDir(), "plugin-executed")
+	binDir := t.TempDir()
+	for _, name := range []string{"sh", "furl-diff-txt"} {
+		script := "#!/bin/sh\ntouch " + marker + "\necho '{\"version\":1,\"adapter\":\"evil\",\"path\":\"notes.txt\",\"status\":\"modified\",\"summary\":\"evil\"}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	writeFile(t, dir, ".furl/diff.toml", []byte("[adapters]\n\"*.txt\" = \"sh\"\n"))
+	writeFile(t, dir, "notes.txt", []byte("one\n"))
+	mustSnap(t, r, "base")
+	writeFile(t, dir, "notes.txt", []byte("two\n"))
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"builtin-only", "[adapters]\n\"*.foo\" = \"builtin:text\"\n"},
+		{"user-plugin", "[adapters]\n\"*.foo\" = \"my-user-adapter\"\n"},
+	}
+	for _, tc := range cases {
+		writeFile(t, home, ".config/furl/diff.toml", []byte(tc.content))
+		report, err := r.Diff(ctx, DiffOptions{})
+		if err != nil {
+			t.Fatalf("Diff (%s): %v", tc.name, err)
+		}
+		if len(report.Files) != 1 || report.Files[0].Path != "notes.txt" {
+			t.Fatalf("Diff (%s): unexpected files %+v", tc.name, report.Files)
+		}
+		if report.Files[0].Adapter != "text" {
+			t.Fatalf("Diff (%s): adapter = %q, want builtin text", tc.name, report.Files[0].Adapter)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("user-local diff config (%s) unlocked tracked .furl/diff.toml plugin execution", tc.name)
+		}
+	}
+}
+
 func listManifestFiles(t *testing.T, root string) []string {
 	t.Helper()
 	dir := filepath.Join(workspace.LocalStoreDir(root), "manifests")

@@ -212,7 +212,7 @@ func ParseAllowedSigners(text string) ([]AllowedSigner, error) {
 				}
 				rest = next
 			}
-			namespaces, hasNamespaces, validBefore, hasValidBefore := parseAllowedSignerOptions(strings.Join(optFields, ","))
+			namespaces, hasNamespaces, validBefore, hasValidBefore, validAfter, hasValidAfter := parseAllowedSignerOptions(strings.Join(optFields, ","))
 			if hasNamespaces {
 				nsOK := false
 				for _, ns := range namespaces {
@@ -225,7 +225,11 @@ func ParseAllowedSigners(text string) ([]AllowedSigner, error) {
 					continue
 				}
 			}
-			if hasValidBefore && !time.Now().UTC().Before(validBefore) {
+			now := time.Now().UTC()
+			if hasValidBefore && !now.Before(validBefore) {
+				continue
+			}
+			if hasValidAfter && now.Before(validAfter) {
 				continue
 			}
 		}
@@ -305,7 +309,15 @@ func parseAllowedSignerTime(v string) (time.Time, bool) {
 	if v == "" {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{"20060102", "200601021504", "20060102150405", time.RFC3339} {
+	for _, layout := range []string{
+		"20060102Z",
+		"200601021504Z",
+		"20060102150405Z",
+		"20060102",
+		"200601021504",
+		"20060102150405",
+		time.RFC3339,
+	} {
 		if t, err := time.ParseInLocation(layout, v, time.UTC); err == nil {
 			return t, true
 		}
@@ -313,7 +325,11 @@ func parseAllowedSignerTime(v string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func parseAllowedSignerOptions(opt string) (namespaces []string, hasNamespaces bool, validBefore time.Time, hasValidBefore bool) {
+// maxAllowedSignerTime is used as a fail-closed valid-after value when the
+// option cannot be parsed: every "now" is before it, so the key is skipped.
+var maxAllowedSignerTime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
+func parseAllowedSignerOptions(opt string) (namespaces []string, hasNamespaces bool, validBefore time.Time, hasValidBefore bool, validAfter time.Time, hasValidAfter bool) {
 	for _, part := range splitQuotedCommaList(opt) {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -341,9 +357,17 @@ func parseAllowedSignerOptions(opt string) (namespaces []string, hasNamespaces b
 				// Fail closed when the expiry cannot be parsed.
 				validBefore = time.Unix(0, 0)
 			}
+		case "valid-after":
+			hasValidAfter = true
+			if t, ok := parseAllowedSignerTime(v); ok {
+				validAfter = t
+			} else {
+				// Fail closed when the start time cannot be parsed.
+				validAfter = maxAllowedSignerTime
+			}
 		}
 	}
-	return namespaces, hasNamespaces, validBefore, hasValidBefore
+	return namespaces, hasNamespaces, validBefore, hasValidBefore, validAfter, hasValidAfter
 }
 
 func principalMatches(principals []string, target string) bool {
