@@ -91,6 +91,28 @@ type PushPreflighter interface {
 	PreflightPush(ctx context.Context, branch string, signed bool) error
 }
 
+// PutPrefetcher is an optional capability implemented by stores (such as
+// Hub) that can batch-presign upcoming immutable PutIfAbsent keys in one RTT.
+type PutPrefetcher interface {
+	PrefetchPutURLs(ctx context.Context, keys []string) error
+}
+
+// AsPutPrefetcher unwraps wrapper stores (such as RetryStore) to locate an
+// underlying PutPrefetcher implementation, returning nil when unsupported.
+func AsPutPrefetcher(s Store) PutPrefetcher {
+	for s != nil {
+		if p, ok := s.(PutPrefetcher); ok {
+			return p
+		}
+		u, ok := s.(interface{ Unwrap() Store })
+		if !ok {
+			return nil
+		}
+		s = u.Unwrap()
+	}
+	return nil
+}
+
 // PreflightPush runs a remote push preflight check when supported by s.
 func PreflightPush(ctx context.Context, s Store, branch string, signed bool) error {
 	for cur := s; cur != nil; {

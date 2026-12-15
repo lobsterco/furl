@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,7 +83,21 @@ type Hub struct {
 	ref    HubRef
 	token  string
 	client *http.Client
+
+	putMu       sync.Mutex
+	putURLCache map[string]cachedPutURL
 }
+
+type cachedPutURL struct {
+	pr      PresignedRequest
+	expires time.Time
+}
+
+const (
+	signBatchMaxKeys = 100
+	// Hub presigns with a 15-minute TTL; cache conservatively for 10 minutes.
+	putURLCacheTTL = 10 * time.Minute
+)
 
 // NewHub constructs a Hub remote store for uri using an optional bearer token.
 func NewHub(uri, token string, client *http.Client) (*Hub, error) {
@@ -209,6 +224,14 @@ func (h *Hub) signObject(ctx context.Context, endpoint, key string) (PresignedRe
 	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
 		return PresignedRequest{}, fmt.Errorf("store: decode hub sign response: %w", err)
 	}
+	expectedMethod := http.MethodPut
+	if strings.HasSuffix(endpoint, "/sign-get") {
+		expectedMethod = http.MethodGet
+	}
+	return h.validatePresignedRequest(pr, expectedMethod)
+}
+
+func (h *Hub) validatePresignedRequest(pr PresignedRequest, expectedMethod string) (PresignedRequest, error) {
 	if pr.URL == "" {
 		return PresignedRequest{}, fmt.Errorf("store: hub returned empty signed url")
 	}
@@ -219,19 +242,108 @@ func (h *Hub) signObject(ctx context.Context, endpoint, key string) (PresignedRe
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return PresignedRequest{}, fmt.Errorf("store: hub returned unsafe presigned url %q", pr.URL)
 	}
-	expectedMethod := http.MethodPut
-	if strings.HasSuffix(endpoint, "/sign-get") {
-		expectedMethod = http.MethodGet
-	}
 	method := strings.ToUpper(strings.TrimSpace(pr.Method))
 	if method == "" {
 		method = expectedMethod
 	}
 	if method != expectedMethod {
-		return PresignedRequest{}, fmt.Errorf("store: hub returned unexpected presigned method %q for %s", pr.Method, endpoint)
+		return PresignedRequest{}, fmt.Errorf("store: hub returned unexpected presigned method %q, want %s", pr.Method, expectedMethod)
 	}
 	pr.Method = method
 	return pr, nil
+}
+
+// PrefetchPutURLs batch-presigns upcoming PutIfAbsent keys in chunks of 100 in
+// one control-plane RTT per chunk and caches them for PutIfAbsent to consume.
+// Older Hub servers without /objects/sign-batch return 404/405 and degrade
+// cleanly to nil (PutIfAbsent falls back to /objects/sign-put).
+func (h *Hub) PrefetchPutURLs(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		if err := ValidateKey(key); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(keys); start += signBatchMaxKeys {
+		end := start + signBatchMaxKeys
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[start:end]
+		payload, err := json.Marshal(struct {
+			Op   string   `json:"op"`
+			Keys []string `json:"keys"`
+		}{Op: "put", Keys: batch})
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.repoAPI("/objects/sign-batch"), bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		h.setAuth(req)
+		resp, err := h.client.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := decodeHubError(resp)
+			_ = resp.Body.Close()
+			return err
+		}
+		var br struct {
+			URLs map[string]PresignedRequest `json:"urls"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&br)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return fmt.Errorf("store: decode hub sign-batch response: %w", decErr)
+		}
+		validated := make(map[string]PresignedRequest, len(batch))
+		for _, key := range batch {
+			pr, ok := br.URLs[key]
+			if !ok {
+				return fmt.Errorf("store: hub sign-batch missing key %q", key)
+			}
+			vpr, verr := h.validatePresignedRequest(pr, http.MethodPut)
+			if verr != nil {
+				return verr
+			}
+			validated[key] = vpr
+		}
+		expires := time.Now().Add(putURLCacheTTL)
+		h.putMu.Lock()
+		if h.putURLCache == nil {
+			h.putURLCache = make(map[string]cachedPutURL, len(batch))
+		}
+		for key, pr := range validated {
+			h.putURLCache[key] = cachedPutURL{pr: pr, expires: expires}
+		}
+		h.putMu.Unlock()
+	}
+	return nil
+}
+
+func (h *Hub) takePutURL(key string) (PresignedRequest, bool) {
+	h.putMu.Lock()
+	defer h.putMu.Unlock()
+	entry, ok := h.putURLCache[key]
+	if !ok {
+		return PresignedRequest{}, false
+	}
+	delete(h.putURLCache, key)
+	if time.Now().After(entry.expires) {
+		return PresignedRequest{}, false
+	}
+	return entry.pr, true
 }
 
 // PreflightPush checks write access and branch protection rules on the Hub in
@@ -396,9 +508,13 @@ func (h *Hub) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string,
 		return tag, err
 	}
 
-	pr, err := h.signObject(ctx, "/objects/sign-put", key)
-	if err != nil {
-		return "", err
+	pr, cached := h.takePutURL(key)
+	if !cached {
+		var err error
+		pr, err = h.signObject(ctx, "/objects/sign-put", key)
+		if err != nil {
+			return "", err
+		}
 	}
 	body, size, cleanup, err := sizedSeekableBody(r)
 	if err != nil {

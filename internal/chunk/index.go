@@ -41,6 +41,88 @@ func WriteIndexWithCipher(ctx context.Context, st store.Store, packs []PackInfo,
 	for _, p := range packs {
 		idx.Packs = append(idx.Packs, IndexPack{PackHash: p.PackHash, PackSize: p.PackSize, Chunks: p.Entries})
 	}
+	return writeIndexObject(ctx, st, idx, "indexes/", cipher)
+}
+
+// IndexEntry is a flattened chunk-to-pack location used to build compacted
+// multi-pack indexes.
+type IndexEntry struct {
+	ChunkHash   string `json:"chunk_hash"`
+	PackHash    string `json:"pack_hash"`
+	Offset      int64  `json:"offset"`
+	StoredLen   int64  `json:"stored_len"`
+	RawLen      int64  `json:"raw_len"`
+	Compression int    `json:"compression"`
+}
+
+// CompactIndexEntries deduplicates entries by ChunkHash and sorts them
+// lexicographically by ChunkHash so compacted index bytes (and their BLAKE3
+// key) are deterministic regardless of input order.
+func CompactIndexEntries(entries []IndexEntry) []IndexEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := append([]IndexEntry(nil), entries...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ChunkHash != out[j].ChunkHash {
+			return out[i].ChunkHash < out[j].ChunkHash
+		}
+		if out[i].PackHash != out[j].PackHash {
+			return out[i].PackHash < out[j].PackHash
+		}
+		if out[i].Offset != out[j].Offset {
+			return out[i].Offset < out[j].Offset
+		}
+		if out[i].StoredLen != out[j].StoredLen {
+			return out[i].StoredLen < out[j].StoredLen
+		}
+		if out[i].RawLen != out[j].RawLen {
+			return out[i].RawLen < out[j].RawLen
+		}
+		return out[i].Compression < out[j].Compression
+	})
+	dedup := out[:0]
+	for _, e := range out {
+		if len(dedup) > 0 && dedup[len(dedup)-1].ChunkHash == e.ChunkHash {
+			continue
+		}
+		dedup = append(dedup, e)
+	}
+	return dedup
+}
+
+// WriteCompactedIndexWithCipher writes a deterministic compacted multi-pack
+// index to indexes/c-<blake3>.idx via PutIfAbsent. Compaction is purely
+// additive: it never deletes or mutates existing .idx objects, so it is safe
+// for concurrent readers and backwards-compatible with every existing reader.
+func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries []IndexEntry, cipher *furlcrypto.Cipher) (string, error) {
+	compacted := CompactIndexEntries(entries)
+	if len(compacted) == 0 {
+		return "", nil
+	}
+	byPack := make(map[string][]PackEntry)
+	for _, e := range compacted {
+		byPack[e.PackHash] = append(byPack[e.PackHash], PackEntry{
+			Hash:        e.ChunkHash,
+			Offset:      e.Offset,
+			StoredLen:   e.StoredLen,
+			RawLen:      e.RawLen,
+			Compression: e.Compression,
+		})
+	}
+	packHashes := make([]string, 0, len(byPack))
+	for ph := range byPack {
+		packHashes = append(packHashes, ph)
+	}
+	sort.Strings(packHashes)
+	idx := Index{Version: 1}
+	for _, ph := range packHashes {
+		idx.Packs = append(idx.Packs, IndexPack{PackHash: ph, Chunks: byPack[ph]})
+	}
+	return writeIndexObject(ctx, st, idx, "indexes/c-", cipher)
+}
+
+func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix string, cipher *furlcrypto.Cipher) (string, error) {
 	plain, err := json.Marshal(idx)
 	if err != nil {
 		return "", err
@@ -58,7 +140,7 @@ func WriteIndexWithCipher(ctx context.Context, st store.Store, packs []PackInfo,
 		}
 	}
 	sum := blake3.Sum256(wire)
-	key := "indexes/" + fmt.Sprintf("%x", sum[:]) + ".idx"
+	key := keyPrefix + fmt.Sprintf("%x", sum[:]) + ".idx"
 	if _, err := st.PutIfAbsent(ctx, key, bytes.NewReader(wire)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return "", err
 	}
