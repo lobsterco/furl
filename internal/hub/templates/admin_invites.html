@@ -73,6 +73,41 @@
     </div>
   </div>
 
+  <div class="card" style="margin-bottom:22px;">
+    <h2 class="display" style="margin:0 0 6px;font-size:22px;">Early-Access Waitlist</h2>
+    <p class="muted" style="margin:0 0 14px;font-size:13.5px;">
+      Pending early-access requests from the public waitlist form. Approving creates a single-use invite and emails it immediately.
+    </p>
+    <div style="overflow-x:auto;">
+    <table class="tbl">
+      <thead>
+        <tr><th>Email</th><th>Note</th><th>Requested</th><th></th></tr>
+      </thead>
+      <tbody>
+        {{range .Waitlist}}
+          <tr>
+            <td><span class="mono" style="font-size:12.5px;font-weight:700;">{{.Email}}</span></td>
+            <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+            <td class="muted" style="font-size:12px;white-space:nowrap;">{{timeAgo .CreatedAt}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <div style="display:inline-flex;gap:6px;justify-content:flex-end;flex-wrap:nowrap;align-items:center;">
+                <form method="POST" action="/admin/waitlist/{{.ID}}/invite" style="display:inline;margin:0;">
+                  <button type="submit" class="btn btn-sm btn-primary">Approve &amp; Send Invite →</button>
+                </form>
+                <form method="POST" action="/admin/waitlist/{{.ID}}/dismiss" style="display:inline;margin:0;">
+                  <button type="submit" class="btn btn-sm">Dismiss</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {{else}}
+          <tr><td colspan="4" class="muted">No pending waitlist requests.</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+    </div>
+  </div>
+
   <div class="card">
     <h2 class="display" style="margin:0 0 6px;font-size:22px;">Users &amp; Admin Access</h2>
     <p class="muted" style="margin:0 0 14px;font-size:13.5px;">

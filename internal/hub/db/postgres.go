@@ -1388,14 +1388,15 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 		return nil, ErrInvalidInput
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (repo_id, pattern) DO UPDATE
 		SET require_pr = EXCLUDED.require_pr,
 		    allow_force_push = EXCLUDED.allow_force_push,
-		    require_signed = EXCLUDED.require_signed
+		    require_signed = EXCLUDED.require_signed,
+		    required_approvals = EXCLUDED.required_approvals
 		RETURNING id, created_at
-	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned).
+	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned, rule.RequiredApprovals).
 		Scan(&rule.ID, &rule.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -1405,7 +1406,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 
 func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRule, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, created_at
+		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals, created_at
 		FROM branch_rules
 		WHERE repo_id = $1
 		ORDER BY pattern ASC
@@ -1417,7 +1418,7 @@ func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRul
 	var out []BranchRule
 	for rows.Next() {
 		var r BranchRule
-		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.RequiredApprovals, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1841,6 +1842,141 @@ func (s *Store) DeletePRComment(ctx context.Context, prID, commentID string) err
 	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM pr_comments WHERE pr_id = $1 AND id = $2
 	`, prID, commentID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- PR Reviews ---
+
+func (s *Store) CreatePRReview(ctx context.Context, rev PRReview) (*PRReview, error) {
+	if strings.TrimSpace(rev.PRID) == "" || strings.TrimSpace(rev.ReviewerID) == "" {
+		return nil, ErrInvalidInput
+	}
+	switch rev.State {
+	case "approved", "changes_requested", "commented":
+	default:
+		return nil, ErrInvalidInput
+	}
+	if rev.ID == "" {
+		rev.ID = NewID("prv")
+	}
+	rev.Body = strings.TrimSpace(rev.Body)
+	rev.SnapshotHash = strings.TrimSpace(rev.SnapshotHash)
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO pr_reviews (id, pr_id, reviewer_id, state, body, snapshot_hash)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING created_at
+	`, rev.ID, rev.PRID, rev.ReviewerID, rev.State, rev.Body, rev.SnapshotHash).Scan(&rev.CreatedAt); err != nil {
+		return nil, mapPGError(err)
+	}
+	if u, err := s.GetUserByID(ctx, rev.ReviewerID); err == nil {
+		rev.ReviewerHandle = u.Handle
+	}
+	return &rev, nil
+}
+
+func (s *Store) ListPRReviews(ctx context.Context, prID string) ([]PRReview, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.pr_id, r.reviewer_id, coalesce(u.handle, 'deleted'), r.state, r.body, r.snapshot_hash, r.created_at
+		FROM pr_reviews r
+		LEFT JOIN users u ON u.id = r.reviewer_id
+		WHERE r.pr_id = $1
+		ORDER BY r.created_at ASC, r.id ASC
+		LIMIT 500
+	`, prID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRReview
+	for rows.Next() {
+		var r PRReview
+		var reviewerID *string
+		if err := rows.Scan(
+			&r.ID, &r.PRID, &reviewerID, &r.ReviewerHandle, &r.State, &r.Body, &r.SnapshotHash, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.ReviewerID = derefString(reviewerID)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Early-Access Waitlist ---
+
+func (s *Store) UpsertWaitlistRequest(ctx context.Context, email, note string) (*WaitlistRequest, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, ErrInvalidInput
+	}
+	note = strings.TrimSpace(note)
+	var req WaitlistRequest
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO waitlist_requests (id, email, note, status)
+		VALUES ($1, $2, $3, 'pending')
+		ON CONFLICT (lower(email)) DO UPDATE
+		SET note = CASE WHEN waitlist_requests.status = 'pending' THEN EXCLUDED.note ELSE waitlist_requests.note END
+		RETURNING id, email, note, status, created_at, invited_at
+	`, NewID("wl"), email, note).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &req, nil
+}
+
+func (s *Store) GetWaitlistRequest(ctx context.Context, id string) (*WaitlistRequest, error) {
+	var req WaitlistRequest
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, email, note, status, created_at, invited_at
+		FROM waitlist_requests
+		WHERE id = $1
+	`, id).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &req, nil
+}
+
+func (s *Store) ListWaitlistRequests(ctx context.Context) ([]WaitlistRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, email, note, status, created_at, invited_at
+		FROM waitlist_requests
+		ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+		LIMIT 500
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WaitlistRequest
+	for rows.Next() {
+		var req WaitlistRequest
+		if err := rows.Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, req)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkWaitlistStatus(ctx context.Context, id, status string) error {
+	switch status {
+	case "pending", "invited", "dismissed":
+	default:
+		return ErrInvalidInput
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE waitlist_requests
+		SET status = $2,
+		    invited_at = CASE WHEN $2 = 'invited' THEN now() ELSE invited_at END
+		WHERE id = $1
+	`, id, status)
 	if err != nil {
 		return err
 	}

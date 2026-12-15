@@ -114,6 +114,13 @@
             {{end}}
           {{end}}
 
+          {{if gt .ReviewSummary.ApprovedCount 0}}
+            <span class="pill pill-teal">✓ {{.ReviewSummary.ApprovedCount}} approved</span>
+          {{end}}
+          {{if gt .ReviewSummary.ChangesRequestedCount 0}}
+            <span class="pill pill-coral">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>
+          {{end}}
+
           {{range .HeadStatuses}}
             <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
           {{end}}
@@ -148,6 +155,58 @@
 
   <!-- Right Metadata Side Panel -->
   <aside class="pr-rail">
+    <div class="card-flat">
+      <div class="pr-rail-head">
+        <span>Reviews</span>
+        <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Reviews}}</span>
+      </div>
+      <div class="pr-rail-body">
+        {{if or (gt .ReviewSummary.ApprovedCount 0) (gt .ReviewSummary.ChangesRequestedCount 0) (gt .RequiredApprovals 0)}}
+          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+            {{if gt .ReviewSummary.ApprovedCount 0}}<span class="pill pill-teal" style="font-size:10.5px;padding:1px 7px;">✓ {{.ReviewSummary.ApprovedCount}} approved</span>{{end}}
+            {{if gt .ReviewSummary.ChangesRequestedCount 0}}<span class="pill pill-coral" style="font-size:10.5px;padding:1px 7px;">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>{{end}}
+            {{if gt .RequiredApprovals 0}}<span class="pill pill-yellow" style="font-size:10.5px;padding:1px 7px;">{{.RequiredApprovals}} required</span>{{end}}
+          </div>
+        {{end}}
+        {{range .Reviews}}
+          <div class="pr-rail-row">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong class="mono" style="color:var(--navy);font-size:12px;">@{{.ReviewerHandle}}</strong>
+              {{if eq .State "approved"}}
+                <span class="pill pill-teal" style="font-size:10px;padding:1px 6px;">✓ approved</span>
+              {{else if eq .State "changes_requested"}}
+                <span class="pill pill-coral" style="font-size:10px;padding:1px 6px;">✕ changes requested</span>
+              {{else}}
+                <span class="pill" style="font-size:10px;padding:1px 6px;">commented</span>
+              {{end}}
+            </div>
+            {{if .Body}}<div class="md-body" style="font-size:12.5px;line-height:1.5;margin-top:4px;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>{{end}}
+            <div class="muted" style="font-size:10.5px;margin-top:2px;">{{timeAgo .CreatedAt}}</div>
+          </div>
+        {{end}}
+        {{if .User}}
+          {{$isAuthor := and .PR.AuthorID (eq .PR.AuthorID .User.ID)}}
+          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/reviews" style="margin-top:10px;padding-top:10px;border-top:1px dashed rgba(20,33,61,0.18);">
+            <div class="form-row" style="margin-bottom:8px;">
+              <label class="field-label" for="review-state" style="font-size:11px;">Review verdict</label>
+              <select id="review-state" name="state" style="font-size:12.5px;padding:6px 8px;">
+                {{if not $isAuthor}}<option value="approved">Approve</option>{{end}}
+                <option value="changes_requested">Request changes</option>
+                <option value="commented">Comment</option>
+              </select>
+            </div>
+            <div class="form-row" style="margin-bottom:8px;">
+              <label class="field-label" for="review-body" style="font-size:11px;">Comment (optional, Markdown)</label>
+              <textarea id="review-body" name="body" rows="2" style="font-size:12.5px;padding:6px 8px;" placeholder="Leave a review comment..."></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">Submit review</button>
+          </form>
+        {{else}}
+          <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm" style="width:100%;margin-top:8px;text-align:center;">Sign in to review</a>
+        {{end}}
+      </div>
+    </div>
+
     {{if and .Compare .Compare.MetricDeltas}}
       <div class="card-flat">
         <div class="pr-rail-head">

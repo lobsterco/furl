@@ -1371,6 +1371,7 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		return "", "", "", errors.New("could not verify branch protection rules")
 	}
 	requireSigned := false
+	maxRequiredApprovals := requiredApprovalsForBranch(rules, pr.BaseBranch)
 	allowedLoaded := false
 	var allowed []furlcrypto.AllowedSigner
 	for _, rule := range rules {
@@ -1391,6 +1392,20 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 			if !vr.Trusted {
 				return "", "", "", fmt.Errorf("base branch %q: commit signature is not trusted; register your SSH signing key at /settings/keys", pr.BaseBranch)
 			}
+		}
+	}
+
+	if maxRequiredApprovals > 0 {
+		reviews, rerr := s.db.ListPRReviews(ctx, pr.ID)
+		if rerr != nil {
+			return "", "", "", errors.New("could not verify pull request reviews")
+		}
+		summary := summarizePRReviews(reviews)
+		if summary.ChangesRequestedCount > 0 {
+			return "", "", "", errors.New("cannot merge while changes are requested")
+		}
+		if summary.ApprovedCount < maxRequiredApprovals {
+			return "", "", "", fmt.Errorf("base branch %q requires %d approval(s) (have %d)", pr.BaseBranch, maxRequiredApprovals, summary.ApprovedCount)
 		}
 	}
 
@@ -2001,6 +2016,12 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	comments, _ := s.db.ListPRComments(r.Context(), pr.ID)
+	reviews, _ := s.db.ListPRReviews(r.Context(), pr.ID)
+	reviewSummary := summarizePRReviews(reviews)
+	requiredApprovals := 0
+	if rules, rerr := s.db.ListBranchRules(r.Context(), rp.ID); rerr == nil {
+		requiredApprovals = requiredApprovalsForBranch(rules, pr.BaseBranch)
+	}
 	openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 
 	pinnedSnap := strings.TrimSpace(r.PathValue("snapshot"))
@@ -2073,28 +2094,31 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	canEdit := u != nil && (roleAtLeast(role, "write") || (pr.AuthorID != "" && pr.AuthorID == u.ID))
 	data := map[string]any{
-		"Title":          fmt.Sprintf("#%d %s · %s/%s · furl hub", pr.Number, pr.Title, rp.OwnerHandle, rp.Name),
-		"Repo":           rp,
-		"Role":           role,
-		"IsAdmin":        role == "admin",
-		"CanWrite":       roleAtLeast(role, "write"),
-		"CanEdit":        canEdit,
-		"Starred":        starred,
-		"PR":             pr,
-		"Comments":       comments,
-		"Compare":        cmp,
-		"HeadStatuses":   headStatuses,
-		"OpenCount":      openCnt,
-		"PinnedSnapshot": pinnedSnap,
-		"PinnedScopeAll": pinnedScopeAll,
-		"PinnedCommit":   pinnedCommit,
-		"ActiveDiffSnap": activeDiffSnap,
-		"PermalinkPath":  permalinkPath,
-		"CurrentPath":    r.URL.RequestURI(),
-		"Flash":          r.URL.Query().Get("msg"),
-		"Error":          r.URL.Query().Get("err"),
-		"Linear":         s.linearConfigForRepo(r.Context(), rp.ID),
-		"ActiveTab":      "pulls",
+		"Title":             fmt.Sprintf("#%d %s · %s/%s · furl hub", pr.Number, pr.Title, rp.OwnerHandle, rp.Name),
+		"Repo":              rp,
+		"Role":              role,
+		"IsAdmin":           role == "admin",
+		"CanWrite":          roleAtLeast(role, "write"),
+		"CanEdit":           canEdit,
+		"Starred":           starred,
+		"PR":                pr,
+		"Comments":          comments,
+		"Reviews":           reviews,
+		"ReviewSummary":     reviewSummary,
+		"RequiredApprovals": requiredApprovals,
+		"Compare":           cmp,
+		"HeadStatuses":      headStatuses,
+		"OpenCount":         openCnt,
+		"PinnedSnapshot":    pinnedSnap,
+		"PinnedScopeAll":    pinnedScopeAll,
+		"PinnedCommit":      pinnedCommit,
+		"ActiveDiffSnap":    activeDiffSnap,
+		"PermalinkPath":     permalinkPath,
+		"CurrentPath":       r.URL.RequestURI(),
+		"Flash":             r.URL.Query().Get("msg"),
+		"Error":             r.URL.Query().Get("err"),
+		"Linear":            s.linearConfigForRepo(r.Context(), rp.ID),
+		"ActiveTab":         "pulls",
 	}
 	if rp.Visibility == "public" && !s.cfg.PrivateAlpha {
 		base := s.baseURL(r)
