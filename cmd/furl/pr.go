@@ -222,32 +222,6 @@ func printJSONData(data []byte) error {
 	return enc.Encode(v)
 }
 
-func cmdHub(args []string) error {
-	if len(args) == 0 || isHelpArg(args[0]) {
-		if len(args) > 1 && !isHelpArg(args[1]) {
-			next := append([]string{}, args[1:]...)
-			next = append(next, "--help")
-			return cmdHub(next)
-		}
-		printCommandHelpTo(os.Stdout, "hub")
-		return nil
-	}
-	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
-	switch sub {
-	case "login":
-		return cmdLogin(rest)
-	case "logout":
-		return cmdLogout(rest)
-	case "whoami":
-		return cmdWhoami(rest)
-	case "pr":
-		return cmdPr(rest)
-	default:
-		printCommandHelpTo(os.Stderr, "hub")
-		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, or pr)", sub)
-	}
-}
-
 func cmdPr(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
