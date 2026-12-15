@@ -84,6 +84,11 @@ resource "google_cloud_run_v2_service" "web" {
         value = var.latest_furl_release
       }
 
+      env {
+        name  = "FURL_HUB_URL"
+        value = var.hub_url
+      }
+
       resources {
         limits = {
           cpu    = "1"

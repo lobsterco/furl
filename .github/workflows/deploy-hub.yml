@@ -10,6 +10,8 @@ on:
       - "internal/manifest/**"
       - "internal/chunk/**"
       - "internal/crypto/**"
+      - "internal/diff/**"
+      - "internal/glob/**"
       - "go.mod"
       - "go.sum"
       - "Dockerfile.hub"
@@ -101,4 +103,10 @@ jobs:
         if: steps.check.outputs.ready == 'true' && steps.svc.outputs.exists == 'true'
         run: |
           curl -fsSL "${{ steps.deploy.outputs.url }}/health"
+          echo ""
+
+      - name: Smoke-check https://hub.furl.sh/health
+        if: steps.check.outputs.ready == 'true' && steps.svc.outputs.exists == 'true'
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 https://hub.furl.sh/health
           echo ""

@@ -2,12 +2,13 @@
 
 Self-contained Terraform root managing **`lobsterco-furl`** (dedicated GCP project isolated from Ocean) and **`furl.sh`** DNS on Cloudflare:
 
-- **Google Cloud (`gcp.tf`):** Artifact Registry (`furl`), Cloud Run v2 (`furl-web`, public HTTPS, `/healthz` probes, scales to 0), and optional Cloud Run domain mapping for `furl.sh`.
+- **Google Cloud (`gcp.tf`):** Artifact Registry (`furl`), Cloud Run v2 (`furl-web`, public HTTPS, `/healthz` probes, scales to 0, `FURL_LATEST_RELEASE` and `FURL_HUB_URL` env vars), and optional Cloud Run domain mapping for `furl.sh`.
+- **Hub (`hub.tf`):** Cloud SQL Postgres 17 (`furl-hub-pg`), Cloud Run v2 (`furl-hub`), Cloudflare R2 (`furl-hub-prod`), Secret Manager secret shells, and Cloudflare DNS/domain mapping for `hub.furl.sh`. See [Hub (`hub.furl.sh`)](#hub-hubfurlsh) below.
 - **Keyless GitHub OIDC (`wif.tf`):** Workload Identity Pool & Provider restricted strictly to `lobsterco/furl`, with three least-privilege service accounts:
-  - `furl-deployer` (`refs/heads/main` only) — builds/pushes `furl-web` images and updates Cloud Run in `deploy-web.yml`.
+  - `furl-deployer` (`refs/heads/main` only) — builds/pushes `furl-web`/`furl-hub` images and updates Cloud Run in `deploy-web.yml` / `deploy-hub.yml`.
   - `furl-tf-plan` (read-only) — runs `terraform plan` on PRs in `terraform.yml`.
   - `furl-tf-apply` (`refs/heads/main` only) — runs `terraform apply` on pushes to `main` in `terraform.yml`.
-- **Cloudflare DNS (`cloudflare.tf`):** manages `furl.sh` Google Search Console TXT verification and Cloud Run apex A/AAAA records.
+- **Cloudflare DNS (`cloudflare.tf`):** manages `furl.sh` Google Search Console TXT verification, Cloud Run apex A/AAAA records, and Resend transactional email records for `mail.furl.sh` (DKIM, SPF CNAMEs, DMARC).
 
 ## One-time bootstrap (takes ~3 minutes)
 
@@ -68,3 +69,32 @@ gh variable set GCP_WIF_PROVIDER --repo lobsterco/furl --body "$(cd infra && mis
 4. Set `enable_domain_mapping = true` and push to `main` — Cloud Run creates the domain mapping and populates its target A/AAAA records in state.
 5. Set `enable_apex_dns_records = true` and push to `main` — Terraform reads the mapped A/AAAA records from state and writes them into Cloudflare DNS.
 6. Once `https://furl.sh` serves a valid TLS cert (~5–15 min), flip `cloudflare_proxied = true` (and set Cloudflare SSL mode to **Full (Strict)**) for edge CDN + DDoS protection.
+
+## Hub (`hub.furl.sh`)
+
+`infra/hub.tf` manages the Hub control plane in three stages, gated by variables:
+
+- **Stage 1 (`enable_hub`, default `true`):** Cloud SQL Postgres 17 instance `furl-hub-pg` (tier `hub_sql_tier` = `db-f1-micro`, Enterprise edition, `ZONAL`, 10 GB disk with autoresize, daily backups + point-in-time recovery with `retained_backups = 7`, maintenance window Sunday 09:00 UTC, deletion protection) and database `furl_hub`; runtime service account `furl-hub-runtime` with `roles/cloudsql.client` and Secret Manager accessors; deployer/tf-apply `roles/iam.serviceAccountUser` grants; Secret Manager secret shells (auto replication):
+  - `furl-hub-database-url`
+  - `furl-hub-secret-key`
+  - `furl-hub-r2-access-key-id`
+  - `furl-hub-r2-secret-access-key`
+  - `furl-hub-resend-api-key`
+  - `furl-hub-github-client-secret`
+- **Cloudflare R2 (`manage_cloudflare_r2`, default `true`):** bucket `furl-hub-prod` (`hub_r2_bucket`, `Standard`, location hint `hub_r2_location` = `enam`) with a CORS policy allowing browser raw-range reads from `https://hub.furl.sh` (`Range`, `If-None-Match`, `Content-Type`).
+- **Stage 2 (`enable_hub_service`, default `true`, after adding secret versions):** Cloud Run v2 service `furl-hub` with the Cloud SQL Unix socket mounted at `/cloudsql`, public invoker (`allUsers`), `/healthz` probes, and env vars `HUB_BASE_URL=https://hub.furl.sh`, `HUB_MARKETING_URL=https://furl.sh`, `HUB_STORAGE_URI=r2://furl-hub-prod`, `R2_ACCOUNT_ID`, `HUB_INVITE_ONLY=true`, `HUB_PRIVATE_ALPHA`, `HUB_ADMIN_EMAILS`, `HUB_EMAIL_FROM`, `DATABASE_URL` / `HUB_SECRET_KEY` / R2 keys from Secret Manager, plus optional Resend (`enable_hub_resend`) and GitHub OAuth (`enable_hub_github_oauth`) bindings. Also creates the `hub.furl.sh` Cloud Run domain mapping.
+- **Stage 3 (`enable_hub_dns_records`, default `true`):** Cloudflare CNAME `hub.furl.sh -> ghs.googlehosted.com` (keep `hub_cloudflare_proxied = false` until Cloud Run issues its Google-managed TLS certificate).
+- **Resend email (`cloudflare.tf`):** DKIM TXT `resend._domainkey.mail.furl.sh`, SPF delegation CNAMEs `rsend.mail.furl.sh` / `send.mail.furl.sh -> *.forge.rmta.net`, and DMARC `_dmarc.furl.sh`. The Hub sends from `hub_email_from` (`furl Hub <noreply@mail.furl.sh>`) using the `furl-hub-resend-api-key` secret.
+- **GitHub OAuth:** set `hub_github_client_id` and add a version to the `furl-hub-github-client-secret` secret; the OAuth App callback URL is `https://hub.furl.sh/auth/github/callback`.
+
+Populate each secret version before enabling Stage 2:
+
+```sh
+for name in furl-hub-database-url furl-hub-secret-key \
+  furl-hub-r2-access-key-id furl-hub-r2-secret-access-key \
+  furl-hub-resend-api-key furl-hub-github-client-secret; do
+  echo -n "<value>" | gcloud secrets versions add "$name" --project=lobsterco-furl --data-file=-
+done
+```
+
+`furl-web` receives `FURL_HUB_URL` (variable `hub_url`, default `https://hub.furl.sh`) so `https://furl.sh` renders its `Hub →` navbar CTA. Hub images are built from `Dockerfile.hub` (root `.dockerignore` keeps the build context scoped to Go sources) and rolled out by `deploy-hub.yml`, which smoke-checks both the Cloud Run URL and `https://hub.furl.sh/health`.
