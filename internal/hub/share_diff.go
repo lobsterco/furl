@@ -748,14 +748,16 @@ func (s *Server) handleSharedDiffPage(w http.ResponseWriter, r *http.Request) {
 		desc += " · " + strings.Join(parts, ", ")
 	}
 	base := s.baseURL(r)
+	shareURL := base + "/d/" + url.PathEscape(shortID)
 	s.render(w, r, "shared_diff.html", map[string]any{
 		"Title":         view.Title + " · furl hub",
 		"OGTitle":       view.Title,
 		"OGDescription": desc,
 		"OGImage":       base + "/og/d/" + url.PathEscape(shortID) + ".png",
+		"OEmbedURL":     s.oembedDiscoveryURL(base, shareURL),
 		"Shared":        view,
 		"ShortID":       shortID,
-		"ShareURL":      base + "/d/" + url.PathEscape(shortID),
+		"ShareURL":      shareURL,
 	})
 }
 
@@ -812,6 +814,8 @@ func (s *Server) serveOGPath(w http.ResponseWriter, r *http.Request) {
 		s.handleOGSharedDiff(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "r":
 		s.handleOGRepo(w, r, parts[1], parts[2])
+	case len(parts) == 5 && parts[0] == "r" && parts[3] == "pull":
+		s.handleOGPullRequest(w, r, parts[1], parts[2], parts[4])
 	default:
 		http.NotFound(w, r)
 	}

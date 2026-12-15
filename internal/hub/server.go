@@ -327,11 +327,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
 	}
-	// /og/ cards are dispatched here instead of via ServeMux because their
-	// multi-segment paths overlap the catch-all /{owner}/{repo}/... web routes.
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/og/") {
-		s.serveOGPath(w, r)
-		return
+	// /og/ cards and /badge/ SVGs are dispatched here instead of via ServeMux
+	// because their multi-segment paths overlap /{owner}/{repo}/... web routes.
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if strings.HasPrefix(r.URL.Path, "/og/") {
+			s.serveOGPath(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/badge/") {
+			s.serveBadgePath(w, r)
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -371,10 +377,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /device", s.handleDevicePage)
 	s.mux.HandleFunc("POST /device", s.handleDeviceApprove)
 
-	// Zero-signup shared diffs (and dynamic OpenGraph cards, dispatched in ServeHTTP)
+	// Zero-signup shared diffs, oEmbed discovery, and dynamic OG/badge cards
 	s.mux.HandleFunc("POST /api/v1/diffs/share", s.handleAPIShareDiff)
 	s.mux.HandleFunc("GET /d/{shortID}", s.handleSharedDiffPage)
 	s.mux.HandleFunc("GET /d/{shortID}/asset/{name}", s.handleSharedDiffAsset)
+	s.mux.HandleFunc("GET /oembed", s.handleOEmbed)
 
 	// Auth & Repo JSON API
 	s.mux.HandleFunc("GET /api/v1/whoami", s.handleAPIWhoami)
@@ -683,7 +690,9 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		headStatuses, _ = s.db.ListCommitStatuses(r.Context(), rp.ID, browse.SnapshotHash)
 	}
 	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
-	s.render(w, r, "repo.html", map[string]any{
+	base := s.baseURL(r)
+	repoURL := fmt.Sprintf("%s/%s/%s", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name))
+	data := map[string]any{
 		"Title":        fmt.Sprintf("%s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":         rp,
 		"Role":         role,
@@ -694,9 +703,20 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 		"BrowseErr":    browseErr,
 		"HeadStatuses": headStatuses,
 		"OpenCount":    openPRs,
-		"RemoteURI":    fmt.Sprintf("%s/%s/%s", s.baseURL(r), rp.OwnerHandle, rp.Name),
+		"RemoteURI":    fmt.Sprintf("%s/%s/%s", base, rp.OwnerHandle, rp.Name),
 		"ActiveTab":    "code",
-	})
+	}
+	if rp.Visibility == "public" && !s.cfg.PrivateAlpha {
+		desc := strings.TrimSpace(rp.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("Public furl repository by @%s", rp.OwnerHandle)
+		}
+		data["OGTitle"] = rp.OwnerHandle + "/" + rp.Name
+		data["OGDescription"] = truncateUTF8(desc, 200)
+		data["OGImage"] = fmt.Sprintf("%s/og/r/%s/%s.png", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name))
+		data["OEmbedURL"] = s.oembedDiscoveryURL(base, repoURL)
+	}
+	s.render(w, r, "repo.html", data)
 }
 
 func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {

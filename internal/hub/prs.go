@@ -1788,7 +1788,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
 	canEdit := u != nil && (roleAtLeast(role, "write") || (pr.AuthorID != "" && pr.AuthorID == u.ID))
-	s.render(w, r, "pull_detail.html", map[string]any{
+	data := map[string]any{
 		"Title":          fmt.Sprintf("#%d %s · %s/%s · furl hub", pr.Number, pr.Title, rp.OwnerHandle, rp.Name),
 		"Repo":           rp,
 		"Role":           role,
@@ -1810,7 +1810,20 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Flash":          r.URL.Query().Get("msg"),
 		"Error":          r.URL.Query().Get("err"),
 		"ActiveTab":      "pulls",
-	})
+	}
+	if rp.Visibility == "public" && !s.cfg.PrivateAlpha {
+		base := s.baseURL(r)
+		prURL := fmt.Sprintf("%s/%s/%s/pull/%d", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
+		prDesc := fmt.Sprintf("%s · %s → %s", strings.ToUpper(pr.State), pr.HeadBranch, pr.BaseBranch)
+		if cmp != nil && cmp.TotalChanged > 0 {
+			prDesc += fmt.Sprintf(" · %d changed file(s)", cmp.TotalChanged)
+		}
+		data["OGTitle"] = fmt.Sprintf("#%d %s · %s/%s", pr.Number, pr.Title, rp.OwnerHandle, rp.Name)
+		data["OGDescription"] = truncateUTF8(prDesc, 200)
+		data["OGImage"] = fmt.Sprintf("%s/og/r/%s/%s/pull/%d.png", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
+		data["OEmbedURL"] = s.oembedDiscoveryURL(base, prURL)
+	}
+	s.render(w, r, "pull_detail.html", data)
 }
 
 // handleRepoPullFilePage renders a dedicated, linkable full-screen page for one
