@@ -116,30 +116,94 @@ func shortHash(h string) string {
 	return h
 }
 
-func isRepoEncrypted(ctx context.Context, st store.Store) bool {
+// checkRepoEncrypted reads config.json and reports whether client-side
+// encryption is enabled. store.ErrNotFound means unencrypted (no error); any
+// other storage or JSON decode error is returned so callers never cache a
+// degraded "unencrypted" result on transient backend errors.
+func checkRepoEncrypted(ctx context.Context, st store.Store) (bool, error) {
 	rc, _, err := st.Get(ctx, "config.json")
 	if err != nil {
-		return false
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
 	}
 	defer func() { _ = rc.Close() }()
 	var cfg struct {
 		Encryption json.RawMessage `json:"encryption"`
 	}
 	if err := json.NewDecoder(io.LimitReader(rc, 64<<10)).Decode(&cfg); err != nil {
-		return false
+		return false, err
 	}
 	raw := strings.TrimSpace(string(cfg.Encryption))
-	return raw != "" && raw != "null"
+	return raw != "" && raw != "null", nil
 }
 
-func listRepoBranches(ctx context.Context, st store.Store, rules []db.BranchRule) ([]BrowseBranch, error) {
-	refs, err := manifest.ListBranches(ctx, st)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
+// isRepoEncrypted returns true if the repo has client-side encryption configured.
+func isRepoEncrypted(ctx context.Context, st store.Store) bool {
+	enc, err := checkRepoEncrypted(ctx, st)
+	return err == nil && enc
+}
+
+// getRepoMeta returns a repo's branches, tags, and encryption flag from the
+// server's short-TTL write-through-invalidated metaCache, fetching all three in
+// parallel on miss. Transient config/tag errors never poison metaCache.
+func (s *Server) getRepoMeta(ctx context.Context, st store.Store, rp *db.Repo) (cachedRepoMeta, error) {
+	if s.metaCache != nil {
+		if hit, ok := s.metaCache.Get(rp.ID); ok {
+			return hit, nil
 		}
-		return nil, err
 	}
+	var (
+		encrypted bool
+		encErr    error
+		branches  map[string]manifest.Ref
+		brErr     error
+		tags      map[string]manifest.Ref
+		tagErr    error
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		encrypted, encErr = checkRepoEncrypted(gctx, st)
+		return nil
+	})
+	g.Go(func() error {
+		refs, err := manifest.ListBranches(gctx, st)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			brErr = err
+			return err
+		}
+		branches = refs
+		return nil
+	})
+	g.Go(func() error {
+		refs, err := manifest.ListTags(gctx, st)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			tagErr = err
+			return nil
+		}
+		tags = refs
+		return nil
+	})
+	if err := g.Wait(); err != nil && brErr != nil {
+		return cachedRepoMeta{}, brErr
+	}
+	meta := cachedRepoMeta{
+		Encrypted: encrypted,
+		Branches:  branches,
+		Tags:      tags,
+	}
+	if s.metaCache != nil && ctx.Err() == nil && encErr == nil && tagErr == nil {
+		ttl := hubMetaTTLManaged
+		if rp.StorageMode != "managed" {
+			ttl = hubMetaTTLBYOBS
+		}
+		s.metaCache.Put(rp.ID, meta, ttl)
+	}
+	return meta, nil
+}
+
+func branchesFromRefs(refs map[string]manifest.Ref, rules []db.BranchRule) []BrowseBranch {
 	out := make([]BrowseBranch, 0, len(refs))
 	for name, ref := range refs {
 		prot := false
@@ -159,17 +223,10 @@ func listRepoBranches(ctx context.Context, st store.Store, rules []db.BranchRule
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	return out
 }
 
-func listRepoTags(ctx context.Context, st store.Store) ([]BrowseTag, map[string][]string, error) {
-	refs, err := manifest.ListTags(ctx, st)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
+func tagsFromRefs(refs map[string]manifest.Ref) ([]BrowseTag, map[string][]string) {
 	out := make([]BrowseTag, 0, len(refs))
 	bySnap := make(map[string][]string, len(refs))
 	for name, ref := range refs {
@@ -186,22 +243,44 @@ func listRepoTags(ctx context.Context, st store.Store) ([]BrowseTag, map[string]
 	for k := range bySnap {
 		sort.Strings(bySnap[k])
 	}
+	return out, bySnap
+}
+
+func listRepoBranches(ctx context.Context, st store.Store, rules []db.BranchRule) ([]BrowseBranch, error) {
+	refs, err := manifest.ListBranches(ctx, st)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return branchesFromRefs(refs, rules), nil
+}
+
+func listRepoTags(ctx context.Context, st store.Store) ([]BrowseTag, map[string][]string, error) {
+	refs, err := manifest.ListTags(ctx, st)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	out, bySnap := tagsFromRefs(refs)
 	return out, bySnap, nil
 }
 
-func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, dirPath string, rules []db.BranchRule) (*RepoBrowseState, error) {
+func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo, reqRef, dirPath string, rules []db.BranchRule) (*RepoBrowseState, error) {
 	state := &RepoBrowseState{
 		DirPath: strings.Trim(dirPath, "/"),
 	}
-	if isRepoEncrypted(ctx, st) {
-		state.Encrypted = true
-	}
-	branches, err := listRepoBranches(ctx, st, rules)
+	meta, err := s.getRepoMeta(ctx, st, rp)
 	if err != nil {
 		return nil, err
 	}
+	state.Encrypted = meta.Encrypted
+	branches := branchesFromRefs(meta.Branches, rules)
+	tags, _ := tagsFromRefs(meta.Tags)
 	state.Branches = branches
-	tags, _, _ := listRepoTags(ctx, st)
 	state.Tags = tags
 	if len(branches) == 0 && len(tags) == 0 {
 		state.Empty = true
@@ -210,7 +289,7 @@ func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, 
 
 	branch := strings.TrimSpace(reqRef)
 	if branch == "" {
-		branch = defaultBranch
+		branch = rp.DefaultBranch
 	}
 	var snapHash string
 	for _, b := range branches {
@@ -283,14 +362,29 @@ func browseRepoTree(ctx context.Context, st store.Store, defaultBranch, reqRef, 
 	state.Entries = aggregateDirEntries(rawEntries, state.DirPath)
 	state.Breadcrumbs = buildBreadcrumbs(state.DirPath)
 
-	// Load root README preview when viewing repo root.
+	// Load root README preview when viewing repo root (cached by immutable FileHash).
 	if state.DirPath == "" {
 		for _, e := range rawEntries {
+			if e.IsSymlink() {
+				continue
+			}
 			low := strings.ToLower(e.Path)
 			if low == "readme.md" || low == "readme" || low == "readme.txt" {
+				cacheKey := ""
+				if s.objCache != nil && e.FileHash != "" {
+					cacheKey = rp.ID + "/readme/" + e.FileHash
+					if cached, _, ok := s.objCache.Get(cacheKey); ok {
+						state.ReadmeName = e.Path
+						state.ReadmeContent = string(cached)
+						break
+					}
+				}
 				if data, rerr := readEntryBytes(ctx, st, e, 128<<10); rerr == nil && utf8.Valid(data) {
 					state.ReadmeName = e.Path
 					state.ReadmeContent = string(data)
+					if cacheKey != "" {
+						s.objCache.Put(cacheKey, data, e.FileHash)
+					}
 				}
 				break
 			}
@@ -378,7 +472,7 @@ func buildBreadcrumbs(dirPath string) []Breadcrumb {
 	return out
 }
 
-func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, snapHash string, limit int) ([]BrowseCommit, []string, error) {
+func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, snapHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, []string, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
@@ -386,8 +480,11 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 	seen := map[string]struct{}{}
 	metaKeysSet := map[string]struct{}{}
 	var out []BrowseCommit
+	var hashes []string
 
-	_, tagsBySnap, _ := listRepoTags(ctx, st)
+	if tagsBySnap == nil {
+		_, tagsBySnap, _ = listRepoTags(ctx, st)
+	}
 	for cur != "" && len(out) < limit {
 		if _, dup := seen[cur]; dup {
 			break
@@ -397,10 +494,10 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 		if err != nil {
 			return nil, nil, err
 		}
-		statuses, _ := hubDB.ListCommitStatuses(ctx, repoID, cur)
 		for k := range snap.Meta {
 			metaKeysSet[k] = struct{}{}
 		}
+		hashes = append(hashes, cur)
 		out = append(out, BrowseCommit{
 			Hash:      cur,
 			ShortHash: shortHash(cur),
@@ -411,12 +508,19 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, repoID, s
 			Signed:    snap.Signature != nil,
 			Tags:      tagsBySnap[cur],
 			Meta:      snap.Meta,
-			Statuses:  statuses,
 		})
 		if len(snap.Parents) == 0 {
 			break
 		}
 		cur = snap.Parents[0]
+	}
+
+	if hubDB != nil && len(hashes) > 0 {
+		if statusMap, serr := hubDB.ListCommitStatusesForSnapshots(ctx, repoID, hashes); serr == nil {
+			for i := range out {
+				out[i].Statuses = statusMap[out[i].Hash]
+			}
+		}
 	}
 
 	metaKeys := make([]string, 0, len(metaKeysSet))

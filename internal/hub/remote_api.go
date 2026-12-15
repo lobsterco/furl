@@ -73,13 +73,14 @@ func (s *Server) validateBYOBSConfig(rawURI, endpoint string) error {
 // bounded in-memory LRU cache.
 func (s *Server) repoStoreFor(ctx context.Context, rp *db.Repo) (store.Store, error) {
 	wrap := func(st store.Store) store.Store {
-		if s.objCache == nil {
+		if s.objCache == nil && s.metaCache == nil {
 			return st
 		}
 		return &cachedImmutableStore{
 			base:      st,
 			namespace: rp.ID,
 			cache:     s.objCache,
+			metaCache: s.metaCache,
 		}
 	}
 	if rp.StorageMode == "managed" {
@@ -329,6 +330,9 @@ func (s *Server) handleAPISignPut(w http.ResponseWriter, r *http.Request) {
 	if err := store.ValidateKey(body.Key); err != nil || !isImmutableKey(body.Key) {
 		writeJSONError(w, http.StatusBadRequest, "invalid or disallowed object key")
 		return
+	}
+	if body.Key == "config.json" && s.metaCache != nil {
+		s.metaCache.Delete(rp.ID)
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {

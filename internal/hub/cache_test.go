@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,5 +265,139 @@ func TestCompareLRUClonesIsolatedPerRequestStateAndSkipsDegraded(t *testing.T) {
 	cache.Put("repo:c:d", degraded)
 	if _, ok := cache.Get("repo:c:d", "main", "exp"); ok {
 		t.Fatal("degraded CompareResult must never be cached")
+	}
+}
+
+func TestRepoMetaLRUTTLWriteThroughInvalidationAndBatchedStatuses(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaLRU := newRepoMetaLRU(4)
+	wrapped := &cachedImmutableStore{base: fs, namespace: "repo-meta", metaCache: metaLRU}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if _, ok := metaLRU.Get("repo-meta"); !ok {
+		t.Fatal("expected metaLRU hit")
+	}
+	// Writing any refs/* key through cachedImmutableStore must invalidate metaCache immediately.
+	etag, err := wrapped.PutIfAbsent(ctx, "refs/heads/main", bytes.NewReader([]byte(`{"snapshot":"abc"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("PutIfAbsent on refs/heads/main did not invalidate metaCache")
+	}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if _, err := wrapped.CompareAndSwap(ctx, "refs/heads/main", etag, bytes.NewReader([]byte(`{"snapshot":"def"}`))); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("CompareAndSwap on refs/heads/main did not invalidate metaCache")
+	}
+
+	metaLRU.Put("repo-meta", cachedRepoMeta{Encrypted: false}, 10*time.Second)
+	if err := wrapped.Delete(ctx, "refs/heads/main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaLRU.Get("repo-meta"); ok {
+		t.Fatal("Delete on refs/heads/main did not invalidate metaCache")
+	}
+
+	// TTL expiry drops stale entries automatically.
+	metaLRU.Put("repo-ttl", cachedRepoMeta{Encrypted: true}, 5*time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+	if _, ok := metaLRU.Get("repo-ttl"); ok {
+		t.Fatal("expired metaLRU entry was still returned")
+	}
+
+	// Verify batched Postgres ListCommitStatusesForSnapshots returns grouped statuses in 1 query.
+	pg := db.OpenTestDB(t)
+	u, err := pg.CreateUser(ctx, db.CreateUserParams{
+		Handle:       "batcher",
+		Email:        "batcher@example.com",
+		PasswordHash: "pw",
+		DisplayName:  "Batcher",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := pg.CreateRepo(ctx, db.Repo{OwnerID: u.ID, Name: "batch-repo", Visibility: "public", StorageMode: "managed", DefaultBranch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap1", Context: "ci/a", State: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap1", Context: "ci/b", State: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.UpsertCommitStatus(ctx, db.CommitStatus{RepoID: rp.ID, SnapshotHash: "snap2", Context: "ci/a", State: "failure"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := pg.ListCommitStatusesForSnapshots(ctx, rp.ID, []string{"snap1", "snap2", "snap3"})
+	if err != nil {
+		t.Fatalf("ListCommitStatusesForSnapshots: %v", err)
+	}
+	if len(got["snap1"]) != 2 || len(got["snap2"]) != 1 || len(got["snap3"]) != 0 {
+		t.Fatalf("unexpected batched statuses: %+v", got)
+	}
+}
+
+type failingMetaStore struct {
+	store.Store
+	failConfig bool
+	failTags   bool
+}
+
+func (f *failingMetaStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if f.failConfig && key == "config.json" {
+		return nil, "", fmt.Errorf("transient 503 reading config.json")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+func (f *failingMetaStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	if f.failTags && strings.HasPrefix(prefix, "refs/tags/") {
+		return nil, fmt.Errorf("transient 503 listing tags")
+	}
+	return f.Store.List(ctx, prefix)
+}
+
+func TestGetRepoMetaDoesNotCacheTransientConfigOrTagErrors(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{metaCache: newRepoMetaLRU(16)}
+	rp := &db.Repo{ID: "repo-err", StorageMode: "managed"}
+
+	// Transient config.json read error must NOT poison metaCache with Encrypted=false.
+	cfgFail := &failingMetaStore{Store: fs, failConfig: true}
+	if _, err := srv.getRepoMeta(ctx, cfgFail, rp); err != nil {
+		t.Fatalf("getRepoMeta(failConfig): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); cached {
+		t.Fatal("transient config.json error poisoned metaCache")
+	}
+
+	// Transient ListTags error must NOT poison metaCache with empty Tags.
+	tagFail := &failingMetaStore{Store: fs, failTags: true}
+	if _, err := srv.getRepoMeta(ctx, tagFail, rp); err != nil {
+		t.Fatalf("getRepoMeta(failTags): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); cached {
+		t.Fatal("transient ListTags error poisoned metaCache")
+	}
+
+	// Clean call (with missing config.json == store.ErrNotFound) DOES cache cleanly.
+	if _, err := srv.getRepoMeta(ctx, fs, rp); err != nil {
+		t.Fatalf("getRepoMeta(clean): %v", err)
+	}
+	if _, cached := srv.metaCache.Get(rp.ID); !cached {
+		t.Fatal("expected clean getRepoMeta to populate metaCache")
 	}
 }
