@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -233,7 +234,19 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 	if err := g.Wait(); err != nil {
 		return int(copied.Load()), nil, err
 	}
-	remoteInfos = append(remoteInfos, missing...)
+	// Stamp newly uploaded objects with a remote-consistent upload time (never
+	// their old local filesystem mtime from when `furl commit` ran offline, and
+	// clamped ahead of any existing dst timestamp to guard against client clock skew).
+	uploadTS := time.Now().UTC()
+	for _, info := range remoteInfos {
+		if !info.LastModified.IsZero() && !uploadTS.After(info.LastModified) {
+			uploadTS = info.LastModified.Add(time.Second)
+		}
+	}
+	for _, m := range missing {
+		m.LastModified = uploadTS
+		remoteInfos = append(remoteInfos, m)
+	}
 	if phase != "" {
 		reportProgress(ctx, ProgressEvent{
 			Phase:      phase,
