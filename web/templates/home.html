@@ -47,7 +47,7 @@
 
         <div class="flex flex-wrap items-center gap-3 pt-1">
           <a href="/docs" class="inline-flex items-center gap-2 rounded-xl bg-[#2EC4B6] hover:bg-[#26b5a8] text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
-            Get started in 60s →
+            Get started in 5s →
           </a>
           <a href="#how-it-works" class="inline-flex items-center gap-2 rounded-xl bg-white hover:bg-[#FFD166]/40 text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
             See how BYOBS works ↓
@@ -126,8 +126,8 @@ on <span class="text-white font-semibold">main</span>
 <span class="text-slate-400">furl status  0.34s user 0.56s system 693% cpu <span class="text-[#2EC4B6] font-bold">0.130 total</span></span>
 <span class="text-slate-400"># 32,381 tracked files, matches git status!</span>
 
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl cd --new exp-lr</span>
-<span class="text-slate-400"># CoW reflink branch folder in 40ms &amp; jump in, 0 extra bytes on disk</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl branch new exp-lr</span>
+<span class="text-slate-400"># CoW reflink branch folder in 40ms &amp; 0 extra bytes on disk</span>
 
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl restore AGENTS.md</span>
 restored 1 path(s)</code></pre>
@@ -267,7 +267,8 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
         <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">indexes/*.idx</span>
         <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">manifests/*.zst</span>
         <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">snapshots/*.json</span>
-        <span class="rounded-md bg-[#FFD166] border border-[#14213D] px-2 py-0.5 font-bold">refs/heads/* (CAS)</span>
+        <span class="rounded-md bg-[#FFD166] border border-[#14213D] px-2 py-0.5 font-bold">refs/branches/* (CAS)</span>
+        <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">refs/tags/*</span>
         <span class="rounded-md bg-white border border-[#14213D]/30 px-2 py-0.5">keys/*.age</span>
       </div>
     </div>
@@ -287,7 +288,7 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       <div class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#FFD166]/60 border-2 border-[#14213D] text-lg">🌿</div>
       <h3 class="mt-4 font-display text-xl font-extrabold text-[#14213D]">Instant CoW branches, zero conflict markers</h3>
       <p class="mt-2 text-sm text-[#14213D]/80 leading-relaxed">
-        <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl branch new exp</code> (or <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl cd --new exp</code>) forks a real folder in 40ms using APFS/Btrfs reflinks (1 branch = 1 dir). And <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl merge</code> never corrupts your code or binaries with <code class="font-mono">&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers.
+        <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl branch new exp</code> (or <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl cd --new exp</code> with <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl shell-init</code>) forks a real folder in 40ms using APFS/Btrfs reflinks (1 branch = 1 dir). And <code class="font-mono bg-[#F4ECDC] px-1 rounded">furl merge</code> never corrupts your code or binaries with <code class="font-mono">&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers.
       </p>
     </div>
 
@@ -383,11 +384,11 @@ snapshot <span class="text-[#FFD166]">a91f4c02</span> (verified checkpoint)
       <div class="rounded-2xl bg-[#FFD166]/45 card-pop p-5 flex flex-col justify-between">
         <div>
           <div class="flex items-center justify-between gap-2">
-            <h3 class="font-display text-lg font-extrabold text-[#14213D]">And growing fast</h3>
-            <span class="font-mono text-[11px] font-bold rounded-md bg-white border border-[#14213D] px-2 py-0.5">built-in</span>
+            <h3 class="font-display text-lg font-extrabold text-[#14213D]">All 14, built in</h3>
+            <span class="font-mono text-[11px] font-bold rounded-md bg-white border border-[#14213D] px-2 py-0.5">14 adapters</span>
           </div>
           <p class="mt-2 text-xs sm:text-sm text-[#14213D]/85 leading-relaxed">
-            Safetensors, ONNX, PDFs, audio spectrograms, GeoJSON, and dozens more rich viewers are being baked straight into <code class="font-mono font-bold">furl</code> so every format looks great out of the box.
+            Every binary ships all 14 semantic adapters: <code class="font-mono">text</code>, <code class="font-mono">json</code>, <code class="font-mono">csv/tsv</code>, <code class="font-mono">ipynb</code>, <code class="font-mono">parquet</code>, <code class="font-mono">sqlite</code>, <code class="font-mono">safetensors</code>, <code class="font-mono">npy/npz</code>, <code class="font-mono">image</code>, <code class="font-mono">svg</code>, <code class="font-mono">audio</code>, <code class="font-mono">archive</code>, <code class="font-mono">pdf</code>, and <code class="font-mono">binary</code> — no plugins to install.
           </p>
         </div>
         <a href="https://github.com/lobsterco/furl/issues" target="_blank" rel="noopener" class="mt-4 inline-flex items-center gap-1 font-mono text-xs font-bold text-[#14213D] underline decoration-2 underline-offset-4 hover:text-[#FF6B4A]">
@@ -442,6 +443,58 @@ gcloud auth application-default login
 furl init gs://my-gcs-bucket/project
 furl commit "initial snapshot"
 furl push</code></pre>
+  </div>
+</section>
+
+<!-- FURL HUB -->
+<section id="hub" class="border-t-2 border-[#14213D] bg-[#FBF7EF]">
+  <div class="mx-auto max-w-6xl px-5 sm:px-8 py-20">
+    <div class="rounded-2xl bg-[#14213D] text-[#FBF7EF] border-2 border-[#14213D] shadow-[6px_6px_0px_#2EC4B6] p-6 sm:p-8">
+      <div class="grid lg:grid-cols-12 gap-10 items-center">
+        <div class="lg:col-span-6 space-y-4">
+          <span class="inline-block rounded-full bg-[#FFD166] border-2 border-[#14213D] px-3 py-1 font-mono text-xs font-bold text-[#14213D]">
+            FURL HUB · hub.furl.sh
+          </span>
+          <h2 class="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
+            Want semantic PRs without running a server? Meet <span class="text-[#FFD166]">hub.furl.sh</span>.
+          </h2>
+          <p class="text-base text-slate-300 leading-relaxed">
+            Hub is an optional collaboration control plane for furl. Host repos on <strong class="text-white">Hub-managed zero-egress Cloudflare R2</strong> with direct-to-blob presigned transfers (pack bytes never pass through Hub), or connect an existing S3 / R2 / GCS bucket as <strong class="text-white">BYOBS</strong>.
+          </p>
+          <div class="grid sm:grid-cols-2 gap-3 pt-1">
+            <div class="rounded-xl bg-white/10 border border-white/10 p-4">
+              <div class="font-display font-extrabold text-white">Semantic PRs</div>
+              <p class="mt-1 text-xs text-slate-300 leading-relaxed">Every pull request renders all 14 built-in semantic diff viewers — parquet, notebooks, images, safetensors, PDFs, SQLite, and more — with manifest-only 3-way merges.</p>
+            </div>
+            <div class="rounded-xl bg-white/10 border border-white/10 p-4">
+              <div class="font-display font-extrabold text-white">Zero-signup shares</div>
+              <p class="mt-1 text-xs text-slate-300 leading-relaxed"><code class="font-mono text-[#FFD166]">furl diff --share</code> uploads an expiring visual diff and prints a <code class="font-mono text-[#FFD166]">hub.furl.sh/d/&lt;id&gt;</code> link — no account required.</p>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 pt-1">
+            <a href="https://hub.furl.sh" target="_blank" rel="noopener" class="inline-flex items-center gap-2 rounded-xl bg-[#FFD166] text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
+              Open hub.furl.sh →
+            </a>
+            <a href="/docs/quickstart" class="inline-flex items-center gap-2 rounded-xl bg-white hover:bg-[#FFD166]/40 text-[#14213D] font-bold text-sm px-5 py-3 btn-pop">
+              Hub quickstart
+            </a>
+          </div>
+        </div>
+        <div class="lg:col-span-6">
+          <pre class="rounded-xl bg-[#0F1A30] border-2 border-white/10 p-4 font-mono text-[11px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl login</span>
+logged in to hub.furl.sh as you
+
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl clone https://hub.furl.sh/org/project</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl branch new exp-lr --here</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl commit "tune lr" &amp;&amp; furl push</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl pr create --title "Tune LR" --head exp-lr</span>
+opened pull request #42
+
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl diff main exp-lr --share --ttl 7d</span>
+https://hub.furl.sh/d/<span class="text-[#FFD166]">a1b2c3d4</span></code></pre>
+        </div>
+      </div>
+    </div>
   </div>
 </section>
 {{end}}
