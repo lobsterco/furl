@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,4 +166,228 @@ func TestPushCompactionFailureIsBestEffortAndNeverFailsPush(t *testing.T) {
 	if len(uncompacted) < compactIndexThreshold {
 		t.Fatalf("uncompacted indexes = %d, want >= %d", len(uncompacted), compactIndexThreshold)
 	}
+}
+
+type latencyCountingStore struct {
+	store.Store
+	rtt     time.Duration
+	getCnt  atomic.Int64
+	putCnt  atomic.Int64
+	lastPut atomic.Value // string
+}
+
+func (s *latencyCountingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if s.rtt > 0 {
+		select {
+		case <-time.After(s.rtt):
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	s.getCnt.Add(1)
+	return s.Store.Get(ctx, key)
+}
+
+func (s *latencyCountingStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
+	if s.rtt > 0 {
+		select {
+		case <-time.After(s.rtt):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	s.putCnt.Add(1)
+	s.lastPut.Store(key)
+	return s.Store.PutIfAbsent(ctx, key, r)
+}
+
+// seedSyntheticIndexHistory writes oldCount old uncompacted indexes (at t0-2h),
+// one latest compacted index covering them (at t0-15m), and freshCount new
+// uncompacted indexes (at t0-1m), returning synthetic ObjectInfos with exact
+// timestamps plus the full expected chunk map.
+func seedSyntheticIndexHistory(tb testing.TB, ctx context.Context, st store.Store, oldCount, freshCount, chunksPerIdx int) ([]store.ObjectInfo, map[string]chunk.IndexEntry) {
+	tb.Helper()
+	t0 := time.Now().UTC()
+	var infos []store.ObjectInfo
+	allEntries := make([]chunk.IndexEntry, 0, (oldCount+freshCount)*chunksPerIdx)
+	expected := make(map[string]chunk.IndexEntry, (oldCount+freshCount)*chunksPerIdx)
+
+	writeOne := func(packNum int, ts time.Time) []chunk.IndexEntry {
+		packHash := fmt.Sprintf("%064x", packNum+1)
+		entries := make([]chunk.PackEntry, chunksPerIdx)
+		idxEntries := make([]chunk.IndexEntry, chunksPerIdx)
+		for j := 0; j < chunksPerIdx; j++ {
+			ch := fmt.Sprintf("%032x%032x", packNum+1, j+1)
+			pe := chunk.PackEntry{
+				Hash:        ch,
+				Offset:      int64(j * 4096),
+				StoredLen:   2048,
+				RawLen:      4096,
+				Compression: chunk.CompressionZstd,
+			}
+			entries[j] = pe
+			ie := chunk.IndexEntry{
+				ChunkHash:   ch,
+				PackHash:    packHash,
+				Offset:      pe.Offset,
+				StoredLen:   pe.StoredLen,
+				RawLen:      pe.RawLen,
+				Compression: pe.Compression,
+			}
+			idxEntries[j] = ie
+			expected[ch] = ie
+		}
+		key, err := chunk.WriteIndex(ctx, st, []chunk.PackInfo{{PackHash: packHash, Entries: entries}})
+		if err != nil {
+			tb.Fatalf("WriteIndex(%d): %v", packNum, err)
+		}
+		infos = append(infos, store.ObjectInfo{Key: key, Size: 512, LastModified: ts})
+		return idxEntries
+	}
+
+	oldEntries := make([]chunk.IndexEntry, 0, oldCount*chunksPerIdx)
+	for i := 0; i < oldCount; i++ {
+		oldEntries = append(oldEntries, writeOne(i, t0.Add(-2*time.Hour+time.Duration(i)*time.Second))...)
+	}
+	allEntries = append(allEntries, oldEntries...)
+
+	// Write an older superseded compacted index (t0-1h) + the newest compacted index (t0-15m).
+	if len(oldEntries) > chunksPerIdx {
+		oldCKey, err := chunk.WriteCompactedIndexWithCipher(ctx, st, oldEntries[:chunksPerIdx], nil)
+		if err != nil {
+			tb.Fatalf("WriteCompactedIndex old: %v", err)
+		}
+		infos = append(infos, store.ObjectInfo{Key: oldCKey, Size: 1024, LastModified: t0.Add(-1 * time.Hour)})
+	}
+	newestCKey, err := chunk.WriteCompactedIndexWithCipher(ctx, st, oldEntries, nil)
+	if err != nil {
+		tb.Fatalf("WriteCompactedIndex newest: %v", err)
+	}
+	infos = append(infos, store.ObjectInfo{Key: newestCKey, Size: 8192, LastModified: t0.Add(-15 * time.Minute)})
+
+	for i := 0; i < freshCount; i++ {
+		allEntries = append(allEntries, writeOne(oldCount+i, t0.Add(-1*time.Minute+time.Duration(i)*time.Second))...)
+	}
+	_ = allEntries
+	return infos, expected
+}
+
+func TestPushCompactionIsIncrementalAndParallelUnderLatency(t *testing.T) {
+	ctx := context.Background()
+	base, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 120 historical uncompacted indexes + 2 compacted indexes + 8 fresh uncompacted = 130 total.
+	infos, expected := seedSyntheticIndexHistory(t, ctx, base, 120, compactIndexThreshold, 10)
+
+	// Simulate a 25ms-RTT remote store and an empty local store (worst case: fresh CI runner).
+	emptyLocal, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &latencyCountingStore{Store: base, rtt: 25 * time.Millisecond}
+	r := &Repo{Local: emptyLocal}
+
+	start := time.Now()
+	r.maybeCompactRemoteIndexes(ctx, remote, infos)
+	elapsed := time.Since(start)
+
+	gets := remote.getCnt.Load()
+	puts := remote.putCnt.Load()
+	// Incremental compaction must read ONLY 1 newest compacted + compactIndexThreshold (8) = 9 objects,
+	// never all 130 historical indexes!
+	wantMaxGets := int64(1 + compactIndexThreshold)
+	if gets != wantMaxGets {
+		t.Fatalf("remote GETs = %d, want %d (must not re-read 120 historical indexes)", gets, wantMaxGets)
+	}
+	if puts != 1 {
+		t.Fatalf("remote PUTs = %d, want 1", puts)
+	}
+	// With 8-way parallelism at 25ms RTT: 9 GETs = 2 parallel waves (~50ms) + 1 PUT (~25ms) = ~75-95ms,
+	// far faster than 130 serial GETs (3.25s). Use a generous 750ms ceiling to stay flake-free on busy CI.
+	if elapsed > 750*time.Millisecond {
+		t.Fatalf("incremental parallel compaction took %v, expected < 750ms (serial O(N) would be >= 3.25s)", elapsed)
+	}
+	t.Logf("120 historical + %d new indexes compacted in %v with %d remote GETs, %d PUT (25ms simulated RTT)",
+		compactIndexThreshold, elapsed.Round(time.Millisecond), gets, puts)
+
+	newKey, _ := remote.lastPut.Load().(string)
+	if !strings.HasPrefix(newKey, "indexes/c-") {
+		t.Fatalf("compacted key = %q, want indexes/c-*.idx", newKey)
+	}
+	gotEntries := readStoredIndexMap(t, ctx, base, nil, []store.ObjectInfo{{Key: newKey}})
+	if !reflect.DeepEqual(gotEntries, expected) {
+		t.Fatalf("compacted entries count = %d, want %d", len(gotEntries), len(expected))
+	}
+
+	// Local-first fast path: when r.Local already holds the 8 fresh uncompacted
+	// indexes (the common developer push case), only the 1 newest compacted index
+	// needs to be fetched from the remote.
+	for _, info := range infos[len(infos)-compactIndexThreshold:] {
+		rc, _, gerr := base.Get(ctx, info.Key)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		_, perr := emptyLocal.PutIfAbsent(ctx, info.Key, rc)
+		_ = rc.Close()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	remote2 := &latencyCountingStore{Store: base, rtt: 0}
+	r.maybeCompactRemoteIndexes(ctx, remote2, infos)
+	if got := remote2.getCnt.Load(); got != 1 {
+		t.Fatalf("local-first remote GETs = %d, want 1 (only newest compacted index)", got)
+	}
+}
+
+func BenchmarkCompactIndexMerge10kChunks(b *testing.B) {
+	entries := make([]chunk.IndexEntry, 10_000)
+	for i := range entries {
+		entries[i] = chunk.IndexEntry{
+			ChunkHash:   fmt.Sprintf("%064x", 10_000-i), // reverse order to exercise sort
+			PackHash:    fmt.Sprintf("%064x", i/64+1),
+			Offset:      int64((i % 64) * 4096),
+			StoredLen:   2048,
+			RawLen:      4096,
+			Compression: chunk.CompressionZstd,
+		}
+	}
+	ctx := context.Background()
+	st, err := store.NewLocalFS(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := chunk.WriteCompactedIndexWithCipher(ctx, st, entries, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkIncrementalCompaction200HistoryIndexes(b *testing.B) {
+	ctx := context.Background()
+	base, err := store.NewLocalFS(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	infos, _ := seedSyntheticIndexHistory(b, ctx, base, 200, compactIndexThreshold, 25) // 5,200 total chunks
+	emptyLocal, err := store.NewLocalFS(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	r := &Repo{Local: emptyLocal}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalGets int64
+	for i := 0; i < b.N; i++ {
+		remote := &latencyCountingStore{Store: base}
+		r.maybeCompactRemoteIndexes(ctx, remote, infos)
+		totalGets += remote.getCnt.Load()
+	}
+	b.ReportMetric(float64(totalGets)/float64(b.N), "remote_gets/op")
 }

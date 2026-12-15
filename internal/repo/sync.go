@@ -303,81 +303,141 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	return fmt.Errorf("repo: remote branch %q kept changing; retry", branch)
 }
 
-// compactIndexThreshold is the number of uncompacted remote .idx objects that
-// triggers a best-effort compacted multi-pack index write during push.
-const compactIndexThreshold = 16
+// compactIndexThreshold is the number of uncompacted remote .idx objects newer
+// than the latest compacted index that triggers a best-effort compacted
+// multi-pack index write during push.
+const (
+	compactIndexThreshold = 8
+	compactOverlapWindow  = 5 * time.Minute
+	compactIndexTimeout   = 10 * time.Second
+	compactConcurrency    = 8
+)
 
-// maybeCompactRemoteIndexes merges remote indexes/*.idx objects into a single
-// deterministic indexes/c-<hash>.idx once at least compactIndexThreshold
-// uncompacted indexes are newer than any existing compacted index. It is
-// strictly best-effort: every failure is ignored so compaction never fails a
-// push. Compaction only writes a new object and never deletes existing .idx
-// files, keeping concurrent readers and older clients fully compatible.
+// maybeCompactRemoteIndexes incrementally merges the latest compacted index
+// (if any) plus recently added uncompacted indexes into a single deterministic
+// indexes/c-<hash>.idx once at least compactIndexThreshold uncompacted indexes
+// are newer than the latest compacted index.
+//
+// Reads check r.Local before dst and run concurrently via errgroup inside a
+// bounded timeout so compaction stays O(compactIndexThreshold) and ~1-2 RTTs
+// regardless of repository history depth. Compaction is strictly best-effort
+// and additive (never deleting existing .idx files).
 func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, infos []store.ObjectInfo) {
 	if dst == nil || len(infos) == 0 {
 		return
 	}
-	indexInfos := make([]store.ObjectInfo, 0, len(infos))
 	var (
 		hasCompacted    bool
-		newestCompacted time.Time
+		newestCompacted store.ObjectInfo
+		uncompacted     []store.ObjectInfo
 	)
 	for _, info := range infos {
 		if !strings.HasPrefix(info.Key, "indexes/") || !strings.HasSuffix(info.Key, ".idx") {
 			continue
 		}
-		indexInfos = append(indexInfos, info)
 		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
-			hasCompacted = true
-			if info.LastModified.After(newestCompacted) {
-				newestCompacted = info.LastModified
+			if !hasCompacted ||
+				info.LastModified.After(newestCompacted.LastModified) ||
+				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size > newestCompacted.Size) ||
+				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size == newestCompacted.Size && info.Key > newestCompacted.Key) {
+				newestCompacted = info
+				hasCompacted = true
 			}
-		}
-	}
-	newUncompacted := 0
-	for _, info := range indexInfos {
-		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
 			continue
 		}
-		if !hasCompacted || info.LastModified.After(newestCompacted) {
+		uncompacted = append(uncompacted, info)
+	}
+
+	newUncompacted := 0
+	for _, info := range uncompacted {
+		if !hasCompacted || newestCompacted.LastModified.IsZero() || info.LastModified.After(newestCompacted.LastModified) {
 			newUncompacted++
 		}
 	}
 	if newUncompacted < compactIndexThreshold {
 		return
 	}
-	var entries []chunk.IndexEntry
-	for _, info := range indexInfos {
-		rc, _, err := dst.Get(ctx, info.Key)
-		if err != nil {
-			return
-		}
-		data, rerr := io.ReadAll(rc)
-		_ = rc.Close()
-		if rerr != nil {
-			return
-		}
-		idx, perr := chunk.ParseIndexWithCipher(data, r.Cipher)
-		if perr != nil {
-			return
-		}
-		for _, p := range idx.Packs {
-			for _, c := range p.Chunks {
-				entries = append(entries, chunk.IndexEntry{
-					ChunkHash:   c.Hash,
-					PackHash:    p.PackHash,
-					Offset:      c.Offset,
-					StoredLen:   c.StoredLen,
-					RawLen:      c.RawLen,
-					Compression: c.Compression,
-				})
-			}
+
+	// Build minimal incremental read set: latest compacted index + uncompacted
+	// indexes within the overlap window (or all uncompacted when no timestamped
+	// compacted index exists yet).
+	toRead := make([]string, 0, newUncompacted+2)
+	if hasCompacted {
+		toRead = append(toRead, newestCompacted.Key)
+	}
+	cutoff := newestCompacted.LastModified.Add(-compactOverlapWindow)
+	for _, info := range uncompacted {
+		if !hasCompacted || newestCompacted.LastModified.IsZero() || info.LastModified.IsZero() || info.LastModified.After(cutoff) {
+			toRead = append(toRead, info.Key)
 		}
 	}
-	if len(entries) == 0 {
+	if len(toRead) == 0 {
 		return
 	}
-	_, _ = chunk.WriteCompactedIndexWithCipher(ctx, dst, entries, r.Cipher)
+
+	compactCtx, cancel := context.WithTimeout(ctx, compactIndexTimeout)
+	defer cancel()
+
+	perFile := make([][]chunk.IndexEntry, len(toRead))
+	g, gctx := errgroup.WithContext(compactCtx)
+	g.SetLimit(compactConcurrency)
+	for i, key := range toRead {
+		g.Go(func() error {
+			var (
+				rc  io.ReadCloser
+				err error
+			)
+			if r.Local != nil {
+				rc, _, err = r.Local.Get(gctx, key)
+			}
+			if rc == nil || err != nil {
+				rc, _, err = dst.Get(gctx, key)
+				if err != nil {
+					return err
+				}
+			}
+			data, rerr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rerr != nil {
+				return rerr
+			}
+			idx, perr := chunk.ParseIndexWithCipher(data, r.Cipher)
+			if perr != nil {
+				return perr
+			}
+			local := make([]chunk.IndexEntry, 0, 64)
+			for _, p := range idx.Packs {
+				for _, c := range p.Chunks {
+					local = append(local, chunk.IndexEntry{
+						ChunkHash:   c.Hash,
+						PackHash:    p.PackHash,
+						Offset:      c.Offset,
+						StoredLen:   c.StoredLen,
+						RawLen:      c.RawLen,
+						Compression: c.Compression,
+					})
+				}
+			}
+			perFile[i] = local
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return
+	}
+
+	total := 0
+	for _, s := range perFile {
+		total += len(s)
+	}
+	if total == 0 {
+		return
+	}
+	entries := make([]chunk.IndexEntry, 0, total)
+	for _, s := range perFile {
+		entries = append(entries, s...)
+	}
+	_, _ = chunk.WriteCompactedIndexWithCipher(compactCtx, dst, entries, r.Cipher)
 }
 
 // copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until
