@@ -4,9 +4,9 @@
   {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
   <div class="card" style="margin-bottom:22px;">
-    <h1 class="display" style="margin:0 0 6px;font-size:26px;">Invite Codes (Admin)</h1>
+    <h1 class="display" style="margin:0 0 6px;font-size:26px;">Invite Teammates</h1>
     <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
-      Generate single-use or multi-use invite links for teammates joining the private alpha.
+      Send private single-use email invites, or generate a shareable invite link for teammates joining the private alpha.
     </p>
 
     {{if .NewCode}}
@@ -19,20 +19,29 @@
       </div>
     {{end}}
 
-    <form method="POST" action="/admin/invites" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px;">
-      <input name="send_email" type="email" placeholder="Email invite directly (optional)" style="flex:2;min-width:200px;" />
-      <input name="note" type="text" placeholder="Note (e.g. Reef team)" style="flex:1;min-width:150px;" />
-      <input name="max_uses" type="number" value="1" min="1" max="100" style="width:90px;" />
-      <button type="submit" class="btn btn-primary">Create Invite</button>
+    <form method="POST" action="/admin/invites" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+      <input name="send_email" type="text" placeholder="teammate@company.com (or comma-separated emails)" style="flex:2;min-width:240px;" required />
+      <input name="note" type="text" placeholder="Optional note (e.g. Reef team)" style="flex:1;min-width:160px;" />
+      <button type="submit" class="btn btn-primary">Send Invite</button>
     </form>
+
+    <details style="margin-bottom:18px;">
+      <summary style="cursor:pointer;font-size:13px;font-weight:700;">Generate a shareable invite link</summary>
+      <form method="POST" action="/admin/invites" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
+        <input name="note" type="text" placeholder="Note (e.g. Reef team)" style="flex:2;min-width:180px;" />
+        <input name="max_uses" type="number" value="1" min="1" max="100" style="width:90px;" />
+        <button type="submit" class="btn">Create Link</button>
+      </form>
+    </details>
 
     <table class="tbl">
       <thead>
-        <tr><th>Code</th><th>Note</th><th>Uses</th><th>Status</th><th></th></tr>
+        <tr><th>Recipient</th><th>Code</th><th>Note</th><th>Uses</th><th>Status</th><th></th></tr>
       </thead>
       <tbody>
         {{range .Invites}}
           <tr>
+            <td>{{if .TargetHint}}<span class="mono" style="font-size:12.5px;">{{.TargetHint}}</span>{{else}}<span class="muted">Shareable link</span>{{end}}</td>
             <td class="mono" style="font-weight:700;">{{.Code}}</td>
             <td>{{.Note}}</td>
             <td class="mono">{{.Uses}} / {{.MaxUses}}</td>
@@ -43,6 +52,11 @@
             </td>
             <td style="text-align:right;white-space:nowrap;">
               {{if and (not .RevokedAt) (lt .Uses .MaxUses)}}
+                {{if isEmail .TargetHint}}
+                  <form method="POST" action="/admin/invites/{{.Code}}/resend" style="display:inline;margin:0;">
+                    <button type="submit" class="btn btn-sm btn-primary">Resend</button>
+                  </form>
+                {{end}}
                 <button type="button" class="btn btn-sm btn-accent" onclick="copyText('{{$.BaseURL}}/invite/{{.Code}}', this)">Copy Link</button>
                 <form method="POST" action="/admin/invites/{{.Code}}/revoke" style="display:inline;margin:0;">
                   <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
@@ -51,7 +65,7 @@
             </td>
           </tr>
         {{else}}
-          <tr><td colspan="5" class="muted">No invites created yet.</td></tr>
+          <tr><td colspan="6" class="muted">No invites created yet.</td></tr>
         {{end}}
       </tbody>
     </table>

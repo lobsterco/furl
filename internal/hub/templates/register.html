@@ -14,6 +14,13 @@
 
     {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
+    {{if .InviteValid}}
+      <div class="alert alert-ok" style="border-color:#2EC4B6;">
+        <strong>You're invited to hub.furl.sh</strong>
+        {{if .InviteEmail}}<div style="margin-top:4px;font-weight:500;">Invited as <span class="mono">{{.InviteEmail}}</span></div>{{end}}
+      </div>
+    {{end}}
+
     {{if .GitHubEnabled}}
       <a id="gh-signup-btn" href="/auth/github{{if .Invite}}?invite={{.Invite}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;"
          onclick="var inv=document.getElementById('invite'); if(inv && inv.value.trim()){ this.href='/auth/github?invite='+encodeURIComponent(inv.value.trim()); }">
@@ -23,7 +30,9 @@
     {{end}}
 
     <form method="POST" action="/register">
-      {{if .InviteOnly}}
+      {{if .InviteValid}}
+        <input id="invite" type="hidden" name="invite" value="{{.Invite}}" />
+      {{else if .InviteOnly}}
         <div class="form-row">
           <label class="field-label" for="invite">Invite Code{{if .BootstrapOpen}} (optional for bootstrap admin){{end}}</label>
           <input id="invite" name="invite" type="text" class="mono" value="{{.Invite}}" placeholder="inv_..." {{if not .BootstrapOpen}}required{{end}} />

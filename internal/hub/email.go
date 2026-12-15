@@ -179,16 +179,16 @@ func (s *Server) sendPasswordResetEmail(ctx context.Context, baseURL, to, handle
 
 func (s *Server) sendInviteEmail(ctx context.Context, baseURL, to, inviterHandle, inviteCode, note string) error {
 	link := strings.TrimRight(baseURL, "/") + "/invite/" + inviteCode
-	intro := fmt.Sprintf("@%s invited you to join hub.furl.sh (invite-only alpha).", inviterHandle)
-	if strings.TrimSpace(note) != "" {
-		intro += " Note: " + strings.TrimSpace(note)
+	intro := fmt.Sprintf("@%s invited you to join hub.furl.sh — blob-native version control for code, datasets, and ML workspaces.", inviterHandle)
+	if trimmed := strings.TrimSpace(note); trimmed != "" {
+		intro += "\n\n\"" + trimmed + "\""
 	}
 	msg, err := renderActionEmail(to, "You're invited to hub.furl.sh", actionEmailData{
 		Heading:     "You're invited to hub.furl.sh",
 		Intro:       intro,
-		ActionLabel: "Accept invite & create account →",
+		ActionLabel: "Accept invite & join hub.furl.sh →",
 		ActionURL:   link,
-		Footer:      fmt.Sprintf("Invite code: %s", inviteCode),
+		Footer:      "You can sign up with GitHub or a password — whichever you prefer. If you were not expecting this invite, you can ignore this email.",
 	})
 	if err != nil {
 		return err
