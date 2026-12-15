@@ -531,6 +531,73 @@
     @media (max-width: 900px) {
       .pr-grid { grid-template-columns: 1fr; }
     }
+    /* Fuzzy file finder modal */
+    .ff-overlay {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(20, 33, 61, 0.42);
+      backdrop-filter: blur(2px);
+      display: flex; align-items: flex-start; justify-content: center;
+      padding: 10vh 16px 16px;
+    }
+    .ff-overlay[hidden] { display: none; }
+    .ff-modal {
+      width: min(680px, 100%);
+      background: #fff; color: var(--navy);
+      border: 2px solid var(--navy); border-radius: 14px;
+      box-shadow: 6px 6px 0 var(--navy);
+      overflow: hidden; display: flex; flex-direction: column;
+      max-height: 76vh;
+    }
+    .ff-head {
+      padding: 14px 16px 12px; background: var(--cream-dark);
+      border-bottom: 2px solid var(--navy);
+    }
+    .ff-title-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .ff-title-row h2 { margin: 0; font-size: 18px; flex: 1; }
+    .ff-head input[type=text] {
+      font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 14px;
+    }
+    .ff-status {
+      padding: 7px 16px; font-size: 12px; font-weight: 600;
+      color: rgba(20, 33, 61, 0.68); border-bottom: 1px solid rgba(20, 33, 61, 0.12);
+      background: var(--cream);
+    }
+    .ff-status:empty { display: none; }
+    .ff-results { overflow-y: auto; padding: 6px; }
+    .ff-notice {
+      padding: 22px 18px; font-size: 14px; line-height: 1.6; background: var(--cream);
+    }
+    .ff-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 10px; border-radius: 9px; border: 1.5px solid transparent;
+      cursor: pointer; font-size: 13px;
+    }
+    .ff-item:hover { background: var(--cream); }
+    .ff-item.is-selected {
+      background: var(--yellow); border-color: var(--navy);
+      box-shadow: 1.5px 1.5px 0 var(--navy);
+    }
+    .ff-path {
+      font-family: "JetBrains Mono", ui-monospace, monospace; font-weight: 600;
+      word-break: break-all; min-width: 0;
+    }
+    .ff-hit {
+      background: var(--coral); color: #fff; border-radius: 3px;
+      padding: 0 1px; font-weight: 800;
+    }
+    .ff-size { flex-shrink: 0; font-size: 11px; }
+    .ff-empty { padding: 22px 16px; color: rgba(20, 33, 61, 0.65); font-size: 13.5px; }
+    .ff-foot {
+      padding: 9px 16px; background: var(--cream);
+      border-top: 1.5px solid rgba(20, 33, 61, 0.16);
+      display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+      font-size: 11.5px; color: rgba(20, 33, 61, 0.7);
+    }
+    .ff-foot kbd {
+      font-family: "JetBrains Mono", monospace; font-size: 10.5px; font-weight: 700;
+      border: 1.5px solid var(--navy); border-radius: 5px; background: #fff;
+      padding: 1px 5px; margin-right: 3px; color: var(--navy);
+    }
   </style>
 </head>
 <body>
@@ -583,6 +650,358 @@
       <div class="mono"><a href="{{marketingURL}}" style="text-decoration:underline;">furl.sh</a> · © {{year}}</div>
     </div>
   </footer>
+
+  {{if .Repo}}
+  {{$finderRef := .Repo.DefaultBranch}}
+  {{if and .Browse .Browse.Branch}}{{$finderRef = .Browse.Branch}}{{else if .Ref}}{{$finderRef = .Ref}}{{else if .Branch}}{{$finderRef = .Branch}}{{end}}
+  <div id="ff-overlay" class="ff-overlay" hidden data-owner="{{.Repo.OwnerHandle}}" data-repo="{{.Repo.Name}}" data-ref="{{$finderRef}}" role="presentation">
+    <div id="ff-modal" class="ff-modal" role="dialog" aria-modal="true" aria-labelledby="ff-heading">
+      <div class="ff-head">
+        <div class="ff-title-row">
+          <h2 id="ff-heading" class="display">Find file</h2>
+          <span class="pill" id="ff-ref-pill">{{$finderRef}}</span>
+          <button type="button" id="ff-close" class="btn btn-ghost btn-sm" aria-label="Close file finder">Esc</button>
+        </div>
+        <input id="ff-input" type="text" autocomplete="off" spellcheck="false" placeholder="Fuzzy search files…" aria-label="Fuzzy search files" aria-controls="ff-results" />
+      </div>
+      <div id="ff-status" class="ff-status"></div>
+      <div id="ff-results" class="ff-results" role="listbox" aria-label="Matching files"></div>
+      <div class="ff-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>Enter</kbd> open</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function() {
+      var overlay = document.getElementById('ff-overlay');
+      if (!overlay) return;
+      var input = document.getElementById('ff-input');
+      var resultsEl = document.getElementById('ff-results');
+      var statusEl = document.getElementById('ff-status');
+      var closeBtn = document.getElementById('ff-close');
+      var openBtn = document.getElementById('fuzzy-open');
+      var owner = overlay.getAttribute('data-owner') || '';
+      var repo = overlay.getAttribute('data-repo') || '';
+      var activeRef = overlay.getAttribute('data-ref') || '';
+      var MAX_SHOWN = 40;
+      var cache = {};
+      var files = [];
+      var encrypted = false;
+      var matches = [];
+      var selected = 0;
+      var loadState = 'idle';
+      var loadError = '';
+
+      function isEditable(el) {
+        if (!el) return false;
+        var tag = (el.tagName || '').toLowerCase();
+        return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
+      }
+
+      function ffFormatBytes(n) {
+        if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+        if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+        if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+        return n + ' B';
+      }
+
+      function tryMatch(q, p, startAt) {
+        var indices = [];
+        var qi = 0;
+        var lastIdx = -2;
+        var score = 0;
+        for (var pi = startAt; pi < p.length && qi < q.length; pi++) {
+          if (p.charAt(pi) !== q.charAt(qi)) continue;
+          var bonus = 2;
+          if (pi === lastIdx + 1) bonus += 12;
+          var prev = pi > 0 ? p.charAt(pi - 1) : '';
+          if (pi === 0 || prev === '/' || prev === '_' || prev === '-' || prev === '.' || prev === ' ') bonus += 14;
+          score += bonus;
+          indices.push(pi);
+          lastIdx = pi;
+          qi++;
+        }
+        if (qi < q.length) return null;
+        score += Math.max(0, 20 - indices[0]) * 0.25;
+        score -= p.length * 0.06;
+        return { score: score, indices: indices };
+      }
+
+      function scorePath(query, path) {
+        if (!query) return { score: -path.length * 0.01, indices: [] };
+        var q = query.toLowerCase();
+        var p = path.toLowerCase();
+        var lastSlash = p.lastIndexOf('/');
+        if (lastSlash >= 0) {
+          var base = tryMatch(q, p, lastSlash + 1);
+          if (base) {
+            base.score += 40;
+            return base;
+          }
+        }
+        return tryMatch(q, p, 0);
+      }
+
+      function computeMatches() {
+        var query = input.value.trim();
+        var scored = [];
+        for (var i = 0; i < files.length; i++) {
+          var f = files[i];
+          var m = scorePath(query, f.path);
+          if (m) scored.push({ file: f, score: m.score, indices: m.indices });
+        }
+        scored.sort(function(a, b) {
+          if (b.score !== a.score) return b.score - a.score;
+          if (a.file.path < b.file.path) return -1;
+          if (a.file.path > b.file.path) return 1;
+          return 0;
+        });
+        matches = scored.slice(0, MAX_SHOWN);
+        if (selected < 0 || selected >= matches.length) selected = matches.length > 0 ? 0 : -1;
+      }
+
+      function renderHighlightedPath(container, path, indices) {
+        if (!indices || indices.length === 0) {
+          container.appendChild(document.createTextNode(path));
+          return;
+        }
+        var hit = {};
+        for (var i = 0; i < indices.length; i++) hit[indices[i]] = true;
+        var buf = '';
+        for (var j = 0; j < path.length; j++) {
+          if (hit[j]) {
+            if (buf) { container.appendChild(document.createTextNode(buf)); buf = ''; }
+            var mark = document.createElement('span');
+            mark.className = 'ff-hit';
+            mark.textContent = path.charAt(j);
+            container.appendChild(mark);
+          } else {
+            buf += path.charAt(j);
+          }
+        }
+        if (buf) container.appendChild(document.createTextNode(buf));
+      }
+
+      function renderStatus() {
+        if (loadState === 'loading') { statusEl.textContent = 'Loading files…'; return; }
+        if (loadState === 'error') { statusEl.textContent = loadError || 'Could not load files.'; return; }
+        if (loadState !== 'ready') { statusEl.textContent = ''; return; }
+        if (encrypted) { statusEl.textContent = 'Client-side encrypted'; return; }
+        var total = files.length;
+        var shown = matches.length;
+        var msg = '';
+        if (!input.value.trim()) {
+          msg = total + ' file' + (total === 1 ? '' : 's');
+          if (total > MAX_SHOWN) msg += ' · showing first ' + MAX_SHOWN;
+        } else {
+          msg = shown + ' match' + (shown === 1 ? '' : 'es') + ' of ' + total + ' files';
+        }
+        statusEl.textContent = msg;
+      }
+
+      function updateSelection() {
+        var rows = resultsEl.querySelectorAll('.ff-item');
+        for (var i = 0; i < rows.length; i++) {
+          var active = i === selected;
+          rows[i].classList.toggle('is-selected', active);
+          rows[i].setAttribute('aria-selected', active ? 'true' : 'false');
+          if (active && rows[i].scrollIntoView) rows[i].scrollIntoView({ block: 'nearest' });
+        }
+      }
+
+      function renderResults() {
+        while (resultsEl.firstChild) resultsEl.removeChild(resultsEl.firstChild);
+        if (loadState === 'loading' || loadState === 'idle') {
+          var ld = document.createElement('div');
+          ld.className = 'ff-empty';
+          ld.textContent = 'Loading files…';
+          resultsEl.appendChild(ld);
+          return;
+        }
+        if (loadState === 'error') {
+          var er = document.createElement('div');
+          er.className = 'ff-empty';
+          er.textContent = loadError || 'Could not load files.';
+          resultsEl.appendChild(er);
+          return;
+        }
+        if (encrypted) {
+          var notice = document.createElement('div');
+          notice.className = 'ff-notice';
+          var strong = document.createElement('strong');
+          strong.textContent = '🔒 Zero-knowledge encrypted repository';
+          notice.appendChild(strong);
+          var p = document.createElement('p');
+          p.style.margin = '8px 0 0';
+          p.textContent = 'Manifests and file paths are encrypted client-side, so the Hub cannot list files for fuzzy search. Clone the repository locally with an authorized key to browse its files.';
+          notice.appendChild(p);
+          resultsEl.appendChild(notice);
+          return;
+        }
+        if (matches.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'ff-empty';
+          empty.textContent = input.value.trim() ? 'No files match your search.' : 'No files in this ref.';
+          resultsEl.appendChild(empty);
+          return;
+        }
+        for (var i = 0; i < matches.length; i++) {
+          (function(idx) {
+            var item = matches[idx];
+            var row = document.createElement('div');
+            row.className = 'ff-item' + (idx === selected ? ' is-selected' : '');
+            row.setAttribute('role', 'option');
+            row.setAttribute('aria-selected', idx === selected ? 'true' : 'false');
+            row.setAttribute('data-index', String(idx));
+            var pathEl = document.createElement('div');
+            pathEl.className = 'ff-path';
+            if (item.file.kind === 'symlink') pathEl.appendChild(document.createTextNode('↪ '));
+            renderHighlightedPath(pathEl, item.file.path, item.indices);
+            var sizeEl = document.createElement('span');
+            sizeEl.className = 'pill ff-size';
+            sizeEl.textContent = ffFormatBytes(item.file.size || 0);
+            row.appendChild(pathEl);
+            row.appendChild(sizeEl);
+            row.addEventListener('click', function() { go(idx); });
+            row.addEventListener('mousemove', function() {
+              if (selected !== idx) { selected = idx; updateSelection(); }
+            });
+            resultsEl.appendChild(row);
+          })(i);
+        }
+      }
+
+      function renderAll() {
+        if (loadState === 'ready' && !encrypted) {
+          computeMatches();
+        } else {
+          matches = [];
+        }
+        renderStatus();
+        renderResults();
+      }
+
+      function applyResult(result) {
+        encrypted = !!result.encrypted;
+        files = Array.isArray(result.files) ? result.files : [];
+        loadState = 'ready';
+        loadError = '';
+        renderAll();
+      }
+
+      function ensureFiles() {
+        if (loadState === 'ready' || loadState === 'loading') return;
+        if (cache[activeRef]) {
+          applyResult(cache[activeRef]);
+          return;
+        }
+        loadState = 'loading';
+        loadError = '';
+        var url = '/api/v1/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/files?ref=' + encodeURIComponent(activeRef);
+        fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+          .then(function(resp) {
+            if (!resp.ok) {
+              return resp.text().then(function(txt) {
+                var msg = 'Could not load files (HTTP ' + resp.status + ').';
+                try {
+                  var j = JSON.parse(txt);
+                  if (j && j.error) msg = j.error + ' (HTTP ' + resp.status + ').';
+                } catch (e) {}
+                throw new Error(msg);
+              });
+            }
+            return resp.json();
+          })
+          .then(function(data) {
+            var result = {
+              encrypted: !!(data && data.encrypted),
+              truncated: !!(data && data.truncated),
+              files: data && Array.isArray(data.files) ? data.files : []
+            };
+            cache[activeRef] = result;
+            applyResult(result);
+          })
+          .catch(function(err) {
+            loadState = 'error';
+            loadError = (err && err.message) ? err.message : 'Could not load files.';
+            renderAll();
+          });
+      }
+
+      function openFinder() {
+        overlay.hidden = false;
+        document.body.style.overflow = 'hidden';
+        input.value = '';
+        selected = 0;
+        ensureFiles();
+        renderAll();
+        setTimeout(function() { input.focus(); }, 0);
+      }
+
+      function closeFinder() {
+        overlay.hidden = true;
+        document.body.style.overflow = '';
+        if (input && document.activeElement === input) input.blur();
+      }
+
+      function go(idx) {
+        var item = matches[idx];
+        if (!item) return;
+        var path = item.file.path.split('/').map(encodeURIComponent).join('/');
+        window.location.href = '/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/blob/' + encodeURIComponent(activeRef) + '/' + path;
+      }
+
+      if (openBtn) openBtn.addEventListener('click', function(e) { e.preventDefault(); openFinder(); });
+      if (closeBtn) closeBtn.addEventListener('click', function() { closeFinder(); });
+      overlay.addEventListener('click', function(e) { if (e.target === overlay) closeFinder(); });
+      input.addEventListener('input', function() { selected = 0; renderAll(); });
+
+      document.addEventListener('keydown', function(e) {
+        var key = e.key || '';
+        var isOpen = !overlay.hidden;
+        if ((e.metaKey || e.ctrlKey) && (key === 'k' || key === 'K')) {
+          e.preventDefault();
+          if (isOpen) closeFinder(); else openFinder();
+          return;
+        }
+        if (!isOpen) {
+          if (key === 't' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !isEditable(e.target)) {
+            e.preventDefault();
+            openFinder();
+          }
+          return;
+        }
+        if (key === 'Escape') {
+          e.preventDefault();
+          closeFinder();
+          return;
+        }
+        if (key === 'ArrowDown') {
+          if (!matches.length) return;
+          e.preventDefault();
+          selected = (selected + 1) % matches.length;
+          updateSelection();
+          return;
+        }
+        if (key === 'ArrowUp') {
+          if (!matches.length) return;
+          e.preventDefault();
+          selected = (selected - 1 + matches.length) % matches.length;
+          updateSelection();
+          return;
+        }
+        if (key === 'Enter') {
+          if (e.target === input && matches.length > 0 && selected >= 0) {
+            e.preventDefault();
+            go(selected);
+          }
+        }
+      });
+    })();
+  </script>
+  {{end}}
 
   <script>
     function copyText(text, btn) {

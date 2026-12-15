@@ -11,6 +11,7 @@
     {{if .Repo.Description}}<p class="muted" style="margin:6px 0 0;font-size:14px;">{{.Repo.Description}}</p>{{end}}
   </div>
   <div style="display:flex;align-items:center;gap:8px;">
+    <button type="button" id="fuzzy-open" class="btn btn-sm" data-finder-open aria-label="Find file (t or Cmd+K)">Find file (t / ⌘K)</button>
     <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/star" style="margin:0;">
       <button type="submit" class="btn btn-sm {{if .Starred}}btn-accent{{end}}">
         {{if .Starred}}★ Starred{{else}}☆ Star{{end}} <span class="mono">{{.Repo.StarCount}}</span>

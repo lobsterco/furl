@@ -342,6 +342,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
 	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/files", s.handleAPIRepoFiles)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/preflight", s.handleAPIPreflightPush)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-put", s.handleAPISignPut)
