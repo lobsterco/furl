@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"image/color"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,40 +44,109 @@ func (s *Server) handleOGPullRequest(w http.ResponseWriter, r *http.Request, own
 		return
 	}
 
-	kicker := fmt.Sprintf("PR #%d - %s", pr.Number, strings.ToUpper(strings.TrimSpace(pr.State)))
-	desc := fmt.Sprintf("%s/%s | %s -> %s", rp.OwnerHandle, rp.Name, truncateUTF8(pr.HeadBranch, 60), truncateUTF8(pr.BaseBranch, 60))
-	pills := []string{strings.ToUpper(strings.TrimSpace(pr.State))}
-	if pr.AuthorHandle != "" {
-		pills = append(pills, "@"+truncateUTF8(pr.AuthorHandle, 32))
+	stateUpper := strings.ToUpper(strings.TrimSpace(pr.State))
+	kicker := fmt.Sprintf("PR #%d · %s", pr.Number, stateUpper)
+	kickerBG, kickerFG := ogSky, ogNavy
+	switch stateUpper {
+	case "MERGED":
+		kickerBG, kickerFG = ogLavender, ogNavy
+	case "CLOSED":
+		kickerBG, kickerFG = ogCreamDark, ogNavy
 	}
 
-	// Cheaply inspect manifest change count & CI statuses for the PR tip (no blob reads).
+	desc := fmt.Sprintf("%s → %s", truncateUTF8(pr.HeadBranch, 44), truncateUTF8(pr.BaseBranch, 44))
+	var pills []ogPill
+	if pr.AuthorHandle != "" {
+		pills = append(pills, ogPill{Text: "@" + truncateUTF8(pr.AuthorHandle, 32), BG: ogYellow, FG: ogNavy})
+	}
+
+	// Cheaply inspect manifest changed files & CI statuses for the PR tip (zero blob reads).
 	headSnap := pr.HeadSnapshot
 	baseSnap := pr.BaseSnapshot
-	if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil && !isRepoEncrypted(r.Context(), st) {
-		if pr.State == "open" {
-			if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.HeadBranch); rerr == nil && rf.Snapshot != "" {
-				headSnap = rf.Snapshot
-			}
-			if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.BaseBranch); rerr == nil && rf.Snapshot != "" {
-				baseSnap = rf.Snapshot
-			}
+	var previewTitle, previewMore string
+	var previewRows []ogPreviewRow
+	if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
+		meta, merr := s.getRepoMeta(r.Context(), st, rp)
+		encrypted := false
+		if merr == nil {
+			encrypted = meta.Encrypted
+		} else {
+			encrypted = isRepoEncrypted(r.Context(), st)
 		}
-		if baseSnap != "" && headSnap != "" {
-			fromSnap := baseSnap
-			if lca, lerr := manifest.FindLCA(r.Context(), st, baseSnap, headSnap); lerr == nil && lca != "" {
-				fromSnap = lca
+		if !encrypted {
+			if pr.State == "open" {
+				if merr == nil {
+					if br, ok := meta.Branches[pr.HeadBranch]; ok && br.Snapshot != "" {
+						headSnap = br.Snapshot
+					}
+					if br, ok := meta.Branches[pr.BaseBranch]; ok && br.Snapshot != "" {
+						baseSnap = br.Snapshot
+					}
+				} else {
+					if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.HeadBranch); rerr == nil && rf.Snapshot != "" {
+						headSnap = rf.Snapshot
+					}
+					if rf, _, rerr := manifest.ReadRef(r.Context(), st, pr.BaseBranch); rerr == nil && rf.Snapshot != "" {
+						baseSnap = rf.Snapshot
+					}
+				}
 			}
-			if fsObj, err1 := manifest.ReadSnapshot(r.Context(), st, fromSnap); err1 == nil {
-				if hsObj, err2 := manifest.ReadSnapshot(r.Context(), st, headSnap); err2 == nil {
-					if fm, err3 := manifest.Load(r.Context(), st, fsObj.Manifest); err3 == nil {
-						if hm, err4 := manifest.Load(r.Context(), st, hsObj.Manifest); err4 == nil {
-							if changes, derr := manifest.DiffManifests(r.Context(), st, fm, hm, fsObj.Manifest, hsObj.Manifest); derr == nil {
-								label := fmt.Sprintf("%d FILES", len(changes))
-								if len(changes) == 1 {
-									label = "1 FILE"
+			if baseSnap != "" && headSnap != "" {
+				fromSnap := baseSnap
+				if lca, lerr := manifest.FindLCA(r.Context(), st, baseSnap, headSnap); lerr == nil && lca != "" {
+					fromSnap = lca
+				}
+				if fsObj, err1 := manifest.ReadSnapshot(r.Context(), st, fromSnap); err1 == nil {
+					if hsObj, err2 := manifest.ReadSnapshot(r.Context(), st, headSnap); err2 == nil {
+						if fm, err3 := manifest.Load(r.Context(), st, fsObj.Manifest); err3 == nil {
+							if hm, err4 := manifest.Load(r.Context(), st, hsObj.Manifest); err4 == nil {
+								if changes, derr := manifest.DiffManifests(r.Context(), st, fm, hm, fsObj.Manifest, hsObj.Manifest); derr == nil {
+									label := fmt.Sprintf("%d files", len(changes))
+									if len(changes) == 1 {
+										label = "1 file"
+									}
+									pills = append(pills, ogPill{Text: label, BG: ogSky, FG: ogNavy})
+
+									var addedCnt, modCnt, delCnt int
+									for i, ch := range changes {
+										switch ch.Kind {
+										case manifest.ChangeAdded:
+											addedCnt++
+										case manifest.ChangeDeleted:
+											delCnt++
+										default:
+											modCnt++
+										}
+										if i < 6 {
+											b, bg, fg := ogChangeBadge(string(ch.Kind))
+											previewRows = append(previewRows, ogPreviewRow{
+												Badge:   b,
+												BadgeBG: bg,
+												BadgeFG: fg,
+												Path:    ch.Path,
+												Meta:    ogFileFormatTag(ch.Path),
+											})
+										}
+									}
+									if len(changes) > 0 {
+										previewTitle = fmt.Sprintf("CHANGED FILES (%d)", len(changes))
+										if len(changes) > len(previewRows) {
+											previewMore = fmt.Sprintf("+ %d more files", len(changes)-len(previewRows))
+										} else {
+											var parts []string
+											if addedCnt > 0 {
+												parts = append(parts, fmt.Sprintf("+%d added", addedCnt))
+											}
+											if modCnt > 0 {
+												parts = append(parts, fmt.Sprintf("~%d modified", modCnt))
+											}
+											if delCnt > 0 {
+												parts = append(parts, fmt.Sprintf("-%d deleted", delCnt))
+											}
+											previewMore = strings.Join(parts, " · ")
+										}
+									}
 								}
-								pills = append(pills, label)
 							}
 						}
 					}
@@ -84,25 +154,38 @@ func (s *Server) handleOGPullRequest(w http.ResponseWriter, r *http.Request, own
 			}
 		}
 	}
+
+	var secBadge string
+	var secBG, secFG color.RGBA
 	if headSnap != "" {
 		if statuses, serr := s.db.ListCommitStatuses(r.Context(), rp.ID, headSnap); serr == nil && len(statuses) > 0 {
 			switch summarizeCommitStatuses(statuses) {
 			case "success":
-				pills = append(pills, "CI PASS")
+				secBadge, secBG, secFG = "CI PASS", ogTeal, ogNavy
 			case "failure":
-				pills = append(pills, "CI FAIL")
+				secBadge, secBG, secFG = "CI FAIL", ogCoral, ogWhite
 			case "pending":
-				pills = append(pills, "CI PENDING")
+				secBadge, secBG, secFG = "CI PENDING", ogYellow, ogNavy
 			}
 		}
 	}
 
 	data, err := renderOGPNG(ogCardSpec{
-		Kicker:      kicker,
-		Title:       truncateUTF8(pr.Title, 140),
-		Description: desc,
-		Pills:       pills,
-		Footer:      fmt.Sprintf("%s/%s/%s/pull/%d", displayShareHost(s.baseURL(r)), rp.OwnerHandle, rp.Name, pr.Number),
+		Kicker:         kicker,
+		KickerBG:       kickerBG,
+		KickerFG:       kickerFG,
+		SecondaryBadge: secBadge,
+		SecondaryBG:    secBG,
+		SecondaryFG:    secFG,
+		Eyebrow:        rp.OwnerHandle + "/" + rp.Name,
+		Title:          truncateUTF8(pr.Title, 140),
+		Description:    desc,
+		DescMono:       true,
+		Pills:          pills,
+		PreviewTitle:   previewTitle,
+		PreviewRows:    previewRows,
+		PreviewMore:    previewMore,
+		Footer:         fmt.Sprintf("%s/%s/%s/pull/%d", displayShareHost(s.baseURL(r)), rp.OwnerHandle, rp.Name, pr.Number),
 	})
 	if err != nil {
 		http.Error(w, "could not render og card", http.StatusInternalServerError)

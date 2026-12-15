@@ -1,0 +1,13 @@
+Bundled OpenGraph card fonts (internal/hub/fonts)
+=================================================
+
+All font files in this directory are licensed under the SIL Open Font License,
+Version 1.1 (https://openfontlicense.org/open-font-license-official-text/):
+
+- BricolageGrotesque-ExtraBold.ttf — Bricolage Grotesque (Atelier Anchor / Mathieu Triay), SIL OFL 1.1
+- PlusJakartaSans-Medium.ttf, PlusJakartaSans-Bold.ttf — Plus Jakarta Sans (Tokotype), SIL OFL 1.1
+- JetBrainsMono-Medium.ttf, JetBrainsMono-Bold.ttf — JetBrains Mono (JetBrains s.r.o.), SIL OFL 1.1
+
+These fonts are embedded strictly into the Hub server (`internal/hub`) for
+server-side 1200x630 OpenGraph PNG card rendering and are not linked into the
+`furl` CLI binary.
