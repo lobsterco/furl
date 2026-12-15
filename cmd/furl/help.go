@@ -496,19 +496,24 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr|repo|status|diff> [args...]",
-		Summary:  "Interact with a furl Hub server: authentication, repositories, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|key|status|diff> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",
 			"furl hub logout",
+			"furl hub repo ls",
 			"furl hub repo create reef --private",
 			"furl hub repo view taylor/reef",
+			"furl hub key ls",
+			"furl hub key add laptop ~/.ssh/id_ed25519.pub",
 			"furl hub status set ci/unit success --description \"all green\"",
 			"furl hub status ls",
 			"furl hub pr ls",
 			"furl hub pr create --title \"FP8 cosine schedule\" --head exp --base main",
 			"furl hub pr view 1",
+			"furl hub pr close 1",
+			"furl hub pr reopen 1",
 			"furl hub pr merge 1 --delete-branch -y",
 			"furl hub diff share main exp --ttl 7d",
 		},
@@ -539,11 +544,21 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub repo": {
-		Synopsis: "furl hub repo <create|view> [args...]",
-		Summary:  "Create or inspect repositories hosted on a furl Hub server using the Hub API.",
+		Synopsis: "furl hub repo <ls|create|view> [args...]",
+		Summary:  "List, create, or inspect repositories hosted on a furl Hub server using the Hub API.",
 		Examples: []string{
+			"furl hub repo ls",
+			"furl hub repo ls --json",
 			"furl hub repo create reef --description \"Reef experiments\" --private",
 			"furl hub repo view taylor/reef",
+		},
+	},
+	"hub repo ls": {
+		Synopsis: "furl hub repo ls [--host URL] [--json]",
+		Summary:  "List repositories hosted on a furl Hub server with owner, visibility, storage mode, and description.",
+		Examples: []string{
+			"furl hub repo ls",
+			"furl hub repo ls --host http://localhost:8080 --json",
 		},
 	},
 	"hub repo create": {
@@ -561,6 +576,40 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl hub repo view taylor/reef",
 			"furl hub repo view taylor/reef --json",
+		},
+	},
+	"hub key": {
+		Synopsis: "furl hub key <ls|add|rm> [args...]",
+		Summary:  "List, add, and remove SSH signing keys registered on your furl Hub account.",
+		Examples: []string{
+			"furl hub key ls",
+			"furl hub key ls --json",
+			"furl hub key add laptop ~/.ssh/id_ed25519.pub",
+			"furl hub key add desktop \"ssh-ed25519 AAAA... desktop@example\"",
+			"furl hub key rm key_abc123",
+		},
+	},
+	"hub key ls": {
+		Synopsis: "furl hub key ls [--host URL] [--json]",
+		Summary:  "List SSH signing keys registered on your furl Hub account.",
+		Examples: []string{
+			"furl hub key ls",
+			"furl hub key ls --host http://localhost:8080 --json",
+		},
+	},
+	"hub key add": {
+		Synopsis: "furl hub key add <title> <pubkey-or-file> [--host URL] [--json]",
+		Summary:  "Register an SSH signing public key on your furl Hub account from a literal OpenSSH public key or a .pub file path (including ~/ paths). Private keys and invalid keys are rejected locally before any network call.",
+		Examples: []string{
+			"furl hub key add laptop ~/.ssh/id_ed25519.pub",
+			"furl hub key add desktop \"ssh-ed25519 AAAA... desktop@example\"",
+		},
+	},
+	"hub key rm": {
+		Synopsis: "furl hub key rm <id> [--host URL] [--json]",
+		Summary:  "Delete an SSH signing key registered on your furl Hub account.",
+		Examples: []string{
+			"furl hub key rm key_abc123",
 		},
 	},
 	"hub status": {
@@ -605,14 +654,16 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"pr": {
-		Synopsis: "furl hub pr [ls|list|create|view|comment|merge] [flags]",
-		Summary:  "List, open, inspect, comment on, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
+		Synopsis: "furl hub pr [ls|list|create|view|comment|merge|close|reopen] [flags]",
+		Summary:  "List, open, inspect, comment on, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
 		Examples: []string{
 			"furl hub pr                          # list open pull requests",
 			"furl hub pr ls --state all --json",
 			"furl hub pr create --title \"Add training script\" --head feat-model --base main",
 			"furl hub pr view 1",
 			"furl hub pr comment 1 Looks good to me",
+			"furl hub pr close 1",
+			"furl hub pr reopen 1",
 			"furl hub pr merge 1 --delete-branch -y",
 		},
 	},
@@ -655,6 +706,22 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl hub pr merge 1",
 			"furl hub pr merge 1 --delete-branch -y",
+		},
+	},
+	"pr close": {
+		Synopsis: "furl hub pr close <number> [--remote name] [--json]",
+		Summary:  "Close an open pull request via the Hub API.",
+		Examples: []string{
+			"furl hub pr close 1",
+			"furl pr close 1 --remote origin --json",
+		},
+	},
+	"pr reopen": {
+		Synopsis: "furl hub pr reopen <number> [--remote name] [--json]",
+		Summary:  "Reopen a closed pull request via the Hub API.",
+		Examples: []string{
+			"furl hub pr reopen 1",
+			"furl pr reopen 1 --remote origin",
 		},
 	},
 	"import": {
