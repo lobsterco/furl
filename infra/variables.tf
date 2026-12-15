@@ -64,6 +64,12 @@ variable "latest_furl_release" {
   default     = "v0.4.0"
 }
 
+variable "hub_url" {
+  description = "Hub base URL advertised in the furl.sh navbar CTA."
+  type        = string
+  default     = "https://hub.furl.sh"
+}
+
 variable "initial_image" {
   description = "Bootstrap container image for Cloud Run (subsequent deploys are managed by deploy-web.yml via image digest)."
   type        = string

@@ -36,7 +36,7 @@ jobs:
 
       - name: Build & vet
         run: |
-          go build ./cmd/furl
+          go build -o /dev/null ./cmd/furl ./cmd/furl-hub
           go vet ./...
 
       - name: Run test suite (-race)

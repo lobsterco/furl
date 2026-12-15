@@ -1,0 +1,18 @@
+# Docker build context for Dockerfile.hub (`COPY . .`).
+# Keep only Go sources needed to build ./cmd/furl-hub.
+.git/
+.claude/
+infra/
+web/
+docs/
+tmp/
+
+# Local build artifacts
+/furl
+/furl-hub
+
+# Secrets and local databases
+.env*
+**/.env*
+*.db*
+**/*.db*

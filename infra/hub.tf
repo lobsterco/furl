@@ -205,6 +205,15 @@ resource "google_sql_database_instance" "hub" {
     backup_configuration {
       enabled                        = true
       point_in_time_recovery_enabled = true
+
+      backup_retention_settings {
+        retained_backups = 7
+      }
+    }
+
+    maintenance_window {
+      day  = 7
+      hour = 9
     }
   }
 
