@@ -133,11 +133,28 @@ func TestPublicPROGCardsOEmbedAndSVGBadgesWithPrivacyGuards(t *testing.T) {
 		t.Fatalf("PR OG PNG config = %+v err=%v, want 1200x630", cfg, err)
 	}
 
-	// 2. HTML <head> OG + oEmbed discovery tags on public repo, public PR, and /d/<id>.
+	// 1b. Root homepage OG PNG card (/og/home.png) returns a valid 1200x630 PNG.
+	homeOGResp, err := client.Get(ts.URL + "/og/home.png")
+	if err != nil || homeOGResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /og/home.png = (%v, %v), want 200", err, homeOGResp.StatusCode)
+	}
+	homeOGBytes, _ := io.ReadAll(homeOGResp.Body)
+	_ = homeOGResp.Body.Close()
+	if ct := homeOGResp.Header.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("Home OG Content-Type = %q, want image/png", ct)
+	}
+	homeCfg, err := png.DecodeConfig(bytes.NewReader(homeOGBytes))
+	if err != nil || homeCfg.Width != 1200 || homeCfg.Height != 630 {
+		t.Fatalf("Home OG PNG config = %+v err=%v, want 1200x630", homeCfg, err)
+	}
+
+	// 2. HTML <head> OG + oEmbed discovery tags on root, login, public repo, public PR, and /d/<id>.
 	for _, tc := range []struct {
 		path  string
 		wants []string
 	}{
+		{"/", []string{`property="og:image"`, `/og/home.png`, `property="og:image:width" content="1200"`, `name="twitter:card" content="summary_large_image"`}},
+		{"/login", []string{`property="og:image"`, `/og/home.png`, `name="twitter:card" content="summary_large_image"`}},
 		{"/taylor/ml-workbench", []string{`property="og:image"`, `/og/r/taylor/ml-workbench.png`, `property="og:image:width" content="1200"`, `type="application/json+oembed"`, `/oembed?format=json`}},
 		{"/taylor/ml-workbench/pull/2", []string{`property="og:image"`, `/og/r/taylor/ml-workbench/pull/2.png`, `type="application/json+oembed"`, `/oembed?format=json`}},
 		{"/d/" + shared.ID, []string{`property="og:image"`, `/og/d/` + shared.ID + `.png`, `type="application/json+oembed"`}},

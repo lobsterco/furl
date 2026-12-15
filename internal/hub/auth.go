@@ -144,7 +144,11 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	case "password_reset":
 		flash = "Password updated. Please sign in."
 	}
-	s.render(w, r, "login.html", s.loginTemplateData(r.Context(), safeNextPath(r.URL.Query().Get("next")), flash, "", "", ""))
+	data := s.loginTemplateData(r.Context(), safeNextPath(r.URL.Query().Get("next")), flash, "", "", "")
+	data["OGTitle"] = "furl hub"
+	data["OGDescription"] = "Blob-native version control for code, datasets, and ML workspaces."
+	data["OGImage"] = s.baseURL(r) + "/og/home.png"
+	s.render(w, r, "login.html", data)
 }
 
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {

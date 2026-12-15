@@ -811,6 +811,8 @@ func (s *Server) serveOGPath(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/og/")
 	parts := strings.Split(rest, "/")
 	switch {
+	case rest == "home.png":
+		s.handleOGHome(w, r)
 	case len(parts) == 2 && parts[0] == "d":
 		s.handleOGSharedDiff(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "r":
@@ -820,6 +822,24 @@ func (s *Server) serveOGPath(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) handleOGHome(w http.ResponseWriter, r *http.Request) {
+	host := displayShareHost(s.baseURL(r))
+	var (
+		data []byte
+		err  error
+	)
+	if host == "" || host == "hub.furl.sh" {
+		data, err = renderDefaultHubHomeOGPNG()
+	} else {
+		data, err = renderOGPNG(hubHomeOGSpec(host))
+	}
+	if err != nil {
+		http.Error(w, "could not render og card", http.StatusInternalServerError)
+		return
+	}
+	writeOGPNG(w, data)
 }
 
 func (s *Server) handleOGSharedDiff(w http.ResponseWriter, r *http.Request, file string) {
