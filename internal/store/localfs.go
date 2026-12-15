@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
+	"syscall"
 
 	"github.com/zeebo/blake3"
 )
@@ -73,28 +73,6 @@ func (s *LocalFS) withLock(ctx context.Context, fn func() error) error {
 	}
 	defer release()
 	return fn()
-}
-
-func (s *LocalFS) acquireLock(ctx context.Context) (func(), error) {
-	backoff := time.Millisecond
-	for {
-		f, err := os.OpenFile(s.lockf, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(s.lockf) }, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff):
-		}
-		if backoff < 25*time.Millisecond {
-			backoff *= 2
-		}
-	}
 }
 
 func hashBytes(b []byte) string {
@@ -243,7 +221,19 @@ func writeAtomic(dst string, b []byte) error {
 
 func (s *LocalFS) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
-	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
+	walkRoot := s.root
+	if idx := strings.LastIndex(prefix, "/"); idx >= 0 {
+		if dirPrefix := prefix[:idx]; dirPrefix != "" && ValidateKeyPrefix(dirPrefix) == nil {
+			walkRoot = filepath.Join(s.root, filepath.FromSlash(dirPrefix))
+			if _, err := os.Stat(walkRoot); err != nil {
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+					return nil, nil
+				}
+				return nil, err
+			}
+		}
+	}
+	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
