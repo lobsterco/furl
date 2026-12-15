@@ -701,6 +701,17 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl git hooks rm -y",
 		},
 	},
+	"mcp": {
+		Synopsis: "furl mcp [--dir PATH]",
+		Summary:  "Run a Model Context Protocol (MCP) server over stdio (newline-delimited JSON-RPC 2.0) exposing furl repository status, log, manifest listing, semantic diff, commit, and Hub pull-request tools to AI agents. Diagnostics go to stderr; stdout carries only JSON-RPC.",
+		Examples: []string{
+			"furl mcp --dir .                         # start the stdio MCP server",
+			`claude mcp add furl -- furl mcp          # Claude Code CLI registration`,
+			`{"command": "furl", "args": ["mcp"]}     # Claude Code / Cursor MCP server entry`,
+			`Claude Code / Cursor .mcp.json: {"mcpServers": {"furl": {"command": "furl", "args": ["mcp"]}}}`,
+			`OpenCode opencode.json: {"mcp": {"furl": {"type": "local", "command": ["furl", "mcp"]}}}`,
+		},
+	},
 	"git hooks": {
 		Synopsis: "furl git hooks [status|install|rm] [flags]",
 		Summary:  "Install, inspect, or remove furl-managed Git coexistence hooks (post-commit mirroring + optional pre-push) and .git/info/exclude entry.",
