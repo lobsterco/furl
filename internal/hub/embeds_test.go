@@ -187,12 +187,15 @@ func TestPublicPROGCardsOEmbedAndSVGBadgesWithPrivacyGuards(t *testing.T) {
 		}
 	}
 
-	// oEmbed error cases: missing url -> 400, xml -> 501, foreign host -> 404.
+	// oEmbed error cases: missing url -> 400, hostless/non-http(s) schemes -> 400, xml -> 501, foreign host -> 404.
 	for _, tc := range []struct {
 		query string
 		want  int
 	}{
 		{"", http.StatusBadRequest},
+		{"url=" + url.QueryEscape("file:///taylor/ml-workbench"), http.StatusBadRequest},
+		{"url=" + url.QueryEscape("javascript:/taylor/ml-workbench"), http.StatusBadRequest},
+		{"url=" + url.QueryEscape("http:/taylor/ml-workbench"), http.StatusBadRequest},
 		{"format=xml&url=" + url.QueryEscape(ts.URL+"/taylor/ml-workbench"), http.StatusNotImplemented},
 		{"url=" + url.QueryEscape("https://evil.example/taylor/ml-workbench"), http.StatusNotFound},
 	} {
@@ -250,6 +253,26 @@ func TestPublicPROGCardsOEmbedAndSVGBadgesWithPrivacyGuards(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("private repo GET %s = %d, want 404", p, resp.StatusCode)
+		}
+	}
+
+	// Authenticated private repo & PR HTML pages must NOT emit OG image or oEmbed discovery tags.
+	sessTok, sessHash := hub.NewSessionToken()
+	if err := pg.CreateSession(ctx, sessHash, team.Owner.ID, "embeds-test", time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/taylor/secret-lab", "/taylor/secret-lab/pull/1"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+p, nil)
+		req.AddCookie(&http.Cookie{Name: "furl_hub_session", Value: sessTok})
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("authenticated GET %s = (%v, %v)", p, err, resp.StatusCode)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		htmlStr := string(b)
+		if strings.Contains(htmlStr, `property="og:image"`) || strings.Contains(htmlStr, `application/json+oembed`) {
+			t.Fatalf("private page %s leaked OG/oEmbed tags in <head>", p)
 		}
 	}
 

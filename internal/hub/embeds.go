@@ -43,8 +43,8 @@ func (s *Server) handleOGPullRequest(w http.ResponseWriter, r *http.Request, own
 		return
 	}
 
-	kicker := fmt.Sprintf("PR #%d · %s", pr.Number, strings.ToUpper(strings.TrimSpace(pr.State)))
-	desc := fmt.Sprintf("%s/%s · %s -> %s", rp.OwnerHandle, rp.Name, truncateUTF8(pr.HeadBranch, 60), truncateUTF8(pr.BaseBranch, 60))
+	kicker := fmt.Sprintf("PR #%d - %s", pr.Number, strings.ToUpper(strings.TrimSpace(pr.State)))
+	desc := fmt.Sprintf("%s/%s | %s -> %s", rp.OwnerHandle, rp.Name, truncateUTF8(pr.HeadBranch, 60), truncateUTF8(pr.BaseBranch, 60))
 	pills := []string{strings.ToUpper(strings.TrimSpace(pr.State))}
 	if pr.AuthorHandle != "" {
 		pills = append(pills, "@"+truncateUTF8(pr.AuthorHandle, 32))
@@ -169,7 +169,15 @@ func (s *Server) handleOEmbed(w http.ResponseWriter, r *http.Request) {
 	}
 	base := s.baseURL(r)
 	baseParsed, _ := url.Parse(base)
-	// Reject foreign hosts so /oembed only describes resources on this Hub instance.
+	// Strictly allow relative paths or http(s) URLs targeting this Hub instance.
+	if u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+		http.Error(w, "unsupported url scheme", http.StatusBadRequest)
+		return
+	}
+	if u.Scheme != "" && u.Host == "" {
+		http.Error(w, "invalid url", http.StatusBadRequest)
+		return
+	}
 	if u.Host != "" {
 		if u.Scheme != "http" && u.Scheme != "https" {
 			http.Error(w, "unsupported url scheme", http.StatusBadRequest)
