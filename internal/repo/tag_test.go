@@ -105,6 +105,25 @@ func TestTagLifecycle(t *testing.T) {
 	}
 }
 
+func TestCreateTagOnEmptyRepoFails(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Simulate an unborn branch with no snapshot at HEAD.
+	r.Info.Head = ""
+	if _, err := r.CreateTag(ctx, "v1.0", "", false); err == nil {
+		t.Fatal("CreateTag on repo with no commits succeeded, want error")
+	}
+	if _, err := r.CreateTag(ctx, "v1.0", "", true); err == nil {
+		t.Fatal("forced CreateTag on repo with no commits succeeded, want error")
+	}
+}
+
 func tagsByName(t *testing.T, tags []TagInfo) map[string]TagInfo {
 	t.Helper()
 	out := make(map[string]TagInfo, len(tags))

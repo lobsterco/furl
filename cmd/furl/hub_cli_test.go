@@ -109,6 +109,15 @@ func TestBlackBoxTagCLI(t *testing.T) {
 	if !strings.Contains(createHelp, "furl tag create <name>") || !strings.Contains(createHelp, "-f, --force") {
 		t.Fatalf("help tag create incomplete:\n%s", createHelp)
 	}
+	for _, helpArgs := range [][]string{{"tag", "ls", "--help"}, {"help", "tag", "ls"}} {
+		help := mustFurl(t, bin, dir, nil, helpArgs...)
+		if strings.ContainsRune(help, 0) {
+			t.Fatalf("furl %v printed a NUL byte:\n%q", helpArgs, help)
+		}
+		if strings.Contains(help, "unset") {
+			t.Fatalf("furl %v printed internal sentinel:\n%s", helpArgs, help)
+		}
+	}
 }
 
 type hubRecordedRequest struct {

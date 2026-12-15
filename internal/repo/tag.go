@@ -75,6 +75,9 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 	if err != nil {
 		return "", err
 	}
+	if snap == "" {
+		return "", fmt.Errorf("repo: ref %q has no snapshots yet", targetRef)
+	}
 	ref := manifest.Ref{Snapshot: snap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 
 	if !force {

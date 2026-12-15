@@ -3,14 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/lobsterco/furl/internal/repo"
 )
-
-const tagRemoteUnset = "\x00unset"
 
 func cmdTag(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
@@ -48,7 +47,11 @@ func normalizeTagRemoteArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--remote" {
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if a == "--remote" || a == "-remote" {
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				out = append(out, "--remote="+args[i+1])
 				i++
@@ -64,12 +67,18 @@ func normalizeTagRemoteArgs(args []string) []string {
 
 func cmdTagList(args []string) error {
 	fs := newFlagSet("tag ls")
-	remote := fs.String("remote", tagRemoteUnset, "list tags on a remote instead of local (--remote [name])")
+	remote := fs.String("remote", "", "list tags on a remote instead of local (--remote [name])")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, normalizeTagRemoteArgs(args))
 	if err != nil {
 		return err
 	}
+	remoteSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "remote" {
+			remoteSet = true
+		}
+	})
 	if len(pos) > 0 {
 		return fmt.Errorf("tag list takes no positional arguments (got %q)", pos[0])
 	}
@@ -82,7 +91,7 @@ func cmdTagList(args []string) error {
 	ctx := context.Background()
 	var tags []repo.TagInfo
 	scope := "local"
-	if *remote == tagRemoteUnset {
+	if !remoteSet {
 		tags, err = r.Tags(ctx)
 	} else {
 		tags, err = r.RemoteTags(ctx, *remote)
