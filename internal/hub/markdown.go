@@ -40,6 +40,7 @@ func renderMarkdownHTML(src string) template.HTML {
 
 		// Fenced code block: ```lang
 		if strings.HasPrefix(trimmed, "```") {
+			rawLang := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
 			i++
 			var codeLines []string
 			for i < len(lines) {
@@ -50,9 +51,12 @@ func renderMarkdownHTML(src string) template.HTML {
 				codeLines = append(codeLines, lines[i])
 				i++
 			}
-			out.WriteString(`<pre class="md-code"><code>`)
-			out.WriteString(html.EscapeString(strings.Join(codeLines, "\n")))
-			out.WriteString("</code></pre>\n")
+			hlHTML, resolvedLang := highlightCodeHTML(strings.Join(codeLines, "\n"), rawLang)
+			out.WriteString(`<div class="md-code-wrap">`)
+			if resolvedLang != "" {
+				out.WriteString(`<span class="md-code-lang">` + html.EscapeString(resolvedLang) + `</span>`)
+			}
+			out.WriteString(`<pre class="md-code"><code>` + hlHTML + "</code></pre></div>\n")
 			continue
 		}
 

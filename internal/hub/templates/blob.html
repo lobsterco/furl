@@ -29,16 +29,47 @@
     padding: 6px 12px; border-bottom: 1px solid rgba(20,33,61,.12);
     vertical-align: top; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .blob-table tr:hover td { background: rgba(255,209,102,.14); }
+  .blob-table tr[data-row] { cursor: pointer; -webkit-user-select: none; user-select: none; }
+  .blob-table tr[data-row]:hover td { background: rgba(255,209,102,.18); }
+  .blob-table th.row-ln-hd, .blob-table td.row-ln {
+    width: 1%; min-width: 42px; text-align: right; color: var(--muted);
+    background: var(--cream); border-right: 1.5px solid rgba(20,33,61,.16);
+    padding: 6px 10px; font-family: var(--mono); font-size: 11.5px;
+    -webkit-user-select: none; user-select: none;
+  }
+  .blob-table tr.is-highlighted td,
+  .blob-table tr.is-highlighted td.row-ln {
+    background: rgba(255,209,102,.52) !important;
+    color: var(--navy) !important;
+  }
+  .blob-table tr.is-highlighted td.row-ln { font-weight: 800; box-shadow: inset 3px 0 0 var(--navy); }
   .blob-col-type { display: block; font-size: 10.5px; font-weight: 600; color: var(--muted); font-family: var(--mono); }
   .code-lines { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
   .code-lines td { padding: 0 12px; vertical-align: top; }
+  .code-lines tr[data-line] { cursor: pointer; -webkit-user-select: none; user-select: none; }
+  .code-lines tr[data-line]:hover td.code-src { background: rgba(255,209,102,.16); }
+  .code-lines tr[data-line]:hover td.code-ln { color: var(--navy); font-weight: 700; }
   .code-ln {
-    width: 1%; min-width: 46px; text-align: right; user-select: none;
+    width: 1%; min-width: 46px; text-align: right;
+    -webkit-user-select: none; user-select: none;
     color: var(--muted); background: var(--cream); border-right: 1.5px solid rgba(20,33,61,.16);
-    padding-right: 10px !important;
+    padding: 0 !important;
   }
-  .code-src { white-space: pre; }
+  .code-ln-link {
+    display: block; padding: 0 10px 0 8px; color: inherit; text-decoration: none; cursor: pointer;
+    -webkit-user-select: none; user-select: none;
+  }
+  .code-src { white-space: pre; -webkit-user-select: none; user-select: none; }
+  .code-lines tr.is-highlighted td.code-src,
+  .code-lines tr.is-highlighted td.code-ln {
+    background: rgba(255,209,102,.52) !important;
+    color: var(--navy) !important;
+  }
+  .code-lines tr.is-highlighted td.code-ln {
+    font-weight: 800;
+    box-shadow: inset 3px 0 0 var(--navy);
+  }
+  tr.blob-sel-bar-row td { padding: 0 !important; border-bottom: none !important; max-width: none !important; white-space: normal !important; }
   .duckdb-panel {
     border-bottom: 2px solid var(--navy); background: #fffdf8; padding: 14px 16px;
   }
@@ -91,7 +122,11 @@
       {{if .Snapshot}}
         <a href="{{.PermalinkURL}}" class="btn btn-sm" title="Snapshot-pinned immutable permalink">Permalink ({{shortHash .Snapshot}})</a>
       {{end}}
-      <a href="{{.RawURL}}" class="btn btn-sm btn-accent">Raw / Download</a>
+      {{if .View.RawInline}}
+        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Open raw file in browser">Raw</a>
+      {{else}}
+        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Download raw file">Download</a>
+      {{end}}
     {{end}}
   </div>
 </div>
@@ -101,22 +136,27 @@
   <button type="button" class="btn btn-sm btn-accent" onclick="copyText('furl fetch {{.Entry.Path}}', this)">Copy</button>
 </div>
 
-<div class="card-flat">
+<div class="card-flat" id="blob-card" data-permalink="{{.PermalinkURL}}" data-file-path="{{.Entry.Path}}">
   <div class="blob-toolbar">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
       <strong style="font-size:13.5px;">{{.View.FormatName}}</strong>
       {{if .View.Summary}}<span class="muted" style="font-size:12.5px;">{{.View.Summary}}</span>{{end}}
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      {{if eq .View.Kind "markdown"}}
+      {{if and (eq .View.Kind "tabular") .View.Lines}}
         <div class="blob-tabs">
-          <button type="button" class="blob-tab-btn active" onclick="switchBlobPane('md-rendered','md-raw',this)">Rendered</button>
-          <button type="button" class="blob-tab-btn" onclick="switchBlobPane('md-raw','md-rendered',this)">Raw</button>
+          <button type="button" id="tabular-tab-table" class="blob-tab-btn active" onclick="switchBlobPane('tabular-table','tabular-raw',this)">Table</button>
+          <button type="button" id="tabular-tab-raw" class="blob-tab-btn" onclick="switchBlobPane('tabular-raw','tabular-table',this)">Raw</button>
+        </div>
+      {{else if eq .View.Kind "markdown"}}
+        <div class="blob-tabs">
+          <button type="button" id="md-tab-rendered" class="blob-tab-btn active" onclick="switchBlobPane('md-rendered','md-raw',this)">Rendered</button>
+          <button type="button" id="md-tab-raw" class="blob-tab-btn" onclick="switchBlobPane('md-raw','md-rendered',this)">Raw</button>
         </div>
       {{else if and (eq .View.Kind "json") .View.PrettyJSON}}
         <div class="blob-tabs">
-          <button type="button" class="blob-tab-btn active" onclick="switchBlobPane('json-pretty','json-raw',this)">Formatted</button>
-          <button type="button" class="blob-tab-btn" onclick="switchBlobPane('json-raw','json-pretty',this)">Raw</button>
+          <button type="button" id="json-tab-pretty" class="blob-tab-btn active" onclick="switchBlobPane('json-pretty','json-raw',this)">Formatted</button>
+          <button type="button" id="json-tab-raw" class="blob-tab-btn" onclick="switchBlobPane('json-raw','json-pretty',this)">Raw</button>
         </div>
       {{else if eq .View.Kind "image"}}
         <div class="blob-tabs">
@@ -171,26 +211,46 @@
     {{end}}
 
     {{if .View.Columns}}
-      <div style="padding:8px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.16);font-size:12px;" class="muted">
-        Server preview — showing {{len .View.Rows}}{{if .View.RowCountExact}} of {{.View.TotalRows}}{{end}} row(s)
-        {{if .View.SampleTruncated}} ({{if .View.DuckDBEnabled}}use DuckDB-WASM above or {{end}}run <code>furl fetch {{.Entry.Path}}</code> for full dataset){{end}}
-      </div>
-      <div class="blob-table-wrap">
-        <table class="blob-table">
-          <thead>
-            <tr>
-              {{range .View.Columns}}
-                <th>{{.Name}}{{if .Type}}<span class="blob-col-type">{{.Type}}</span>{{end}}</th>
+      <div id="tabular-table">
+        <div style="padding:8px 16px;background:var(--cream);border-bottom:1.5px solid rgba(20,33,61,.16);font-size:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;" class="muted">
+          <span>
+            Server preview — showing {{len .View.Rows}}{{if .View.RowCountExact}} of {{.View.TotalRows}}{{end}} row(s)
+            {{if .View.SampleTruncated}} ({{if .View.DuckDBEnabled}}use DuckDB-WASM above or {{end}}run <code>furl fetch {{.Entry.Path}}</code> for full dataset){{end}}
+          </span>
+          <span>Click or drag any rows (or Shift+click) to copy a permalink</span>
+        </div>
+        <div class="blob-table-wrap">
+          <table class="blob-table" data-row-table="true"{{if .View.Lines}} data-tab-btn="tabular-tab-table" data-show-pane="tabular-table" data-hide-pane="tabular-raw"{{end}}>
+            <thead>
+              <tr>
+                <th class="row-ln-hd">#</th>
+                {{range .View.Columns}}
+                  <th>{{.Name}}{{if .Type}}<span class="blob-col-type">{{.Type}}</span>{{end}}</th>
+                {{end}}
+              </tr>
+            </thead>
+            <tbody>
+              {{range $ri, $row := .View.Rows}}
+                <tr id="R{{add $ri 1}}" data-row="{{add $ri 1}}">
+                  <td class="row-ln"><a href="#R{{add $ri 1}}" class="code-ln-link" data-row="{{add $ri 1}}">{{add $ri 1}}</a></td>
+                  {{range $row}}<td class="mono" title="{{.}}">{{.}}</td>{{end}}
+                </tr>
               {{end}}
-            </tr>
-          </thead>
-          <tbody>
-            {{range .View.Rows}}
-              <tr>{{range .}}<td class="mono" title="{{.}}">{{.}}</td>{{end}}</tr>
-            {{end}}
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+        </div>
       </div>
+      {{if .View.Lines}}
+        <div id="tabular-raw" style="display:none;overflow-x:auto;">
+          <table class="code-lines" data-line-table="true" data-tab-btn="tabular-tab-raw" data-show-pane="tabular-raw" data-hide-pane="tabular-table">
+            <tbody>
+              {{range $idx, $line := .View.Lines}}
+                <tr id="L{{add $idx 1}}" data-line="{{add $idx 1}}"><td class="code-ln"><a href="#L{{add $idx 1}}" class="code-ln-link" data-line="{{add $idx 1}}">{{add $idx 1}}</a></td><td class="code-src">{{$line}}</td></tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      {{end}}
     {{end}}
 
   {{else if eq .View.Kind "sqlite"}}
@@ -373,14 +433,38 @@
       </div>
     {{end}}
     <div id="md-rendered" class="md-body" style="padding:20px 24px;">{{.View.RenderedHTML}}</div>
-    <div id="md-raw" style="display:none;"><pre class="code">{{.View.TextPreview}}</pre></div>
+    <div id="md-raw" style="display:none;overflow-x:auto;">
+      <table class="code-lines" data-line-table="true" data-tab-btn="md-tab-raw" data-show-pane="md-raw" data-hide-pane="md-rendered">
+        <tbody>
+          {{range $idx, $line := .View.Lines}}
+            <tr id="L{{add $idx 1}}" data-line="{{add $idx 1}}"><td class="code-ln"><a href="#L{{add $idx 1}}" class="code-ln-link" data-line="{{add $idx 1}}">{{add $idx 1}}</a></td><td class="code-src">{{$line}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
 
   {{else if eq .View.Kind "json"}}
     {{if .View.PrettyJSON}}
       <div id="json-pretty"><pre class="code">{{.View.PrettyJSON}}</pre></div>
-      <div id="json-raw" style="display:none;"><pre class="code">{{.View.TextPreview}}</pre></div>
+      <div id="json-raw" style="display:none;overflow-x:auto;">
+        <table class="code-lines" data-line-table="true" data-tab-btn="json-tab-raw" data-show-pane="json-raw" data-hide-pane="json-pretty">
+          <tbody>
+            {{range $idx, $line := .View.Lines}}
+              <tr id="L{{add $idx 1}}" data-line="{{add $idx 1}}"><td class="code-ln"><a href="#L{{add $idx 1}}" class="code-ln-link" data-line="{{add $idx 1}}">{{add $idx 1}}</a></td><td class="code-src">{{$line}}</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
     {{else}}
-      <pre class="code">{{.View.TextPreview}}</pre>
+      <div style="overflow-x:auto;">
+        <table class="code-lines" data-line-table="true">
+          <tbody>
+            {{range $idx, $line := .View.Lines}}
+              <tr id="L{{add $idx 1}}" data-line="{{add $idx 1}}"><td class="code-ln"><a href="#L{{add $idx 1}}" class="code-ln-link" data-line="{{add $idx 1}}">{{add $idx 1}}</a></td><td class="code-src">{{$line}}</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
     {{end}}
 
   {{else if eq .View.Kind "encrypted"}}
@@ -398,14 +482,14 @@
   {{else if eq .View.Kind "code"}}
     {{if .View.Truncated}}
       <div style="padding:8px 16px;background:var(--yellow);border-bottom:2px solid var(--navy);font-size:12px;font-weight:700;">
-        Showing first 512 KiB of {{formatBytes .Entry.Size}} — click Raw / Download or run <code>furl fetch {{.Entry.Path}}</code> for the full file.
+        Showing first 512 KiB of {{formatBytes .Entry.Size}} — click {{if .View.RawInline}}Raw{{else}}Download{{end}} or run <code>furl fetch {{.Entry.Path}}</code> for the full file.
       </div>
     {{end}}
     <div style="overflow-x:auto;">
-      <table class="code-lines">
+      <table class="code-lines" data-line-table="true">
         <tbody>
           {{range $idx, $line := .View.Lines}}
-            <tr><td class="code-ln">{{add $idx 1}}</td><td class="code-src">{{$line}}</td></tr>
+            <tr id="L{{add $idx 1}}" data-line="{{add $idx 1}}"><td class="code-ln"><a href="#L{{add $idx 1}}" class="code-ln-link" data-line="{{add $idx 1}}">{{add $idx 1}}</a></td><td class="code-src">{{$line}}</td></tr>
           {{end}}
         </tbody>
       </table>
@@ -444,6 +528,243 @@
       btn.classList.add('active');
     }
   }
+
+  // Interactive PR-style full-row drag highlight (#L12-L24 for lines, #R1-R3 for tabular rows)
+  // with inline yellow action bar (Copy permalink + Copy lines/rows + Clear).
+  var _blobSel = { kind: null, tbl: null, anchor: null, start: null, end: null, dragging: false };
+
+  function parseBlobAnchorHash(hash) {
+    var m = /^#([LR])(\d+)(?:-[LR]?(\d+))?$/i.exec((hash || '').trim());
+    if (!m) return null;
+    var kind = m[1].toUpperCase();
+    var a = parseInt(m[2], 10);
+    var b = m[3] ? parseInt(m[3], 10) : a;
+    if (!a || a < 1) return null;
+    if (!b || b < 1) b = a;
+    return { kind: kind, start: Math.min(a, b), end: Math.max(a, b) };
+  }
+
+  function formatBlobAnchorHash(kind, start, end) {
+    return start === end ? ('#' + kind + start) : ('#' + kind + start + '-' + kind + end);
+  }
+
+  function clearBlobSelection(clearHash) {
+    document.querySelectorAll('tr.is-highlighted').forEach(function(tr) { tr.classList.remove('is-highlighted'); });
+    document.querySelectorAll('tr.blob-sel-bar-row').forEach(function(tr) { tr.remove(); });
+    _blobSel.kind = null;
+    _blobSel.tbl = null;
+    _blobSel.anchor = null;
+    _blobSel.start = null;
+    _blobSel.end = null;
+    _blobSel.dragging = false;
+    if (clearHash && window.history && window.history.replaceState && /^#[LR]\d+/i.test(window.location.hash || '')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }
+
+  function collectBlobSelectionText(kind, tbl, start, end) {
+    var out = [];
+    for (var n = start; n <= end; n++) {
+      var row = document.getElementById(kind + n);
+      if (!row || !tbl.contains(row)) continue;
+      if (kind === 'L') {
+        var src = row.querySelector('td.code-src');
+        out.push(src ? src.textContent : '');
+      } else {
+        var cells = row.querySelectorAll('td:not(.row-ln)');
+        var vals = [];
+        for (var i = 0; i < cells.length; i++) vals.push(cells[i].textContent);
+        out.push(vals.join('\t'));
+      }
+    }
+    return out.join('\n');
+  }
+
+  function insertBlobSelBar(kind, tbl, lastRow, start, end) {
+    document.querySelectorAll('tr.blob-sel-bar-row').forEach(function(tr) { tr.remove(); });
+    var card = document.getElementById('blob-card');
+    var filePath = (card && card.dataset.filePath) ? card.dataset.filePath : '';
+    var basePath = (card && card.dataset.permalink) ? card.dataset.permalink : window.location.pathname;
+    var hash = formatBlobAnchorHash(kind, start, end);
+    var fullURL = window.location.origin + basePath + hash;
+
+    var label = kind === 'L'
+      ? (start === end ? ('L' + start) : ('L' + start + '–' + end))
+      : (start === end ? ('Row ' + start) : ('Rows ' + start + '–' + end));
+    var copyTextLabel = kind === 'L'
+      ? (start === end ? 'Copy line' : 'Copy lines')
+      : (start === end ? 'Copy row' : 'Copy rows');
+
+    var barRow = document.createElement('tr');
+    barRow.className = 'blob-sel-bar-row';
+    var td = document.createElement('td');
+    td.colSpan = Math.max(lastRow.children.length, 2);
+
+    var bar = document.createElement('div');
+    bar.className = 'diff-sel-bar';
+
+    var left = document.createElement('span');
+    left.className = 'mono';
+    left.textContent = (filePath ? filePath + ' · ' : '') + label;
+
+    var actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '6px';
+    actions.style.alignItems = 'center';
+
+    var linkBtn = document.createElement('button');
+    linkBtn.type = 'button';
+    linkBtn.className = 'btn btn-primary btn-sm';
+    linkBtn.textContent = 'Copy permalink (' + hash + ')';
+    linkBtn.onclick = function() { copyText(fullURL, linkBtn); };
+    actions.appendChild(linkBtn);
+
+    var txtBtn = document.createElement('button');
+    txtBtn.type = 'button';
+    txtBtn.className = 'btn btn-sm';
+    txtBtn.textContent = copyTextLabel;
+    txtBtn.onclick = function() { copyText(collectBlobSelectionText(kind, tbl, start, end), txtBtn); };
+    actions.appendChild(txtBtn);
+
+    var clrBtn = document.createElement('button');
+    clrBtn.type = 'button';
+    clrBtn.className = 'btn btn-sm';
+    clrBtn.textContent = '×';
+    clrBtn.title = 'Clear selection';
+    clrBtn.onclick = function() { clearBlobSelection(true); };
+    actions.appendChild(clrBtn);
+
+    bar.appendChild(left);
+    bar.appendChild(actions);
+    td.appendChild(bar);
+    barRow.appendChild(td);
+    if (lastRow.parentNode) {
+      lastRow.parentNode.insertBefore(barRow, lastRow.nextSibling);
+    }
+  }
+
+  function applyBlobHighlight(kind, tbl, start, end, opts) {
+    opts = opts || {};
+    if (!tbl || !kind || !start || !end) {
+      clearBlobSelection(false);
+      return;
+    }
+
+    document.querySelectorAll('tr.is-highlighted').forEach(function(tr) { tr.classList.remove('is-highlighted'); });
+    document.querySelectorAll('tr.blob-sel-bar-row').forEach(function(tr) { tr.remove(); });
+
+    if (opts.autoSwitch && tbl.dataset.showPane && tbl.dataset.hidePane) {
+      var tabBtn = tbl.dataset.tabBtn ? document.getElementById(tbl.dataset.tabBtn) : null;
+      switchBlobPane(tbl.dataset.showPane, tbl.dataset.hidePane, tabBtn);
+    }
+
+    var firstRow = null;
+    var lastRow = null;
+    for (var n = start; n <= end; n++) {
+      var row = document.getElementById(kind + n);
+      if (row && tbl.contains(row)) {
+        row.classList.add('is-highlighted');
+        if (!firstRow) firstRow = row;
+        lastRow = row;
+      }
+    }
+    if (!firstRow || !lastRow) return;
+
+    _blobSel.kind = kind;
+    _blobSel.tbl = tbl;
+    _blobSel.start = start;
+    _blobSel.end = end;
+
+    var hash = formatBlobAnchorHash(kind, start, end);
+    if (opts.updateHistory && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + hash);
+    }
+    if (opts.showBar) {
+      insertBlobSelBar(kind, tbl, lastRow, start, end);
+    }
+    if (opts.scroll) {
+      firstRow.scrollIntoView({ block: 'center', behavior: 'auto' });
+    }
+  }
+
+  (function() {
+    var tables = [];
+    var lineTbl = document.querySelector('table[data-line-table="true"]');
+    var rowTbl = document.querySelector('table[data-row-table="true"]');
+    if (lineTbl) tables.push({ kind: 'L', tbl: lineTbl, attr: 'data-line', key: 'line' });
+    if (rowTbl) tables.push({ kind: 'R', tbl: rowTbl, attr: 'data-row', key: 'row' });
+    if (!tables.length) return;
+
+    tables.forEach(function(cfg) {
+      cfg.tbl.addEventListener('mousedown', function(e) {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest('tr.blob-sel-bar-row')) return;
+        var tr = e.target && e.target.closest ? e.target.closest('tr[' + cfg.attr + ']') : null;
+        if (!tr || !cfg.tbl.contains(tr)) return;
+        var n = parseInt(tr.dataset[cfg.key], 10);
+        if (!n) return;
+        e.preventDefault();
+        if (window.getSelection) {
+          try { window.getSelection().removeAllRanges(); } catch (_) {}
+        }
+        if (e.shiftKey && _blobSel.kind === cfg.kind && _blobSel.tbl === cfg.tbl && _blobSel.anchor) {
+          applyBlobHighlight(cfg.kind, cfg.tbl, Math.min(_blobSel.anchor, n), Math.max(_blobSel.anchor, n), { showBar: true, updateHistory: true });
+          return;
+        }
+        _blobSel.anchor = n;
+        _blobSel.dragging = true;
+        applyBlobHighlight(cfg.kind, cfg.tbl, n, n, { showBar: false, updateHistory: false });
+      });
+
+      cfg.tbl.addEventListener('click', function(e) {
+        var link = e.target && e.target.closest ? e.target.closest('a.code-ln-link') : null;
+        if (link) e.preventDefault();
+      });
+    });
+
+    document.addEventListener('mousemove', function(e) {
+      if (!_blobSel.dragging || !_blobSel.tbl || !_blobSel.anchor) return;
+      var attr = _blobSel.kind === 'L' ? 'data-line' : 'data-row';
+      var key = _blobSel.kind === 'L' ? 'line' : 'row';
+      var el = document.elementFromPoint(e.clientX, e.clientY);
+      var tr = el && el.closest ? el.closest('tr[' + attr + ']') : null;
+      if (!tr || !_blobSel.tbl.contains(tr)) return;
+      var n = parseInt(tr.dataset[key], 10);
+      if (!n) return;
+      applyBlobHighlight(_blobSel.kind, _blobSel.tbl, Math.min(_blobSel.anchor, n), Math.max(_blobSel.anchor, n), { showBar: false, updateHistory: false });
+    });
+
+    window.addEventListener('mouseup', function() {
+      if (!_blobSel.dragging) return;
+      _blobSel.dragging = false;
+      if (_blobSel.kind && _blobSel.tbl && _blobSel.start && _blobSel.end) {
+        applyBlobHighlight(_blobSel.kind, _blobSel.tbl, _blobSel.start, _blobSel.end, { showBar: true, updateHistory: true });
+      }
+    });
+
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && _blobSel.start) {
+        var ff = document.getElementById('ff-overlay');
+        if (ff && !ff.hidden) return;
+        clearBlobSelection(true);
+      }
+    });
+
+    function syncFromHash(scroll) {
+      var rng = parseBlobAnchorHash(window.location.hash);
+      if (!rng) {
+        clearBlobSelection(false);
+        return;
+      }
+      var target = rng.kind === 'L' ? lineTbl : rowTbl;
+      if (!target) return;
+      _blobSel.anchor = rng.start;
+      applyBlobHighlight(rng.kind, target, rng.start, rng.end, { autoSwitch: true, showBar: true, scroll: scroll });
+    }
+
+    syncFromHash(true);
+    window.addEventListener('hashchange', function() { syncFromHash(true); });
+  })();
 
   {{if .View.DuckDBEnabled}}
   // Lazy-loaded in-browser DuckDB-WASM SQL engine for Parquet, CSV, TSV, and JSONL.

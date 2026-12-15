@@ -140,16 +140,18 @@ type MetricDelta struct {
 }
 
 type WebDiffFile struct {
-	Path           string
-	Slug           string
-	Status         string // "added" | "deleted" | "modified"
-	Adapter        string
-	Summary        string
-	OldSize        int64
-	NewSize        int64
-	Sections       []WebDiffSection
-	Truncated      bool
-	InlineComments map[string][]db.PRComment
+	Path                string
+	Slug                string
+	Status              string // "added" | "deleted" | "modified"
+	Adapter             string
+	Summary             string
+	OldSize             int64
+	NewSize             int64
+	Sections            []WebDiffSection
+	RawTextHunks        []WebDiffHunk // optional unified text diff toggle for text-backed structured adapters (json/csv/svg)
+	RawLineCommentCount int
+	Truncated           bool
+	InlineComments      map[string][]db.PRComment
 }
 
 type WebDiffHunk struct {
@@ -164,11 +166,12 @@ type WebDiffLine struct {
 	OldNum    int
 	NewNum    int
 	Side      string // "old" | "new"
+	SecKey    string // "" for single-section files, "s0"/"s1"/... for multi-section files (e.g. .ipynb cells)
 	LineNum   int
 	Class     string // "diff-add" | "diff-del" | "diff-ctx"
 	Text      string
-	AnchorKey string // e.g. "line:new:12" or "line:old:8"
-	AnchorID  string // e.g. "diff-a1b2c3d4-R12" or "diff-a1b2c3d4-L8"
+	AnchorKey string // e.g. "line:new:12" or "line:new:s1:2"
+	AnchorID  string // e.g. "diff-a1b2c3d4-R12" or "diff-a1b2c3d4-s1-R2"
 }
 
 type WebDiffRow struct {
@@ -180,12 +183,23 @@ type WebDiffRow struct {
 	Quote     string
 }
 
+type WebDiffKVRow struct {
+	RowNum    int // 1-based row number in the rendered structured diff table
+	Item      diff.KVItem
+	RowClass  string
+	AnchorKey string // e.g. "row:2"
+	AnchorID  string // e.g. "diff-a1b2c3d4-row-2"
+	Quote     string
+}
+
 type WebDiffSection struct {
 	Kind        string
 	Title       string
+	SecKey      string // non-empty ("s0", "s1", ...) when a file contains multiple text sections (e.g. .ipynb)
 	Hunks       []diff.TextHunk
 	TextHunks   []WebDiffHunk
 	Items       []diff.KVItem
+	KVRows      []WebDiffKVRow
 	Columns     []string
 	Rows        [][]string
 	TableRows   []WebDiffRow
@@ -204,9 +218,25 @@ func diffFileSlug(path string) string {
 	return hex.EncodeToString(sum[:4])
 }
 
+var lineSideRE = regexp.MustCompile(`^(old|new)(:s[0-9]{1,4})?$`)
+
+func normalizeLineSide(raw string) string {
+	s := strings.TrimSpace(raw)
+	if lineSideRE.MatchString(s) {
+		return s
+	}
+	if strings.HasPrefix(s, "old") {
+		return "old"
+	}
+	return "new"
+}
+
 func commentAnchorKey(c db.PRComment) string {
 	if !c.IsInline() {
 		return ""
+	}
+	if c.AnchorKind == "file" {
+		return "file"
 	}
 	end := c.LineEnd
 	if end <= 0 {
@@ -215,11 +245,7 @@ func commentAnchorKey(c db.PRComment) string {
 	if c.AnchorKind == "row" {
 		return fmt.Sprintf("row:%d", end)
 	}
-	side := c.Side
-	if side != "old" {
-		side = "new"
-	}
-	return fmt.Sprintf("line:%s:%d", side, end)
+	return fmt.Sprintf("line:%s:%d", normalizeLineSide(c.Side), end)
 }
 
 func commentAnchorFragment(c db.PRComment) string {
@@ -234,14 +260,20 @@ func commentAnchorFragment(c db.PRComment) string {
 		return fmt.Sprintf("diff-%s-row-%d", slug, c.LineStart)
 	}
 	if c.AnchorKind == "line" && c.LineStart > 0 {
+		side := normalizeLineSide(c.Side)
+		baseSide, secKey, _ := strings.Cut(side, ":")
 		prefix := "R"
-		if c.Side == "old" {
+		if baseSide == "old" {
 			prefix = "L"
 		}
-		if c.LineEnd > c.LineStart {
-			return fmt.Sprintf("diff-%s-%s%d-%s%d", slug, prefix, c.LineStart, prefix, c.LineEnd)
+		secPart := ""
+		if secKey != "" {
+			secPart = "-" + secKey
 		}
-		return fmt.Sprintf("diff-%s-%s%d", slug, prefix, c.LineStart)
+		if c.LineEnd > c.LineStart {
+			return fmt.Sprintf("diff-%s%s-%s%d-%s%d", slug, secPart, prefix, c.LineStart, prefix, c.LineEnd)
+		}
+		return fmt.Sprintf("diff-%s%s-%s%d", slug, secPart, prefix, c.LineStart)
 	}
 	return "diff-" + slug
 }
@@ -587,6 +619,14 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 	}
 	wf.Adapter = fd.Adapter
 	wf.Summary = fd.Summary
+	textSecTotal := 0
+	for _, sec := range fd.Sections {
+		if sec.Kind == diff.KindText {
+			textSecTotal++
+		}
+	}
+	textSecIdx := 0
+	rowCursor := 1
 	for _, sec := range fd.Sections {
 		ws := WebDiffSection{
 			Kind:      sec.Kind,
@@ -599,10 +639,19 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 			Body:      sec.Body,
 		}
 		if sec.Kind == diff.KindText {
-			ws.TextHunks = buildWebTextHunks(slug, sec.Hunks)
+			if textSecTotal > 1 {
+				ws.SecKey = fmt.Sprintf("s%d", textSecIdx)
+			}
+			textSecIdx++
+			ws.TextHunks = buildWebTextHunks(slug, ws.SecKey, sec.Hunks)
+		}
+		if sec.Kind == diff.KindKV {
+			ws.KVRows = buildWebKVRows(slug, sec.Items, rowCursor)
+			rowCursor += len(ws.KVRows)
 		}
 		if sec.Kind == diff.KindTable {
-			ws.TableRows = buildWebTableRows(slug, sec.Rows)
+			ws.TableRows = buildWebTableRows(slug, sec.Rows, rowCursor)
+			rowCursor += len(ws.TableRows)
 		}
 		if sec.Kind == diff.KindImage {
 			if sec.OldFile != "" {
@@ -647,6 +696,26 @@ func buildWebFileDiff(ctx context.Context, st store.Store, rp *db.Repo, fromSnap
 		}
 		wf.Sections = append(wf.Sections, ws)
 	}
+	// For text-backed structured diffs (JSON, CSV/TSV) whose semantic output does
+	// not already include a unified text section, also compute a raw text diff so
+	// reviewers can toggle between Structured and Raw diff and comment on file lines.
+	hasTextSec := false
+	for _, s := range wf.Sections {
+		if s.Kind == diff.KindText {
+			hasTextSec = true
+			break
+		}
+	}
+	if !hasTextSec && (adapterName == "json" || adapterName == "csv" || adapterName == "svg") && fileLooksTextual(oldPath) && fileLooksTextual(newPath) {
+		if rawFD, rerr := diff.TextAdapter(ctx, oldPath, newPath, ch.Path, scratchDir); rerr == nil && rawFD != nil {
+			for _, sec := range rawFD.Sections {
+				if sec.Kind == diff.KindText && len(sec.Hunks) > 0 {
+					wf.RawTextHunks = buildWebTextHunks(slug, "", sec.Hunks)
+					break
+				}
+			}
+		}
+	}
 	return wf
 }
 
@@ -682,7 +751,13 @@ func inlineMediaDataURI(filePath, defaultMIME string) template.URL {
 	return template.URL("data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data))
 }
 
-func buildWebTextHunks(slug string, hunks []diff.TextHunk) []WebDiffHunk {
+func buildWebTextHunks(slug, secKey string, hunks []diff.TextHunk) []WebDiffHunk {
+	secAnchor := ""
+	secID := ""
+	if secKey != "" {
+		secAnchor = ":" + secKey
+		secID = "-" + secKey
+	}
 	out := make([]WebDiffHunk, 0, len(hunks))
 	for _, h := range hunks {
 		wh := WebDiffHunk{
@@ -695,23 +770,23 @@ func buildWebTextHunks(slug string, hunks []diff.TextHunk) []WebDiffHunk {
 		oldCur := h.OldStart
 		newCur := h.NewStart
 		for _, line := range h.Lines {
-			wl := WebDiffLine{Text: line}
+			wl := WebDiffLine{Text: line, SecKey: secKey}
 			switch {
 			case strings.HasPrefix(line, "+"):
 				wl.NewNum = newCur
 				wl.LineNum = newCur
 				wl.Side = "new"
 				wl.Class = "diff-add"
-				wl.AnchorKey = fmt.Sprintf("line:new:%d", newCur)
-				wl.AnchorID = fmt.Sprintf("diff-%s-R%d", slug, newCur)
+				wl.AnchorKey = fmt.Sprintf("line:new%s:%d", secAnchor, newCur)
+				wl.AnchorID = fmt.Sprintf("diff-%s%s-R%d", slug, secID, newCur)
 				newCur++
 			case strings.HasPrefix(line, "-"):
 				wl.OldNum = oldCur
 				wl.LineNum = oldCur
 				wl.Side = "old"
 				wl.Class = "diff-del"
-				wl.AnchorKey = fmt.Sprintf("line:old:%d", oldCur)
-				wl.AnchorID = fmt.Sprintf("diff-%s-L%d", slug, oldCur)
+				wl.AnchorKey = fmt.Sprintf("line:old%s:%d", secAnchor, oldCur)
+				wl.AnchorID = fmt.Sprintf("diff-%s%s-L%d", slug, secID, oldCur)
 				oldCur++
 			default:
 				wl.OldNum = oldCur
@@ -719,8 +794,8 @@ func buildWebTextHunks(slug string, hunks []diff.TextHunk) []WebDiffHunk {
 				wl.LineNum = newCur
 				wl.Side = "new"
 				wl.Class = "diff-ctx"
-				wl.AnchorKey = fmt.Sprintf("line:new:%d", newCur)
-				wl.AnchorID = fmt.Sprintf("diff-%s-R%d", slug, newCur)
+				wl.AnchorKey = fmt.Sprintf("line:new%s:%d", secAnchor, newCur)
+				wl.AnchorID = fmt.Sprintf("diff-%s%s-R%d", slug, secID, newCur)
 				oldCur++
 				newCur++
 			}
@@ -754,7 +829,11 @@ func inlineCommentsForLine(f WebDiffFile, ln WebDiffLine) []db.PRComment {
 	}
 	out := f.InlineComments[ln.AnchorKey]
 	if ln.OldNum > 0 && ln.Side == "new" {
-		oldKey := fmt.Sprintf("line:old:%d", ln.OldNum)
+		secAnchor := ""
+		if ln.SecKey != "" {
+			secAnchor = ":" + ln.SecKey
+		}
+		oldKey := fmt.Sprintf("line:old%s:%d", secAnchor, ln.OldNum)
 		if oldKey != ln.AnchorKey {
 			if extra := f.InlineComments[oldKey]; len(extra) > 0 {
 				combined := make([]db.PRComment, 0, len(out)+len(extra))
@@ -767,10 +846,52 @@ func inlineCommentsForLine(f WebDiffFile, ln WebDiffLine) []db.PRComment {
 	return out
 }
 
-func buildWebTableRows(slug string, rows [][]string) []WebDiffRow {
+func buildWebKVRows(slug string, items []diff.KVItem, startRow int) []WebDiffKVRow {
+	if startRow < 1 {
+		startRow = 1
+	}
+	out := make([]WebDiffKVRow, 0, len(items))
+	for i, it := range items {
+		num := startRow + i
+		rc := ""
+		switch it.Op {
+		case "add":
+			rc = "diff-row-add"
+		case "del":
+			rc = "diff-row-del"
+		case "mod":
+			rc = "diff-row-mod"
+		}
+		var quote string
+		if it.OldValue != "" && it.Value != "" {
+			quote = fmt.Sprintf("%s %s: %s → %s", it.Op, it.Key, it.OldValue, it.Value)
+		} else if it.Value != "" {
+			quote = fmt.Sprintf("%s %s: %s", it.Op, it.Key, it.Value)
+		} else {
+			quote = fmt.Sprintf("%s %s: %s", it.Op, it.Key, it.OldValue)
+		}
+		if len(quote) > 400 {
+			quote = truncateUTF8(quote, 397) + "…"
+		}
+		out = append(out, WebDiffKVRow{
+			RowNum:    num,
+			Item:      it,
+			RowClass:  rc,
+			AnchorKey: fmt.Sprintf("row:%d", num),
+			AnchorID:  fmt.Sprintf("diff-%s-row-%d", slug, num),
+			Quote:     quote,
+		})
+	}
+	return out
+}
+
+func buildWebTableRows(slug string, rows [][]string, startRow int) []WebDiffRow {
+	if startRow < 1 {
+		startRow = 1
+	}
 	out := make([]WebDiffRow, 0, len(rows))
 	for i, row := range rows {
-		num := i + 1
+		num := startRow + i
 		rc := ""
 		if len(row) > 0 {
 			switch row[0] {
@@ -1463,6 +1584,9 @@ func attachInlineComments(files []WebDiffFile, comments []db.PRComment) {
 		}
 		key := commentAnchorKey(c)
 		files[idx].InlineComments[key] = append(files[idx].InlineComments[key], c)
+		if len(files[idx].RawTextHunks) > 0 && c.AnchorKind == "line" {
+			files[idx].RawLineCommentCount++
+		}
 	}
 }
 
@@ -1841,9 +1965,10 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
-	// Build full-context diff for text files, or full semantic diff for all other adapters.
+	// Build full-context diff for text files, or full semantic diff + full-context
+	// raw diff toggle for text-backed structured adapters.
 	wf := buildWebFileDiff(r.Context(), st, rp, fromSnap, toSnap, ch, locs, workDir)
-	if wf.Adapter == "text" {
+	if wf.Adapter == "text" || len(wf.RawTextHunks) > 0 {
 		oldP := ""
 		if oldEntry != nil {
 			oldP = filepath.Join(workDir, "old"+filepath.Ext(filePath))
@@ -1853,11 +1978,16 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 			newP = filepath.Join(workDir, "new"+filepath.Ext(filePath))
 		}
 		if fullFD, ferr := diff.TextAdapterWithContext(r.Context(), oldP, newP, filePath, filepath.Join(workDir, "scratch"), -1); ferr == nil && fullFD != nil && len(fullFD.Sections) > 0 {
-			wf.Sections = []WebDiffSection{{
-				Kind:      diff.KindText,
-				Hunks:     fullFD.Sections[0].Hunks,
-				TextHunks: buildWebTextHunks(wf.Slug, fullFD.Sections[0].Hunks),
-			}}
+			fullHunks := buildWebTextHunks(wf.Slug, "", fullFD.Sections[0].Hunks)
+			if wf.Adapter == "text" {
+				wf.Sections = []WebDiffSection{{
+					Kind:      diff.KindText,
+					Hunks:     fullFD.Sections[0].Hunks,
+					TextHunks: fullHunks,
+				}}
+			} else {
+				wf.RawTextHunks = fullHunks
+			}
 		}
 	}
 
@@ -1958,16 +2088,25 @@ func (s *Server) handleRepoPullEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
 	if !s.verifySameOrigin(r) {
+		if wantsJSON {
+			writeJSONError(w, http.StatusForbidden, "invalid origin")
+			return
+		}
 		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	if userFromContext(r.Context()) == nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusUnauthorized, "please sign in to comment")
+			return
+		}
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	rp, u, _, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
-		return
-	}
-	if u == nil {
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	num, err := strconv.Atoi(r.PathValue("number"))
@@ -1982,12 +2121,20 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
 	if err := r.ParseForm(); err != nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusBadRequest, "comment body too large or invalid form")
+			return
+		}
 		http.Error(w, "comment body too large or invalid form", http.StatusBadRequest)
 		return
 	}
 	body := strings.TrimSpace(r.FormValue("body"))
 	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
 	if body == "" {
+		if wantsJSON {
+			writeJSONError(w, http.StatusBadRequest, "comment cannot be empty")
+			return
+		}
 		http.Redirect(w, r, prURL+"?err=Comment+cannot+be+empty", http.StatusSeeOther)
 		return
 	}
@@ -2002,25 +2149,23 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 	if filePath != "" {
 		cParams.FilePath = filePath
 		kind := strings.TrimSpace(r.FormValue("anchor_kind"))
-		if kind != "row" {
+		if kind != "row" && kind != "file" {
 			kind = "line"
 		}
 		cParams.AnchorKind = kind
 		if kind == "line" {
-			side := strings.TrimSpace(r.FormValue("side"))
-			if side != "old" {
-				side = "new"
+			cParams.Side = normalizeLineSide(r.FormValue("side"))
+		}
+		if kind != "file" {
+			if ls, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_start"))); err == nil && ls > 0 && ls <= maxAnchorLine {
+				cParams.LineStart = ls
 			}
-			cParams.Side = side
-		}
-		if ls, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_start"))); err == nil && ls > 0 && ls <= maxAnchorLine {
-			cParams.LineStart = ls
-		}
-		if cParams.LineStart > 0 {
-			if le, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_end"))); err == nil && le >= cParams.LineStart && le <= maxAnchorLine {
-				cParams.LineEnd = le
-			} else {
-				cParams.LineEnd = cParams.LineStart
+			if cParams.LineStart > 0 {
+				if le, err := strconv.Atoi(strings.TrimSpace(r.FormValue("line_end"))); err == nil && le >= cParams.LineStart && le <= maxAnchorLine {
+					cParams.LineEnd = le
+				} else {
+					cParams.LineEnd = cParams.LineStart
+				}
 			}
 		}
 		cParams.Quote = truncateUTF8(strings.TrimSpace(r.FormValue("quote")), 2000)
@@ -2052,6 +2197,10 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 
 	comment, err := s.db.CreatePRCommentAnchored(r.Context(), cParams)
 	if err != nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusInternalServerError, "could not save comment")
+			return
+		}
 		http.Redirect(w, r, prURL+"?err=Could+not+save+comment", http.StatusSeeOther)
 		return
 	}
@@ -2061,6 +2210,23 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 	}
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "commented", anchor, true, nil)
 	s.emitWebhook(rp, "pull_request_comment", "created", commentWebhookFields(pr, comment, u.Handle))
+
+	if wantsJSON {
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"id":               comment.ID,
+			"author_handle":    u.Handle,
+			"anchor_label":     comment.AnchorLabel(),
+			"body":             comment.Body,
+			"body_html":        string(renderMarkdownHTML(comment.Body)),
+			"can_edit":         true,
+			"file_path":        comment.FilePath,
+			"quote":            comment.Quote,
+			"quote_html":       string(renderDiffQuote(*comment, nil)),
+			"anchor_fragment":  commentAnchorFragment(*comment),
+			"conversation_url": prURL + "#comment-" + comment.ID,
+		})
+		return
+	}
 
 	redirectBase := prURL
 	retRaw := strings.TrimSpace(r.FormValue("return_to"))
@@ -2074,16 +2240,25 @@ func (s *Server) handleRepoPullComment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRepoPullCommentEdit(w http.ResponseWriter, r *http.Request) {
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
 	if !s.verifySameOrigin(r) {
+		if wantsJSON {
+			writeJSONError(w, http.StatusForbidden, "invalid origin")
+			return
+		}
 		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	if userFromContext(r.Context()) == nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusUnauthorized, "please sign in to edit comments")
+			return
+		}
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
-		return
-	}
-	if u == nil {
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	num, err := strconv.Atoi(r.PathValue("number"))
@@ -2103,17 +2278,29 @@ func (s *Server) handleRepoPullCommentEdit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if role != "admin" && (comment.AuthorID == "" || comment.AuthorID != u.ID) {
+		if wantsJSON {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxPRFormBytes)
 	if err := r.ParseForm(); err != nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusBadRequest, "comment body too large or invalid form")
+			return
+		}
 		http.Error(w, "comment body too large or invalid form", http.StatusBadRequest)
 		return
 	}
 	body := strings.TrimSpace(r.FormValue("body"))
 	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
 	if body == "" {
+		if wantsJSON {
+			writeJSONError(w, http.StatusBadRequest, "comment cannot be empty")
+			return
+		}
 		http.Redirect(w, r, prURL+"?err=Comment+cannot+be+empty#comment-"+comment.ID, http.StatusSeeOther)
 		return
 	}
@@ -2122,24 +2309,45 @@ func (s *Server) handleRepoPullCommentEdit(w http.ResponseWriter, r *http.Reques
 		prevMentions[h] = struct{}{}
 	}
 	if err := s.db.UpdatePRComment(r.Context(), pr.ID, comment.ID, body); err != nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusInternalServerError, "could not update comment")
+			return
+		}
 		http.Redirect(w, r, prURL+"?err=Could+not+update+comment#comment-"+comment.ID, http.StatusSeeOther)
 		return
 	}
 	s.notifyPRParticipants(r.Context(), s.baseURL(r), rp, pr, u, body, "mentioned you in an edited comment", "#comment-"+comment.ID, false, prevMentions)
+	if wantsJSON {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":        comment.ID,
+			"body":      body,
+			"body_html": string(renderMarkdownHTML(body)),
+		})
+		return
+	}
 	http.Redirect(w, r, prURL+"#comment-"+comment.ID, http.StatusSeeOther)
 }
 
 func (s *Server) handleRepoPullCommentDelete(w http.ResponseWriter, r *http.Request) {
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
 	if !s.verifySameOrigin(r) {
+		if wantsJSON {
+			writeJSONError(w, http.StatusForbidden, "invalid origin")
+			return
+		}
 		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	if userFromContext(r.Context()) == nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusUnauthorized, "please sign in to delete comments")
+			return
+		}
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
-		return
-	}
-	if u == nil {
-		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
 	num, err := strconv.Atoi(r.PathValue("number"))
@@ -2159,12 +2367,27 @@ func (s *Server) handleRepoPullCommentDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if role != "admin" && (comment.AuthorID == "" || comment.AuthorID != u.ID) {
+		if wantsJSON {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	prURL := fmt.Sprintf("/%s/%s/pull/%d", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), pr.Number)
 	if err := s.db.DeletePRComment(r.Context(), pr.ID, comment.ID); err != nil {
+		if wantsJSON {
+			writeJSONError(w, http.StatusInternalServerError, "could not delete comment")
+			return
+		}
 		http.Redirect(w, r, prURL+"?err=Could+not+delete+comment#conversation", http.StatusSeeOther)
+		return
+	}
+	if wantsJSON {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":      comment.ID,
+			"deleted": true,
+		})
 		return
 	}
 	http.Redirect(w, r, prURL+"?msg=Comment+deleted#conversation", http.StatusSeeOther)

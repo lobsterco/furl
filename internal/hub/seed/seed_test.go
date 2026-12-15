@@ -135,6 +135,11 @@ func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
 		"category",                                 // Parquet semantic adapter output
 		"Furl Multimodal Training Report v2 - FP8", // PDF /Title metadata intact
 		"-39 percent relative",                     // PDF escaped parentheses text intact
+		`data-file-path="configs/hyperparams.json" data-row-num="1"`,
+		"Raw diff",
+		"diff-pane-raw-",
+		`data-sec-key="s0"`,
+		`data-sec-key="s1"`,
 	} {
 		if !strings.Contains(megaHTML, want) {
 			t.Fatalf("ml-workbench PR #2 HTML missing expected format/check %q", want)
