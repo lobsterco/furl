@@ -3,11 +3,15 @@ package hub
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/store"
 )
@@ -57,18 +61,29 @@ func (c *countingStore) ListAfter(ctx context.Context, prefix, startAfter string
 	return c.base.ListAfter(ctx, prefix, startAfter)
 }
 
-func TestCachedImmutableStoreCachesOnlyImmutableKeysAndEvictsLRU(t *testing.T) {
+type fakePresignStore struct {
+	store.Store
+}
+
+func (f *fakePresignStore) PresignGet(_ context.Context, key string, _ time.Duration) (store.PresignedRequest, error) {
+	return store.PresignedRequest{Method: "GET", URL: "https://example.test/" + key}, nil
+}
+
+func (f *fakePresignStore) PresignPutIfAbsent(_ context.Context, key string, _ time.Duration) (store.PresignedRequest, error) {
+	return store.PresignedRequest{Method: "PUT", URL: "https://example.test/" + key}, nil
+}
+
+func TestCachedImmutableStoreCachesOnlyImmutableKeysEvictsAndDeletes(t *testing.T) {
 	ctx := context.Background()
 	fs, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	cs := newCountingStore(fs)
-	// Tiny 32-byte cache to exercise eviction deterministically.
-	lru := newByteLRU(32)
+	// Cap at 2 items / 2 KiB so eviction & per-entry overhead are exercised deterministically.
+	lru := newByteLRU(2048, 2)
 	wrapped := &cachedImmutableStore{base: cs, namespace: "repo-1", cache: lru}
 
-	// Put immutable snapshot + manifest + index + mutable ref.
 	if _, err := wrapped.PutIfAbsent(ctx, "snapshots/aaa.json", bytes.NewReader([]byte("0123456789abcdef"))); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +120,20 @@ func TestCachedImmutableStoreCachesOnlyImmutableKeysAndEvictsLRU(t *testing.T) {
 		t.Fatalf("immutable snapshot Get count = %d, want 1", cs.getsByK["snapshots/aaa.json"])
 	}
 
+	// Delete must evict from cache so subsequent Get returns store.ErrNotFound.
+	if err := wrapped.Delete(ctx, "snapshots/aaa.json"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, _, err := wrapped.Get(ctx, "snapshots/aaa.json"); err != store.ErrNotFound {
+		t.Fatalf("Get after Delete = %v, want store.ErrNotFound", err)
+	}
+	// Re-create for LRU eviction test.
+	if _, err := wrapped.PutIfAbsent(ctx, "snapshots/aaa.json", bytes.NewReader([]byte("0123456789abcdef"))); err != nil {
+		t.Fatal(err)
+	}
+	_ = readAll("snapshots/aaa.json")
+	prevGets := cs.getsByK["snapshots/aaa.json"]
+
 	// Mutable refs must NEVER be cached (updated ref must be visible immediately).
 	if got := readAll("refs/heads/main"); got != "ref-v1" {
 		t.Fatalf("got %q", got)
@@ -119,19 +148,67 @@ func TestCachedImmutableStoreCachesOnlyImmutableKeysAndEvictsLRU(t *testing.T) {
 		t.Fatalf("mutable ref Get count = %d, want 2", cs.getsByK["refs/heads/main"])
 	}
 
-	// Loading two more 16-byte objects evicts snapshots/aaa.json from the 32-byte LRU.
+	// Loading two more items evicts snapshots/aaa.json under maxItems=2.
 	_ = readAll("manifests/bbb")
 	_ = readAll("indexes/ccc.idx")
-	if lru.curBytes > 32 {
-		t.Fatalf("LRU exceeded maxBytes: curBytes=%d", lru.curBytes)
+	if lru.ll.Len() > 2 || lru.curBytes > 2048 {
+		t.Fatalf("LRU exceeded cap: len=%d curBytes=%d", lru.ll.Len(), lru.curBytes)
 	}
 	_ = readAll("snapshots/aaa.json")
-	if cs.getsByK["snapshots/aaa.json"] != 2 {
-		t.Fatalf("expected evicted snapshot to re-fetch from base store, gets=%d", cs.getsByK["snapshots/aaa.json"])
+	if cs.getsByK["snapshots/aaa.json"] != prevGets+1 {
+		t.Fatalf("expected evicted snapshot to re-fetch from base store, gets=%d want=%d", cs.getsByK["snapshots/aaa.json"], prevGets+1)
+	}
+
+	// Zero-byte immutable entries still count toward maxItems and per-entry overhead.
+	tinyLRU := newByteLRU(1024, 3)
+	for i := 0; i < 10; i++ {
+		tinyLRU.Put(fmt.Sprintf("repo/snapshots/%d.json", i), nil, "e")
+	}
+	if tinyLRU.ll.Len() > 3 || tinyLRU.curBytes > 1024 {
+		t.Fatalf("zero-byte objects bypassed byteLRU cap: len=%d curBytes=%d", tinyLRU.ll.Len(), tinyLRU.curBytes)
+	}
+
+	// Oversized (> hubObjCacheMaxItemBytes) immutable objects stream cleanly without truncation or caching.
+	big := bytes.Repeat([]byte("A"), hubObjCacheMaxItemBytes+1024)
+	if _, err := wrapped.PutIfAbsent(ctx, "manifests/huge", bytes.NewReader(big)); err != nil {
+		t.Fatal(err)
+	}
+	gotBig := readAll("manifests/huge")
+	if len(gotBig) != len(big) {
+		t.Fatalf("oversized stream len = %d, want %d", len(gotBig), len(big))
+	}
+	if _, _, cached := lru.Get("repo-1/manifests/huge"); cached {
+		t.Fatalf("oversized object should not be cached in byteLRU")
+	}
+
+	// Unwrap() preserves store.AsPresigner.
+	psWrapped := &cachedImmutableStore{base: &fakePresignStore{Store: fs}, namespace: "repo-2", cache: lru}
+	if _, ok := store.AsPresigner(psWrapped); !ok {
+		t.Fatalf("store.AsPresigner failed to unwrap cachedImmutableStore")
 	}
 }
 
-func TestCompareLRUClonesIsolatedPerRequestStateUnderConcurrency(t *testing.T) {
+func TestPrefetchDiffChunksRejectsMalformedAndOverflowBounds(t *testing.T) {
+	ctx := context.Background()
+	fs, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// None of these malformed index locations should panic or trigger oversized reads.
+	badLocs := map[string]chunk.Location{
+		"neg-off":   {PackHash: "p1", Offset: -10, StoredLen: 64, RawLen: 64},
+		"huge-len":  {PackHash: "p1", Offset: 0, StoredLen: 512 << 20, RawLen: 64},
+		"overflow":  {PackHash: "p1", Offset: 100, StoredLen: math.MaxInt64, RawLen: 64},
+		"zero-raw":  {PackHash: "p1", Offset: 0, StoredLen: 64, RawLen: 0},
+		"zero-stor": {PackHash: "p1", Offset: 0, StoredLen: 0, RawLen: 64},
+	}
+	got := prefetchDiffChunks(ctx, fs, badLocs)
+	if len(got) != 0 {
+		t.Fatalf("expected malformed locations to be skipped cleanly, got %d chunks", len(got))
+	}
+}
+
+func TestCompareLRUClonesIsolatedPerRequestStateAndSkipsDegraded(t *testing.T) {
 	cache := newCompareLRU(8, 1<<20)
 	orig := &CompareResult{
 		BaseRef:      "main",
@@ -180,5 +257,12 @@ func TestCompareLRUClonesIsolatedPerRequestStateUnderConcurrency(t *testing.T) {
 	}
 	if clean.Files[0].InlineComments != nil || clean.Files[0].RawLineCommentCount != 0 || len(clean.Commits[0].Statuses) != 0 {
 		t.Fatalf("cached entry mutated across requests: %+v", clean)
+	}
+
+	// Degraded results must never be accepted by compareCache.Put even if called directly.
+	degraded := &CompareResult{BaseSnapshot: "c", HeadSnapshot: "d", MergeStatus: "conflict", degraded: true}
+	cache.Put("repo:c:d", degraded)
+	if _, ok := cache.Get("repo:c:d", "main", "exp"); ok {
+		t.Fatal("degraded CompareResult must never be cached")
 	}
 }

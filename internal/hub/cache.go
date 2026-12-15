@@ -14,7 +14,9 @@ import (
 
 const (
 	hubObjCacheMaxBytes     = 32 << 20 // 32 MiB bounded in-memory LRU for immutable snapshots/manifests/indexes
+	hubObjCacheMaxItems     = 4096     // hard item cap so zero/tiny objects cannot exhaust heap
 	hubObjCacheMaxItemBytes = 4 << 20  // never pin single objects > 4 MiB in RAM
+	hubObjCacheEntryBase    = 128      // per-entry map/list struct overhead estimate
 	hubCompareCacheMaxItems = 64       // bounded LRU of immutable (baseSnap, headSnap) PR/Compare diffs
 	hubCompareCacheMaxBytes = 24 << 20 // 24 MiB estimated cap for cached CompareResult payloads
 )
@@ -34,18 +36,24 @@ type byteCacheItem struct {
 	key  string
 	data []byte
 	etag string
+	cost int64
 }
 
 type byteLRU struct {
 	mu       sync.Mutex
+	maxItems int
 	maxBytes int64
 	curBytes int64
 	ll       *list.List
 	entries  map[string]*list.Element
 }
 
-func newByteLRU(maxBytes int64) *byteLRU {
+func newByteLRU(maxBytes int64, maxItems int) *byteLRU {
+	if maxItems <= 0 {
+		maxItems = hubObjCacheMaxItems
+	}
 	return &byteLRU{
+		maxItems: maxItems,
 		maxBytes: maxBytes,
 		ll:       list.New(),
 		entries:  make(map[string]*list.Element),
@@ -66,8 +74,26 @@ func (c *byteLRU) Get(key string) ([]byte, string, bool) {
 	return nil, "", false
 }
 
+func (c *byteLRU) Delete(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[key]; ok {
+		it := el.Value.(*byteCacheItem)
+		delete(c.entries, key)
+		c.ll.Remove(el)
+		c.curBytes -= it.cost
+	}
+}
+
 func (c *byteLRU) Put(key string, data []byte, etag string) {
-	if c == nil || c.maxBytes <= 0 || int64(len(data)) > hubObjCacheMaxItemBytes || int64(len(data)) > c.maxBytes {
+	if c == nil || c.maxBytes <= 0 || int64(len(data)) > hubObjCacheMaxItemBytes {
+		return
+	}
+	cost := int64(len(key)) + int64(len(data)) + int64(len(etag)) + hubObjCacheEntryBase
+	if cost > c.maxBytes {
 		return
 	}
 	cp := make([]byte, len(data))
@@ -77,17 +103,18 @@ func (c *byteLRU) Put(key string, data []byte, etag string) {
 	defer c.mu.Unlock()
 	if el, ok := c.entries[key]; ok {
 		it := el.Value.(*byteCacheItem)
-		c.curBytes -= int64(len(it.data))
+		c.curBytes -= it.cost
 		it.data = cp
 		it.etag = etag
-		c.curBytes += int64(len(cp))
+		it.cost = cost
+		c.curBytes += cost
 		c.ll.MoveToFront(el)
 	} else {
-		el := c.ll.PushFront(&byteCacheItem{key: key, data: cp, etag: etag})
+		el := c.ll.PushFront(&byteCacheItem{key: key, data: cp, etag: etag, cost: cost})
 		c.entries[key] = el
-		c.curBytes += int64(len(cp))
+		c.curBytes += cost
 	}
-	for c.curBytes > c.maxBytes && c.ll.Len() > 0 {
+	for (c.curBytes > c.maxBytes || c.ll.Len() > c.maxItems) && c.ll.Len() > 0 {
 		back := c.ll.Back()
 		if back == nil {
 			break
@@ -95,7 +122,7 @@ func (c *byteLRU) Put(key string, data []byte, etag string) {
 		it := back.Value.(*byteCacheItem)
 		delete(c.entries, it.key)
 		c.ll.Remove(back)
-		c.curBytes -= int64(len(it.data))
+		c.curBytes -= it.cost
 	}
 }
 
@@ -169,7 +196,11 @@ func (s *cachedImmutableStore) ListAfter(ctx context.Context, prefix, startAfter
 }
 
 func (s *cachedImmutableStore) Delete(ctx context.Context, key string) error {
-	return s.base.Delete(ctx, key)
+	err := s.base.Delete(ctx, key)
+	if err == nil && s.cache != nil && isImmutableStoreKey(key) {
+		s.cache.Delete(s.cacheKey(key))
+	}
+	return err
 }
 
 // --- Bounded LRU for Rendered Immutable CompareResults ---
@@ -202,7 +233,7 @@ func estimateCompareBytes(r *CompareResult) int64 {
 	if r == nil {
 		return 0
 	}
-	var total int64 = 1024
+	var total int64 = 1024 + int64(len(r.Changes))*160
 	for _, f := range r.Files {
 		total += 256 + int64(len(f.Path)+len(f.Summary))
 		for _, sec := range f.Sections {
@@ -275,7 +306,7 @@ func (c *compareLRU) Get(key, baseRef, headRef string) (*CompareResult, bool) {
 }
 
 func (c *compareLRU) Put(key string, res *CompareResult) {
-	if c == nil || res == nil || res.Encrypted || res.MergeStatus == "missing-branch" {
+	if c == nil || res == nil || res.Encrypted || res.MergeStatus == "missing-branch" || res.degraded {
 		return
 	}
 	est := estimateCompareBytes(res)
