@@ -222,29 +222,12 @@ func printJSONData(data []byte) error {
 	return enc.Encode(v)
 }
 
-func printPrUsage(w io.Writer) {
-	fmt.Fprint(w, `usage: furl hub pr [ls|list|create|view|comment|merge|close|reopen] [flags]
-
-List, open, inspect, comment on, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `+"`furl pr`"+` shortcut.
-
-Examples:
-  furl hub pr                          # list open pull requests
-  furl hub pr ls --state all --json
-  furl hub pr create --title "Add training script" --head feat-model --base main
-  furl hub pr view 1
-  furl hub pr comment 1 Looks good to me
-  furl hub pr close 1
-  furl hub pr reopen 1
-  furl hub pr merge 1 --delete-branch -y
-`)
-}
-
 func cmdPr(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
 			return cmdPr([]string{args[1], "--help"})
 		}
-		printPrUsage(os.Stdout)
+		printCommandHelpTo(os.Stdout, "pr")
 		return nil
 	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -265,7 +248,7 @@ func cmdPr(args []string) error {
 		case "reopen":
 			return cmdPrReopen(rest)
 		default:
-			printPrUsage(os.Stderr)
+			printCommandHelpTo(os.Stderr, "pr")
 			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, view, comment, merge, close, or reopen)", sub)
 		}
 	}

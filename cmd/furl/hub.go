@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,33 +17,8 @@ import (
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/repo"
+	"golang.org/x/crypto/ssh"
 )
-
-func printHubUsage(w io.Writer) {
-	fmt.Fprint(w, `usage: furl hub <login|logout|whoami|pr|repo|key|status|diff> [args...]
-
-Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.
-
-Examples:
-  furl hub login https://hub.furl.sh
-  furl hub whoami
-  furl hub logout
-  furl hub repo ls
-  furl hub repo create reef --private
-  furl hub repo view taylor/reef
-  furl hub key ls
-  furl hub key add laptop ~/.ssh/id_ed25519.pub
-  furl hub status set ci/unit success --description "all green"
-  furl hub status ls
-  furl hub pr ls
-  furl hub pr create --title "FP8 cosine schedule" --head exp --base main
-  furl hub pr view 1
-  furl hub pr close 1
-  furl hub pr reopen 1
-  furl hub pr merge 1 --delete-branch -y
-  furl hub diff share main exp --ttl 7d
-`)
-}
 
 func cmdHub(args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
@@ -51,7 +27,7 @@ func cmdHub(args []string) error {
 			next = append(next, "--help")
 			return cmdHub(next)
 		}
-		printHubUsage(os.Stdout)
+		printCommandHelpTo(os.Stdout, "hub")
 		return nil
 	}
 	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
@@ -73,7 +49,7 @@ func cmdHub(args []string) error {
 	case "diff":
 		return cmdHubDiff(rest)
 	default:
-		printHubUsage(os.Stderr)
+		printCommandHelpTo(os.Stderr, "hub")
 		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, key, status, or diff)", sub)
 	}
 }
@@ -147,29 +123,16 @@ func (c *hubAPIClient) do(method, path string, body any) ([]byte, error) {
 	return data, nil
 }
 
-func printHubRepoUsage(w io.Writer) {
-	fmt.Fprint(w, `usage: furl hub repo <ls|create|view> [args...]
-
-List, create, or inspect repositories hosted on a furl Hub server using the Hub API.
-
-Examples:
-  furl hub repo ls
-  furl hub repo ls --json
-  furl hub repo create reef --description "Reef experiments" --private
-  furl hub repo view taylor/reef
-`)
-}
-
 func cmdHubRepo(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
 			return cmdHubRepo([]string{args[1], "--help"})
 		}
-		printHubRepoUsage(os.Stdout)
+		printCommandHelpTo(os.Stdout, "hub repo")
 		return nil
 	}
 	if len(args) == 0 {
-		printHubRepoUsage(os.Stdout)
+		printCommandHelpTo(os.Stdout, "hub repo")
 		return nil
 	}
 	if strings.HasPrefix(args[0], "-") {
@@ -184,7 +147,7 @@ func cmdHubRepo(args []string) error {
 	case "view", "show", "get":
 		return cmdHubRepoView(rest)
 	default:
-		printHubRepoUsage(os.Stderr)
+		printCommandHelpTo(os.Stderr, "hub repo")
 		return fmt.Errorf("unknown hub repo subcommand %q (expected ls, create, or view)", sub)
 	}
 }
@@ -383,26 +346,12 @@ func cmdHubRepoView(args []string) error {
 	return nil
 }
 
-func printHubKeyUsage(w io.Writer) {
-	fmt.Fprint(w, `usage: furl hub key <ls|add|rm> [args...]
-
-List, add, and remove SSH signing keys registered on your furl Hub account.
-
-Examples:
-  furl hub key ls
-  furl hub key ls --json
-  furl hub key add laptop ~/.ssh/id_ed25519.pub
-  furl hub key add desktop "ssh-ed25519 AAAA... desktop@example"
-  furl hub key rm key_abc123
-`)
-}
-
 func cmdHubKey(args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
 		if len(args) > 1 && !isHelpArg(args[1]) {
 			return cmdHubKey([]string{args[1], "--help"})
 		}
-		printHubKeyUsage(os.Stdout)
+		printCommandHelpTo(os.Stdout, "hub key")
 		return nil
 	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
@@ -417,7 +366,7 @@ func cmdHubKey(args []string) error {
 	case "rm", "remove", "delete":
 		return cmdHubKeyRM(rest)
 	default:
-		printHubKeyUsage(os.Stderr)
+		printCommandHelpTo(os.Stderr, "hub key")
 		return fmt.Errorf("unknown hub key subcommand %q (expected ls, add, or rm)", sub)
 	}
 }
@@ -471,10 +420,21 @@ func cmdHubKeyList(args []string) error {
 	return tw.Flush()
 }
 
+const maxHubPublicKeyBytes = 16 << 10
+
+func looksLikeKeyFilePath(raw string) bool {
+	return raw == "~" ||
+		strings.HasPrefix(raw, "~/") ||
+		strings.HasPrefix(raw, "/") ||
+		strings.HasPrefix(raw, "./") ||
+		strings.HasPrefix(raw, "../") ||
+		strings.HasSuffix(strings.ToLower(raw), ".pub")
+}
+
 func resolveHubPublicKey(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", fmt.Errorf("SSH public key is required")
+		return "", errors.New("SSH public key is required")
 	}
 	candidate := raw
 	if candidate == "~" || strings.HasPrefix(candidate, "~/") {
@@ -486,18 +446,44 @@ func resolveHubPublicKey(raw string) (string, error) {
 			}
 		}
 	}
-	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-		b, err := os.ReadFile(candidate)
+	var key string
+	info, err := os.Stat(candidate)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("SSH public key path %q is not a regular file", candidate)
+		}
+		f, err := os.Open(candidate)
 		if err != nil {
 			return "", err
 		}
-		key := strings.TrimSpace(string(b))
+		defer func() { _ = f.Close() }()
+		b, err := io.ReadAll(io.LimitReader(f, maxHubPublicKeyBytes+1))
+		if err != nil {
+			return "", err
+		}
+		if len(b) > maxHubPublicKeyBytes {
+			return "", fmt.Errorf("public key file %q exceeds %d bytes", candidate, maxHubPublicKeyBytes)
+		}
+		key = strings.TrimSpace(string(b))
 		if key == "" {
 			return "", fmt.Errorf("public key file %q is empty", candidate)
 		}
-		return key, nil
+	case errors.Is(err, os.ErrNotExist):
+		if looksLikeKeyFilePath(raw) {
+			return "", fmt.Errorf("public key file %q not found", candidate)
+		}
+		key = raw
+	default:
+		return "", err
 	}
-	return raw, nil
+	if strings.Contains(key, "PRIVATE KEY") || strings.HasPrefix(strings.TrimSpace(key), "-----BEGIN ") {
+		return "", errors.New("refusing to upload a private key; pass the .pub public key file instead")
+	}
+	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key)); err != nil {
+		return "", fmt.Errorf("invalid SSH public key: %w", err)
+	}
+	return key, nil
 }
 
 func cmdHubKeyAdd(args []string) error {

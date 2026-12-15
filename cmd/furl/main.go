@@ -174,7 +174,7 @@ Setup & Remotes:
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
-  hub <login|logout|whoami|pr|repo|status|diff>  authenticate & manage repos, PRs, statuses, and shares on furl Hub
+  hub <login|logout|whoami|pr|repo|key|status|diff>  authenticate & manage repos, keys, PRs, statuses, and shares on furl Hub
 
 Current branch:
   status                             working-tree changes, active view, pending merge links

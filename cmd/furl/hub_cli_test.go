@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,7 +14,25 @@ import (
 	"testing"
 
 	"github.com/lobsterco/furl/internal/repo"
+	"golang.org/x/crypto/ssh"
 )
+
+func testSSHPublicKey(t *testing.T, comment string) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	if comment != "" {
+		key += " " + comment
+	}
+	return key
+}
 
 func TestBlackBoxTagCLI(t *testing.T) {
 	bin := furlBinary(t)
@@ -316,11 +336,11 @@ func TestBlackBoxHubKeyCLI(t *testing.T) {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForMockServerOnly000000 laptop@example"
+	pubKey := testSSHPublicKey(t, "laptop@example")
 	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte(pubKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	litKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILiteralKeyMaterialForMockServerOnly000000 desktop@example"
+	litKey := testSSHPublicKey(t, "desktop@example")
 
 	var mu sync.Mutex
 	var reqs []hubRecordedRequest
@@ -464,6 +484,50 @@ func TestBlackBoxHubKeyCLI(t *testing.T) {
 	}
 }
 
+func TestBlackBoxHubKeyAddRejectsLocalFailures(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"),
+		[]byte("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	reqCount := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqCount++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	env := []string{"FURL_HUB_TOKEN=key-token", "HOME=" + home}
+
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "~/.ssh/id_ed25519", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "refusing to upload a private key; pass the .pub public key file instead") {
+		t.Fatalf("expected private key rejection, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "~/missing.pub", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "not found") {
+		t.Fatalf("expected missing key file error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "add", "laptop", "not-a-real-key", "--host", ts.URL); err == nil ||
+		!strings.Contains(stderr, "invalid SSH public key") {
+		t.Fatalf("expected invalid key error, err=%v stderr=%s", err, stderr)
+	}
+	mu.Lock()
+	got := reqCount
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("expected 0 HTTP requests on local validation failures, got %d", got)
+	}
+}
+
 func TestBlackBoxHubPRCloseReopenCLI(t *testing.T) {
 	bin := furlBinary(t)
 	dir := t.TempDir()
@@ -590,6 +654,25 @@ func TestBlackBoxHubHelpListsSubcommands(t *testing.T) {
 	for _, want := range []string{"close", "reopen"} {
 		if !strings.Contains(prHelp, want) {
 			t.Fatalf("pr --help missing %q:\n%s", want, prHelp)
+		}
+	}
+	leafHelps := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"hub", "repo", "ls", "--help"}, "furl hub repo ls"},
+		{[]string{"hub", "key", "ls", "--help"}, "furl hub key ls"},
+		{[]string{"hub", "key", "add", "--help"}, "furl hub key add"},
+		{[]string{"hub", "key", "rm", "--help"}, "furl hub key rm"},
+		{[]string{"pr", "close", "--help"}, "furl hub pr close"},
+		{[]string{"pr", "reopen", "--help"}, "furl hub pr reopen"},
+		{[]string{"help", "hub", "key", "rm"}, "furl hub key rm"},
+		{[]string{"help", "pr", "reopen"}, "furl hub pr reopen"},
+	}
+	for _, tc := range leafHelps {
+		out := mustFurl(t, bin, dir, nil, tc.args...)
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("furl %v missing %q:\n%s", tc.args, tc.want, out)
 		}
 	}
 }
