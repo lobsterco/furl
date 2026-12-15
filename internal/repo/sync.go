@@ -339,7 +339,7 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 			if !hasCompacted ||
 				info.LastModified.After(newestCompacted.LastModified) ||
 				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size > newestCompacted.Size) ||
-				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size == newestCompacted.Size && info.Key > newestCompacted.Key) {
+				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size == newestCompacted.Size && info.Key < newestCompacted.Key) {
 				newestCompacted = info
 				hasCompacted = true
 			}
@@ -389,6 +389,10 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 			)
 			if r.Local != nil {
 				rc, _, err = r.Local.Get(gctx, key)
+				if err != nil && rc != nil {
+					_ = rc.Close()
+					rc = nil
+				}
 			}
 			if rc == nil || err != nil {
 				rc, _, err = dst.Get(gctx, key)

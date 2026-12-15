@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -209,7 +210,6 @@ func seedSyntheticIndexHistory(tb testing.TB, ctx context.Context, st store.Stor
 	tb.Helper()
 	t0 := time.Now().UTC()
 	var infos []store.ObjectInfo
-	allEntries := make([]chunk.IndexEntry, 0, (oldCount+freshCount)*chunksPerIdx)
 	expected := make(map[string]chunk.IndexEntry, (oldCount+freshCount)*chunksPerIdx)
 
 	writeOne := func(packNum int, ts time.Time) []chunk.IndexEntry {
@@ -249,7 +249,6 @@ func seedSyntheticIndexHistory(tb testing.TB, ctx context.Context, st store.Stor
 	for i := 0; i < oldCount; i++ {
 		oldEntries = append(oldEntries, writeOne(i, t0.Add(-2*time.Hour+time.Duration(i)*time.Second))...)
 	}
-	allEntries = append(allEntries, oldEntries...)
 
 	// Write an older superseded compacted index (t0-1h) + the newest compacted index (t0-15m).
 	if len(oldEntries) > chunksPerIdx {
@@ -266,9 +265,8 @@ func seedSyntheticIndexHistory(tb testing.TB, ctx context.Context, st store.Stor
 	infos = append(infos, store.ObjectInfo{Key: newestCKey, Size: 8192, LastModified: t0.Add(-15 * time.Minute)})
 
 	for i := 0; i < freshCount; i++ {
-		allEntries = append(allEntries, writeOne(oldCount+i, t0.Add(-1*time.Minute+time.Duration(i)*time.Second))...)
+		writeOne(oldCount+i, t0.Add(-1*time.Minute+time.Duration(i)*time.Second))
 	}
-	_ = allEntries
 	return infos, expected
 }
 
@@ -339,6 +337,71 @@ func TestPushCompactionIsIncrementalAndParallelUnderLatency(t *testing.T) {
 	r.maybeCompactRemoteIndexes(ctx, remote2, infos)
 	if got := remote2.getCnt.Load(); got != 1 {
 		t.Fatalf("local-first remote GETs = %d, want 1 (only newest compacted index)", got)
+	}
+}
+
+func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	dir := t.TempDir()
+	r, err := Init(dir, "file://"+remoteDir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// First wave: reach threshold and create initial compacted index on remote.
+	for i := 0; i < compactIndexThreshold; i++ {
+		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("wave1-%d\n", i)))
+		mustSnap(t, r, fmt.Sprintf("wave1 %d", i))
+		if err := r.Push(ctx); err != nil {
+			t.Fatalf("Push wave1 %d: %v", i, err)
+		}
+	}
+
+	// Second wave: create compactIndexThreshold offline commits and backdate their
+	// local .idx mtimes to 2 hours in the past (before remote's newest c-*.idx!).
+	for i := 0; i < compactIndexThreshold; i++ {
+		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("wave2-offline-%d\n", i)))
+		mustSnap(t, r, fmt.Sprintf("wave2 %d", i))
+	}
+	localIdxDir := filepath.Join(dir, ".furl", "local-store", "indexes")
+	entries, err := os.ReadDir(localIdxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	for _, de := range entries {
+		_ = os.Chtimes(filepath.Join(localIdxDir, de.Name()), oldTime, oldTime)
+	}
+
+	// Pushing the offline commits must stamp uploaded .idx infos with upload time,
+	// trigger incremental compaction, and include ALL offline chunks in the new c-*.idx.
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push wave2 offline: %v", err)
+	}
+	remoteStore, err := store.NewLocalFS(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err := remoteStore.List(ctx, "indexes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compacted, uncompacted := splitIndexInfos(infos)
+	if len(compacted) != 2 {
+		t.Fatalf("compacted indexes = %d, want 2 (second compaction must trigger for backdated offline commits)", len(compacted))
+	}
+	newest := compacted[0]
+	for _, c := range compacted[1:] {
+		if c.LastModified.After(newest.LastModified) || (c.LastModified.Equal(newest.LastModified) && c.Size > newest.Size) {
+			newest = c
+		}
+	}
+	wantAll := readStoredIndexMap(t, ctx, remoteStore, r.Cipher, uncompacted)
+	gotNewest := readStoredIndexMap(t, ctx, remoteStore, r.Cipher, []store.ObjectInfo{newest})
+	if !reflect.DeepEqual(gotNewest, wantAll) {
+		t.Fatalf("newest compacted index has %d chunks, want all %d chunks (including backdated offline commits)", len(gotNewest), len(wantAll))
 	}
 }
 
