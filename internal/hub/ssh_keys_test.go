@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -397,7 +398,7 @@ func TestRequireSignedTrustedSSHKeysAndSigBadges(t *testing.T) {
 	alicePub, alicePriv := genTestSSHKeyPair(t)
 	bobPub, bobPriv := genTestSSHKeyPair(t)
 	carolPub, _ := genTestSSHKeyPair(t)
-	_, attackerPriv := genTestSSHKeyPair(t)
+	attackerPub, attackerPriv := genTestSSHKeyPair(t)
 
 	for _, k := range []struct {
 		tok, title, pub string
@@ -537,6 +538,66 @@ func TestRequireSignedTrustedSSHKeysAndSigBadges(t *testing.T) {
 	status, body = putTestBranchRef(t, ts.Client(), ts.URL, "taylor", "secure", "release/v2", snapBob, ownerTok)
 	if status != http.StatusForbidden || !strings.Contains(body, "not trusted") {
 		t.Fatalf("suspended signer push = %d (%s), want 403 not trusted", status, body)
+	}
+
+	// 6. RequireSigned PR merge rejects an untrusted signing key and succeeds
+	// once the collaborator's key is registered.
+	if status, body := putTestBranchRef(t, ts.Client(), ts.URL, "taylor", "secure", "pr-head", snapAttacker, ownerTok); status != http.StatusOK {
+		t.Fatalf("PUT pr-head ref = %d (%s)", status, body)
+	}
+	status, prBody := doTestJSONRequest(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/repos/taylor/secure/pulls", ownerTok, map[string]string{
+		"title":       "Untrusted signature PR",
+		"head_branch": "pr-head",
+		"base_branch": "release/v1",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /pulls = %d (%s)", status, prBody)
+	}
+	var createdPR struct {
+		Number int `json:"number"`
+	}
+	if err := json.Unmarshal(prBody, &createdPR); err != nil {
+		t.Fatalf("decode PR response: %v", err)
+	}
+	ownerSess := issueTestHubSession(t, pg, owner.ID)
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	mergePath := fmt.Sprintf("/taylor/secure/pull/%d/merge", createdPR.Number)
+	doMerge := func() *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+mergePath, strings.NewReader(""))
+		if err != nil {
+			t.Fatalf("NewRequest merge: %v", err)
+		}
+		req.AddCookie(ownerSess)
+		resp, err := noRedir.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", mergePath, err)
+		}
+		return resp
+	}
+	resp := doMerge()
+	_ = resp.Body.Close()
+	loc, _ := url.QueryUnescape(resp.Header.Get("Location"))
+	if resp.StatusCode != http.StatusSeeOther || !strings.Contains(loc, "not trusted") {
+		t.Fatalf("merge with untrusted signing key = %d location %q, want 303 not trusted", resp.StatusCode, loc)
+	}
+	if status, body := doTestJSONRequest(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/user/keys", aliceTok, map[string]string{
+		"title": "signer", "public_key": attackerPub,
+	}); status != http.StatusCreated {
+		t.Fatalf("register signer key = %d (%s)", status, body)
+	}
+	resp = doMerge()
+	_ = resp.Body.Close()
+	loc, _ = url.QueryUnescape(resp.Header.Get("Location"))
+	if resp.StatusCode != http.StatusSeeOther || !strings.Contains(loc, "msg=Merged") {
+		t.Fatalf("merge with registered signing key = %d location %q, want 303 merged", resp.StatusCode, loc)
+	}
+	mergedPR, err := pg.GetPullRequestByNumber(ctx, rp.ID, createdPR.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequestByNumber: %v", err)
+	}
+	if mergedPR.State != "merged" {
+		t.Fatalf("PR state after trusted merge = %q, want merged", mergedPR.State)
 	}
 }
 

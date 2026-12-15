@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/chunk"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
@@ -1370,10 +1371,15 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		return "", "", "", errors.New("could not verify branch protection rules")
 	}
 	requireSigned := false
-	allowed := allowedSignersForRepo(ctx, s.db, rp)
+	allowedLoaded := false
+	var allowed []furlcrypto.AllowedSigner
 	for _, rule := range rules {
 		if matchBranchPattern(rule.Pattern, pr.BaseBranch) && rule.RequireSigned {
 			requireSigned = true
+			if !allowedLoaded {
+				allowed = allowedSignersForRepo(ctx, s.db, rp)
+				allowedLoaded = true
+			}
 			hs, serr := manifest.ReadSnapshot(ctx, st, headSnap)
 			if serr != nil {
 				return "", "", "", errors.New("cannot inspect head snapshot for signature")

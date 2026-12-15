@@ -1240,6 +1240,7 @@ func (s *Server) handleRepoCollabAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.db.UpsertCollaborator(r.Context(), rp.ID, target.ID, role)
+	s.invalidateSignatureDependentCaches()
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Updated collaborator "+target.Handle)), http.StatusSeeOther)
 }
 
@@ -1253,6 +1254,7 @@ func (s *Server) handleRepoCollabRemove(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	_ = s.db.RemoveCollaborator(r.Context(), rp.ID, r.PathValue("userID"))
+	s.invalidateSignatureDependentCaches()
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Collaborator+removed", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
 }
 
@@ -1522,6 +1524,7 @@ func (s *Server) handleAdminUserSuspend(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not update user"), http.StatusSeeOther)
 		return
 	}
+	s.invalidateSignatureDependentCaches()
 	msg := "Froze @" + target.Handle
 	if !suspended {
 		msg = "Unfroze @" + target.Handle
@@ -1565,6 +1568,7 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/invites?err="+url.QueryEscape("Could not delete user"), http.StatusSeeOther)
 		return
 	}
+	s.invalidateSignatureDependentCaches()
 	for i := range ownedManaged {
 		rp := &ownedManaged[i]
 		if s.metaCache != nil {
