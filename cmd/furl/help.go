@@ -270,6 +270,46 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl reset 33bc38cd7370 -f -y          # reset to short hash and discard edits",
 		},
 	},
+	"tag": {
+		Synopsis: "furl tag [ls|create|rm] [flags]",
+		Summary:  "List, create, and delete repository tags (refs/tags/*). `furl tag <name> [ref]` is shorthand for `furl tag create <name> [ref]` when <name> is not one of ls, create, rm, or help. Tags are pushed/pulled without overwriting existing tags on either side.",
+		Examples: []string{
+			"furl tag                                  # list local tags (alias: furl tag ls)",
+			"furl tag create v1.0                      # tag HEAD as v1.0",
+			"furl tag v1.0                             # shorthand: tag HEAD as v1.0",
+			"furl tag create v1.0 exp-1 --force        # move an existing tag",
+			"furl tag ls --remote --json               # list default remote tags as JSON",
+			"furl tag ls --remote origin               # list tags on a named remote",
+			"furl tag rm v1.0                          # delete a local tag (alias: delete)",
+		},
+	},
+	"tag ls": {
+		Synopsis: "furl tag [ls|list] [--remote [name]] [--json]",
+		Summary:  "List local tags sorted by name, or list tags on the default remote (--remote) or a named remote (--remote <name>).",
+		Examples: []string{
+			"furl tag ls",
+			"furl tag ls --json",
+			"furl tag ls --remote",
+			"furl tag ls --remote origin --json",
+		},
+	},
+	"tag create": {
+		Synopsis: "furl tag create <name> [ref] [-f|--force]",
+		Summary:  "Create a local tag pointing at ref (default HEAD). Fails if the tag already exists unless -f/--force is passed. Shorthand: `furl tag <name> [ref]`.",
+		Examples: []string{
+			"furl tag create v1.0",
+			"furl tag create release/1.0 main",
+			"furl tag create v1.0 --force",
+		},
+	},
+	"tag rm": {
+		Synopsis: "furl tag rm <name>",
+		Summary:  "Delete a local tag ref (aliases: remove, delete).",
+		Examples: []string{
+			"furl tag rm v1.0",
+			"furl tag delete v1.0",
+		},
+	},
 	"check": {
 		Synopsis: "furl check [remote] [flags]",
 		Summary:  "Verify reachability of all branches, snapshots, manifests, and commit signatures. Pass --remote (or a named remote) to verify a remote bucket, and --deep to verify BLAKE3 digests of every chunk.",
@@ -456,16 +496,112 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr> [args...]",
-		Summary:  "Interact with a furl Hub server (authentication and pull requests). Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|status|diff> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",
 			"furl hub logout",
+			"furl hub repo create reef --private",
+			"furl hub repo view taylor/reef",
+			"furl hub status set ci/unit success --description \"all green\"",
+			"furl hub status ls",
 			"furl hub pr ls",
 			"furl hub pr create --title \"FP8 cosine schedule\" --head exp --base main",
 			"furl hub pr view 1",
 			"furl hub pr merge 1 --delete-branch -y",
+			"furl hub diff share main exp --ttl 7d",
+		},
+	},
+	"login": {
+		Synopsis: "furl hub login [host] [--token <tok> | --username <handle> [--password <pw>]]",
+		Summary:  "Authenticate the CLI against a furl Hub host (default hub.furl.sh) with a personal access token, username/password, or browser device flow. Also available as `furl login`.",
+		Examples: []string{
+			"furl hub login https://hub.furl.sh",
+			"furl hub login --token furl_pat_...",
+			"furl hub login --username taylor",
+		},
+	},
+	"logout": {
+		Synopsis: "furl hub logout [host]",
+		Summary:  "Remove saved credentials for a furl Hub host (default hub.furl.sh). Also available as `furl logout`.",
+		Examples: []string{
+			"furl hub logout",
+			"furl hub logout https://hub.furl.sh",
+		},
+	},
+	"whoami": {
+		Synopsis: "furl hub whoami [host] [--json]",
+		Summary:  "Verify and display the authenticated furl Hub user. Also available as `furl whoami`.",
+		Examples: []string{
+			"furl hub whoami",
+			"furl hub whoami --json",
+		},
+	},
+	"hub repo": {
+		Synopsis: "furl hub repo <create|view> [args...]",
+		Summary:  "Create or inspect repositories hosted on a furl Hub server using the Hub API.",
+		Examples: []string{
+			"furl hub repo create reef --description \"Reef experiments\" --private",
+			"furl hub repo view taylor/reef",
+		},
+	},
+	"hub repo create": {
+		Synopsis: "furl hub repo create <name> [--host URL] [--description TEXT] [--public|--private] [--json]",
+		Summary:  "Create a new Hub repository owned by the authenticated user (starts private unless --public is given).",
+		Examples: []string{
+			"furl hub repo create reef",
+			"furl hub repo create reef --description \"Reef experiments\" --public --json",
+			"furl hub repo create reef --host http://localhost:8080",
+		},
+	},
+	"hub repo view": {
+		Synopsis: "furl hub repo view <owner/repo> [--host URL] [--json]",
+		Summary:  "Show repository metadata and its clone remote URI.",
+		Examples: []string{
+			"furl hub repo view taylor/reef",
+			"furl hub repo view taylor/reef --json",
+		},
+	},
+	"hub status": {
+		Synopsis: "furl hub status <ls|set> [args...]",
+		Summary:  "List or set commit statuses on a Hub repository (uses the saved Hub token or FURL_HUB_TOKEN).",
+		Examples: []string{
+			"furl hub status ls",
+			"furl hub status set ci/unit success --description \"all green\"",
+		},
+	},
+	"hub status ls": {
+		Synopsis: "furl hub status ls [snapshot] [--remote name] [--json]",
+		Summary:  "List commit statuses for snapshot (default HEAD) on the configured Hub remote.",
+		Examples: []string{
+			"furl hub status ls",
+			"furl hub status ls main --remote origin --json",
+		},
+	},
+	"hub status set": {
+		Synopsis: "furl hub status set <context> <state> [snapshot] [--description TEXT] [--url URL] [--remote name] [--json]",
+		Summary:  "Record a commit status where state is one of pending, success, failure, or error. Snapshot defaults to HEAD.",
+		Examples: []string{
+			"furl hub status set ci/unit success",
+			"furl hub status set ci/unit failure --description \"2 tests failed\" --url https://ci.example/run/1",
+		},
+	},
+	"hub diff": {
+		Synopsis: "furl hub diff share [diff args...]",
+		Summary:  "Hub-scoped diff helpers; `furl hub diff share` is an alias for `furl diff --share`.",
+		Examples: []string{
+			"furl hub diff share main exp --ttl 7d",
+			"furl hub diff share --json --ttl 24h",
+		},
+	},
+	"hub diff share": {
+		Synopsis: "furl hub diff share [a] [b] [paths...] [--hub URL] [--ttl DURATION] [--json]",
+		Summary:  "Upload a diff report to furl Hub and print a shareable URL (same behavior as `furl diff --share`).",
+		Examples: []string{
+			"furl hub diff share",
+			"furl hub diff share main exp --ttl 7d",
+			"furl hub diff share main exp --hub https://hub.furl.sh --json",
 		},
 	},
 	"pr": {
@@ -669,6 +805,10 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 func printCommandHelpTo(w io.Writer, name string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	if name == "branch" || name == "key" || name == "remote" || name == "identity" || name == "ignore" {
+		fs.Bool("json", false, "emit JSON")
+	}
+	if name == "tag" {
+		fs.String("remote", "", "list tags on a remote instead of local (optional name)")
 		fs.Bool("json", false, "emit JSON")
 	}
 	printFlagSetUsage(w, name, fs)

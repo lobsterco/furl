@@ -68,9 +68,9 @@ func run(args []string) error {
 			return nil
 		}
 		target := []string{rest[0]}
-		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr" || rest[0] == "hub") && len(rest) > 1 && !isHelpArg(rest[1]) {
+		if (rest[0] == "branch" || rest[0] == "key" || rest[0] == "remote" || rest[0] == "identity" || rest[0] == "ignore" || rest[0] == "import" || rest[0] == "export" || rest[0] == "git" || rest[0] == "pr" || rest[0] == "tag" || rest[0] == "hub") && len(rest) > 1 && !isHelpArg(rest[1]) {
 			target = append(target, rest[1])
-			if rest[0] == "hub" && rest[1] == "pr" && len(rest) > 2 && !isHelpArg(rest[2]) {
+			if rest[0] == "hub" && len(rest) > 2 && !isHelpArg(rest[2]) {
 				target = append(target, rest[2])
 			}
 		}
@@ -128,6 +128,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdWatch(normalizeSubcommandHelp(rest)))
 	case "branch":
 		return handleHelpErr(cmdBranch(rest))
+	case "tag":
+		return handleHelpErr(cmdTag(normalizeSubcommandHelp(rest)))
 	case "cd":
 		return handleHelpErr(cmdCD(normalizeSubcommandHelp(rest)))
 	case "shell-init":
@@ -172,7 +174,7 @@ Setup & Remotes:
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
-  hub <login|logout|whoami|pr>       authenticate & manage pull requests on furl Hub
+  hub <login|logout|whoami|pr|repo|status|diff>  authenticate & manage repos, PRs, statuses, and shares on furl Hub
 
 Current branch:
   status                             working-tree changes, active view, pending merge links
@@ -187,6 +189,7 @@ Current branch:
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
   reset <ref> [--soft] [-f] [-y]     move the current branch ref to <ref> (e.g. remote/main)
+  tag [ls|create|rm]                 list, create, or delete tags (refs/tags/*, synced on push/pull/clone)
 
 Identity, Security & Maintenance:
   identity [ls|set|unset]            view or update author name, email, and SSH signing key
