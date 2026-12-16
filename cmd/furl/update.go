@@ -68,11 +68,11 @@ type updateResult struct {
 }
 
 func defaultUpdateConfig() (updateConfig, error) {
-	apiURL := os.Getenv("FURL_UPDATE_API_URL")
+	apiURL := strings.TrimSpace(os.Getenv("FURL_UPDATE_API_URL"))
 	if apiURL == "" {
 		apiURL = defaultUpdateAPIURL
 	}
-	downloadBase := os.Getenv("FURL_UPDATE_DOWNLOAD_BASE")
+	downloadBase := strings.TrimSpace(os.Getenv("FURL_UPDATE_DOWNLOAD_BASE"))
 	if downloadBase == "" {
 		downloadBase = defaultUpdateDownloadBase
 	}
@@ -97,7 +97,7 @@ func validateUpdateURL(raw string) error {
 		return err
 	}
 	if u.Scheme == "https" {
-		if u.Host == "" {
+		if u.Hostname() == "" {
 			return fmt.Errorf("%q is missing a host", raw)
 		}
 		return nil
@@ -161,11 +161,11 @@ func normalizeUpdateTag(raw string) (string, error) {
 
 func sameUpdateVersion(current, target string) bool {
 	cur := strings.TrimSpace(current)
-	if cur == target {
-		return true
-	}
 	if cur == "" || cur == "dev" || strings.Contains(cur, "-dev") {
 		return false
+	}
+	if cur == target {
+		return true
 	}
 	if !strings.HasPrefix(cur, "v") {
 		cur = "v" + cur
@@ -297,6 +297,9 @@ func executeUpdate(opts updateOptions, cfg updateConfig, out io.Writer) error {
 		return err
 	}
 	if err := os.Rename(tmpBinary, exePath); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("replace %s: try 'sudo furl update' or reinstall to ~/.local/bin: %w", exePath, err)
+		}
 		return fmt.Errorf("replace %s: %w", exePath, err)
 	}
 	committed = true
@@ -327,11 +330,33 @@ func resolveUpdateExecutable(configured string) (string, error) {
 	return resolved, nil
 }
 
+func newUpdateHTTPClient(base *http.Client) *http.Client {
+	c := &http.Client{}
+	if base != nil {
+		*c = *base
+	}
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if err := validateUpdateURL(req.URL.String()); err != nil {
+			return fmt.Errorf("refusing redirect: %w", err)
+		}
+		for _, prior := range via {
+			if prior.URL != nil && strings.EqualFold(prior.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing redirect downgrade from https to %s", req.URL.Scheme)
+			}
+		}
+		return nil
+	}
+	return c
+}
+
 func (cfg updateConfig) httpClient() *http.Client {
 	if cfg.client != nil {
-		return cfg.client
+		return newUpdateHTTPClient(cfg.client)
 	}
-	return http.DefaultClient
+	return newUpdateHTTPClient(http.DefaultClient)
 }
 
 type releaseMetadata struct {
@@ -396,12 +421,12 @@ func httpGetUpdateBytes(ctx context.Context, cfg updateConfig, rawURL string, ti
 
 func parseUpdateChecksums(data []byte, asset string) (string, error) {
 	for _, rawLine := range strings.Split(string(data), "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) != 2 {
 			continue
 		}
 		digest := strings.ToLower(fields[0])
@@ -513,7 +538,9 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 		return "", fmt.Errorf("open gzip stream: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	maxDecompressed := maxBytes + (4 << 20)
+	limitedGZ := &io.LimitedReader{R: gz, N: maxDecompressed + 1}
+	tr := tar.NewReader(limitedGZ)
 
 	tmpPath := ""
 	var out *os.File
@@ -536,10 +563,17 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 			break
 		}
 		if rerr != nil {
+			if limitedGZ.N == 0 {
+				return "", fmt.Errorf("archive decompressed size exceeds %d byte limit", maxDecompressed)
+			}
 			return "", fmt.Errorf("read tarball: %w", rerr)
 		}
 		if err := validateUpdateArchiveEntry(hdr.Name); err != nil {
 			return "", err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+			return "", fmt.Errorf("archive entry %q is not a regular file (unsafe type %q)", hdr.Name, hdr.Typeflag)
 		}
 		normalized := strings.ReplaceAll(hdr.Name, "\\", "/")
 		clean := path.Clean(strings.TrimPrefix(normalized, "./"))
@@ -558,7 +592,7 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 		tmp, cerr := os.CreateTemp(exeDir, ".furl-update-*")
 		if cerr != nil {
 			if errors.Is(cerr, os.ErrPermission) {
-				return "", fmt.Errorf("cannot write to %s: try 'sudo furl update' or reinstall to ~/.local/bin", exeDir)
+				return "", fmt.Errorf("cannot write to %s: try 'sudo furl update' or reinstall to ~/.local/bin: %w", exeDir, cerr)
 			}
 			return "", fmt.Errorf("create temp binary in %s: %w", exeDir, cerr)
 		}
@@ -574,8 +608,8 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 		if n != hdr.Size {
 			return "", fmt.Errorf("archive entry %q is truncated (%d of %d bytes)", hdr.Name, n, hdr.Size)
 		}
-		if cerr := out.Chmod(0o755); cerr != nil {
-			return "", fmt.Errorf("chmod downloaded binary: %w", cerr)
+		if cerr := out.Sync(); cerr != nil {
+			return "", fmt.Errorf("sync downloaded binary: %w", cerr)
 		}
 		if cerr := out.Close(); cerr != nil {
 			out = nil
@@ -583,6 +617,9 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 		}
 		out = nil
 		found = true
+	}
+	if limitedGZ.N == 0 {
+		return "", fmt.Errorf("archive decompressed size exceeds %d byte limit", maxDecompressed)
 	}
 	if !found {
 		return "", fmt.Errorf("archive does not contain a furl binary")
@@ -599,7 +636,7 @@ func defaultUpdateSmokeCheck(binPath, tag string) error {
 		return fmt.Errorf("downloaded binary failed smoke check: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	got := strings.TrimSpace(string(out))
-	if !strings.Contains(got, "furl") || !strings.Contains(got, tag) {
+	if got != "furl "+tag {
 		return fmt.Errorf("downloaded binary printed unexpected version %q (want furl %s)", got, tag)
 	}
 	return nil
@@ -615,7 +652,7 @@ func writeUpdateResult(out io.Writer, asJSON bool, res updateResult) error {
 	case res.UpToDate:
 		fmt.Fprintf(out, "furl %s is up to date\n", res.CurrentVersion)
 	case res.Updated:
-		if res.CurrentVersion == res.LatestVersion {
+		if sameUpdateVersion(res.CurrentVersion, res.LatestVersion) {
 			fmt.Fprintf(out, "reinstalled furl %s (%s)\n", res.LatestVersion, res.BinaryPath)
 		} else {
 			fmt.Fprintf(out, "updated furl %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -603,6 +604,7 @@ func TestUpdateVersionComparison(t *testing.T) {
 		{"dev", "v0.4.0", false},
 		{"0.1.0-dev", "v0.1.0", false},
 		{"0.1.0-dev.5", "v0.1.0", false},
+		{"v0.1.0-dev", "v0.1.0-dev", false},
 		{"", "v0.4.0", false},
 	}
 	for _, tc := range cases {
@@ -674,6 +676,30 @@ func TestUpdateRejectsUnsafeArchiveEntries(t *testing.T) {
 			wantErr: "not a regular file",
 		},
 		{
+			name: "hardlink non-furl",
+			entries: []updateTarEntry{
+				{name: "evil", typeflag: tar.TypeLink, linkname: "furl"},
+				furlEntry,
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "symlink non-furl",
+			entries: []updateTarEntry{
+				{name: "evil", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+				furlEntry,
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "duplicate furl entries",
+			entries: []updateTarEntry{
+				furlEntry,
+				{name: "./furl", body: makeReleaseScript(tag)},
+			},
+			wantErr: "more than one furl entry",
+		},
+		{
 			name: "missing furl",
 			entries: []updateTarEntry{
 				{name: "README.md", body: []byte("hi")},
@@ -720,6 +746,141 @@ func TestUpdateRejectsUnsafeArchiveEntries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateRejectsOversizedDecompressedArchive(t *testing.T) {
+	tag := "v0.4.0"
+	maxBytes := int64(1 << 20)
+	junk := bytes.Repeat([]byte("a"), int(maxBytes+(4<<20)+16))
+	bomb := makeUpdateTarball(t,
+		updateTarEntry{name: "junk", body: junk},
+		updateTarEntry{name: "furl", body: makeReleaseScript(tag)},
+	)
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "bomb.tar.gz")
+	if err := os.WriteFile(tarPath, bomb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := extractUpdateBinary(tarPath, dir, maxBytes)
+	if err == nil {
+		t.Fatal("expected decompressed size limit error")
+	}
+	if !strings.Contains(err.Error(), "decompressed size exceeds") {
+		t.Fatalf("error = %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "bomb.tar.gz" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("leftover temp files after bomb: %v", names)
+	}
+}
+
+func TestUpdateRedirects(t *testing.T) {
+	t.Run("https to http downgrade rejected", func(t *testing.T) {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"tag_name":"v0.4.0"}`))
+		}))
+		t.Cleanup(plain.Close)
+		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+"/latest", http.StatusFound)
+		}))
+		t.Cleanup(tlsServer.Close)
+		cfg := updateConfig{
+			apiURL:         tlsServer.URL + "/latest",
+			downloadBase:   tlsServer.URL + "/download",
+			currentVersion: "v0.3.0",
+			exePath:        writeReleaseScript(t, t.TempDir(), "v0.3.0"),
+			goos:           runtime.GOOS,
+			goarch:         runtime.GOARCH,
+			client:         tlsServer.Client(),
+		}
+		_, err := fetchLatestUpdateTag(context.Background(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "downgrade") {
+			t.Fatalf("error = %v, want redirect downgrade rejection", err)
+		}
+	})
+
+	t.Run("local http to non-local http redirect rejected", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://example.com/releases/latest", http.StatusFound)
+		}))
+		t.Cleanup(server.Close)
+		cfg := updateConfig{
+			apiURL:         server.URL + "/latest",
+			downloadBase:   server.URL + "/download",
+			currentVersion: "v0.3.0",
+			exePath:        writeReleaseScript(t, t.TempDir(), "v0.3.0"),
+			goos:           runtime.GOOS,
+			goarch:         runtime.GOARCH,
+			client:         server.Client(),
+		}
+		_, err := fetchLatestUpdateTag(context.Background(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "must use https") {
+			t.Fatalf("error = %v, want non-local http rejection", err)
+		}
+	})
+
+	t.Run("local http to local http redirect allowed", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/latest", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/final/latest", http.StatusFound)
+		})
+		mux.HandleFunc("/final/latest", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"tag_name":"v0.4.0"}`))
+		})
+		server := httptest.NewServer(mux)
+		t.Cleanup(server.Close)
+		cfg := updateConfig{
+			apiURL:         server.URL + "/latest",
+			downloadBase:   server.URL + "/download",
+			currentVersion: "v0.3.0",
+			exePath:        writeReleaseScript(t, t.TempDir(), "v0.3.0"),
+			goos:           runtime.GOOS,
+			goarch:         runtime.GOARCH,
+			client:         server.Client(),
+		}
+		tag, err := fetchLatestUpdateTag(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("fetchLatestUpdateTag: %v", err)
+		}
+		if tag != "v0.4.0" {
+			t.Fatalf("tag = %q, want v0.4.0", tag)
+		}
+	})
+
+	t.Run("https to https redirect allowed", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/latest", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/final/latest", http.StatusFound)
+		})
+		mux.HandleFunc("/final/latest", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"tag_name":"v0.4.0"}`))
+		})
+		server := httptest.NewTLSServer(mux)
+		t.Cleanup(server.Close)
+		cfg := updateConfig{
+			apiURL:         server.URL + "/latest",
+			downloadBase:   server.URL + "/download",
+			currentVersion: "v0.3.0",
+			exePath:        writeReleaseScript(t, t.TempDir(), "v0.3.0"),
+			goos:           runtime.GOOS,
+			goarch:         runtime.GOARCH,
+			client:         server.Client(),
+		}
+		tag, err := fetchLatestUpdateTag(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("fetchLatestUpdateTag: %v", err)
+		}
+		if tag != "v0.4.0" {
+			t.Fatalf("tag = %q, want v0.4.0", tag)
+		}
+	})
 }
 
 func TestUpdateFailedSmokeCheckLeavesExistingBinaryUntouched(t *testing.T) {
@@ -824,6 +985,7 @@ func TestUpdateURLValidation(t *testing.T) {
 		"ftp://example.com/furl",
 		"/relative/path",
 		"https://",
+		"https://:443/furl",
 	}
 	for _, u := range bad {
 		if err := validateUpdateURL(u); err == nil {
@@ -868,6 +1030,10 @@ func TestUpdateChecksumsParsing(t *testing.T) {
 	body = []byte("notahexdigest  " + asset + "\n")
 	if _, err := parseUpdateChecksums(body, asset); err == nil {
 		t.Fatal("expected invalid digest error")
+	}
+	body = []byte(digest + "  " + asset + " extra\n")
+	if _, err := parseUpdateChecksums(body, asset); err == nil || !strings.Contains(err.Error(), "does not contain an entry") {
+		t.Fatalf("three-field line should be skipped, error = %v", err)
 	}
 }
 
