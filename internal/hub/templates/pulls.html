@@ -1,34 +1,44 @@
 {{define "content"}}
 {{template "repo_header" .}}
 
-<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
-  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+<div class="pulls-toolbar" style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
+  <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
     <a href="{{.OpenURL}}" class="btn btn-sm {{if eq .State "open"}}btn-accent{{end}}">Open ({{.OpenCount}})</a>
     <a href="{{.MergedURL}}" class="btn btn-sm {{if eq .State "merged"}}btn-accent{{end}}">Merged ({{.MergedCount}})</a>
     <a href="{{.ClosedURL}}" class="btn btn-sm {{if eq .State "closed"}}btn-accent{{end}}">Closed ({{.ClosedCount}})</a>
     <a href="{{.AllURL}}" class="btn btn-sm {{if eq .State "all"}}btn-accent{{end}}">All</a>
   </div>
+
+  <form method="GET" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="cockpit-search-row" style="flex:1;min-width:220px;margin-bottom:0;">
+    <input type="hidden" name="state" value="{{.State}}" />
+    {{if .Author}}<input type="hidden" name="author" value="{{.Author}}" />{{end}}
+    <input type="text" name="q" value="{{.Query}}" data-filter-list="repo-pulls-list" placeholder="Filter PRs by title, #number, branch, or @author…" aria-label="Filter pull requests" />
+    {{if gt (len .Authors) 1}}
+      <button type="button" class="cockpit-filter-btn" data-filter-popover-toggle="repo-pulls-list" aria-label="Filter by author" aria-expanded="false" aria-controls="repo-pulls-list-popover" title="Filter by author">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+        <span class="cockpit-filter-badge" hidden>0</span>
+      </button>
+      <div id="repo-pulls-list-popover" class="cockpit-popover" hidden>
+        <div class="cockpit-pop-group">
+          <label class="cockpit-pop-label" for="repo-pulls-author-select" style="display:block;">Author</label>
+          <select id="repo-pulls-author-select" class="cockpit-pop-select mono" data-filter-select data-filter-key="author">
+            <option value="">All authors</option>
+            {{range .Authors}}
+              <option value="{{.}}">@{{.}}</option>
+            {{end}}
+          </select>
+        </div>
+      </div>
+    {{end}}
+  </form>
+
   {{if .CanWrite}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new" class="btn btn-primary btn-sm">+ New Pull Request</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new" class="btn btn-primary btn-sm" style="flex-shrink:0;">+ New Pull Request</a>
   {{end}}
 </div>
 
-<form method="GET" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="cockpit-search-row" style="margin-bottom:10px;">
-  <input type="hidden" name="state" value="{{.State}}" />
-  <input type="text" name="q" value="{{.Query}}" placeholder="Search pull requests by title, #number, branch, or @author…" aria-label="Search pull requests" />
-  {{if gt (len .Authors) 1}}
-    <select name="author" aria-label="Filter by author" class="mono" style="width:auto;max-width:170px;padding:7px 10px;font-size:12.5px;">
-      <option value="">All authors</option>
-      {{range .Authors}}
-        <option value="{{.}}" {{if eq . $.Author}}selected{{end}}>@{{.}}</option>
-      {{end}}
-    </select>
-  {{end}}
-  <button type="submit" class="btn btn-sm">Search</button>
-</form>
-
 {{if or .Query .Author}}
-  <div class="cockpit-chips" style="margin-bottom:12px;">
+  <div class="cockpit-chips" style="margin-bottom:10px;">
     {{if .Query}}
       <span class="cockpit-chip">
         <span>"{{.Query}}"</span>
@@ -46,6 +56,7 @@
     {{end}}
   </div>
 {{end}}
+<div id="repo-pulls-list-chips" class="cockpit-chips" hidden></div>
 
 <div class="card-flat">
   <table class="tbl">
@@ -57,9 +68,9 @@
         <th>Updated</th>
       </tr>
     </thead>
-    <tbody>
+    <tbody id="repo-pulls-list" data-filter-default-group="all">
       {{range .Pulls}}
-        <tr>
+        <tr data-filter-item data-filter-group="all" data-filter-author="{{.AuthorHandle}}" data-filter-text="#{{.Number}} {{.Title}} {{.HeadBranch}} {{.BaseBranch}} @{{.AuthorHandle}} {{.State}}">
           <td>
             <span class="pill {{if eq .State "open"}}pill-teal{{else if eq .State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="margin-right:6px;">{{.State}}</span>
             {{if $.Linear}}
@@ -76,6 +87,7 @@
       {{else}}
         <tr><td colspan="4" class="muted" style="padding:24px;text-align:center;">{{if or .Query .Author}}No {{.State}} pull requests match your search.{{else}}No {{.State}} pull requests yet.{{end}}</td></tr>
       {{end}}
+      <tr id="repo-pulls-list-empty" hidden><td colspan="4" class="muted" style="padding:24px;text-align:center;">No pull requests match your filter.</td></tr>
     </tbody>
   </table>
 </div>
