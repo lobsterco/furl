@@ -15,18 +15,62 @@
 </div>
 
 {{if .User}}
-<div class="grid-2" style="margin-bottom:18px;">
-  <section class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+<div class="grid-2" style="margin-bottom:18px;align-items:start;">
+  <section class="card cockpit-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;">
       <h2 class="display" style="margin:0;font-size:20px;">Your Repositories</h2>
-      <span class="pill">{{len .MyRepos}}</span>
+      <span id="my-repos-list-count" class="pill">{{len .MyRepos}}</span>
     </div>
-    {{if .MyRepos}}
-      <input type="text" data-filter-list="my-repos-list" placeholder="Filter repositories…" aria-label="Filter repositories" style="margin-bottom:10px;font-size:13px;" />
-      <div id="my-repos-list" style="display:flex;flex-direction:column;gap:10px;">
+    {{if or .MyRepos .StarredRepos}}
+      <div class="cockpit-search-row">
+        <input type="text" data-filter-list="my-repos-list" placeholder="Filter repositories…" aria-label="Filter repositories" />
+        <button type="button" class="cockpit-filter-btn" data-filter-popover-toggle="my-repos-list" aria-label="Filter repositories" aria-expanded="false" aria-controls="my-repos-list-popover" title="Filter repositories">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+          <span class="cockpit-filter-badge" hidden>0</span>
+        </button>
+        <div id="my-repos-list-popover" class="cockpit-popover" hidden>
+          {{if and .MyRepos .StarredRepos}}
+          <div class="cockpit-pop-group">
+            <div class="cockpit-pop-label">Scope</div>
+            <div class="cockpit-pop-opts">
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="group" data-filter-val="starred" data-filter-chip="★ starred">★ Starred ({{len .StarredRepos}})</button>
+            </div>
+          </div>
+          {{end}}
+          <div class="cockpit-pop-group">
+            <div class="cockpit-pop-label">Visibility</div>
+            <div class="cockpit-pop-opts">
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="visibility" data-filter-val="private" data-filter-chip="private">private</button>
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="visibility" data-filter-val="public" data-filter-chip="public">public</button>
+            </div>
+          </div>
+          <div class="cockpit-pop-group">
+            <div class="cockpit-pop-label">Storage</div>
+            <div class="cockpit-pop-opts">
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="storage" data-filter-val="managed" data-filter-chip="managed">managed</button>
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="storage" data-filter-val="byobs" data-filter-chip="byobs">byobs</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="my-repos-list-chips" class="cockpit-chips" hidden></div>
+      <div id="my-repos-list" class="cockpit-scroll" data-filter-default-group="{{if .MyRepos}}yours{{else}}starred{{end}}" style="display:flex;flex-direction:column;gap:10px;max-height:440px;overflow-y:auto;padding:2px 2px 2px 0;">
         {{range .MyRepos}}
-          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}}" style="display:flex;justify-content:space-between;align-items:center;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
-            <div>
+          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-group="yours" data-filter-visibility="{{.Visibility}}" data-filter-storage="{{.StorageMode}}" data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}} {{.Visibility}} {{.StorageMode}}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+            <div style="min-width:0;">
+              <div class="mono" style="font-weight:700;font-size:14px;">{{.OwnerHandle}}/{{.Name}}</div>
+              {{if .Description}}<div class="muted" style="font-size:12.5px;margin-top:2px;">{{.Description}}</div>{{end}}
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+              <span class="pill {{if eq .StorageMode "byobs"}}pill-sky{{else}}pill-teal{{end}}">{{.StorageMode}}</span>
+              <span class="pill">{{.Visibility}}</span>
+              <span class="pill pill-yellow">★ {{.StarCount}}</span>
+            </div>
+          </a>
+        {{end}}
+        {{range .StarredRepos}}
+          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-group="starred" data-filter-visibility="{{.Visibility}}" data-filter-storage="{{.StorageMode}}" data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}} {{.Visibility}} {{.StorageMode}}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+            <div style="min-width:0;">
               <div class="mono" style="font-weight:700;font-size:14px;">{{.OwnerHandle}}/{{.Name}}</div>
               {{if .Description}}<div class="muted" style="font-size:12.5px;margin-top:2px;">{{.Description}}</div>{{end}}
             </div>
@@ -38,29 +82,50 @@
           </a>
         {{end}}
       </div>
+      <p id="my-repos-list-empty" class="muted" style="font-size:13px;margin:8px 0 0;" hidden>No repositories match your filter.</p>
     {{else}}
       <p class="muted" style="font-size:13.5px;">No repositories yet. Create a managed R2 repo or connect an existing S3/R2/GCS bucket.</p>
       <a href="/new" class="btn btn-accent btn-sm">Create your first repo →</a>
     {{end}}
-    {{if .StarredRepos}}
-      <h3 class="display" style="margin:16px 0 8px;font-size:16px;">Starred</h3>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;">
-        {{range .StarredRepos}}
-          <a href="/{{.OwnerHandle}}/{{.Name}}" class="pill pill-yellow">★ {{.OwnerHandle}}/{{.Name}}</a>
-        {{end}}
-      </div>
-    {{end}}
   </section>
 
-  <section class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+  <section class="card cockpit-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;">
       <h2 class="display" style="margin:0;font-size:20px;">Open Pull Requests</h2>
-      <span class="pill">{{len .OpenPRs}}</span>
+      <span id="open-prs-list-count" class="pill">{{len .OpenPRs}}</span>
     </div>
     {{if .OpenPRs}}
-      <div style="display:flex;flex-direction:column;gap:10px;">
+      <div class="cockpit-search-row">
+        <input type="text" data-filter-list="open-prs-list" placeholder="Filter pull requests…" aria-label="Filter pull requests" />
+        <button type="button" class="cockpit-filter-btn" data-filter-popover-toggle="open-prs-list" aria-label="Filter pull requests" aria-expanded="false" aria-controls="open-prs-list-popover" title="Filter pull requests">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+          <span class="cockpit-filter-badge" hidden>0</span>
+        </button>
+        <div id="open-prs-list-popover" class="cockpit-popover" hidden>
+          <div class="cockpit-pop-group">
+            <div class="cockpit-pop-label">Role</div>
+            <div class="cockpit-pop-opts">
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="group" data-filter-val="review" data-filter-chip="review">review ({{.ReviewPRCount}})</button>
+              <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="group" data-filter-val="yours" data-filter-chip="yours">yours ({{.YoursPRCount}})</button>
+            </div>
+          </div>
+          {{if gt (len .OpenPRRepos) 1}}
+          <div class="cockpit-pop-group">
+            <label class="cockpit-pop-label" for="open-prs-repo-select" style="display:block;">Repository</label>
+            <select id="open-prs-repo-select" class="cockpit-pop-select mono" data-native-select data-filter-select data-filter-key="repo">
+              <option value="">All repositories</option>
+              {{range .OpenPRRepos}}
+                <option value="{{.}}">{{.}}</option>
+              {{end}}
+            </select>
+          </div>
+          {{end}}
+        </div>
+      </div>
+      <div id="open-prs-list-chips" class="cockpit-chips" hidden></div>
+      <div id="open-prs-list" class="cockpit-scroll" data-filter-default-group="all" style="display:flex;flex-direction:column;gap:10px;max-height:440px;overflow-y:auto;padding:2px 2px 2px 0;">
         {{range .OpenPRs}}
-          <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+          <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" data-filter-item data-filter-group="{{if eq .AuthorID $.User.ID}}yours{{else}}review{{end}}" data-filter-repo="{{.RepoOwner}}/{{.RepoName}}" data-filter-text="{{.RepoOwner}}/{{.RepoName}} #{{.Number}} {{.Title}} {{.HeadBranch}} {{.BaseBranch}} @{{.AuthorHandle}} {{if eq .AuthorID $.User.ID}}yours{{else}}review{{end}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
             <div style="min-width:0;">
               <div class="mono" style="font-weight:700;font-size:13px;">{{.RepoOwner}}/{{.RepoName}} #{{.Number}}</div>
               <div style="font-weight:600;font-size:13.5px;margin-top:2px;">{{.Title}}</div>
@@ -76,6 +141,7 @@
           </a>
         {{end}}
       </div>
+      <p id="open-prs-list-empty" class="muted" style="font-size:13px;margin:8px 0 0;" hidden>No pull requests match your filter.</p>
     {{else}}
       <p class="muted" style="font-size:13.5px;margin:0;">No open pull requests right now.</p>
     {{end}}

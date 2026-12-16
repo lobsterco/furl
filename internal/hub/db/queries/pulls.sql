@@ -43,6 +43,35 @@ WHERE p.repo_id = $1 AND p.state = $2
 ORDER BY p.number DESC
 LIMIT 200;
 
+-- name: SearchPullRequests :many
+SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
+       coalesce(u.handle, 'deleted') AS author_handle,
+       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
+       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at
+FROM pull_requests p
+LEFT JOIN users u ON u.id = p.author_id
+WHERE p.repo_id = sqlc.arg(repo_id)::text
+  AND (sqlc.arg(state)::text = 'all' OR p.state = sqlc.arg(state)::text)
+  AND (sqlc.arg(author)::text = '' OR lower(coalesce(u.handle, '')) = lower(sqlc.arg(author)::text))
+  AND (
+    sqlc.arg(q)::text = ''
+    OR p.title ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR p.head_branch ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR p.base_branch ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR ('@' || coalesce(u.handle, '')) ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR ('#' || p.number::text) ILIKE sqlc.arg(q)::text ESCAPE '\'
+  )
+ORDER BY p.number DESC
+LIMIT 200;
+
+-- name: ListPullRequestAuthors :many
+SELECT DISTINCT u.handle
+FROM pull_requests p
+JOIN users u ON u.id = p.author_id
+WHERE p.repo_id = $1
+ORDER BY u.handle ASC
+LIMIT 100;
+
 -- name: ListOpenPullRequestsByHeadSnapshot :many
 SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
        coalesce(u.handle, 'deleted') AS author_handle,

@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +80,7 @@ type Server struct {
 	secureCookies bool
 	adminEmails   map[string]struct{}
 	staticFS      fs.FS
+	assetVersion  string
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
 	shareLimiter  *shareRateLimiter
@@ -285,6 +289,14 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("hub: static fs: %w", err)
 	}
+	assetHasher := sha256.New()
+	for _, assetName := range []string{"hub.css", "hub.js", "theme.js"} {
+		if b, rerr := fs.ReadFile(staticSub, assetName); rerr == nil {
+			_, _ = assetHasher.Write([]byte(assetName))
+			_, _ = assetHasher.Write(b)
+		}
+	}
+	assetVersion := hex.EncodeToString(assetHasher.Sum(nil)[:6])
 
 	s := &Server{
 		cfg:                 cfg,
@@ -296,6 +308,7 @@ func New(cfg Config) (*Server, error) {
 		secureCookies:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:         adminEmails,
 		staticFS:            staticSub,
+		assetVersion:        assetVersion,
 		templates:           pages,
 		mux:                 http.NewServeMux(),
 		shareLimiter:        newShareRateLimiter(20, time.Hour),
@@ -630,8 +643,15 @@ func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("ETag", etag)
+		if strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js") {
+			w.Header().Set("Cache-Control", "public, no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	}
 }
@@ -663,6 +683,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 		}
 	}
 	data["BaseURL"] = s.baseURL(r)
+	data["AssetVersion"] = s.assetVersion
 	if _, ok := data["PrivateAlpha"]; !ok {
 		data["PrivateAlpha"] = s.cfg.PrivateAlpha
 	}
@@ -750,7 +771,22 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		myRepos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 		starredRepos, _ := s.db.ListStarredRepos(r.Context(), u.ID)
-		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 20)
+		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 50)
+		prRepoSet := make(map[string]struct{}, len(openPRs))
+		reviewCount, yoursCount := 0, 0
+		for _, pr := range openPRs {
+			prRepoSet[pr.RepoOwner+"/"+pr.RepoName] = struct{}{}
+			if pr.AuthorID == u.ID {
+				yoursCount++
+			} else {
+				reviewCount++
+			}
+		}
+		openPRRepos := make([]string, 0, len(prRepoSet))
+		for name := range prRepoSet {
+			openPRRepos = append(openPRRepos, name)
+		}
+		slices.Sort(openPRRepos)
 		s.render(w, r, "home.html", map[string]any{
 			"Title":         "furl hub",
 			"OGTitle":       "furl hub",
@@ -759,6 +795,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 			"MyRepos":       myRepos,
 			"StarredRepos":  starredRepos,
 			"OpenPRs":       openPRs,
+			"OpenPRRepos":   openPRRepos,
+			"ReviewPRCount": reviewCount,
+			"YoursPRCount":  yoursCount,
 			"InviteOnly":    s.cfg.InviteOnly,
 		})
 		return
