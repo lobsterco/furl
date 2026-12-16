@@ -13,6 +13,7 @@ import (
 	"html/template"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,7 +37,8 @@ var staticEmbedFS embed.FS
 type Config struct {
 	DB                   *db.Store
 	ManagedStore         store.Store
-	BaseURL              string // e.g. "https://hub.furl.sh" (inferred from request when empty)
+	Logger               *slog.Logger // optional; defaults to slog.Default()
+	BaseURL              string       // e.g. "https://hub.furl.sh" (inferred from request when empty)
 	SecretKey            []byte
 	InviteOnly           bool
 	PrivateAlpha         bool // when true, require login for all web pages (even public repos)
@@ -67,6 +69,7 @@ type Config struct {
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
 type Server struct {
 	cfg           Config
+	logger        *slog.Logger
 	db            *db.Store
 	managedStore  store.Store
 	mailer        Mailer
@@ -92,6 +95,9 @@ type Server struct {
 func New(cfg Config) (*Server, error) {
 	if cfg.DB == nil {
 		return nil, errors.New("hub: Config.DB is required")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 	if cfg.DevAuth {
 		baseLower := strings.ToLower(strings.TrimSpace(cfg.BaseURL))
@@ -280,6 +286,7 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg:                 cfg,
+		logger:              cfg.Logger,
 		db:                  cfg.DB,
 		managedStore:        cfg.ManagedStore,
 		mailer:              mailer,
@@ -364,10 +371,20 @@ func isNoStorePath(p string) bool {
 	return false
 }
 
-// ServeHTTP applies baseline security headers, resolves the authenticated user,
+// ServeHTTP wraps request dispatch with panic recovery and structured access
+// logging.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	newAccessLogHandler(http.HandlerFunc(s.serveHTTP), logger).ServeHTTP(w, r)
+}
+
+// serveHTTP applies baseline security headers, resolves the authenticated user,
 // and enforces same-origin CSRF protection for all cookie-authenticated
 // state-mutating requests (both HTML forms and /api/v1/* routes).
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -380,6 +397,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	u, isBearer := s.authenticate(r)
 	if u != nil {
+		if info := requestLogInfoFromContext(r.Context()); info != nil {
+			info.user = u.Handle
+		}
 		if !isBearer && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if !s.verifySameOrigin(r) {
 				if strings.HasPrefix(r.URL.Path, "/api/") {
