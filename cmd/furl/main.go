@@ -152,6 +152,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdGit(rest))
 	case "mcp":
 		return handleHelpErr(cmdMCP(normalizeSubcommandHelp(rest)))
+	case "update":
+		return handleHelpErr(cmdUpdate(normalizeSubcommandHelp(rest)))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -202,6 +204,7 @@ Identity, Security & Maintenance:
   check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
+  update [--check] [--version TAG] [--force] [--json]  self-update the furl binary from GitHub Releases
 
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
