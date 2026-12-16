@@ -857,3 +857,266 @@ func TestBlackBoxHubStatusCLI(t *testing.T) {
 		t.Fatalf("expected invalid state error, err=%v stderr=%s", err, stderr)
 	}
 }
+
+func TestBlackBoxCatCLI(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "src/a.txt", "v1\n")
+	writeDemoFile(t, dir, "data/big.bin", "remote-bytes\n")
+	mustFurl(t, bin, dir, nil, "commit", "first")
+	firstHash := mustFurl(t, bin, dir, nil, "tag", "v1")
+	if !strings.Contains(firstHash, "v1") {
+		t.Fatalf("unexpected tag output: %q", firstHash)
+	}
+	writeDemoFile(t, dir, "src/a.txt", "v2\n")
+	mustFurl(t, bin, dir, nil, "commit", "second")
+
+	if out := mustFurl(t, bin, dir, nil, "cat", "src/a.txt"); out != "v2\n" {
+		t.Fatalf("cat HEAD = %q, want %q", out, "v2\n")
+	}
+	if out := mustFurl(t, bin, dir, nil, "cat", "src/a.txt", "--ref", "v1"); out != "v1\n" {
+		t.Fatalf("cat --ref v1 = %q, want %q", out, "v1\n")
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "cat", "missing.txt"); err == nil || !strings.Contains(stderr, "not found") {
+		t.Fatalf("cat missing path err=%v stderr=%s", err, stderr)
+	}
+	helpOut := mustFurl(t, bin, dir, nil, "cat", "--help")
+	if !strings.Contains(helpOut, "furl cat <path>") || !strings.Contains(helpOut, "--ref") {
+		t.Fatalf("cat --help incomplete:\n%s", helpOut)
+	}
+
+	// Cat a path evicted from disk without re-materializing it.
+	mustFurl(t, bin, dir, nil, "evict", "data/big.bin")
+	if _, err := os.Stat(filepath.Join(dir, "data", "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("expected data/big.bin evicted, stat err=%v", err)
+	}
+	if out := mustFurl(t, bin, dir, nil, "cat", "data/big.bin"); out != "remote-bytes\n" {
+		t.Fatalf("cat evicted file = %q, want %q", out, "remote-bytes\n")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("cat must not materialize evicted file, stat err=%v", err)
+	}
+}
+
+func TestBlackBoxLogRefAndPathCLI(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+
+	headHash := func() string {
+		raw := mustFurl(t, bin, dir, nil, "log", "-n", "1", "--json")
+		var entries []repo.LogEntry
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil || len(entries) != 1 {
+			t.Fatalf("log -n 1 --json invalid: err=%v out=%s", err, raw)
+		}
+		return entries[0].Hash
+	}
+
+	writeDemoFile(t, dir, "a.txt", "a1\n")
+	writeDemoFile(t, dir, "src/b.go", "b1\n")
+	mustFurl(t, bin, dir, nil, "commit", "first")
+	firstHash := headHash()
+
+	writeDemoFile(t, dir, "other.txt", "o1\n")
+	mustFurl(t, bin, dir, nil, "commit", "second")
+	secondHash := headHash()
+
+	writeDemoFile(t, dir, "a.txt", "a2\n")
+	mustFurl(t, bin, dir, nil, "commit", "third")
+
+	logMessages := func(args ...string) []string {
+		out := mustFurl(t, bin, dir, nil, append([]string{"log", "--json"}, args...)...)
+		var entries []repo.LogEntry
+		if err := json.Unmarshal([]byte(out), &entries); err != nil {
+			t.Fatalf("furl log %v --json invalid: %v\n%s", args, err, out)
+		}
+		var msgs []string
+		for _, e := range entries {
+			msgs = append(msgs, e.Message)
+		}
+		return msgs
+	}
+
+	if got := strings.Join(logMessages("main", "--path", "a.txt"), ","); got != "third,first" {
+		t.Fatalf("log main --path a.txt = %q, want %q", got, "third,first")
+	}
+	if got := strings.Join(logMessages("--path", "a.txt"), ","); got != "third,first" {
+		t.Fatalf("log --path a.txt = %q, want %q", got, "third,first")
+	}
+	if got := strings.Join(logMessages("a.txt"), ","); got != "third,first" {
+		t.Fatalf("log positional path = %q, want %q", got, "third,first")
+	}
+	if got := strings.Join(logMessages("--", "src/b.go"), ","); got != "first" {
+		t.Fatalf("log -- src/b.go = %q, want %q", got, "first")
+	}
+	if got := strings.Join(logMessages(secondHash[:12]), ","); got != "second,first,initial commit" {
+		t.Fatalf("log <hash> = %q, want %q", got, "second,first,initial commit")
+	}
+	if got := strings.Join(logMessages(secondHash[:12], "a.txt"), ","); got != "first" {
+		t.Fatalf("log <hash> a.txt = %q, want %q", got, "first")
+	}
+	if got := strings.Join(logMessages(firstHash[:12]), ","); got != "first,initial commit" {
+		t.Fatalf("log <first hash> = %q, want %q", got, "first,initial commit")
+	}
+
+	human := mustFurl(t, bin, dir, nil, "log", "main", "--path", "a.txt")
+	if !strings.Contains(human, "third") || !strings.Contains(human, "first") || strings.Contains(human, "second") {
+		t.Fatalf("human log main --path a.txt unexpected:\n%s", human)
+	}
+
+	if _, stderr, err := runFurl(t, bin, dir, nil, "log", "main", "a.txt", "--path", "a.txt"); err == nil || !strings.Contains(stderr, "--path") {
+		t.Fatalf("expected --path + 2 positional error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "log", "nonexistent-ref-or-path"); err == nil || !strings.Contains(stderr, "unknown ref") {
+		t.Fatalf("expected unknown ref error, err=%v stderr=%s", err, stderr)
+	}
+}
+
+func TestBlackBoxHubPRReviewCLI(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+
+	var mu sync.Mutex
+	var reqs []hubRecordedRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		mu.Lock()
+		reqs = append(reqs, hubRecordedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		const reviewsPath = "/api/v1/repos/taylor/reef/pulls/1/reviews"
+		if r.URL.Path != reviewsPath {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			state, _ := body["state"].(string)
+			text, _ := body["body"].(string)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "rv_1", "pr_id": "pr_1", "reviewer": "taylor",
+				"state": state, "body": text, "created_at": "2026-01-01T00:00:00Z",
+			})
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"reviews": []map[string]any{{
+					"id": "rv_1", "pr_id": "pr_1", "reviewer": "taylor",
+					"state": "approved", "body": "looks good", "created_at": "2026-01-01T00:00:00Z",
+				}},
+				"summary": map[string]any{"approved_count": 1, "changes_requested_count": 0},
+			})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	env := []string{"FURL_HUB_TOKEN=review-token"}
+	mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
+
+	approveOut := mustFurl(t, bin, dir, env, "hub", "pr", "review", "1", "--approve", "-m", "looks good", "--remote", "hub")
+	if !strings.Contains(approveOut, "approved pull request #1") {
+		t.Fatalf("unexpected hub pr review output: %q", approveOut)
+	}
+	mu.Lock()
+	approveReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if approveReq.Method != http.MethodPost || approveReq.Path != "/api/v1/repos/taylor/reef/pulls/1/reviews" || approveReq.Auth != "Bearer review-token" {
+		t.Fatalf("unexpected review request: %+v", approveReq)
+	}
+	if approveReq.Body["state"] != "approved" || approveReq.Body["body"] != "looks good" {
+		t.Fatalf("unexpected review body: %+v", approveReq.Body)
+	}
+
+	reqChangesJSON := mustFurl(t, bin, dir, env, "pr", "review", "1", "--request-changes", "-m", "fix tests", "--remote", "hub", "--json")
+	var reviewResp struct {
+		State string `json:"state"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(reqChangesJSON), &reviewResp); err != nil || reviewResp.State != "changes_requested" || reviewResp.Body != "fix tests" {
+		t.Fatalf("pr review --json invalid: err=%v out=%s", err, reqChangesJSON)
+	}
+	mu.Lock()
+	rcReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if rcReq.Body["state"] != "changes_requested" || rcReq.Body["body"] != "fix tests" {
+		t.Fatalf("unexpected request-changes body: %+v", rcReq.Body)
+	}
+
+	commentOut := mustFurl(t, bin, dir, env, "pr", "review", "1", "--comment", "-m", "question", "--remote", "hub")
+	if !strings.Contains(commentOut, "commented on pull request #1") {
+		t.Fatalf("unexpected pr review --comment output: %q", commentOut)
+	}
+	mu.Lock()
+	commentReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if commentReq.Body["state"] != "commented" || commentReq.Body["body"] != "question" {
+		t.Fatalf("unexpected comment review body: %+v", commentReq.Body)
+	}
+
+	if _, stderr, err := runFurl(t, bin, dir, env, "pr", "review", "1", "--remote", "hub"); err == nil || !strings.Contains(stderr, "exactly one") {
+		t.Fatalf("expected missing verdict error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, env, "pr", "review", "1", "--approve", "--comment", "-m", "x", "--remote", "hub"); err == nil || !strings.Contains(stderr, "exactly one") {
+		t.Fatalf("expected conflicting verdict error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, env, "pr", "review", "1", "--comment", "--remote", "hub"); err == nil || !strings.Contains(stderr, "message") {
+		t.Fatalf("expected empty comment body error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, env, "pr", "review", "bogus", "--approve", "--remote", "hub"); err == nil || !strings.Contains(stderr, "invalid pull request number") {
+		t.Fatalf("expected invalid PR number error, err=%v stderr=%s", err, stderr)
+	}
+
+	reviewsHuman := mustFurl(t, bin, dir, env, "pr", "reviews", "1", "--remote", "hub")
+	for _, want := range []string{"approved by taylor", "looks good", "summary: 1 approved, 0 changes requested"} {
+		if !strings.Contains(reviewsHuman, want) {
+			t.Fatalf("pr reviews human missing %q:\n%s", want, reviewsHuman)
+		}
+	}
+	mu.Lock()
+	listReq := reqs[len(reqs)-1]
+	mu.Unlock()
+	if listReq.Method != http.MethodGet || listReq.Path != "/api/v1/repos/taylor/reef/pulls/1/reviews" {
+		t.Fatalf("unexpected reviews list request: %+v", listReq)
+	}
+
+	reviewsJSON := mustFurl(t, bin, dir, env, "hub", "pr", "reviews", "1", "--remote", "hub", "--json")
+	var listed struct {
+		Reviews []map[string]any `json:"reviews"`
+		Summary map[string]any   `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(reviewsJSON), &listed); err != nil || len(listed.Reviews) != 1 {
+		t.Fatalf("pr reviews --json invalid: err=%v out=%s", err, reviewsJSON)
+	}
+	if listed.Summary["approved_count"] != float64(1) {
+		t.Fatalf("unexpected reviews summary: %+v", listed.Summary)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"pr", "--help"}, "review"},
+		{[]string{"pr", "review", "--help"}, "furl hub pr review"},
+		{[]string{"pr", "reviews", "--help"}, "furl hub pr reviews"},
+		{[]string{"help", "pr", "review"}, "furl hub pr review"},
+	} {
+		out := mustFurl(t, bin, dir, nil, tc.args...)
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("furl %v missing %q:\n%s", tc.args, tc.want, out)
+		}
+	}
+}

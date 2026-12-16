@@ -189,10 +189,11 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"log": {
-		Synopsis: "furl log [flags]",
-		Summary:  "Show commit history for the current branch, newest first.",
+		Synopsis: "furl log [ref] [path] [flags]",
+		Summary:  "Show commit history, newest first. Optionally start from [ref] and/or filter to commits that changed [path] (or a directory prefix via --path).",
 		Examples: []string{
 			"furl log",
+			"furl log main --path src/train.py",
 			"furl log -n 10 --show-signature",
 			"furl log --json",
 		},
@@ -224,6 +225,15 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl tree --depth 2",
 			"furl tree src/ --ref main",
+		},
+	},
+	"cat": {
+		Synopsis: "furl cat <path> [--ref REF]",
+		Summary:  "Print a file's contents from a snapshot (default HEAD) directly to stdout without touching the working tree. Works for sparse/evicted remote files too.",
+		Examples: []string{
+			"furl cat README.md",
+			"furl cat src/train.py --ref main",
+			"furl cat weights/metrics.json --ref v1.0 > metrics.json",
 		},
 	},
 	"fetch": {
@@ -654,14 +664,16 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"pr": {
-		Synopsis: "furl hub pr [ls|list|create|view|comment|merge|close|reopen] [flags]",
-		Summary:  "List, open, inspect, comment on, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
+		Synopsis: "furl hub pr [ls|list|create|view|comment|review|reviews|merge|close|reopen] [flags]",
+		Summary:  "List, open, inspect, comment on, review, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
 		Examples: []string{
 			"furl hub pr                          # list open pull requests",
 			"furl hub pr ls --state all --json",
 			"furl hub pr create --title \"Add training script\" --head feat-model --base main",
 			"furl hub pr view 1",
 			"furl hub pr comment 1 Looks good to me",
+			"furl hub pr review 1 --approve -m \"Looks good\"",
+			"furl hub pr reviews 1",
 			"furl hub pr close 1",
 			"furl hub pr reopen 1",
 			"furl hub pr merge 1 --delete-branch -y",
@@ -698,6 +710,24 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl hub pr comment 1 Looks good to me",
 			"furl hub pr comment 1 --json \"Ship it\"",
+		},
+	},
+	"pr review": {
+		Synopsis: "furl hub pr review <number> (--approve | --request-changes | --comment) [-m BODY] [--remote name] [--json]",
+		Summary:  "Submit a review verdict on a pull request (approved, changes_requested, or commented). Exactly one of --approve, --request-changes, or --comment is required.",
+		Examples: []string{
+			"furl hub pr review 1 --approve",
+			"furl pr review 1 --approve -m \"Ship it\"",
+			"furl hub pr review 1 --request-changes -m \"Please add tests\"",
+			"furl hub pr review 1 --comment -m \"Question about the retry loop\"",
+		},
+	},
+	"pr reviews": {
+		Synopsis: "furl hub pr reviews <number> [--remote name] [--json]",
+		Summary:  "List reviews on a pull request with the latest-per-reviewer verdict summary.",
+		Examples: []string{
+			"furl hub pr reviews 1",
+			"furl pr reviews 1 --json",
 		},
 	},
 	"pr merge": {
