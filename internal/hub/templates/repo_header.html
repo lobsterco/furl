@@ -24,8 +24,9 @@
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}{{if .Branch}}/tree/{{pathEscape .Branch}}{{end}}" class="tab {{if eq .ActiveTab "code"}}active{{end}}">Code &amp; Data</a>
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="tab {{if eq .ActiveTab "pulls"}}active{{end}}">Pull Requests{{if .OpenCount}} <span class="pill pill-teal" style="margin-left:4px;">{{.OpenCount}}</span>{{end}}</a>
   <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/commits/{{if .Branch}}{{pathEscape .Branch}}{{else if and .Browse .Browse.Branch}}{{pathEscape .Browse.Branch}}{{else}}{{pathEscape .Repo.DefaultBranch}}{{end}}" class="tab {{if eq .ActiveTab "commits"}}active{{end}}">Commits</a>
+  <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/branches" class="tab {{if eq .ActiveTab "branches"}}active{{end}}">Branches</a>
   {{if .IsAdmin}}
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab {{if eq .ActiveTab "settings"}}active{{end}}">Settings &amp; Branches</a>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" class="tab {{if eq .ActiveTab "settings"}}active{{end}}">Settings</a>
   {{end}}
 </div>
 {{end}}

@@ -1085,6 +1085,23 @@ func (s *Store) UpdateRepoSettings(ctx context.Context, repoID, description, vis
 	})
 }
 
+// RenameRepo updates a repository's name after validating it. Collisions on
+// (owner_id, lower(name)) surface as ErrConflict.
+func (s *Store) RenameRepo(ctx context.Context, repoID, newName string) error {
+	name := strings.TrimSpace(newName)
+	if err := ValidateRepoName(name); err != nil {
+		return fmt.Errorf("%w: invalid repository name %q", err, newName)
+	}
+	n, err := s.q().RenameRepo(ctx, sqlcdb.RenameRepoParams{ID: repoID, Name: name})
+	if err != nil {
+		return mapPGError(err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) UpdateRepoWebhookSecret(ctx context.Context, repoID, secret string) error {
 	return s.q().UpdateRepoWebhookSecret(ctx, sqlcdb.UpdateRepoWebhookSecretParams{
 		ID:            repoID,
