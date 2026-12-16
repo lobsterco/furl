@@ -844,7 +844,7 @@ func (q *Queries) NextPullRequestNumber(ctx context.Context, repoID string) (int
 
 const retargetOpenChildPullRequests = `-- name: RetargetOpenChildPullRequests :many
 UPDATE pull_requests
-SET base_branch = $3, updated_at = now()
+SET base_branch = $3, base_snapshot = $4, updated_at = now()
 WHERE repo_id = $1
   AND state = 'open'
   AND base_branch = $2
@@ -858,10 +858,16 @@ type RetargetOpenChildPullRequestsParams struct {
 	RepoID       string `json:"repo_id"`
 	BaseBranch   string `json:"base_branch"`
 	BaseBranch_2 string `json:"base_branch_2"`
+	BaseSnapshot string `json:"base_snapshot"`
 }
 
 func (q *Queries) RetargetOpenChildPullRequests(ctx context.Context, arg RetargetOpenChildPullRequestsParams) ([]PullRequest, error) {
-	rows, err := q.db.Query(ctx, retargetOpenChildPullRequests, arg.RepoID, arg.BaseBranch, arg.BaseBranch_2)
+	rows, err := q.db.Query(ctx, retargetOpenChildPullRequests,
+		arg.RepoID,
+		arg.BaseBranch,
+		arg.BaseBranch_2,
+		arg.BaseSnapshot,
+	)
 	if err != nil {
 		return nil, err
 	}

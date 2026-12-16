@@ -305,18 +305,32 @@ func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *fur
 		return a, nil
 	}
 
+	parents := map[string][]string{}
+	loadParents := func(hash string) ([]string, error) {
+		if ps, ok := parents[hash]; ok {
+			return ps, nil
+		}
+		snap, err := ReadSnapshotSealed(ctx, st, hash, cipher)
+		if err != nil {
+			return nil, err
+		}
+		ps := append([]string(nil), snap.Parents...)
+		parents[hash] = ps
+		return ps, nil
+	}
+
 	bfsDist := func(start string) (map[string]int, error) {
 		dist := map[string]int{start: 0}
 		queue := []string{start}
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
-			snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
+			ps, err := loadParents(cur)
 			if err != nil {
 				return nil, err
 			}
 			d := dist[cur] + 1
-			for _, p := range snap.Parents {
+			for _, p := range ps {
 				if _, ok := dist[p]; !ok {
 					dist[p] = d
 					queue = append(queue, p)
@@ -335,14 +349,34 @@ func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *fur
 		return "", err
 	}
 
+	// The set of common ancestors is downward-closed: every parent of a
+	// common ancestor is also a common ancestor. A common ancestor v is
+	// therefore non-maximal if and only if v is a direct parent of some common
+	// ancestor u. Score only maximal common ancestors so a shallow branch
+	// merge (e.g. main merged forward from a stack tip) never lets an older
+	// ancestor win on raw distance.
+	common := make(map[string]struct{}, len(distA))
+	for cur := range distA {
+		if _, ok := distB[cur]; ok {
+			common[cur] = struct{}{}
+		}
+	}
+	nonMaximal := map[string]struct{}{}
+	for cur := range common {
+		for _, p := range parents[cur] {
+			if _, ok := common[p]; ok {
+				nonMaximal[p] = struct{}{}
+			}
+		}
+	}
+
 	best := ""
 	bestScore := -1
-	for cur, db := range distB {
-		da, ok := distA[cur]
-		if !ok {
+	for cur := range common {
+		if _, skip := nonMaximal[cur]; skip {
 			continue
 		}
-		score := da + db
+		score := distA[cur] + distB[cur]
 		if best == "" || score < bestScore || (score == bestScore && cur < best) {
 			best = cur
 			bestScore = score

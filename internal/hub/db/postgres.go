@@ -1775,9 +1775,10 @@ func (s *Store) UpdatePullRequestBaseBranch(ctx context.Context, prID, baseBranc
 }
 
 // RetargetOpenChildPullRequests moves every open PR in repoID whose base_branch
-// is oldBase onto newBase (skipping any PR whose head_branch already equals
-// newBase). Returns the retargeted PRs.
-func (s *Store) RetargetOpenChildPullRequests(ctx context.Context, repoID, oldBase, newBase string) ([]PullRequest, error) {
+// is oldBase onto newBase and pins its base_snapshot to newBaseSnapshot
+// (skipping any PR whose head_branch already equals newBase). Returns the
+// retargeted PRs.
+func (s *Store) RetargetOpenChildPullRequests(ctx context.Context, repoID, oldBase, newBase, newBaseSnapshot string) ([]PullRequest, error) {
 	oldBase = strings.TrimSpace(oldBase)
 	newBase = strings.TrimSpace(newBase)
 	if repoID == "" || oldBase == "" || newBase == "" || oldBase == newBase {
@@ -1787,6 +1788,7 @@ func (s *Store) RetargetOpenChildPullRequests(ctx context.Context, repoID, oldBa
 		RepoID:       repoID,
 		BaseBranch:   oldBase,
 		BaseBranch_2: newBase,
+		BaseSnapshot: newBaseSnapshot,
 	})
 	if err != nil {
 		return nil, err

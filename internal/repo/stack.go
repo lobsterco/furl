@@ -516,20 +516,25 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 		if derr != nil {
 			return res, derr
 		}
-		for _, co := range checkouts {
-			dirty, dirtyErr := co.dirty(ctx)
-			if dirtyErr != nil {
-				co.close()
-				return res, dirtyErr
+		checkDirty := func() error {
+			defer func() {
+				for _, co := range checkouts {
+					co.close()
+				}
+			}()
+			for _, co := range checkouts {
+				dirty, dirtyErr := co.dirty(ctx)
+				if dirtyErr != nil {
+					return dirtyErr
+				}
+				if dirty {
+					return &StackSyncDirtyError{Branch: branch, Dir: co.dir}
+				}
 			}
-			if dirty {
-				dir := co.dir
-				co.close()
-				return res, &StackSyncDirtyError{Branch: branch, Dir: dir}
-			}
+			return nil
 		}
-		for _, co := range checkouts {
-			co.close()
+		if derr := checkDirty(); derr != nil {
+			return res, derr
 		}
 
 		newSnap, conflicts, mergeErr := r.stackMergeForward(ctx, branch, childHead, parent, parentHead)

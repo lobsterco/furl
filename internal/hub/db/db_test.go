@@ -252,7 +252,7 @@ func TestUpdatePullRequestBaseBranchAndRetarget(t *testing.T) {
 	}
 
 	// Re-target open children from feat/schema -> main.
-	retargeted, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main")
+	retargeted, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main", "merged-main-snap")
 	if err != nil {
 		t.Fatalf("RetargetOpenChildPullRequests: %v", err)
 	}
@@ -261,6 +261,14 @@ func TestUpdatePullRequestBaseBranchAndRetarget(t *testing.T) {
 	}
 	if retargeted[0].BaseBranch != "main" {
 		t.Fatalf("retargeted BaseBranch = %q, want main", retargeted[0].BaseBranch)
+	}
+	if retargeted[0].BaseSnapshot != "merged-main-snap" {
+		t.Fatalf("retargeted BaseSnapshot = %q, want merged-main-snap", retargeted[0].BaseSnapshot)
+	}
+	if stored, err := st.GetPullRequestByNumber(ctx, repo.ID, retargetChild.Number); err != nil {
+		t.Fatalf("GetPullRequestByNumber(retargetChild): %v", err)
+	} else if stored.BaseBranch != "main" || stored.BaseSnapshot != "merged-main-snap" {
+		t.Fatalf("stored retargeted PR base = %q snap=%q, want main/merged-main-snap", stored.BaseBranch, stored.BaseSnapshot)
 	}
 
 	// selfChild (head_branch == new base), closedChild, and mergedChild untouched.
@@ -282,7 +290,7 @@ func TestUpdatePullRequestBaseBranchAndRetarget(t *testing.T) {
 	}
 
 	// Retargeting again is a no-op.
-	again, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main")
+	again, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main", "merged-main-snap")
 	if err != nil {
 		t.Fatalf("second RetargetOpenChildPullRequests: %v", err)
 	}

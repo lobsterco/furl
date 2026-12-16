@@ -17,6 +17,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/store"
 	"golang.org/x/crypto/ssh"
@@ -1549,6 +1550,31 @@ func TestBlackBoxStackCLI(t *testing.T) {
 	pr3, err := pg.GetPullRequestByNumber(ctx, rp.ID, 3)
 	if err != nil || pr3.BaseBranch != "feat/ingest" || pr3.HeadBranch != "feat/eval" {
 		t.Fatalf("stack submit PR #3 = (%+v, %v), want feat/eval -> feat/ingest", pr3, err)
+	}
+
+	// Omitting --remote still pushes to the Hub remote when the default remote
+	// (origin) is a raw bucket.
+	mustFurl(t, bin, dir, nil, "remote", "rename", "origin", "hub")
+	rawBucketDir := filepath.Join(t.TempDir(), "raw-origin")
+	mustFurl(t, bin, dir, nil, "remote", "add", "origin", "file://"+rawBucketDir, "--default")
+	extraDir := strings.TrimSpace(mustFurl(t, bin, dir, nil, "branch", "fork", "feat/extra", "--from", "main"))
+	writeDemoFile(t, extraDir, "extra.txt", "extra\n")
+	mustFurl(t, bin, extraDir, nil, "commit", "add extra")
+	mustFurl(t, bin, extraDir, nil, "stack", "submit", "--yes", "--json")
+	repoSt, err := store.SubStore(blobRoot, rp.StoragePrefix)
+	if err != nil {
+		t.Fatalf("SubStore: %v", err)
+	}
+	extraRef, _, err := manifest.ReadRef(ctx, repoSt, "feat/extra")
+	if err != nil || extraRef.Snapshot == "" {
+		t.Fatalf("stack submit without --remote did not push feat/extra to Hub remote: ref=%+v err=%v", extraRef, err)
+	}
+	rawSt, err := store.NewLocalFS(rawBucketDir)
+	if err != nil {
+		t.Fatalf("NewLocalFS(raw origin): %v", err)
+	}
+	if _, _, rerr := manifest.ReadRef(ctx, rawSt, "feat/extra"); rerr == nil {
+		t.Fatalf("stack submit pushed feat/extra to raw bucket default remote instead of Hub remote")
 	}
 
 	// Help topics exist for stack and pr edit.

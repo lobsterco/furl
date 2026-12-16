@@ -1644,7 +1644,7 @@ func (s *Server) executePRMerge(ctx context.Context, rp *db.Repo, pr *db.PullReq
 	if err := s.db.MarkPullRequestMerged(ctx, pr.ID, headSnap, baseSnap, mergedSnap, actor.ID); err != nil {
 		return "", "", "", errors.New("pull request was already merged or closed")
 	}
-	s.retargetStackedChildPRs(ctx, rp, pr, actor)
+	s.retargetStackedChildPRs(ctx, rp, pr, actor, mergedSnap)
 	if deleteHead && pr.HeadBranch != rp.DefaultBranch {
 		protected := false
 		if rules, rerr := s.db.ListBranchRules(ctx, rp.ID); rerr == nil {

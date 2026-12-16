@@ -235,6 +235,16 @@ func TestStackedPRFullMergeDominoAutoRetargetAndMiddleBanner(t *testing.T) {
 	if pr2After.BaseBranch != "main" {
 		t.Fatalf("PR #2 base after #1 merge = %q, want main", pr2After.BaseBranch)
 	}
+	pr1Merged, err := env.pg.GetPullRequestByNumber(ctx, rb.Repo.ID, pr1.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequestByNumber(PR #1 merged): %v", err)
+	}
+	if pr1Merged.MergedSnapshot == "" {
+		t.Fatalf("PR #1 merged_snapshot is empty")
+	}
+	if pr2After.BaseSnapshot != pr1Merged.MergedSnapshot {
+		t.Fatalf("PR #2 base_snapshot after #1 merge = %q, want merged snapshot %q", pr2After.BaseSnapshot, pr1Merged.MergedSnapshot)
+	}
 	comments, _ := env.pg.ListPRComments(ctx, pr2.ID)
 	foundRetarget := false
 	for _, c := range comments {
@@ -270,6 +280,13 @@ func TestStackedPRFullMergeDominoAutoRetargetAndMiddleBanner(t *testing.T) {
 	}
 	if pr3After.BaseBranch != "main" {
 		t.Fatalf("PR #3 base after #2 merge = %q, want main", pr3After.BaseBranch)
+	}
+	pr2Merged, err := env.pg.GetPullRequestByNumber(ctx, rb.Repo.ID, pr2.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequestByNumber(PR #2 merged): %v", err)
+	}
+	if pr3After.BaseSnapshot != pr2Merged.MergedSnapshot {
+		t.Fatalf("PR #3 base_snapshot after #2 merge = %q, want merged snapshot %q", pr3After.BaseSnapshot, pr2Merged.MergedSnapshot)
 	}
 	pr3AfterHTML := env.getHTML(t, fmt.Sprintf("/taylor/stacked-domino/pull/%d", pr3.Number))
 	if !strings.Contains(pr3AfterHTML, "eval.txt") {
@@ -434,6 +451,87 @@ func TestStackedPRRepeatedSyncMergesKeepDiffAndCommitsClean(t *testing.T) {
 	}
 }
 
+func TestStackedPRStackNodeCIStateUsesLiveBranchTip(t *testing.T) {
+	ctx := context.Background()
+	env := newStackedTestEnv(t)
+	rb, err := env.env.RecreateRepo(ctx, env.team.Owner, "stacked-ci", "stacked ci", "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := env.team.Owner
+	alice := env.team.Alice
+	bob := env.team.Bob
+
+	base := seed.FileTree{}.SetString("README.md", "# CI\n")
+	m1, err := rb.Commit(ctx, "main", owner, "M1 base", nil, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1Tree := base.Clone().SetString("a.txt", "a1\n")
+	a1, err := rb.Commit(ctx, "feat/a", alice, "A1", []string{m1}, a1Tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1Tree := a1Tree.Clone().SetString("b.txt", "b1\n")
+	if _, err := rb.Commit(ctx, "feat/b", bob, "B1", []string{a1}, b1Tree); err != nil {
+		t.Fatal(err)
+	}
+	pr1, err := rb.OpenPR(ctx, alice, "PR A", "", "feat/a", "main", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr2, err := rb.OpenPR(ctx, bob, "PR B", "", "feat/b", "feat/a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The PR's stored head snapshot has a passing status, while a newly pushed
+	// branch tip has a failing one. The stack node must report the live tip.
+	if err := rb.SetStatus(ctx, a1, "ci/build", "success", "stored head", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	a2Tree := a1Tree.Clone().SetString("a.txt", "a2\n")
+	a2, err := rb.Commit(ctx, "feat/a", alice, "A2 review fix", []string{a1}, a2Tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.SetStatus(ctx, a2, "ci/build", "failure", "live tip", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := env.doJSON(t, http.MethodPatch, fmt.Sprintf("/api/v1/repos/taylor/stacked-ci/pulls/%d", pr2.Number), map[string]any{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH PR #2 = %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Stack *struct {
+			Nodes []struct {
+				Number  int    `json:"number"`
+				CIState string `json:"ci_state"`
+			} `json:"nodes"`
+		} `json:"stack"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode PATCH JSON: %v\n%s", err, body)
+	}
+	if out.Stack == nil {
+		t.Fatalf("PATCH response missing stack: %s", body)
+	}
+	found := false
+	for _, n := range out.Stack.Nodes {
+		if n.Number != pr1.Number {
+			continue
+		}
+		found = true
+		if n.CIState != "failure" {
+			t.Fatalf("stack node #%d ci_state = %q, want failure from live branch tip %s (stored head %s had success)", pr1.Number, n.CIState, a2, a1)
+		}
+	}
+	if !found {
+		t.Fatalf("stack nodes missing PR #%d: %s", pr1.Number, body)
+	}
+}
+
 func TestStackedPREditBaseWebAndAPIAndCycleProtection(t *testing.T) {
 	ctx := context.Background()
 	env := newStackedTestEnv(t)
@@ -563,6 +661,29 @@ func TestStackedPREditBaseWebAndAPIAndCycleProtection(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("PATCH nonexistent base = %d, want 400: %s", resp.StatusCode, body)
+	}
+	// A rejected PATCH must not partially mutate title/body/baseBranch.
+	resp, body = env.doJSON(t, http.MethodPatch, fmt.Sprintf("/api/v1/repos/taylor/stacked-edit/pulls/%d", pr2.Number), map[string]any{
+		"title":       "Should Not Apply",
+		"body":        "should not apply",
+		"base_branch": "no-such-branch",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PATCH mixed-validity = %d, want 400: %s", resp.StatusCode, body)
+	}
+	resp, body = env.doJSON(t, http.MethodPatch, fmt.Sprintf("/api/v1/repos/taylor/stacked-edit/pulls/%d", pr2.Number), map[string]any{
+		"title":       "   ",
+		"base_branch": "main",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PATCH empty title + valid base = %d, want 400: %s", resp.StatusCode, body)
+	}
+	pr2AfterReject, err := env.pg.GetPullRequestByNumber(ctx, rb.Repo.ID, pr2.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequestByNumber after rejected PATCH: %v", err)
+	}
+	if pr2AfterReject.Title != "PR B updated" || pr2AfterReject.Body != "new body" || pr2AfterReject.BaseBranch != "feat/a" {
+		t.Fatalf("rejected PATCH partially mutated PR: title=%q body=%q base=%q", pr2AfterReject.Title, pr2AfterReject.Body, pr2AfterReject.BaseBranch)
 	}
 
 	// Cyclic base-branch graph must not infinite-loop buildPRStack.

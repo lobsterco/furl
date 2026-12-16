@@ -88,7 +88,7 @@ WHERE id = $1 AND state = 'open';
 
 -- name: RetargetOpenChildPullRequests :many
 UPDATE pull_requests
-SET base_branch = $3, updated_at = now()
+SET base_branch = $3, base_snapshot = $4, updated_at = now()
 WHERE repo_id = $1
   AND state = 'open'
   AND base_branch = $2

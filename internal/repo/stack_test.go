@@ -331,3 +331,112 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatalf("draft snapshot %s still present after clean: %v", d1, gerr)
 	}
 }
+
+func TestStackSyncSparseChildPreservesUnmaterializedFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	r, err := Init(dir, "file://"+remoteDir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "code/base.txt", []byte("base code\n"))
+	writeFile(t, dir, "data/big.bin", []byte("big binary payload v1\n"))
+	baseSnap := mustSnap(t, r, "base")
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("push main: %v", err)
+	}
+
+	entriesOf := func(snapHash string) map[string]manifest.Entry {
+		t.Helper()
+		snap, err := manifest.ReadSnapshot(ctx, r.Content, snapHash)
+		if err != nil {
+			t.Fatalf("ReadSnapshot(%s): %v", snapHash, err)
+		}
+		m, err := manifest.Load(ctx, r.Content, snap.Manifest)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", snapHash, err)
+		}
+		entries, err := manifest.Entries(ctx, r.Content, m)
+		if err != nil {
+			t.Fatalf("Entries(%s): %v", snapHash, err)
+		}
+		out := make(map[string]manifest.Entry, len(entries))
+		for _, e := range entries {
+			out[e.Path] = e
+		}
+		return out
+	}
+	baseBig, ok := entriesOf(baseSnap)["data/big.bin"]
+	if !ok {
+		t.Fatalf("base snapshot missing data/big.bin")
+	}
+
+	// Sparse child checkout materializes only code/**; data/big.bin stays remote.
+	sparseDir, err := r.Fork(ctx, "feat/sparse", "", "", false, view.ViewSpec{Include: []string{"code/**"}})
+	if err != nil {
+		t.Fatalf("fork feat/sparse: %v", err)
+	}
+	if got := r.BranchParent("feat/sparse"); got != "main" {
+		t.Fatalf("feat/sparse parent = %q, want main", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(sparseDir, "data", "big.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("data/big.bin should be unmaterialized in sparse checkout (stat err = %v)", statErr)
+	}
+	sparseR, err := Open(sparseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, sparseDir, "code/child.txt", []byte("child feature\n"))
+	childSnap := mustSnap(t, sparseR, "child feature")
+	_ = sparseR.Close()
+	if _, ok := entriesOf(childSnap)["data/big.bin"]; !ok {
+		t.Fatalf("child commit dropped unmaterialized data/big.bin")
+	}
+
+	// Advance main in a path outside the child's change set.
+	writeFile(t, dir, "code/main.txt", []byte("main advance\n"))
+	mainSnap := mustSnap(t, r, "main advance")
+	if mainSnap == "" {
+		t.Fatal("empty main snapshot")
+	}
+
+	res, err := r.StackSync(ctx, StackSyncOptions{})
+	if err != nil {
+		t.Fatalf("StackSync: %v", err)
+	}
+	if len(res.Synced) != 1 || res.Synced[0].Branch != "feat/sparse" || res.Synced[0].Parent != "main" {
+		t.Fatalf("synced = %+v, want single feat/sparse <- main sync", res.Synced)
+	}
+	mergedEntries := entriesOf(res.Synced[0].To)
+	mergedBig, ok := mergedEntries["data/big.bin"]
+	if !ok {
+		t.Fatalf("merged sparse child manifest dropped unmaterialized data/big.bin (entries: %v)", len(mergedEntries))
+	}
+	if mergedBig.FileHash != baseBig.FileHash {
+		t.Fatalf("merged sparse child data/big.bin FileHash = %s, want untouched %s", mergedBig.FileHash, baseBig.FileHash)
+	}
+	for _, want := range []string{"code/child.txt", "code/main.txt", "code/base.txt"} {
+		if _, ok := mergedEntries[want]; !ok {
+			t.Fatalf("merged sparse child manifest missing %q", want)
+		}
+	}
+
+	// The sparse working tree stays sparse and clean after the sync refresh.
+	if _, statErr := os.Stat(filepath.Join(sparseDir, "data", "big.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("data/big.bin materialized into sparse checkout after sync (stat err = %v)", statErr)
+	}
+	reopened, err := Open(sparseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Info.Head != res.Synced[0].To {
+		t.Fatalf("sparse checkout head = %s, want %s", reopened.Info.Head, res.Synced[0].To)
+	}
+	if st, serr := reopened.Status(ctx); serr != nil || len(st.Changes) != 0 {
+		t.Fatalf("sparse checkout not clean after stack sync: changes=%+v err=%v", st.Changes, serr)
+	}
+	_ = reopened.Close()
+}

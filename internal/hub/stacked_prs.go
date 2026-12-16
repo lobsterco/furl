@@ -261,13 +261,39 @@ func (s *Server) populateStackMetrics(ctx context.Context, rp *db.Repo, prs []db
 	if current != nil {
 		byNum[current.Number] = *current
 	}
+	var (
+		repoStore    store.Store
+		liveBranches map[string]manifest.Ref
+	)
+	if rp != nil {
+		if st, serr := s.repoStoreFor(ctx, rp); serr == nil {
+			repoStore = st
+			if meta, merr := s.getRepoMeta(ctx, st, rp); merr == nil {
+				liveBranches = meta.Branches
+			}
+		}
+	}
+	headSnapshot := func(p db.PullRequest) string {
+		if p.State != "open" {
+			return p.HeadSnapshot
+		}
+		if ref, ok := liveBranches[p.HeadBranch]; ok && ref.Snapshot != "" {
+			return ref.Snapshot
+		}
+		if repoStore != nil && p.HeadBranch != "" {
+			if ref, _, rerr := manifest.ReadRef(ctx, repoStore, p.HeadBranch); rerr == nil && ref.Snapshot != "" {
+				return ref.Snapshot
+			}
+		}
+		return p.HeadSnapshot
+	}
 	metrics := map[int]PRStackNode{}
 	for i := range view.Nodes {
 		p, ok := byNum[view.Nodes[i].Number]
 		if !ok {
 			continue
 		}
-		if statuses, err := s.db.ListCommitStatuses(ctx, rp.ID, p.HeadSnapshot); err == nil {
+		if statuses, err := s.db.ListCommitStatuses(ctx, rp.ID, headSnapshot(p)); err == nil {
 			view.Nodes[i].CIState = summarizeCIStatuses(statuses)
 		}
 		if reviews, err := s.db.ListBindingPRReviews(ctx, rp.ID, p.ID); err == nil {
@@ -293,11 +319,11 @@ func (s *Server) populateStackMetrics(ctx context.Context, rp *db.Repo, prs []db
 // retargetStackedChildPRs moves open child PRs that targeted mergedPR's head
 // branch onto mergedPR's base branch, adds a timeline comment, and clears the
 // compare cache so the retargeted PR diffs against the new base immediately.
-func (s *Server) retargetStackedChildPRs(ctx context.Context, rp *db.Repo, mergedPR *db.PullRequest, actor *db.User) {
+func (s *Server) retargetStackedChildPRs(ctx context.Context, rp *db.Repo, mergedPR *db.PullRequest, actor *db.User, mergedSnap string) {
 	if s == nil || s.db == nil || rp == nil || mergedPR == nil {
 		return
 	}
-	children, err := s.db.RetargetOpenChildPullRequests(ctx, rp.ID, mergedPR.HeadBranch, mergedPR.BaseBranch)
+	children, err := s.db.RetargetOpenChildPullRequests(ctx, rp.ID, mergedPR.HeadBranch, mergedPR.BaseBranch, mergedSnap)
 	if err != nil || len(children) == 0 {
 		return
 	}
@@ -420,29 +446,27 @@ func (s *Server) handleAPIPatchPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if body.Title != nil || body.Body != nil {
-		newTitle := pr.Title
-		if body.Title != nil {
-			newTitle = strings.TrimSpace(*body.Title)
-		}
-		newBody := pr.Body
-		if body.Body != nil {
-			newBody = strings.TrimSpace(*body.Body)
-		}
-		if newTitle == "" {
-			writeJSONError(w, http.StatusBadRequest, "title cannot be empty")
-			return
-		}
-		if err := s.db.UpdatePullRequest(r.Context(), pr.ID, newTitle, newBody); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "could not update pull request")
-			return
-		}
-		pr.Title = newTitle
-		pr.Body = newBody
+	newTitle := pr.Title
+	if body.Title != nil {
+		newTitle = strings.TrimSpace(*body.Title)
+	}
+	newBody := pr.Body
+	if body.Body != nil {
+		newBody = strings.TrimSpace(*body.Body)
+	}
+	updateMeta := body.Title != nil || body.Body != nil
+	if updateMeta && newTitle == "" {
+		writeJSONError(w, http.StatusBadRequest, "title cannot be empty")
+		return
 	}
 
+	var (
+		baseChanged bool
+		newBase     string
+		newBaseSnap string
+	)
 	if body.BaseBranch != nil {
-		newBase := strings.TrimSpace(*body.BaseBranch)
+		newBase = strings.TrimSpace(*body.BaseBranch)
 		if err := store.ValidateRefName(newBase); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid base_branch")
 			return
@@ -466,17 +490,31 @@ func (s *Server) handleAPIPatchPull(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("base branch %q not found", newBase))
 				return
 			}
-			oldBase := pr.BaseBranch
-			if err := s.db.UpdatePullRequestBaseBranch(r.Context(), pr.ID, newBase, baseRef.Snapshot); err != nil {
-				writeJSONError(w, http.StatusConflict, "could not update base branch")
-				return
-			}
-			pr.BaseBranch = newBase
-			pr.BaseSnapshot = baseRef.Snapshot
-			_, _ = s.db.CreatePRComment(r.Context(), pr.ID, u.ID, fmt.Sprintf("Changed base branch from `%s` to `%s`.", oldBase, newBase))
-			if s.compareCache != nil {
-				s.compareCache.Clear()
-			}
+			newBaseSnap = baseRef.Snapshot
+			baseChanged = true
+		}
+	}
+
+	// Validation passed for every supplied field; apply DB writes now.
+	if updateMeta {
+		if err := s.db.UpdatePullRequest(r.Context(), pr.ID, newTitle, newBody); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "could not update pull request")
+			return
+		}
+		pr.Title = newTitle
+		pr.Body = newBody
+	}
+	if baseChanged {
+		oldBase := pr.BaseBranch
+		if err := s.db.UpdatePullRequestBaseBranch(r.Context(), pr.ID, newBase, newBaseSnap); err != nil {
+			writeJSONError(w, http.StatusConflict, "could not update base branch")
+			return
+		}
+		pr.BaseBranch = newBase
+		pr.BaseSnapshot = newBaseSnap
+		_, _ = s.db.CreatePRComment(r.Context(), pr.ID, u.ID, fmt.Sprintf("Changed base branch from `%s` to `%s`.", oldBase, newBase))
+		if s.compareCache != nil {
+			s.compareCache.Clear()
 		}
 	}
 

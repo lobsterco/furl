@@ -273,6 +273,10 @@ func cmdStackSubmit(args []string) error {
 	if err != nil {
 		return err
 	}
+	_, resolvedRemote, ok := lookupRemoteConfig(r, *remote)
+	if !ok {
+		return fmt.Errorf("no Hub remote configured (run `furl remote add origin <hub-url>`)")
+	}
 	if err := confirmAction(yes, fmt.Sprintf("Push %d stacked branch(es) and create/update pull requests?", len(stackNodes))); err != nil {
 		return err
 	}
@@ -299,7 +303,7 @@ func cmdStackSubmit(args []string) error {
 
 	var result stackSubmitResult
 	for _, n := range stackNodes {
-		if err := r.PushBranchTo(ctx, n.Branch, *remote); err != nil {
+		if err := r.PushBranchTo(ctx, n.Branch, resolvedRemote); err != nil {
 			return fmt.Errorf("push %s: %w", n.Branch, err)
 		}
 		var prNum int
