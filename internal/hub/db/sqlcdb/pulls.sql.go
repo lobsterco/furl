@@ -653,6 +653,35 @@ func (q *Queries) ListPRReviews(ctx context.Context, prID string) ([]ListPRRevie
 	return items, nil
 }
 
+const listPullRequestAuthors = `-- name: ListPullRequestAuthors :many
+SELECT DISTINCT u.handle
+FROM pull_requests p
+JOIN users u ON u.id = p.author_id
+WHERE p.repo_id = $1
+ORDER BY u.handle ASC
+LIMIT 100
+`
+
+func (q *Queries) ListPullRequestAuthors(ctx context.Context, repoID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listPullRequestAuthors, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var handle string
+		if err := rows.Scan(&handle); err != nil {
+			return nil, err
+		}
+		items = append(items, handle)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPullRequests = `-- name: ListPullRequests :many
 SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
        coalesce(u.handle, 'deleted') AS author_handle,
@@ -969,6 +998,98 @@ func (q *Queries) RetargetOpenChildPullRequests(ctx context.Context, arg Retarge
 			&i.Title,
 			&i.Body,
 			&i.AuthorID,
+			&i.HeadBranch,
+			&i.BaseBranch,
+			&i.HeadSnapshot,
+			&i.BaseSnapshot,
+			&i.State,
+			&i.MergedSnapshot,
+			&i.MergedBy,
+			&i.MergedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchPullRequests = `-- name: SearchPullRequests :many
+SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
+       coalesce(u.handle, 'deleted') AS author_handle,
+       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
+       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at
+FROM pull_requests p
+LEFT JOIN users u ON u.id = p.author_id
+WHERE p.repo_id = $1::text
+  AND ($2::text = 'all' OR p.state = $2::text)
+  AND ($3::text = '' OR lower(coalesce(u.handle, '')) = lower($3::text))
+  AND (
+    $4::text = ''
+    OR p.title ILIKE $4::text ESCAPE '\'
+    OR p.head_branch ILIKE $4::text ESCAPE '\'
+    OR p.base_branch ILIKE $4::text ESCAPE '\'
+    OR ('@' || coalesce(u.handle, '')) ILIKE $4::text ESCAPE '\'
+    OR ('#' || p.number::text) ILIKE $4::text ESCAPE '\'
+  )
+ORDER BY p.number DESC
+LIMIT 200
+`
+
+type SearchPullRequestsParams struct {
+	RepoID string `json:"repo_id"`
+	State  string `json:"state"`
+	Author string `json:"author"`
+	Q      string `json:"q"`
+}
+
+type SearchPullRequestsRow struct {
+	ID             string             `json:"id"`
+	RepoID         string             `json:"repo_id"`
+	Number         int32              `json:"number"`
+	Title          string             `json:"title"`
+	Body           string             `json:"body"`
+	AuthorID       *string            `json:"author_id"`
+	AuthorHandle   string             `json:"author_handle"`
+	HeadBranch     string             `json:"head_branch"`
+	BaseBranch     string             `json:"base_branch"`
+	HeadSnapshot   string             `json:"head_snapshot"`
+	BaseSnapshot   string             `json:"base_snapshot"`
+	State          string             `json:"state"`
+	MergedSnapshot string             `json:"merged_snapshot"`
+	MergedBy       *string            `json:"merged_by"`
+	MergedAt       pgtype.Timestamptz `json:"merged_at"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+}
+
+func (q *Queries) SearchPullRequests(ctx context.Context, arg SearchPullRequestsParams) ([]SearchPullRequestsRow, error) {
+	rows, err := q.db.Query(ctx, searchPullRequests,
+		arg.RepoID,
+		arg.State,
+		arg.Author,
+		arg.Q,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SearchPullRequestsRow{}
+	for rows.Next() {
+		var i SearchPullRequestsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.Number,
+			&i.Title,
+			&i.Body,
+			&i.AuthorID,
+			&i.AuthorHandle,
 			&i.HeadBranch,
 			&i.BaseBranch,
 			&i.HeadSnapshot,

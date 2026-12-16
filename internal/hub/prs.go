@@ -1731,6 +1731,24 @@ func commentWebhookFields(pr *db.PullRequest, c *db.PRComment, sender string) ma
 
 // --- Pull Request Web Handlers ---
 
+func repoPullsURL(owner, repoName, state, q, author string) string {
+	v := url.Values{}
+	if state != "" {
+		v.Set("state", state)
+	}
+	if q != "" {
+		v.Set("q", q)
+	}
+	if author != "" {
+		v.Set("author", author)
+	}
+	base := fmt.Sprintf("/%s/%s/pulls", url.PathEscape(owner), url.PathEscape(repoName))
+	if enc := v.Encode(); enc != "" {
+		return base + "?" + enc
+	}
+	return base
+}
+
 func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
@@ -1740,7 +1758,15 @@ func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 	if state != "merged" && state != "closed" && state != "all" {
 		state = "open"
 	}
-	prs, _ := s.db.ListPullRequests(r.Context(), rp.ID, state)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	author := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("author")), "@")
+	var prs []db.PullRequest
+	if q != "" || author != "" {
+		prs, _ = s.db.SearchPullRequests(r.Context(), rp.ID, state, q, author)
+	} else {
+		prs, _ = s.db.ListPullRequests(r.Context(), rp.ID, state)
+	}
+	authors, _ := s.db.ListPullRequestAuthors(r.Context(), rp.ID)
 	openCnt, mergedCnt, closedCnt, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	starred := false
 	if u != nil {
@@ -1749,20 +1775,30 @@ func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 	openPRs, _ := s.db.ListPullRequests(r.Context(), rp.ID, "open")
 	stackParents := stackParentByPRNumber(openPRs)
 	s.render(w, r, "pulls.html", map[string]any{
-		"Title":        fmt.Sprintf("Pull Requests · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
-		"Repo":         rp,
-		"Role":         role,
-		"IsAdmin":      role == "admin",
-		"CanWrite":     roleAtLeast(role, "write"),
-		"Starred":      starred,
-		"Pulls":        prs,
-		"StackParents": stackParents,
-		"State":        state,
-		"OpenCount":    openCnt,
-		"MergedCount":  mergedCnt,
-		"ClosedCount":  closedCnt,
-		"Linear":       s.linearConfigForRepo(r.Context(), rp.ID),
-		"ActiveTab":    "pulls",
+		"Title":          fmt.Sprintf("Pull Requests · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
+		"Repo":           rp,
+		"Role":           role,
+		"IsAdmin":        role == "admin",
+		"CanWrite":       roleAtLeast(role, "write"),
+		"Starred":        starred,
+		"Pulls":          prs,
+		"StackParents":   stackParents,
+		"State":          state,
+		"Query":          q,
+		"Author":         author,
+		"Authors":        authors,
+		"OpenURL":        repoPullsURL(rp.OwnerHandle, rp.Name, "open", q, author),
+		"MergedURL":      repoPullsURL(rp.OwnerHandle, rp.Name, "merged", q, author),
+		"ClosedURL":      repoPullsURL(rp.OwnerHandle, rp.Name, "closed", q, author),
+		"AllURL":         repoPullsURL(rp.OwnerHandle, rp.Name, "all", q, author),
+		"ClearQueryURL":  repoPullsURL(rp.OwnerHandle, rp.Name, state, "", author),
+		"ClearAuthorURL": repoPullsURL(rp.OwnerHandle, rp.Name, state, q, ""),
+		"ClearAllURL":    repoPullsURL(rp.OwnerHandle, rp.Name, state, "", ""),
+		"OpenCount":      openCnt,
+		"MergedCount":    mergedCnt,
+		"ClosedCount":    closedCnt,
+		"Linear":         s.linearConfigForRepo(r.Context(), rp.ID),
+		"ActiveTab":      "pulls",
 	})
 }
 

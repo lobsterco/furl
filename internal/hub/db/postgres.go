@@ -1743,6 +1743,43 @@ func (s *Store) ListPullRequests(ctx context.Context, repoID, state string) ([]P
 	return out, nil
 }
 
+// SearchPullRequests filters pull requests in a repository by state ("open",
+// "merged", "closed", or "all"), optional search query q (matching title,
+// #number, branches, or author handle), and optional exact author handle.
+func (s *Store) SearchPullRequests(ctx context.Context, repoID, state, q, author string) ([]PullRequest, error) {
+	if state == "" {
+		state = "all"
+	}
+	author = strings.TrimPrefix(strings.TrimSpace(author), "@")
+	qPattern := ""
+	if trimmed := strings.TrimSpace(q); trimmed != "" {
+		qPattern = escapeLikePattern(trimmed)
+	}
+	rows, err := s.q().SearchPullRequests(ctx, sqlcdb.SearchPullRequestsParams{
+		RepoID: repoID,
+		State:  state,
+		Author: author,
+		Q:      qPattern,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prFromFields(
+			row.ID, row.RepoID, row.Number, row.Title, row.Body,
+			row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+			row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+		))
+	}
+	return out, nil
+}
+
+// ListPullRequestAuthors returns distinct author handles for pull requests in repoID.
+func (s *Store) ListPullRequestAuthors(ctx context.Context, repoID string) ([]string, error) {
+	return s.q().ListPullRequestAuthors(ctx, repoID)
+}
+
 // ListOpenPullRequestsForUser returns open pull requests across repositories
 // the user owns or collaborates on, plus any PRs they authored, newest first.
 func (s *Store) ListOpenPullRequestsForUser(ctx context.Context, userID string, limit int) ([]DashboardPullRequest, error) {

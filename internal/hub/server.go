@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,22 +71,22 @@ type Config struct {
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
 type Server struct {
-	cfg            Config
-	logger         *slog.Logger
-	db             *db.Store
-	managedStore   store.Store
-	mailer         Mailer
-	secretKey      []byte
-	secureCookies  bool
-	adminEmails    map[string]struct{}
-	staticFS       fs.FS
-	staticVersions map[string]string
-	templates      map[string]*template.Template
-	mux            *http.ServeMux
-	shareLimiter   *shareRateLimiter
-	objCache       *byteLRU
-	compareCache   *compareLRU
-	metaCache      *repoMetaLRU
+	cfg           Config
+	logger        *slog.Logger
+	db            *db.Store
+	managedStore  store.Store
+	mailer        Mailer
+	secretKey     []byte
+	secureCookies bool
+	adminEmails   map[string]struct{}
+	staticFS      fs.FS
+	assetVersion  string
+	templates     map[string]*template.Template
+	mux           *http.ServeMux
+	shareLimiter  *shareRateLimiter
+	objCache      *byteLRU
+	compareCache  *compareLRU
+	metaCache     *repoMetaLRU
 
 	loginIPLimiter      *rateLimiter
 	loginIDLimiter      *rateLimiter
@@ -121,21 +122,6 @@ func New(cfg Config) (*Server, error) {
 	if marketingURL == "" {
 		marketingURL = "https://furl.sh"
 	}
-	staticVersions := map[string]string{}
-	if subFS, serr := fs.Sub(staticEmbedFS, "static"); serr == nil {
-		if entries, rerr := fs.ReadDir(subFS, "."); rerr == nil {
-			for _, ent := range entries {
-				if ent.IsDir() {
-					continue
-				}
-				if data, ferr := fs.ReadFile(subFS, ent.Name()); ferr == nil {
-					sum := sha256.Sum256(data)
-					staticVersions[ent.Name()] = hex.EncodeToString(sum[:6])
-				}
-			}
-		}
-	}
-
 	funcs := template.FuncMap{
 		"year":         func() int { return time.Now().UTC().Year() },
 		"marketingURL": func() string { return marketingURL },
@@ -246,13 +232,6 @@ func New(cfg Config) (*Server, error) {
 			}
 			return m[k]
 		},
-		"staticURL": func(name string) string {
-			clean := path.Base(strings.TrimSpace(name))
-			if v, ok := staticVersions[clean]; ok && v != "" {
-				return "/static/" + clean + "?v=" + v
-			}
-			return "/static/" + clean
-		},
 	}
 
 	pageFiles := []string{
@@ -310,6 +289,14 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("hub: static fs: %w", err)
 	}
+	assetHasher := sha256.New()
+	for _, assetName := range []string{"hub.css", "hub.js", "theme.js"} {
+		if b, rerr := fs.ReadFile(staticSub, assetName); rerr == nil {
+			_, _ = assetHasher.Write([]byte(assetName))
+			_, _ = assetHasher.Write(b)
+		}
+	}
+	assetVersion := hex.EncodeToString(assetHasher.Sum(nil)[:6])
 
 	s := &Server{
 		cfg:                 cfg,
@@ -321,7 +308,7 @@ func New(cfg Config) (*Server, error) {
 		secureCookies:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:         adminEmails,
 		staticFS:            staticSub,
-		staticVersions:      staticVersions,
+		assetVersion:        assetVersion,
 		templates:           pages,
 		mux:                 http.NewServeMux(),
 		shareLimiter:        newShareRateLimiter(20, time.Hour),
@@ -656,15 +643,14 @@ func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		w.Header().Set("Content-Type", contentType)
-		ver := s.staticVersions[name]
-		if ver != "" {
-			w.Header().Set("ETag", `"`+ver+`"`)
-		}
-		if ver != "" && r.URL.Query().Get("v") == ver {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("ETag", etag)
+		if strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js") {
+			w.Header().Set("Cache-Control", "public, no-cache")
 		} else {
-			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
 		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	}
@@ -697,6 +683,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 		}
 	}
 	data["BaseURL"] = s.baseURL(r)
+	data["AssetVersion"] = s.assetVersion
 	if _, ok := data["PrivateAlpha"]; !ok {
 		data["PrivateAlpha"] = s.cfg.PrivateAlpha
 	}
@@ -784,7 +771,22 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		myRepos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 		starredRepos, _ := s.db.ListStarredRepos(r.Context(), u.ID)
-		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 20)
+		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 50)
+		prRepoSet := make(map[string]struct{}, len(openPRs))
+		reviewCount, yoursCount := 0, 0
+		for _, pr := range openPRs {
+			prRepoSet[pr.RepoOwner+"/"+pr.RepoName] = struct{}{}
+			if pr.AuthorID == u.ID {
+				yoursCount++
+			} else {
+				reviewCount++
+			}
+		}
+		openPRRepos := make([]string, 0, len(prRepoSet))
+		for name := range prRepoSet {
+			openPRRepos = append(openPRRepos, name)
+		}
+		slices.Sort(openPRRepos)
 		s.render(w, r, "home.html", map[string]any{
 			"Title":         "furl hub",
 			"OGTitle":       "furl hub",
@@ -793,6 +795,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 			"MyRepos":       myRepos,
 			"StarredRepos":  starredRepos,
 			"OpenPRs":       openPRs,
+			"OpenPRRepos":   openPRRepos,
+			"ReviewPRCount": reviewCount,
+			"YoursPRCount":  yoursCount,
 			"InviteOnly":    s.cfg.InviteOnly,
 		})
 		return
