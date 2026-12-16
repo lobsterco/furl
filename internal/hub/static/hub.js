@@ -419,7 +419,10 @@ function copyText(text, btn) {
     var targetID = input.getAttribute('data-filter-list') || '';
     var target = document.getElementById(targetID);
     if (!target) return;
-    input.addEventListener('input', function() {
+    var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-filter-tab-target="' + targetID + '"]'));
+    var activeGroup = target.getAttribute('data-filter-default-group') || 'all';
+
+    function applyFilter() {
       var q = input.value.trim().toLowerCase();
       var items = target.querySelectorAll('[data-filter-item]');
       var visible = 0;
@@ -428,14 +431,32 @@ function copyText(text, btn) {
         if (item.dataset.filterDisplay === undefined) {
           item.dataset.filterDisplay = item.style.display || '';
         }
+        var group = item.getAttribute('data-filter-group') || '';
+        var groupMatch = activeGroup === 'all' || group === activeGroup;
         var text = (item.getAttribute('data-filter-text') || item.textContent || '').toLowerCase();
-        var match = !q || text.indexOf(q) !== -1;
+        var textMatch = !q || text.indexOf(q) !== -1;
+        var match = groupMatch && textMatch;
         item.style.display = match ? item.dataset.filterDisplay : 'none';
         if (match) visible++;
       }
       var empty = document.getElementById(targetID + '-empty');
       if (empty) empty.hidden = visible > 0 || items.length === 0;
+    }
+
+    tabs.forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        activeGroup = btn.getAttribute('data-filter-tab') || 'all';
+        tabs.forEach(function(b) {
+          var isSel = b === btn;
+          b.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+          b.classList.toggle('is-active', isSel);
+        });
+        applyFilter();
+      });
     });
+
+    input.addEventListener('input', applyFilter);
+    applyFilter();
   });
 })();
 (function() {
