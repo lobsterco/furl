@@ -241,6 +241,10 @@ func cmdPr(args []string) error {
 			return cmdPrView(rest)
 		case "comment":
 			return cmdPrComment(rest)
+		case "review":
+			return cmdPrReview(rest)
+		case "reviews":
+			return cmdPrReviews(rest)
 		case "merge":
 			return cmdPrMerge(rest)
 		case "close":
@@ -249,7 +253,7 @@ func cmdPr(args []string) error {
 			return cmdPrReopen(rest)
 		default:
 			printCommandHelpTo(os.Stderr, "pr")
-			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, view, comment, merge, close, or reopen)", sub)
+			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, view, comment, review, reviews, merge, close, or reopen)", sub)
 		}
 	}
 	return cmdPrList(args)
@@ -485,6 +489,147 @@ func cmdPrComment(args []string) error {
 		return printJSONData(data)
 	}
 	fmt.Printf("commented on pull request #%d\n", num)
+	return nil
+}
+
+func cmdPrReview(args []string) error {
+	fs := newFlagSet("pr review")
+	var approve, requestChanges, comment bool
+	boolFlag(fs, &approve, "", "approve", false, "approve the pull request")
+	boolFlag(fs, &requestChanges, "", "request-changes", false, "request changes on the pull request")
+	boolFlag(fs, &comment, "", "comment", false, "leave a review comment")
+	var message string
+	stringFlag(fs, &message, "m", "message", "", "review body/message")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("pr review requires <number>")
+	}
+	num, err := parsePRNumber(pos[0])
+	if err != nil {
+		return err
+	}
+	choices := 0
+	state := ""
+	if approve {
+		choices++
+		state = "approved"
+	}
+	if requestChanges {
+		choices++
+		state = "changes_requested"
+	}
+	if comment {
+		choices++
+		state = "commented"
+	}
+	if choices != 1 {
+		return fmt.Errorf("pr review requires exactly one of --approve, --request-changes, or --comment")
+	}
+	body := strings.TrimSpace(message)
+	if state == "commented" && body == "" {
+		return fmt.Errorf("pr review --comment requires -m/--message body")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	client, err := resolvePRClient(r, *remote)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodPost, fmt.Sprintf("/pulls/%d/reviews", num), map[string]string{
+		"state": state,
+		"body":  body,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	switch state {
+	case "approved":
+		fmt.Printf("approved pull request #%d\n", num)
+	case "changes_requested":
+		fmt.Printf("requested changes on pull request #%d\n", num)
+	default:
+		fmt.Printf("commented on pull request #%d\n", num)
+	}
+	return nil
+}
+
+type prReviewRecord struct {
+	ID           string    `json:"id"`
+	Reviewer     string    `json:"reviewer"`
+	State        string    `json:"state"`
+	Body         string    `json:"body"`
+	SnapshotHash string    `json:"snapshot_hash,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func cmdPrReviews(args []string) error {
+	fs := newFlagSet("pr reviews")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("pr reviews requires <number>")
+	}
+	num, err := parsePRNumber(pos[0])
+	if err != nil {
+		return err
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	client, err := resolvePRClient(r, *remote)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodGet, fmt.Sprintf("/pulls/%d/reviews", num), nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Reviews []prReviewRecord `json:"reviews"`
+		Summary struct {
+			ApprovedCount         int `json:"approved_count"`
+			ChangesRequestedCount int `json:"changes_requested_count"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if len(out.Reviews) == 0 {
+		fmt.Printf("no reviews for pull request #%d\n", num)
+		return nil
+	}
+	for _, rev := range out.Reviews {
+		reviewer := rev.Reviewer
+		if reviewer == "" {
+			reviewer = "unknown"
+		}
+		line := fmt.Sprintf("- %s by %s", rev.State, reviewer)
+		if strings.TrimSpace(rev.Body) != "" {
+			line += ": " + strings.TrimSpace(rev.Body)
+		}
+		fmt.Println(line)
+	}
+	fmt.Printf("summary: %d approved, %d changes requested\n", out.Summary.ApprovedCount, out.Summary.ChangesRequestedCount)
 	return nil
 }
 
