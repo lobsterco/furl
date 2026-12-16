@@ -7,7 +7,7 @@
         We sent a verification link{{if .Email}} to <strong>{{.Email}}</strong>{{end}}. Click the link inside to activate your account and sign in.
       </div>
       <p class="muted" style="font-size:13px;margin:0 0 14px;">Didn't get it? Check spam or request another link below:</p>
-      <form method="POST" action="/verify-email/resend" style="display:flex;gap:8px;">
+      <form hx-boost="false" method="POST" action="/verify-email/resend" style="display:flex;gap:8px;">
         <input name="email" type="email" value="{{.Email}}" placeholder="you@example.com" required />
         <button type="submit" class="btn btn-accent btn-sm" style="flex-shrink:0;">Resend</button>
       </form>
@@ -20,7 +20,7 @@
       <p class="muted" style="margin:0 0 18px;font-size:14px;">
         Click below to verify <strong>{{.Email}}</strong> and sign in to hub.furl.sh.
       </p>
-      <form method="POST" action="/verify-email">
+      <form hx-boost="false" method="POST" action="/verify-email">
         <input type="hidden" name="token" value="{{.Token}}" />
         <button type="submit" class="btn btn-primary" style="width:100%;">Verify &amp; Sign in →</button>
       </form>

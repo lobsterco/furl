@@ -139,6 +139,13 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 			},
 		},
 		{
+			path: "/static/htmx.min.js",
+			contains: []string{
+				`var htmx=`,
+				`htmx:beforeSwap`,
+			},
+		},
+		{
 			path: "/static/hub.js",
 			contains: []string{
 				`function furlConfirm(`,
@@ -148,6 +155,8 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 				`fuzzy-open`,
 				`theme-toggle`,
 				`nav-toggle`,
+				`furlPageSignal`,
+				`htmx:beforeSwap`,
 			},
 		},
 	} {
@@ -185,20 +194,48 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 	_, html := getCSPTestBody(t, client, ts.URL+"/login")
 	for _, want := range []string{
 		`<script src="/static/theme.js?v=`,
+		`<script src="/static/htmx.min.js?v=`,
 		`<script src="/static/hub.js?v=`,
+		`<meta name="htmx-config"`,
+		`"allowEval":false`,
+		`"selfRequestsOnly":true`,
+		`<main id="hub-main" hx-boost="true"`,
+		`hx-target="#hub-main"`,
+		`hx-select="#hub-main"`,
+		`hx-swap="outerHTML show:window:top"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /login missing %q", want)
 		}
 	}
 	tags := scriptTagRE.FindAllString(html, -1)
-	if len(tags) != 2 {
-		t.Fatalf("GET /login script tags = %v, want exactly 2 external scripts", tags)
+	if len(tags) != 3 {
+		t.Fatalf("GET /login script tags = %v, want exactly 3 external scripts", tags)
 	}
 	for _, tag := range tags {
 		if !strings.Contains(tag, `src="/static/`) {
 			t.Fatalf("GET /login contains inline script tag %q", tag)
 		}
+	}
+}
+
+func TestHubMainBoostAndRawOptOut(t *testing.T) {
+	ts := newCSPSeededServer(t)
+	resp, html := getCSPTestBody(t, ts.Client(), ts.URL+"/taylor/csp-raw/blob/main/note.txt")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET blob page = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`<main id="hub-main" hx-boost="true"`,
+		`id="hub-nav-progress"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("GET blob page missing %q", want)
+		}
+	}
+	rawRE := regexp.MustCompile(`<a\b[^>]*href="/taylor/csp-raw/raw/main/note\.txt"[^>]*hx-boost="false"`)
+	if !rawRE.MatchString(html) {
+		t.Fatalf("GET blob page raw link missing hx-boost=\"false\": %s", html)
 	}
 }
 

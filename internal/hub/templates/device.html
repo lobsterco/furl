@@ -14,7 +14,7 @@
         <div class="mono" style="font-size:26px;font-weight:800;letter-spacing:0.14em;text-align:center;padding:14px 16px;margin-bottom:18px;border-radius:12px;background:var(--yellow);border:2px solid var(--navy);box-shadow:3px 3px 0 var(--navy);">
           {{.Code}}
         </div>
-        <form method="POST" action="/device">
+        <form hx-boost="false" method="POST" action="/device">
           <input type="hidden" name="code" value="{{.Code}}" />
           <button type="submit" class="btn btn-primary" style="width:100%;" autofocus>Confirm &amp; Authorize CLI →</button>
         </form>
@@ -22,7 +22,7 @@
         <p class="muted" style="margin:0 0 16px;font-size:13.5px;">
           Enter the code displayed by <code>furl hub login</code> to grant CLI access for <strong>@{{.User.Handle}}</strong>.
         </p>
-        <form method="POST" action="/device">
+        <form hx-boost="false" method="POST" action="/device">
           <div class="form-row">
             <label class="field-label" for="code">Device Code</label>
             <input id="code" name="code" type="text" class="mono" value="{{.Code}}" placeholder="ABCD-EFGH" style="font-size:20px;letter-spacing:0.12em;text-align:center;text-transform:uppercase;" required autofocus />

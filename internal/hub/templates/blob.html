@@ -130,9 +130,9 @@
         <a href="{{.PermalinkURL}}" class="btn btn-sm" title="Snapshot-pinned immutable permalink">Permalink ({{shortHash .Snapshot}})</a>
       {{end}}
       {{if .View.RawInline}}
-        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Open raw file in browser">Raw</a>
+        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Open raw file in browser" hx-boost="false">Raw</a>
       {{else}}
-        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Download raw file">Download</a>
+        <a href="{{.RawURL}}" class="btn btn-sm btn-accent" title="Download raw file" hx-boost="false">Download</a>
       {{end}}
     {{end}}
   </div>
@@ -438,7 +438,7 @@
       </div>
     {{else}}
       <div style="padding:24px;text-align:center;" class="muted">
-        In-browser PDF preview is unavailable for this file — run <code>furl fetch {{.Entry.Path}}</code> or <a href="{{.RawURL}}?download=1" style="text-decoration:underline;font-weight:700;">download file</a>.
+        In-browser PDF preview is unavailable for this file — run <code>furl fetch {{.Entry.Path}}</code> or <a href="{{.RawURL}}?download=1" style="text-decoration:underline;font-weight:700;" hx-boost="false">download file</a>.
       </div>
     {{end}}
     {{if and .View.PDFReady .View.Lines}}
@@ -561,12 +561,23 @@
     <div style="padding:24px;text-align:center;">
       <p style="font-weight:700;margin:0 0 8px;">Binary blob ({{formatBytes .Entry.Size}})</p>
       <p class="muted" style="margin:0 0 14px;font-size:13px;">BLAKE3 Merkle digest: <code>{{.Entry.FileHash}}</code></p>
-      <a href="{{.RawURL}}" class="btn btn-primary btn-sm">Download file</a>
+      <a href="{{.RawURL}}" class="btn btn-primary btn-sm" hx-boost="false">Download file</a>
     </div>
   {{end}}
 </div>
 
 <script>
+  var pageSig = window.furlPageSignal
+    ? window.furlPageSignal()
+    : (function() {
+        if (window.__furlPageAC && typeof window.__furlPageAC.abort === 'function') {
+          try { window.__furlPageAC.abort(); } catch (e) {}
+        }
+        var ac = typeof AbortController === 'function' ? new AbortController() : null;
+        window.__furlPageAC = ac;
+        return ac ? ac.signal : undefined;
+      })();
+
   function switchBlobPane(showId, hideId, btn) {
     var s = document.getElementById(showId);
     var h = document.getElementById(hideId);
@@ -878,7 +889,7 @@
       var n = parseInt(tr.dataset[key], 10);
       if (!n) return;
       applyBlobHighlight(_blobSel.kind, _blobSel.tbl, Math.min(_blobSel.anchor, n), Math.max(_blobSel.anchor, n), { showBar: false, updateHistory: false });
-    });
+    }, { signal: pageSig });
 
     window.addEventListener('mouseup', function() {
       if (!_blobSel.dragging) return;
@@ -886,7 +897,7 @@
       if (_blobSel.kind && _blobSel.tbl && _blobSel.start && _blobSel.end) {
         applyBlobHighlight(_blobSel.kind, _blobSel.tbl, _blobSel.start, _blobSel.end, { showBar: true, updateHistory: true });
       }
-    });
+    }, { signal: pageSig });
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape' && _blobSel.start) {
@@ -894,7 +905,7 @@
         if (ff && !ff.hidden) return;
         clearBlobSelection(true);
       }
-    });
+    }, { signal: pageSig });
 
     function syncFromHash(scroll) {
       var rng = parseBlobAnchorHash(window.location.hash);
@@ -922,7 +933,7 @@
     }
 
     syncFromHash(true);
-    window.addEventListener('hashchange', function() { syncFromHash(true); });
+    window.addEventListener('hashchange', function() { syncFromHash(true); }, { signal: pageSig });
   })();
 
   {{if .View.DuckDBEnabled}}

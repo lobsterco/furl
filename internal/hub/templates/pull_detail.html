@@ -296,7 +296,7 @@
               {{if $canEditCmt}}
                 <div id="cmt-actions-{{.ID}}" style="display:flex;gap:6px;align-items:center;">
                   <button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;" onclick="toggleCommentEdit('{{.ID}}', true)">Edit</button>
-                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirmCommentFormDelete(event, this)">
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirmCommentFormDelete(event, this)" hx-boost="false">
                     <button type="submit" class="btn btn-sm btn-del-subtle" style="padding:3px 9px;font-size:11.5px;">Delete</button>
                   </form>
                 </div>
@@ -393,7 +393,7 @@
       </h2>
       {{if and .PinnedSnapshot (not .PinnedScopeAll)}}
         <span class="pill pill-yellow">{{shortHash .PinnedSnapshot}}</span>
-        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" data-commit-swap="1" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;">× All commits</a>
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" hx-get="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" hx-target="#pr-files-section" hx-select="#pr-files-section" hx-swap="outerHTML" hx-push-url="true" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;">× All commits</a>
       {{else}}
         <span class="muted" style="font-size:12px;">Drag lines or rows to comment.</span>
       {{end}}
@@ -414,7 +414,7 @@
           <div class="pr-commit-popover card-flat">
             <div class="pr-commit-popover-head">
               <span class="mono" style="font-weight:800;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;">Filter diff by commit</span>
-              <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" data-commit-swap="1" class="mono {{if or (not .PinnedSnapshot) .PinnedScopeAll}}pr-commits-all-active{{else}}muted{{end}}" style="font-size:11.5px;font-weight:700;">
+              <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" hx-get="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" hx-target="#pr-files-section" hx-select="#pr-files-section" hx-swap="outerHTML" hx-push-url="true" class="mono {{if or (not .PinnedSnapshot) .PinnedScopeAll}}pr-commits-all-active{{else}}muted{{end}}" style="font-size:11.5px;font-weight:700;">
                 All commits ({{len .Compare.Commits}})
               </a>
             </div>
@@ -422,14 +422,14 @@
               {{range .Compare.Commits}}
                 <div class="pr-commit-row {{if and (eq .Hash $.PinnedSnapshot) (not $.PinnedScopeAll)}}active-commit{{end}}">
                   <div class="pr-commit-main">
-                    <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" data-commit-swap="1" class="mono pr-commit-hash" title="Filter diff to this commit">{{.ShortHash}}</a>
+                    <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" hx-get="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" hx-target="#pr-files-section" hx-select="#pr-files-section" hx-swap="outerHTML" hx-push-url="true" class="mono pr-commit-hash" title="Filter diff to this commit">{{.ShortHash}}</a>
                     {{if .Signed}}<span class="pill pill-teal" style="font-size:10px;padding:0 6px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="font-size:10px;padding:0 6px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
                     {{if .IsSyncMerge}}<span class="pill pill-sync commit-sync-badge" style="font-size:10px;padding:0 6px;" title="Sync merge from parent branch">sync</span>{{end}}
                     {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="font-size:10px;padding:0 6px;" title="Tag {{.}}">🏷 {{.}}</a>{{end}}
                     {{if $.Linear}}
                       <span class="pr-commit-subj">{{autolinkText .Subject $.Linear}}</span>
                     {{else}}
-                      <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" data-commit-swap="1" class="pr-commit-subj">{{.Subject}}</a>
+                      <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" hx-get="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" hx-target="#pr-files-section" hx-select="#pr-files-section" hx-swap="outerHTML" hx-push-url="true" class="pr-commit-subj">{{.Subject}}</a>
                     {{end}}
                   </div>
                   <div class="pr-commit-meta">
@@ -714,7 +714,7 @@
     <button type="button" id="cm-copy-btn" class="btn btn-sm">Copy full hash</button>
     <div style="display:flex;gap:8px;align-items:center;">
       <a id="cm-tree-link" href="#" class="btn btn-sm">Browse tree</a>
-      <a id="cm-filter-link" href="#" data-commit-swap="1" class="btn btn-primary btn-sm">Filter PR to this commit</a>
+      <a id="cm-filter-link" href="#" hx-get="#" hx-target="#pr-files-section" hx-select="#pr-files-section" hx-swap="outerHTML" hx-push-url="true" class="btn btn-primary btn-sm">Filter PR to this commit</a>
     </div>
   </div>
 </dialog>
@@ -821,6 +821,16 @@
   var PR_COMMENTS_URL = '/{{pathEscape .Repo.OwnerHandle}}/{{pathEscape .Repo.Name}}/pull/{{.PR.Number}}/comments';
   var diffSel = null; // { kind: 'line'|'row', slug, path, side, anchor, start, end }
   var isDraggingDiff = false;
+  var pageSig = window.furlPageSignal
+    ? window.furlPageSignal()
+    : (function() {
+        if (window.__furlPageAC && typeof window.__furlPageAC.abort === 'function') {
+          try { window.__furlPageAC.abort(); } catch (e) {}
+        }
+        var ac = typeof AbortController === 'function' ? new AbortController() : null;
+        window.__furlPageAC = ac;
+        return ac ? ac.signal : undefined;
+      })();
 
   function copyPermalink(pathAndHash, btn) {
     var full = window.location.origin + pathAndHash;
@@ -872,13 +882,13 @@
     if (dd && dd.open && !dd.contains(e.target)) {
       dd.open = false;
     }
-  });
+  }, { signal: pageSig });
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
       var dd = document.getElementById('pr-commits-dropdown');
       if (dd && dd.open) dd.open = false;
     }
-  });
+  }, { signal: pageSig });
 
   function filterDiffFileTree(q) {
     var term = (q || '').trim().toLowerCase();
@@ -912,105 +922,63 @@
   }
   bindDiffFileToggles();
 
-  var prSwapSeq = 0;
-  var prSwapAbort = null;
-  var prCurrentFilesURL = window.location.pathname + window.location.search;
+  var prFilesSwapBefore = { treeHidden: false };
 
-  function swapPRFilesSection(url, pushHistory) {
-    var parsed;
-    try {
-      parsed = new URL(url, window.location.origin);
-    } catch (_) {
-      return;
+  function setCommitFilterLink(url) {
+    var old = document.getElementById('cm-filter-link');
+    if (!old) return;
+    var link = old.cloneNode(true);
+    link.setAttribute('href', url || '#');
+    link.setAttribute('hx-get', url || '#');
+    old.parentNode.replaceChild(link, old);
+    if (window.htmx && typeof window.htmx.process === 'function') {
+      window.htmx.process(link);
     }
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== window.location.origin) {
-      return;
-    }
-    var safeURL = parsed.pathname + parsed.search;
-    var sec = document.getElementById('pr-files-section');
-    if (!sec || !window.fetch || !window.DOMParser) {
-      window.location.href = safeURL;
-      return;
-    }
+  }
+
+  document.body.addEventListener('htmx:beforeSwap', function(evt) {
+    var target = evt.detail && evt.detail.target;
+    if (!target || target.id !== 'pr-files-section') return;
+    var ws = document.getElementById('diff-workspace');
+    prFilesSwapBefore.treeHidden = !!(ws && ws.classList.contains('tree-hidden'));
     var dd = document.getElementById('pr-commits-dropdown');
     if (dd) dd.open = false;
     var cm = document.getElementById('commit-info-modal');
     if (cm && cm.open && typeof cm.close === 'function') cm.close();
-    if (prSwapAbort && typeof prSwapAbort.abort === 'function') {
-      prSwapAbort.abort();
-    }
-    prSwapAbort = typeof AbortController === 'function' ? new AbortController() : null;
-    var seq = ++prSwapSeq;
-    var wsPrev = document.getElementById('diff-workspace');
-    var wasTreeHidden = !!(wsPrev && wsPrev.classList.contains('tree-hidden'));
-    sec.style.opacity = '0.55';
-    sec.style.transition = 'opacity 0.12s ease';
-    var fetchOpts = { credentials: 'same-origin', headers: { 'Accept': 'text/html' } };
-    if (prSwapAbort) fetchOpts.signal = prSwapAbort.signal;
-    fetch(safeURL, fetchOpts)
-      .then(function(res) {
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.text();
-      })
-      .then(function(html) {
-        if (seq !== prSwapSeq) return;
-        var doc = new DOMParser().parseFromString(html, 'text/html');
-        var next = doc.getElementById('pr-files-section');
-        var curSec = document.getElementById('pr-files-section');
-        if (!next || !curSec) {
-          window.location.href = safeURL;
-          return;
-        }
-        diffSel = null;
-        isDraggingDiff = false;
-        curSec.replaceWith(next);
-        prCurrentFilesURL = safeURL;
-        if (next.dataset.permalinkBase) {
-          PR_PERMALINK_BASE = next.dataset.permalinkBase;
-        }
-        var tpl = document.getElementById('inline-cmt-template');
-        if (tpl && tpl.content) {
-          if (next.dataset.activeDiffSnap) {
-            var snapInput = tpl.content.querySelector('input[name="snapshot_hash"]');
-            if (snapInput) snapInput.value = next.dataset.activeDiffSnap;
-          }
-          var retInput = tpl.content.querySelector('input[name="return_to"]');
-          if (retInput) retInput.value = safeURL;
-        }
-        if (wasTreeHidden) {
-          var wsNext = document.getElementById('diff-workspace');
-          if (wsNext) wsNext.classList.add('tree-hidden');
-          syncDiffTreeToggleBtn(true);
-        }
-        bindDiffFileToggles();
-        if (pushHistory && window.history && window.history.pushState) {
-          window.history.pushState({ prFilesURL: safeURL }, '', safeURL);
-        }
-      })
-      .catch(function(err) {
-        if (err && err.name === 'AbortError') return;
-        if (seq !== prSwapSeq) return;
-        window.location.href = safeURL;
-      });
-  }
+    diffSel = null;
+    isDraggingDiff = false;
+  }, { signal: pageSig });
 
-  document.addEventListener('click', function(e) {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var link = e.target && e.target.closest ? e.target.closest('a[data-commit-swap="1"]') : null;
-    if (!link) return;
-    var href = link.getAttribute('href');
-    if (!href || href === '#') return;
-    e.preventDefault();
-    swapPRFilesSection(href, true);
-  });
-
-  window.addEventListener('popstate', function() {
-    var nextURL = window.location.pathname + window.location.search;
-    if (nextURL === prCurrentFilesURL) return;
-    if (document.getElementById('pr-files-section')) {
-      swapPRFilesSection(nextURL, false);
+  document.body.addEventListener('htmx:afterSwap', function(evt) {
+    var target = evt.detail && evt.detail.target;
+    if (!target || target.id !== 'pr-files-section') return;
+    var next = document.getElementById('pr-files-section');
+    if (!next) return;
+    if (next.dataset.permalinkBase) {
+      PR_PERMALINK_BASE = next.dataset.permalinkBase;
     }
-  });
+    var tpl = document.getElementById('inline-cmt-template');
+    if (tpl && tpl.content) {
+      if (next.dataset.activeDiffSnap) {
+        var snapInput = tpl.content.querySelector('input[name="snapshot_hash"]');
+        if (snapInput) snapInput.value = next.dataset.activeDiffSnap;
+      }
+      var retInput = tpl.content.querySelector('input[name="return_to"]');
+      if (retInput) retInput.value = window.location.pathname + window.location.search;
+    }
+    bindDiffFileToggles();
+  }, { signal: pageSig });
+
+  document.body.addEventListener('htmx:afterSettle', function(evt) {
+    var target = evt.detail && evt.detail.target;
+    if (!target || target.id !== 'pr-files-section') return;
+    if (prFilesSwapBefore.treeHidden) {
+      var wsNext = document.getElementById('diff-workspace');
+      if (wsNext) wsNext.classList.add('tree-hidden');
+      syncDiffTreeToggleBtn(true);
+    }
+    prFilesSwapBefore.treeHidden = false;
+  }, { signal: pageSig });
 
   function openReviewModal() {
     var dlg = document.getElementById('submit-review-modal');
@@ -1047,7 +1015,7 @@
     document.getElementById('cm-body-wrap').style.display = body ? 'block' : 'none';
     document.getElementById('cm-no-body').style.display = body ? 'none' : 'block';
     document.getElementById('cm-tree-link').href = btn.dataset.treeUrl || '#';
-    document.getElementById('cm-filter-link').href = btn.dataset.filterUrl || '#';
+    setCommitFilterLink(btn.dataset.filterUrl || '#');
     var copyBtn = document.getElementById('cm-copy-btn');
     copyBtn.onclick = function() { copyText(hash, copyBtn); };
     dlg.showModal();
@@ -1261,7 +1229,7 @@
     } else if (diffSel.kind === 'row') {
       applyRowSelection(diffSel.slug, diffSel.path, diffSel.anchor, diffSel.start, diffSel.end, true, true);
     }
-  });
+  }, { signal: pageSig });
 
   function applyVisualLineSelection(slug, path, secKey, secTitle, anchorIdx, endIdx, anchorSide, endSide, showBar, updateHash) {
     secKey = secKey || '';
@@ -2041,7 +2009,7 @@
 
     window._applyDiffHash = applyDiffHash;
     applyDiffHash(window.location.hash, true);
-    window.addEventListener('hashchange', function() { applyDiffHash(window.location.hash, false); });
+    window.addEventListener('hashchange', function() { applyDiffHash(window.location.hash, false); }, { signal: pageSig });
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape' && diffSel) {
@@ -2055,7 +2023,7 @@
         e.preventDefault();
         window.history.replaceState(null, '', PR_PERMALINK_BASE + window.location.hash);
       }
-    });
+    }, { signal: pageSig });
   })();
 </script>
 {{end}}

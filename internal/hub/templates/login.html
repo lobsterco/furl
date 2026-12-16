@@ -11,7 +11,7 @@
         <div class="muted" style="font-size:12px;margin-bottom:8px;">One-click existing local accounts:</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;">
           {{range .DevUsers}}
-            <form method="POST" action="/auth/dev-login" style="margin:0;">
+            <form hx-boost="false" method="POST" action="/auth/dev-login" style="margin:0;">
               <input type="hidden" name="next" value="{{$.Next}}" />
               <input type="hidden" name="handle" value="{{.Handle}}" />
               <button type="submit" class="btn btn-sm {{if .IsAdmin}}btn-accent{{end}}" style="padding:5px 10px;font-size:12px;">
@@ -22,7 +22,7 @@
         </div>
       {{end}}
 
-      <form method="POST" action="/auth/dev-login" style="border-top:1px dashed rgba(20,33,61,0.22);padding-top:12px;">
+      <form hx-boost="false" method="POST" action="/auth/dev-login" style="border-top:1px dashed rgba(20,33,61,0.22);padding-top:12px;">
         <input type="hidden" name="next" value="{{.Next}}" />
         <div class="muted" style="font-size:12px;margin-bottom:8px;">Or create / sign into any dev account on the fly (leave blank for random):</div>
         <div class="grid-2" style="gap:8px;margin-bottom:10px;">
@@ -47,20 +47,20 @@
     {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
     {{if .NeedsVerifyEmail}}
-      <form method="POST" action="/verify-email/resend" style="margin-bottom:16px;">
+      <form hx-boost="false" method="POST" action="/verify-email/resend" style="margin-bottom:16px;">
         <input type="hidden" name="email" value="{{.NeedsVerifyEmail}}" />
         <button type="submit" class="btn btn-accent btn-sm" style="width:100%;">Resend verification email to {{.NeedsVerifyEmail}}</button>
       </form>
     {{end}}
 
     {{if .GitHubEnabled}}
-      <a href="/auth/github{{if .Next}}?next={{.Next}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;">
+      <a href="/auth/github{{if .Next}}?next={{.Next}}{{end}}" hx-boost="false" class="btn btn-dark" style="width:100%;margin-bottom:16px;">
         Continue with GitHub
       </a>
       <div style="text-align:center;font-size:12px;margin-bottom:16px;" class="muted mono">— or sign in with password —</div>
     {{end}}
 
-    <form method="POST" action="/login">
+    <form hx-boost="false" method="POST" action="/login">
       <input type="hidden" name="next" value="{{.Next}}" />
       <div class="form-row">
         <label class="field-label" for="username">Username or Email</label>
@@ -78,7 +78,7 @@
 
     <div style="margin-top:18px;padding-top:16px;border-top:1px dashed rgba(20,33,61,0.2);">
       <div class="muted mono" style="font-size:11.5px;text-align:center;margin-bottom:10px;">— or email me a magic sign-in link —</div>
-      <form method="POST" action="/auth/magic/request" style="display:flex;gap:8px;">
+      <form hx-boost="false" method="POST" action="/auth/magic/request" style="display:flex;gap:8px;">
         <input name="email" type="email" placeholder="you@example.com" autocomplete="email" required />
         <button type="submit" class="btn btn-accent btn-sm" style="flex-shrink:0;">Send link</button>
       </form>

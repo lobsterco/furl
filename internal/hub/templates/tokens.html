@@ -57,7 +57,7 @@
         <p style="margin:0;font-size:14px;">Linked to GitHub <strong>@{{.User.GitHubLogin}}</strong>.</p>
       {{else}}
         <p class="muted" style="margin:0 0 12px;font-size:13.5px;">Link your GitHub account for 1-click sign-in alongside your password.</p>
-        <a href="/auth/github" class="btn btn-dark btn-sm">Link GitHub Account</a>
+        <a href="/auth/github" class="btn btn-dark btn-sm" hx-boost="false">Link GitHub Account</a>
       {{end}}
     </div>
   {{end}}

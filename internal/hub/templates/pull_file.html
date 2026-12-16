@@ -3,14 +3,15 @@
 
 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-    <a href="{{.PRBackURL}}" class="btn btn-sm">← PR #{{.PR.Number}}</a>
+    <a href="{{.PRBackURL}}" class="btn btn-sm">← PR #{{.PR.Number}}{{if and .PinnedSnapshot (not .PinnedScopeAll)}} ({{shortHash .PinnedSnapshot}}){{end}}</a>
     <span class="muted mono" style="font-size:13px;">{{.PR.Title}}</span>
   </div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
     {{if .ActiveDiffSnap}}
       <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink('{{.PermalinkPath}}', this)">Permalink</button>
       {{if ne .File.Status "deleted"}}
-        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/raw/{{.ActiveDiffSnap}}/{{pathSegments .File.Path}}" class="btn btn-sm">Raw</a>
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/raw/{{.ActiveDiffSnap}}/{{pathSegments .File.Path}}" class="btn btn-sm" hx-boost="false">Raw</a>
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/blob/{{.ActiveDiffSnap}}/{{pathSegments .File.Path}}" class="btn btn-sm">View blob</a>
       {{end}}
     {{end}}
   </div>
@@ -258,6 +259,16 @@
   var PR_COMMENTS_URL = '/{{pathEscape .Repo.OwnerHandle}}/{{pathEscape .Repo.Name}}/pull/{{.PR.Number}}/comments';
   var diffSel = null;
   var isDraggingDiff = false;
+  var pageSig = window.furlPageSignal
+    ? window.furlPageSignal()
+    : (function() {
+        if (window.__furlPageAC && typeof window.__furlPageAC.abort === 'function') {
+          try { window.__furlPageAC.abort(); } catch (e) {}
+        }
+        var ac = typeof AbortController === 'function' ? new AbortController() : null;
+        window.__furlPageAC = ac;
+        return ac ? ac.signal : undefined;
+      })();
 
   function copyPermalink(pathAndHash, btn) {
     var full = window.location.origin + pathAndHash;
@@ -453,7 +464,7 @@
     } else if (diffSel.kind === 'row') {
       applyRowSelection(diffSel.slug, diffSel.path, diffSel.anchor, diffSel.start, diffSel.end, true, true);
     }
-  });
+  }, { signal: pageSig });
 
   function applyVisualLineSelection(slug, path, secKey, secTitle, anchorIdx, endIdx, anchorSide, endSide, showBar, updateHash) {
     secKey = secKey || '';
@@ -986,7 +997,7 @@
         e.preventDefault();
         window.history.replaceState(null, '', PR_PERMALINK_BASE + window.location.hash);
       }
-    });
+    }, { signal: pageSig });
   })();
 </script>
 {{end}}

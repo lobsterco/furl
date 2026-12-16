@@ -299,7 +299,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("hub: static fs: %w", err)
 	}
 	assetHasher := sha256.New()
-	for _, assetName := range []string{"hub.css", "hub.js", "theme.js"} {
+	for _, assetName := range []string{"hub.css", "hub.js", "htmx.min.js", "theme.js"} {
 		if b, rerr := fs.ReadFile(staticSub, assetName); rerr == nil {
 			_, _ = assetHasher.Write([]byte(assetName))
 			_, _ = assetHasher.Write(b)
@@ -630,7 +630,7 @@ func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "hub.css":
 		ct = "text/css; charset=utf-8"
-	case "theme.js", "hub.js":
+	case "theme.js", "hub.js", "htmx.min.js":
 		ct = "text/javascript; charset=utf-8"
 	case "favicon.svg":
 		ct = "image/svg+xml"

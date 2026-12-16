@@ -152,7 +152,7 @@
                     {{end}}
                   </form>
                   <form method="POST" action="/admin/users/{{.ID}}/delete" style="display:inline;margin:0;"
-                    onsubmit="event.preventDefault(); var form = this; furlConfirm({ title: 'Delete @{{.Handle}}?', message: 'This permanently deletes @{{.Handle}}, their sessions, API tokens, and any repositories they own. This cannot be undone.', confirmLabel: 'Delete user', danger: true }).then(function(ok) { if (ok) form.submit(); });">
+                    onsubmit="event.preventDefault(); var form = this; furlConfirm({ title: 'Delete @{{.Handle}}?', message: 'This permanently deletes @{{.Handle}}, their sessions, API tokens, and any repositories they own. This cannot be undone.', confirmLabel: 'Delete user', danger: true }).then(function(ok) { if (ok) form.submit(); });" hx-boost="false">
                     <button type="submit" class="btn btn-sm btn-danger">Delete</button>
                   </form>
                 </div>
