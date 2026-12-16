@@ -273,40 +273,35 @@
   </section>
 
   <section class="card">
-    <h2 class="display" style="margin:0 0 14px;font-size:20px;">Branches</h2>
-    {{if .Branches}}
-      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/branches/create" style="display:flex;gap:8px;margin-bottom:14px;">
-        <input name="name" type="text" class="mono" placeholder="new-branch" required />
-        <select name="from" class="mono" style="width:140px;">
-          {{range .Branches}}<option value="{{.Name}}">from {{.Name}}</option>{{end}}
-        </select>
-        <button type="submit" class="btn btn-accent btn-sm">Create</button>
-      </form>
-      <table class="tbl">
-        <tbody>
-          {{range .Branches}}
-            <tr>
-              <td class="mono" style="font-weight:700;">
-                <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .Name}}" style="text-decoration:underline;">{{.Name}}</a>
-                {{if eq .Name $.Repo.DefaultBranch}}<span class="pill pill-teal">default</span>{{end}}
-                {{if .Protected}}<span class="pill pill-yellow">protected</span>{{end}}
-              </td>
-              <td class="mono muted" style="font-size:12px;">{{.ShortHash}}</td>
-              <td style="text-align:right;">
-                {{if and (ne .Name $.Repo.DefaultBranch) (not .Protected)}}
-                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/branches/delete" style="margin:0;">
-                    <input type="hidden" name="name" value="{{.Name}}" />
-                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
-                  </form>
-                {{end}}
-              </td>
-            </tr>
-          {{end}}
-        </tbody>
-      </table>
-    {{else}}
-      <p class="muted" style="font-size:13px;margin:0;">Push your first commit to create branches.</p>
-    {{end}}
+    <h2 class="display" style="margin:0 0 8px;font-size:20px;">Branches</h2>
+    <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Create branches, compare them, and delete unprotected branches from the Branches page. Anyone with write access can manage branches there; branch protection rules above stay admin-only.</p>
+    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/branches" class="btn btn-sm btn-accent">Manage branches →</a>
+  </section>
+</div>
+
+<div class="grid-2" style="margin-bottom:20px;">
+  <section class="card">
+    <h2 class="display" style="margin:0 0 8px;font-size:20px;">Rename Repository</h2>
+    <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Renaming immediately changes the repository URL and remote path from <code>{{.Repo.OwnerHandle}}/{{.Repo.Name}}</code> to <code>{{.Repo.OwnerHandle}}/<span id="rename-preview">{{.Repo.Name}}</span></code>.</p>
+    <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/rename">
+      <div class="form-row">
+        <label class="field-label" for="rename_name">New name</label>
+        <input id="rename_name" name="name" type="text" class="mono" value="{{.Repo.Name}}" required autocomplete="off" oninput="document.getElementById('rename-preview').textContent=this.value" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">Rename repository</button>
+    </form>
+  </section>
+
+  <section class="card" style="border-color:var(--coral,#e5484d);">
+    <h2 class="display" style="margin:0 0 8px;font-size:20px;color:var(--coral,#e5484d);">Danger Zone</h2>
+    <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Deleting <strong>{{.Repo.OwnerHandle}}/{{.Repo.Name}}</strong> permanently removes the repository, pull requests, and branch rules{{if eq .Repo.StorageMode "managed"}} and cleans up managed storage objects{{else}}. Connected BYOBS bucket contents are never deleted{{end}}. Type <code>{{.Repo.OwnerHandle}}/{{.Repo.Name}}</code> to confirm.</p>
+    <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/delete">
+      <div class="form-row">
+        <label class="field-label" for="delete_confirm">Confirm repository path</label>
+        <input id="delete_confirm" name="confirm" type="text" class="mono" placeholder="{{.Repo.OwnerHandle}}/{{.Repo.Name}}" autocomplete="off" required />
+      </div>
+      <button type="submit" class="btn btn-sm btn-danger">Delete repository</button>
+    </form>
   </section>
 </div>
 

@@ -68,9 +68,16 @@
         {{end}}
         {{if eq .Kind "text"}}
           <div class="diff-pre">
-            {{range .Hunks}}
-              <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
-              {{range .Lines}}<span class="diff-line {{lineClass .}}">{{.}}</span>{{end}}
+            {{if .TextHunks}}
+              {{range .TextHunks}}
+                <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
+                {{range .Lines}}<span class="diff-line {{.Class}}">{{if .HTML}}{{.HTML}}{{else}}{{.Text}}{{end}}</span>{{end}}
+              {{end}}
+            {{else}}
+              {{range .Hunks}}
+                <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
+                {{range .Lines}}<span class="diff-line {{lineClass .}}">{{.}}</span>{{end}}
+              {{end}}
             {{end}}
           </div>
         {{else if eq .Kind "kv"}}
@@ -105,7 +112,7 @@
         <div id="diff-pane-raw-{{.Slug}}" class="diff-pre" style="display:none;">
           {{range .RawTextHunks}}
             <div class="diff-hunk-hdr">@@ -{{.OldStart}},{{.OldLines}} +{{.NewStart}},{{.NewLines}} @@</div>
-            {{range .Lines}}<span class="diff-line {{.Class}}">{{.Text}}</span>{{end}}
+            {{range .Lines}}<span class="diff-line {{.Class}}">{{if .HTML}}{{.HTML}}{{else}}{{.Text}}{{end}}</span>{{end}}
           {{end}}
         </div>
       {{end}}

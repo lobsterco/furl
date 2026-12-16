@@ -506,8 +506,8 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr|repo|key|status|diff|ci|mirror> [args...]",
-		Summary:  "Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI setup, and GitHub-to-Hub mirroring. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|branch|key|status|diff|ci|mirror> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, branches, SSH signing keys, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI setup, and GitHub-to-Hub mirroring. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",
@@ -515,6 +515,11 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl hub repo ls",
 			"furl hub repo create reef --private",
 			"furl hub repo view taylor/reef",
+			"furl hub repo rename reef-v2 --repo taylor/reef",
+			"furl hub repo rm taylor/reef --yes",
+			"furl hub branch ls",
+			"furl hub branch create exp --from main",
+			"furl hub branch rm exp",
 			"furl hub key ls",
 			"furl hub key add laptop ~/.ssh/id_ed25519.pub",
 			"furl hub status set ci/unit success --description \"all green\"",
@@ -556,13 +561,15 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub repo": {
-		Synopsis: "furl hub repo <ls|create|view> [args...]",
-		Summary:  "List, create, or inspect repositories hosted on a furl Hub server using the Hub API.",
+		Synopsis: "furl hub repo <ls|create|view|rename|rm> [args...]",
+		Summary:  "List, create, inspect, rename, or delete repositories hosted on a furl Hub server using the Hub API.",
 		Examples: []string{
 			"furl hub repo ls",
 			"furl hub repo ls --json",
 			"furl hub repo create reef --description \"Reef experiments\" --private",
 			"furl hub repo view taylor/reef",
+			"furl hub repo rename reef-v2 --repo taylor/reef",
+			"furl hub repo rm taylor/reef --yes",
 		},
 	},
 	"hub repo ls": {
@@ -588,6 +595,56 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl hub repo view taylor/reef",
 			"furl hub repo view taylor/reef --json",
+		},
+	},
+	"hub repo rename": {
+		Synopsis: "furl hub repo rename <new-name> [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
+		Summary:  "Rename a Hub repository (admin access required). Uses --repo or the current checkout's configured Hub remote to resolve the target repository.",
+		Examples: []string{
+			"furl hub repo rename reef-v2 --repo taylor/reef",
+			"furl hub repo rename reef-v2 --remote hub --json",
+		},
+	},
+	"hub repo rm": {
+		Synopsis: "furl hub repo rm <owner/repo> --yes [--hub URL] [--json]",
+		Summary:  "Permanently delete a Hub repository (admin access required). Requires an explicit <owner/repo> argument and -y/--yes confirmation. Managed storage objects are cleaned up; BYOBS bucket contents are never deleted.",
+		Examples: []string{
+			"furl hub repo rm taylor/reef --yes",
+			"furl hub repo rm taylor/reef -y --json",
+		},
+	},
+	"hub branch": {
+		Synopsis: "furl hub branch <ls|create|rm> [args...]",
+		Summary:  "List, create, and delete branches on a Hub repository (write access required for mutations). Target a repository with --repo, or use the current checkout's configured Hub remote.",
+		Examples: []string{
+			"furl hub branch ls",
+			"furl hub branch ls --repo taylor/reef --json",
+			"furl hub branch create exp --from main --repo taylor/reef",
+			"furl hub branch rm exp --remote hub",
+		},
+	},
+	"hub branch ls": {
+		Synopsis: "furl hub branch ls [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
+		Summary:  "List branches on a Hub repository with snapshot hash, updated time/author, and default/protected flags.",
+		Examples: []string{
+			"furl hub branch ls",
+			"furl hub branch ls --repo taylor/reef --json",
+		},
+	},
+	"hub branch create": {
+		Synopsis: "furl hub branch create <name> [--from BRANCH] [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
+		Summary:  "Create a branch on a Hub repository from another branch (defaults to the repository's default branch). Branch protection rules are enforced server-side.",
+		Examples: []string{
+			"furl hub branch create exp",
+			"furl hub branch create exp --from main --repo taylor/reef",
+		},
+	},
+	"hub branch rm": {
+		Synopsis: "furl hub branch rm <name> [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
+		Summary:  "Delete a branch on a Hub repository. The default branch and protected branches cannot be deleted.",
+		Examples: []string{
+			"furl hub branch rm exp",
+			"furl hub branch rm exp --repo taylor/reef --json",
 		},
 	},
 	"hub key": {

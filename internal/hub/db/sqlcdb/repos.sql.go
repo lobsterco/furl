@@ -745,6 +745,26 @@ func (q *Queries) RemoveCollaborator(ctx context.Context, arg RemoveCollaborator
 	return err
 }
 
+const renameRepo = `-- name: RenameRepo :execrows
+UPDATE repos
+SET name = $2,
+    updated_at = now()
+WHERE id = $1
+`
+
+type RenameRepoParams struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (q *Queries) RenameRepo(ctx context.Context, arg RenameRepoParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renameRepo, arg.ID, arg.Name)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const touchRepoPush = `-- name: TouchRepoPush :exec
 UPDATE repos SET last_push_at = now(), updated_at = now() WHERE id = $1
 `

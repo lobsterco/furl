@@ -249,6 +249,7 @@ func New(cfg Config) (*Server, error) {
 		"pull_file.html",
 		"compare.html",
 		"repo_settings.html",
+		"repo_branches.html",
 		"tokens.html",
 		"account_keys.html",
 		"admin_invites.html",
@@ -496,6 +497,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos", s.handleAPIListRepos)
 	s.mux.HandleFunc("POST /api/v1/repos", s.handleAPICreateRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}", s.handleAPIGetRepo)
+	s.mux.HandleFunc("PATCH /api/v1/repos/{owner}/{repo}", s.handleAPIPatchRepo)
+	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}", s.handleAPIDeleteRepo)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/branches", s.handleAPIListBranches)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/branches", s.handleAPICreateBranch)
+	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/branches/{name...}", s.handleAPIDeleteBranch)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/files", s.handleAPIRepoFiles)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/preflight", s.handleAPIPreflightPush)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/objects/sign-get", s.handleAPISignGet)
@@ -572,8 +578,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/pull/{number}/reopen", s.handleRepoPullReopen)
 	s.mux.HandleFunc("GET /{owner}/{repo}/compare/{spec...}", s.handleRepoCompare)
 	s.mux.HandleFunc("POST /{owner}/{repo}/star", s.handleRepoStar)
+	s.mux.HandleFunc("GET /{owner}/{repo}/branches", s.handleRepoBranchesPage)
 	s.mux.HandleFunc("GET /{owner}/{repo}/settings", s.handleRepoSettingsPage)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings", s.handleRepoSettingsSave)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/rename", s.handleRepoSettingsRename)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/delete", s.handleRepoSettingsDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators", s.handleRepoCollabAdd)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/collaborators/{userID}/remove", s.handleRepoCollabRemove)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches", s.handleRepoBranchRuleAdd)
@@ -1176,12 +1185,6 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	integrations, _ := s.db.ListRepoIntegrations(r.Context(), rp.ID)
 	linearCfg := s.linearConfigForRepo(r.Context(), rp.ID)
-	var branches []BrowseBranch
-	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
-		if meta, merr := s.getRepoMeta(r.Context(), st, rp); merr == nil {
-			branches = branchesFromRefs(meta.Branches, rules)
-		}
-	}
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
@@ -1195,7 +1198,6 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		"Starred":           starred,
 		"Collaborators":     collabs,
 		"BranchRules":       rules,
-		"Branches":          branches,
 		"WebhookDeliveries": deliveries,
 		"Integrations":      integrations,
 		"Linear":            linearCfg,
@@ -1352,98 +1354,6 @@ func (s *Server) handleRepoBranchRuleDelete(w http.ResponseWriter, r *http.Reque
 	}
 	_ = s.db.DeleteBranchRule(r.Context(), rp.ID, r.PathValue("ruleID"))
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=Branch+rule+removed", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-}
-
-func (s *Server) handleRepoBranchCreate(w http.ResponseWriter, r *http.Request) {
-	if !s.verifySameOrigin(r) {
-		http.Error(w, "invalid origin", http.StatusForbidden)
-		return
-	}
-	rp, u, _, ok := s.lookupRepoWeb(w, r, "write")
-	if !ok {
-		return
-	}
-	if rp.StorageMode == "byobs" {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=BYOBS+repositories+are+read-only", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-		return
-	}
-	_ = r.ParseForm()
-	newBranch := strings.TrimSpace(r.FormValue("name"))
-	fromBranch := strings.TrimSpace(r.FormValue("from"))
-	if err := store.ValidateRefName(newBranch); err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Invalid+branch+name", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-		return
-	}
-	st, err := s.repoStoreFor(r.Context(), rp)
-	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(err.Error())), http.StatusSeeOther)
-		return
-	}
-	srcRef, _, err := manifest.ReadRef(r.Context(), st, fromBranch)
-	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Source branch not found")), http.StatusSeeOther)
-		return
-	}
-	newRef := manifest.Ref{
-		Snapshot:  srcRef.Snapshot,
-		UpdatedAt: time.Now().UTC(),
-		UpdatedBy: u.Handle,
-	}
-	newRefBytes, err := json.Marshal(newRef)
-	if err != nil {
-		http.Error(w, "encode ref failed", http.StatusInternalServerError)
-		return
-	}
-	if _, perr := s.enforceBranchProtection(r.Context(), rp, st, newBranch, newRefBytes, ""); perr != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(perr.Error())), http.StatusSeeOther)
-		return
-	}
-	_, err = manifest.WriteRef(r.Context(), st, newBranch, newRef, "")
-	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=%s", rp.OwnerHandle, rp.Name, url.QueryEscape(err.Error())), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, fmt.Sprintf("/%s/%s/tree/%s", rp.OwnerHandle, rp.Name, url.PathEscape(newBranch)), http.StatusSeeOther)
-}
-
-func (s *Server) handleRepoBranchDelete(w http.ResponseWriter, r *http.Request) {
-	if !s.verifySameOrigin(r) {
-		http.Error(w, "invalid origin", http.StatusForbidden)
-		return
-	}
-	rp, _, _, ok := s.lookupRepoWeb(w, r, "write")
-	if !ok {
-		return
-	}
-	if rp.StorageMode == "byobs" {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=BYOBS+repositories+are+read-only", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-		return
-	}
-	_ = r.ParseForm()
-	branch := strings.TrimSpace(r.FormValue("name"))
-	if err := store.ValidateRefName(branch); err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Invalid+branch+name", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-		return
-	}
-	if branch == rp.DefaultBranch {
-		http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+default+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-		return
-	}
-	rules, err := s.db.ListBranchRules(r.Context(), rp.ID)
-	if err != nil {
-		http.Error(w, "could not verify branch protection rules", http.StatusInternalServerError)
-		return
-	}
-	for _, rule := range rules {
-		if matchBranchPattern(rule.Pattern, branch) {
-			http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?err=Cannot+delete+protected+branch", rp.OwnerHandle, rp.Name), http.StatusSeeOther)
-			return
-		}
-	}
-	if st, err := s.repoStoreFor(r.Context(), rp); err == nil {
-		_ = st.Delete(r.Context(), "refs/branches/"+branch)
-	}
-	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Deleted branch "+branch)), http.StatusSeeOther)
 }
 
 // --- Personal Access Tokens & Admin Invites ---
