@@ -768,6 +768,17 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl git hooks rm -y",
 		},
 	},
+	"update": {
+		Synopsis: "furl update [--check] [--version TAG] [--force] [--json]",
+		Summary:  "Self-update the furl binary from GitHub Releases. Downloads the platform tarball and checksums.txt, verifies the SHA-256 digest, smoke-tests the new binary, and atomically replaces the running executable (resolving symlinks so existing links keep working).",
+		Examples: []string{
+			"furl update                            # update to the latest release",
+			"furl update --check                    # report whether an update is available",
+			"furl update --version v0.4.0           # install a specific release tag",
+			"furl update --force                    # reinstall even when already on the target version",
+			"furl update --check --json             # machine-readable update status",
+		},
+	},
 	"mcp": {
 		Synopsis: "furl mcp [--dir PATH]",
 		Summary:  "Run a Model Context Protocol (MCP) server over stdio (newline-delimited JSON-RPC 2.0) exposing furl repository status, log, manifest listing, semantic diff, commit, and Hub pull-request tools to AI agents. Diagnostics go to stderr; stdout carries only JSON-RPC.",
