@@ -711,6 +711,40 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 		if rep.CommitsSkipped != 1 || rep.CommitsImported != 1 {
 			t.Fatalf("expected skipped=1 imported=1 on cloned repo, got %+v", rep)
 		}
+
+		// Ephemeral mirror runner simulation: brand-new `repo.Init` pointing at the
+		// already-populated remote (no clone, empty local-store) must STILL discover
+		// remote commits g1+g2, import ONLY g3, reuse unchanged chunks, and push cleanly!
+		writeTestFile(t, srcGit, "keep.txt", []byte("unchanged content across pushes\n"), 0o644)
+		gitExec(t, srcGit, nil, "add", "keep.txt")
+		gitExec(t, srcGit, []string{"GIT_AUTHOR_DATE=1700004200 +0000", "GIT_COMMITTER_DATE=1700004200 +0000"}, "commit", "-m", "g3")
+		if err := bob.Push(ctx); err != nil {
+			t.Fatalf("bob push g2: %v", err)
+		}
+
+		runnerDir := t.TempDir()
+		runnerRepo, err := repo.Init(runnerDir, remoteURI, "", false)
+		if err != nil {
+			t.Fatalf("runner Init: %v", err)
+		}
+		defer runnerRepo.Close()
+
+		repRunner, err := Import(ctx, runnerRepo, ImportOptions{
+			GitDir:         srcGit,
+			Branches:       []string{"main"},
+			Incremental:    true,
+			SkipSubmodules: true,
+			Materialize:    false,
+		})
+		if err != nil {
+			t.Fatalf("ephemeral runner incremental Import: %v", err)
+		}
+		if repRunner.CommitsSkipped != 2 || repRunner.CommitsImported != 1 {
+			t.Fatalf("expected skipped=2 imported=1 on ephemeral runner, got %+v", repRunner)
+		}
+		if err := runnerRepo.Push(ctx); err != nil {
+			t.Fatalf("ephemeral runner Push after incremental Import: %v", err)
+		}
 	})
 
 	// 4. Export refuses non-empty destination directory.

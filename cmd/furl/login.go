@@ -130,11 +130,7 @@ Without --token or --username, starts a browser device-code login flow.
 		verifyURL = baseURL + verifyURL
 	}
 
-	if !*noBrowser && openBrowserForBase(verifyURL, baseURL) == nil {
-		fmt.Printf("Opened %s in your browser.\nConfirm the code matches:  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
-	} else {
-		fmt.Printf("Open %s in your browser and confirm code:\n\n  %s\n\nWaiting for approval...\n", verifyURL, startResp.UserCode)
-	}
+	promptDeviceBrowserLogin(os.Stdin, os.Stdout, verifyURL, baseURL, startResp.UserCode, *noBrowser, isTerminal(os.Stdin), openBrowserForBase)
 
 	interval := time.Duration(startResp.Interval) * time.Second
 	if interval <= 0 {
@@ -330,6 +326,31 @@ func validateBrowserURL(rawURL, expectedBaseURL string) (string, error) {
 		}
 	}
 	return u.String(), nil
+}
+
+// promptDeviceBrowserLogin guides the user through the browser device-code
+// flow. In an interactive terminal (without --no-browser), it matches `gh auth`
+// UX: displays the one-time code first and waits for Enter before opening the
+// browser so the user can see/copy the code without losing focus.
+func promptDeviceBrowserLogin(
+	in io.Reader,
+	out io.Writer,
+	verifyURL, baseURL, userCode string,
+	noBrowser, interactive bool,
+	openFn func(rawURL, expectedBaseURL string) error,
+) {
+	if !noBrowser && interactive {
+		fmt.Fprintf(out, "\n! First copy your one-time code: %s\n", userCode)
+		fmt.Fprintf(out, "Press Enter to open %s in your browser... ", verifyURL)
+		_, _ = bufio.NewReader(in).ReadString('\n')
+		if openFn != nil && openFn(verifyURL, baseURL) == nil {
+			fmt.Fprintln(out, "Waiting for approval...")
+			return
+		}
+		fmt.Fprintf(out, "Could not open browser automatically. Open %s in your browser.\nWaiting for approval...\n", verifyURL)
+		return
+	}
+	fmt.Fprintf(out, "\n! First copy your one-time code: %s\nOpen %s in your browser to approve.\n\nWaiting for approval...\n", userCode, verifyURL)
 }
 
 func openBrowserForBase(rawURL, expectedBaseURL string) error {

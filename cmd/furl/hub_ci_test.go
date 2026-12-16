@@ -127,6 +127,10 @@ func TestHubCISetupDryRunAndValidation(t *testing.T) {
 	for _, want := range []string{
 		"--- .github/workflows/furl-ci.yml ---",
 		"repository_dispatch:",
+		"concurrency:",
+		"cancel-in-progress: true",
+		"Report CI pending",
+		"continue-on-error: true",
 		`runs-on: "blacksmith-4vcpu-ubuntu-2404"`,
 		`furl clone https://hub.example.test/taylor/reef repo --branch "$BRANCH" --view dev`,
 		"go test ./...",
@@ -454,7 +458,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		"uses: actions/checkout@v4",
 		"fetch-depth: 0",
 		"furl init https://hub.example.test/taylor/reef",
-		"furl import git --incremental -b main --resolve-lfs .",
+		"furl import git --incremental --no-checkout -b main --resolve-lfs .",
 		"furl push",
 		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-mirror",
 		"gh api repos/taylor/furl-mirror/contents/.github/workflows/furl-mirror.yml",
@@ -528,7 +532,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		`runs-on: "ubuntu-24.04"`,
 		`branches: ["main"]`,
 		"furl init https://hub.example.test/taylor/reef",
-		"furl import git --incremental -b main --resolve-lfs .",
+		"furl import git --incremental --no-checkout -b main --resolve-lfs .",
 		"furl push",
 	} {
 		if !strings.Contains(workflow, want) {
@@ -623,13 +627,13 @@ func TestHubCIAndMirrorHelpAndRouter(t *testing.T) {
 	dir := t.TempDir()
 
 	ciHelp := mustFurl(t, bin, dir, nil, "hub", "ci", "setup", "--help")
-	for _, want := range []string{"furl hub ci setup", "--github", "--runner", "--command", "--view", "--branch", "--github-token", "--use-gh-token", "--create-repo", "--dry-run", "--no-test", "--json"} {
+	for _, want := range []string{"furl hub ci setup", "--github", "--runner", "--command", "--view", "--branch", "--github-token", "--use-gh-token", "--create-repo", "--pr", "--write-local", "--dry-run", "--no-test", "--json"} {
 		if !strings.Contains(ciHelp, want) {
 			t.Fatalf("hub ci setup --help missing %q:\n%s", want, ciHelp)
 		}
 	}
 	mirrorHelp := mustFurl(t, bin, dir, nil, "hub", "mirror", "setup", "--help")
-	for _, want := range []string{"furl hub mirror setup", "--github", "--branch", "--runner", "--hub-token", "--dry-run", "--json"} {
+	for _, want := range []string{"furl hub mirror setup", "--github", "--branch", "--runner", "--hub-token", "--pr", "--write-local", "--dry-run", "--json"} {
 		if !strings.Contains(mirrorHelp, want) {
 			t.Fatalf("hub mirror setup --help missing %q:\n%s", want, mirrorHelp)
 		}
@@ -643,11 +647,111 @@ func TestHubCIAndMirrorHelpAndRouter(t *testing.T) {
 
 	// Dry-run through the real CLI router works without gh or tokens.
 	ciDry := mustFurl(t, bin, dir, nil, "hub", "ci", "setup", "--github", "taylor/furl-ci", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run")
-	if !strings.Contains(ciDry, "repository_dispatch:") || !strings.Contains(ciDry, "gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci") || strings.Contains(ciDry, "--body") {
+	if !strings.Contains(ciDry, "repository_dispatch:") || !strings.Contains(ciDry, "Report CI pending") || !strings.Contains(ciDry, "gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci") || strings.Contains(ciDry, "--body") {
 		t.Fatalf("router ci dry-run missing workflow/commands:\n%s", ciDry)
 	}
 	mirrorDry := mustFurl(t, bin, dir, nil, "hub", "mirror", "setup", "--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run")
-	if !strings.Contains(mirrorDry, "furl import git --incremental -b main --resolve-lfs .") || !strings.Contains(mirrorDry, "gh secret set FURL_HUB_TOKEN") {
+	if !strings.Contains(mirrorDry, "furl import git --incremental --no-checkout -b main --resolve-lfs .") || !strings.Contains(mirrorDry, "gh secret set FURL_HUB_TOKEN") {
 		t.Fatalf("router mirror dry-run missing workflow/commands:\n%s", mirrorDry)
+	}
+}
+
+func TestHubSetupWorkflowScopePreflightProtectedBranchPRAndWriteLocal(t *testing.T) {
+	// 1. Missing 'workflow' scope in `gh auth status` fails BEFORE mutating any secrets.
+	secretSetCalled := false
+	missingScopeRunner := &fakeExecRunner{handler: func(name string, args []string, stdin string) (string, string, error) {
+		switch {
+		case argsContainSequence(args, "auth", "status"):
+			return "github.com\n  ✓ Logged in to github.com account taylor\n  - Token scopes: 'gist', 'read:org', 'repo'\n", "", nil
+		case argsContainSequence(args, "secret", "set"):
+			secretSetCalled = true
+			return "", "", nil
+		default:
+			return "", "", fmt.Errorf("unexpected gh args: %v", args)
+		}
+	}}
+	err := runHubMirrorSetup([]string{
+		"--github", "taylor/furl-mirror",
+		"--repo", "taylor/reef",
+		"--hub", "https://hub.example.test",
+		"--hub-token", "hub_tok",
+	}, missingScopeRunner, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "gh auth refresh -s workflow") {
+		t.Fatalf("expected workflow scope error, got %v", err)
+	}
+	if secretSetCalled {
+		t.Fatal("secret set was invoked despite missing workflow scope")
+	}
+
+	// 2. --write-local works WITHOUT workflow scope and writes .github/workflows/furl-mirror.yml locally.
+	tmpDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	var localOut bytes.Buffer
+	if err := runHubMirrorSetup([]string{
+		"--github", "taylor/furl-mirror",
+		"--repo", "taylor/reef",
+		"--hub", "https://hub.example.test",
+		"--hub-token", "hub_tok",
+		"--write-local",
+	}, missingScopeRunner, &localOut); err != nil {
+		t.Fatalf("--write-local failed: %v", err)
+	}
+	if !secretSetCalled {
+		t.Fatal("expected --write-local to still configure FURL_HUB_TOKEN secret")
+	}
+	rawLocal, err := os.ReadFile(".github/workflows/furl-mirror.yml")
+	if err != nil || !strings.Contains(string(rawLocal), "furl import git --incremental --no-checkout -b main --resolve-lfs .") {
+		t.Fatalf("local workflow read = (%q, %v)", string(rawLocal), err)
+	}
+
+	// 3. Direct PUT hitting branch protection automatically falls back to creating branch + PR.
+	var createdBranch, prCreated bool
+	protectedRunner := &fakeExecRunner{handler: func(name string, args []string, stdin string) (string, string, error) {
+		switch {
+		case argsContainSequence(args, "auth", "status"):
+			return "  - Token scopes: 'repo', 'workflow'\n", "", nil
+		case argsContainSequence(args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "lobsterco/furl"):
+			return "", "", nil
+		case argsContainSequence(args, "api", "repos/lobsterco/furl/contents/.github/workflows/furl-mirror.yml"):
+			return "", "HTTP 404", fmt.Errorf("not found")
+		case argsContainSequence(args, "api", "--method", "PUT", "repos/lobsterco/furl/contents/.github/workflows/furl-mirror.yml") && !argsContain(args, "branch=furl/setup-mirror"):
+			return "", "gh: Repository rule violations found: Changes must be made through a pull request. (HTTP 422)", fmt.Errorf("exit 1")
+		case argsContainSequence(args, "api", "repos/lobsterco/furl"):
+			return `{"default_branch":"main"}`, "", nil
+		case argsContainSequence(args, "api", "repos/lobsterco/furl/git/ref/heads/main"):
+			return `{"object":{"sha":"deadbeef1234"}}`, "", nil
+		case argsContainSequence(args, "api", "--method", "POST", "repos/lobsterco/furl/git/refs"):
+			createdBranch = argsContain(args, "ref=refs/heads/furl/setup-mirror") && argsContain(args, "sha=deadbeef1234")
+			return `{}`, "", nil
+		case argsContainSequence(args, "api", "repos/lobsterco/furl/contents/.github/workflows/furl-mirror.yml?ref=furl%2Fsetup-mirror"):
+			return "", "HTTP 404", fmt.Errorf("not found")
+		case argsContainSequence(args, "api", "--method", "PUT", "repos/lobsterco/furl/contents/.github/workflows/furl-mirror.yml") && argsContain(args, "branch=furl/setup-mirror"):
+			return `{}`, "", nil
+		case argsContainSequence(args, "pr", "create", "--repo", "lobsterco/furl", "--base", "main", "--head", "furl/setup-mirror"):
+			prCreated = true
+			return "https://github.com/lobsterco/furl/pull/99\n", "", nil
+		default:
+			return "", "", fmt.Errorf("unexpected gh args: %v", args)
+		}
+	}}
+	var prOut bytes.Buffer
+	if err := runHubMirrorSetup([]string{
+		"--github", "lobsterco/furl",
+		"--repo", "fivetentaylor/furl",
+		"--hub", "https://hub.example.test",
+		"--hub-token", "hub_tok",
+	}, protectedRunner, &prOut); err != nil {
+		t.Fatalf("protected branch PR fallback failed: %v", err)
+	}
+	if !createdBranch || !prCreated || !strings.Contains(prOut.String(), "https://github.com/lobsterco/furl/pull/99") {
+		t.Fatalf("PR fallback incomplete: createdBranch=%v prCreated=%v out=\n%s", createdBranch, prCreated, prOut.String())
 	}
 }
