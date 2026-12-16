@@ -130,7 +130,9 @@ Without --token or --username, starts a browser device-code login flow.
 		verifyURL = baseURL + verifyURL
 	}
 
-	promptDeviceBrowserLogin(os.Stdin, os.Stdout, verifyURL, baseURL, startResp.UserCode, *noBrowser, isTerminal(os.Stdin), openBrowserForBase)
+	if err := promptDeviceBrowserLogin(ctx, os.Stdin, os.Stdout, verifyURL, baseURL, startResp.UserCode, *noBrowser, isTerminal(os.Stdin), openBrowserForBase); err != nil {
+		return err
+	}
 
 	interval := time.Duration(startResp.Interval) * time.Second
 	if interval <= 0 {
@@ -331,26 +333,51 @@ func validateBrowserURL(rawURL, expectedBaseURL string) (string, error) {
 // promptDeviceBrowserLogin guides the user through the browser device-code
 // flow. In an interactive terminal (without --no-browser), it matches `gh auth`
 // UX: displays the one-time code first and waits for Enter before opening the
-// browser so the user can see/copy the code without losing focus.
+// browser so the user can see/copy the code without losing focus. Pressing
+// Ctrl-C (ctx cancellation) or Ctrl-D (EOF) aborts cleanly without launching
+// the browser.
 func promptDeviceBrowserLogin(
+	ctx context.Context,
 	in io.Reader,
 	out io.Writer,
 	verifyURL, baseURL, userCode string,
 	noBrowser, interactive bool,
 	openFn func(rawURL, expectedBaseURL string) error,
-) {
+) error {
 	if !noBrowser && interactive {
 		fmt.Fprintf(out, "\n! First copy your one-time code: %s\n", userCode)
 		fmt.Fprintf(out, "Press Enter to open %s in your browser... ", verifyURL)
-		_, _ = bufio.NewReader(in).ReadString('\n')
+		type readRes struct {
+			line string
+			err  error
+		}
+		ch := make(chan readRes, 1)
+		go func() {
+			line, err := bufio.NewReader(in).ReadString('\n')
+			ch <- readRes{line: line, err: err}
+		}()
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(out)
+			return ctx.Err()
+		case res := <-ch:
+			if res.err != nil && res.line == "" {
+				fmt.Fprintln(out)
+				return fmt.Errorf("login: cancelled")
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if openFn != nil && openFn(verifyURL, baseURL) == nil {
 			fmt.Fprintln(out, "Waiting for approval...")
-			return
+			return nil
 		}
 		fmt.Fprintf(out, "Could not open browser automatically. Open %s in your browser.\nWaiting for approval...\n", verifyURL)
-		return
+		return nil
 	}
 	fmt.Fprintf(out, "\n! First copy your one-time code: %s\nOpen %s in your browser to approve.\n\nWaiting for approval...\n", userCode, verifyURL)
+	return nil
 }
 
 func openBrowserForBase(rawURL, expectedBaseURL string) error {

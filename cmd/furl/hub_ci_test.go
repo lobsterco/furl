@@ -754,4 +754,71 @@ func TestHubSetupWorkflowScopePreflightProtectedBranchPRAndWriteLocal(t *testing
 	if !createdBranch || !prCreated || !strings.Contains(prOut.String(), "https://github.com/lobsterco/furl/pull/99") {
 		t.Fatalf("PR fallback incomplete: createdBranch=%v prCreated=%v out=\n%s", createdBranch, prCreated, prOut.String())
 	}
+
+	// 4. Multi-host & multi-account `gh auth status` inspects ONLY the active github.com account.
+	multiInactiveFirst := `ghe.corp.com
+  ✓ Logged in to ghe.corp.com account corpuser (keyring)
+  - Active account: true
+  - Token scopes: 'repo'
+
+github.com
+  ✓ Logged in to github.com account alice (keyring)
+  - Active account: false
+  - Token scopes: 'gist', 'read:org', 'repo'
+
+  ✓ Logged in to github.com account bob (keyring)
+  - Active account: true
+  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'
+`
+	if ghAuthMissingWorkflowScope(multiInactiveFirst) {
+		t.Fatal("multi-account status with active github.com account having workflow was falsely flagged")
+	}
+	multiActiveMissing := `github.com
+  ✓ Logged in to github.com account alice (keyring)
+  - Active account: false
+  - Token scopes: 'repo', 'workflow'
+
+  ✓ Logged in to github.com account bob (keyring)
+  - Active account: true
+  - Token scopes: 'gist', 'read:org', 'repo'
+`
+	if !ghAuthMissingWorkflowScope(multiActiveMissing) {
+		t.Fatal("multi-account status with active github.com account missing workflow was not flagged")
+	}
+
+	// 5. `runHubCISetup` rejects --pr + --write-local together and skips /test dispatch on --write-local.
+	if err := runHubCISetup([]string{
+		"--github", "taylor/furl-ci",
+		"--repo", "taylor/reef",
+		"--hub", "https://hub.example.test",
+		"--pr", "--write-local",
+	}, missingScopeRunner, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "cannot be used together") {
+		t.Fatalf("expected mutual-exclusion error for --pr --write-local, got %v", err)
+	}
+	testEndpointCalled := false
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/test") {
+			testEndpointCalled = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"int_local_123"}`)
+	}))
+	t.Cleanup(hubSrv.Close)
+	var ciLocalOut bytes.Buffer
+	if err := runHubCISetup([]string{
+		"--github", "taylor/furl-ci",
+		"--repo", "taylor/reef",
+		"--hub", hubSrv.URL,
+		"--hub-token", "hub_tok",
+		"--github-token", "ghp_tok",
+		"--write-local",
+	}, missingScopeRunner, &ciLocalOut); err != nil {
+		t.Fatalf("runHubCISetup --write-local failed: %v", err)
+	}
+	if testEndpointCalled {
+		t.Fatal("runHubCISetup --write-local unexpectedly invoked /test dispatch")
+	}
+	if !strings.Contains(ciLocalOut.String(), "test dispatch skipped") {
+		t.Fatalf("runHubCISetup --write-local output missing skip notice:\n%s", ciLocalOut.String())
+	}
 }

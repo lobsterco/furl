@@ -745,6 +745,9 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 		if err := runnerRepo.Push(ctx); err != nil {
 			t.Fatalf("ephemeral runner Push after incremental Import: %v", err)
 		}
+		if chk, err := runnerRepo.Check(ctx, repo.CheckOptions{Deep: true}); err != nil || !chk.OK {
+			t.Fatalf("ephemeral runner deep Check = (%+v, %v)", chk, err)
+		}
 	})
 
 	// 4. Export refuses non-empty destination directory.

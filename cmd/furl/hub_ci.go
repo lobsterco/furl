@@ -651,20 +651,48 @@ func writeHubCIResult(w io.Writer, asJSON bool, payload any, human func(io.Write
 var workflowScopeTokenRE = regexp.MustCompile(`(?i)(?:^|[\s,'"])workflow(?:$|[\s,'"])`)
 
 // ghAuthMissingWorkflowScope inspects `gh auth status` output and returns true
-// when the active OAuth token lists classic scopes (`Token scopes: ...`) that
-// omit `workflow`. GitHub returns HTTP 404 when writing `.github/workflows/*`
-// without that scope.
+// when the active github.com account's OAuth token lists classic scopes
+// (`Token scopes: ...`) that omit `workflow`. Multi-host and multi-account
+// outputs (gh v2.40+) are parsed per host and account block so inactive
+// accounts or enterprise hosts do not shadow the active github.com account.
 func ghAuthMissingWorkflowScope(statusOutput string) bool {
-	for _, line := range strings.Split(statusOutput, "\n") {
-		idx := strings.Index(strings.ToLower(line), "token scopes:")
-		if idx < 0 {
+	currentHost := ""
+	accountActive := true
+	for _, rawLine := range strings.Split(statusOutput, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		scopes := strings.TrimSpace(line[idx+len("token scopes:"):])
-		if scopes == "" {
+		// Non-indented lines in `gh auth status` are host headers (e.g. "github.com").
+		if line[0] != ' ' && line[0] != '\t' && !strings.ContainsAny(trimmed, " :") {
+			currentHost = strings.ToLower(trimmed)
+			accountActive = true
 			continue
 		}
-		return !workflowScopeTokenRE.MatchString(scopes)
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "logged in to ") {
+			accountActive = true
+			continue
+		}
+		if idx := strings.Index(lower, "active account:"); idx >= 0 {
+			val := strings.TrimSpace(lower[idx+len("active account:"):])
+			accountActive = strings.HasPrefix(val, "true")
+			continue
+		}
+		if currentHost != "" && currentHost != "github.com" {
+			continue
+		}
+		if !accountActive {
+			continue
+		}
+		if idx := strings.Index(lower, "token scopes:"); idx >= 0 {
+			scopes := strings.TrimSpace(trimmed[idx+len("token scopes:"):])
+			if scopes == "" {
+				continue
+			}
+			return !workflowScopeTokenRE.MatchString(scopes)
+		}
 	}
 	return false
 }
@@ -692,15 +720,17 @@ func ensureGitHubCLIAuth(runner execRunner, requireWorkflowScope bool) error {
 	if _, isOS := runner.(osExecRunner); isOS && isTerminal(os.Stdin) {
 		fmt.Fprintln(os.Stderr, "GitHub CLI token is missing the 'workflow' scope required to write .github/workflows/*.yml.")
 		fmt.Fprint(os.Stderr, "Run `gh auth refresh -s workflow` now? [Y/n]: ")
-		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		ans := strings.ToLower(strings.TrimSpace(line))
-		if ans == "" || ans == "y" || ans == "yes" {
-			if rerr := runInteractiveGHWorkflowRefresh(); rerr != nil {
-				return fmt.Errorf("gh auth refresh -s workflow failed: %w", rerr)
-			}
-			stdOut2, errOut2, err2 := runner.Run("gh", []string{"auth", "status"}, "")
-			if err2 == nil && !ghAuthMissingWorkflowScope(stdOut2+"\n"+errOut2) {
-				return nil
+		line, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+		if readErr == nil || line != "" {
+			ans := strings.ToLower(strings.TrimSpace(line))
+			if ans == "" || ans == "y" || ans == "yes" {
+				if rerr := runInteractiveGHWorkflowRefresh(); rerr != nil {
+					return fmt.Errorf("gh auth refresh -s workflow failed: %w", rerr)
+				}
+				stdOut2, errOut2, err2 := runner.Run("gh", []string{"auth", "status"}, "")
+				if err2 == nil && !ghAuthMissingWorkflowScope(stdOut2+"\n"+errOut2) {
+					return nil
+				}
 			}
 		}
 	}
@@ -826,6 +856,14 @@ func putGitHubWorkflowOnBranch(runner execRunner, ghRepo, workflowPath, content,
 	return nil
 }
 
+func escapeRefPath(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
 func putGitHubWorkflowOrPR(runner execRunner, ghRepo, workflowPath, content, commitMsg, prBranch, prTitle, prBody string, forcePR bool) (string, error) {
 	if !forcePR {
 		err := putGitHubWorkflowOnBranch(runner, ghRepo, workflowPath, content, commitMsg, "")
@@ -846,7 +884,7 @@ func putGitHubWorkflowOrPR(runner execRunner, ghRepo, workflowPath, content, com
 			defaultBranch = strings.TrimSpace(repoMeta.DefaultBranch)
 		}
 	}
-	refOut, refErrOut, err := runner.Run("gh", []string{"api", "repos/" + ghRepo + "/git/ref/heads/" + url.PathEscape(defaultBranch)}, "")
+	refOut, refErrOut, err := runner.Run("gh", []string{"api", "repos/" + ghRepo + "/git/ref/heads/" + escapeRefPath(defaultBranch)}, "")
 	if err != nil {
 		return "", fmt.Errorf("resolve default branch %q on %s: %s", defaultBranch, ghRepo, strings.TrimSpace(refErrOut))
 	}

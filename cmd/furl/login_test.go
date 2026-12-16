@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"strings"
 	"testing"
 )
@@ -15,7 +17,9 @@ func TestPromptDeviceBrowserLogin(t *testing.T) {
 
 	// Interactive mode: shows one-time code, waits for Enter, then opens browser.
 	var out bytes.Buffer
-	promptDeviceBrowserLogin(strings.NewReader("\n"), &out, "https://hub.furl.sh/device?code=ABCD-1234", "https://hub.furl.sh", "ABCD-1234", false, true, openFn)
+	if err := promptDeviceBrowserLogin(context.Background(), strings.NewReader("\n"), &out, "https://hub.furl.sh/device?code=ABCD-1234", "https://hub.furl.sh", "ABCD-1234", false, true, openFn); err != nil {
+		t.Fatalf("interactive prompt error: %v", err)
+	}
 	got := out.String()
 	for _, want := range []string{
 		"! First copy your one-time code: ABCD-1234",
@@ -30,10 +34,37 @@ func TestPromptDeviceBrowserLogin(t *testing.T) {
 		t.Fatalf("openedURL = %q, want device URL", openedURL)
 	}
 
+	// Ctrl-D (EOF) cancels cleanly without launching browser.
+	openedURL = ""
+	out.Reset()
+	if err := promptDeviceBrowserLogin(context.Background(), strings.NewReader(""), &out, "https://hub.furl.sh/device?code=EOF1-2345", "https://hub.furl.sh", "EOF1-2345", false, true, openFn); err == nil {
+		t.Fatal("expected error on EOF")
+	}
+	if openedURL != "" {
+		t.Fatalf("EOF unexpectedly opened %q", openedURL)
+	}
+
+	// Ctrl-C (context cancellation) unblocks immediately without launching browser.
+	openedURL = ""
+	out.Reset()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := promptDeviceBrowserLogin(ctx, pr, &out, "https://hub.furl.sh/device?code=INT1-2345", "https://hub.furl.sh", "INT1-2345", false, true, openFn); err == nil {
+		t.Fatal("expected error on cancelled ctx")
+	}
+	if openedURL != "" {
+		t.Fatalf("cancelled ctx unexpectedly opened %q", openedURL)
+	}
+
 	// --no-browser / non-interactive mode: never opens browser, still prints code + URL.
 	openedURL = ""
 	out.Reset()
-	promptDeviceBrowserLogin(strings.NewReader(""), &out, "https://hub.furl.sh/device?code=EFGH-5678", "https://hub.furl.sh", "EFGH-5678", true, true, openFn)
+	if err := promptDeviceBrowserLogin(context.Background(), strings.NewReader(""), &out, "https://hub.furl.sh/device?code=EFGH-5678", "https://hub.furl.sh", "EFGH-5678", true, true, openFn); err != nil {
+		t.Fatalf("noBrowser prompt error: %v", err)
+	}
 	if openedURL != "" {
 		t.Fatalf("noBrowser unexpectedly opened %q", openedURL)
 	}
