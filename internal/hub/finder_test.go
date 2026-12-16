@@ -307,10 +307,14 @@ func TestFinderRepoPageIncludesTriggerAndModal(t *testing.T) {
 		`data-owner="taylor"`,
 		`data-repo="monorepo-atlas"`,
 		`data-ref="main"`,
-		`/files?ref=`,
+		`<script src="/static/hub.js"></script>`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("repo page missing expected fuzzy finder markup %q", want)
 		}
+	}
+	jsResp, jsBody := f.get(t, "/static/hub.js", nil, "")
+	if jsResp.StatusCode != http.StatusOK || !strings.Contains(string(jsBody), `/files?ref=`) {
+		t.Fatalf("GET /static/hub.js = %d, expected /files?ref= in static finder script", jsResp.StatusCode)
 	}
 }

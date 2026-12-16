@@ -61,7 +61,7 @@ func TestHubStylesheetThemeAndMobileControls(t *testing.T) {
 	html := string(htmlBytes)
 	for _, want := range []string{
 		`<link rel="stylesheet" href="/static/hub.css" />`,
-		`localStorage.getItem('furl-theme')`,
+		`<script src="/static/theme.js"></script>`,
 		`id="theme-toggle"`,
 		`id="nav-toggle"`,
 		`aria-controls="hub-nav"`,
