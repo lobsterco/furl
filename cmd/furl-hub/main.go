@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -82,6 +83,7 @@ environment:
   HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
   HUB_ADMIN_EMAIL           optional initial admin email
   HUB_ADMIN_PASSWORD        optional initial admin password (min 8 chars)
+  HUB_LOG_FORMAT            "json" forces structured JSON logs (auto-enabled on Cloud Run)
 `)
 }
 
@@ -364,6 +366,48 @@ func openManagedStore(ctx context.Context) (store.Store, error) {
 	}
 }
 
+func cloudSeverity(level slog.Level) string {
+	switch {
+	case level >= slog.LevelError:
+		return "ERROR"
+	case level >= slog.LevelWarn:
+		return "WARNING"
+	case level >= slog.LevelInfo:
+		return "INFO"
+	default:
+		return "DEBUG"
+	}
+}
+
+func buildLogger() *slog.Logger {
+	format := strings.ToLower(strings.TrimSpace(os.Getenv("HUB_LOG_FORMAT")))
+	useJSON := strings.TrimSpace(os.Getenv("K_SERVICE")) != "" || format == "json"
+	opts := &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) > 0 {
+				return a
+			}
+			switch a.Key {
+			case slog.LevelKey:
+				if lvl, ok := a.Value.Any().(slog.Level); ok {
+					return slog.String("severity", cloudSeverity(lvl))
+				}
+			case slog.MessageKey:
+				return slog.String("message", a.Value.String())
+			}
+			return a
+		},
+	}
+	var h slog.Handler
+	if useJSON {
+		h = slog.NewJSONHandler(os.Stdout, opts)
+	} else {
+		h = slog.NewTextHandler(os.Stderr, opts)
+	}
+	return slog.New(h)
+}
+
 func envBool(key string, def bool) bool {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
@@ -379,6 +423,9 @@ func envBool(key string, def bool) bool {
 func runServe() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	logger := buildLogger()
+	slog.SetDefault(logger)
 
 	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
@@ -408,6 +455,7 @@ func runServe() error {
 	srv, err := hub.New(hub.Config{
 		DB:                   pg,
 		ManagedStore:         managedStore,
+		Logger:               logger,
 		BaseURL:              strings.TrimSpace(os.Getenv("HUB_BASE_URL")),
 		SecretKey:            []byte(os.Getenv("HUB_SECRET_KEY")),
 		InviteOnly:           envBool("HUB_INVITE_ONLY", true),
@@ -431,7 +479,22 @@ func runServe() error {
 	); err != nil {
 		return fmt.Errorf("bootstrap admin: %w", err)
 	} else if created {
-		log.Printf("furl-hub: bootstrapped initial admin @%s", os.Getenv("HUB_ADMIN_HANDLE"))
+		logger.Info("furl-hub: bootstrapped initial admin", "handle", os.Getenv("HUB_ADMIN_HANDLE"))
+	}
+
+	var reaperDone <-chan struct{}
+	if purger, ok := any(pg).(hub.ExpiredRecordPurger); ok {
+		reaperDone = hub.StartReaper(ctx, purger, hub.DefaultReaperInterval, logger)
+	}
+	waitReaper := func() {
+		if reaperDone == nil {
+			return
+		}
+		select {
+		case <-reaperDone:
+		case <-time.After(5 * time.Second):
+			logger.Warn("reaper: timed out waiting for background loop to stop")
+		}
 	}
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
@@ -460,8 +523,12 @@ func runServe() error {
 			}
 			displayURL = fmt.Sprintf("%s://127.0.0.1:%s", scheme, port)
 		}
-		log.Printf("furl-hub listening on :%s → %s (tls=%v, invite_only=%v, private_alpha=%v)",
-			port, displayURL, tlsCert != "" && tlsKey != "", envBool("HUB_INVITE_ONLY", true), envBool("HUB_PRIVATE_ALPHA", false))
+		logger.Info("furl-hub listening",
+			"port", port,
+			"url", displayURL,
+			"tls", tlsCert != "" && tlsKey != "",
+			"invite_only", envBool("HUB_INVITE_ONLY", true),
+			"private_alpha", envBool("HUB_PRIVATE_ALPHA", false))
 		var err error
 		if tlsCert != "" && tlsKey != "" {
 			err = httpSrv.ListenAndServeTLS(tlsCert, tlsKey)
@@ -478,8 +545,12 @@ func runServe() error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
+		shutdownErr := httpSrv.Shutdown(shutCtx)
+		waitReaper()
+		return shutdownErr
 	case err := <-errCh:
+		stop()
+		waitReaper()
 		return err
 	}
 }

@@ -129,6 +129,7 @@ resource "google_project_iam_member" "tf_apply_roles" {
     "roles/iam.securityAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.workloadIdentityPoolAdmin",
+    "roles/monitoring.editor",
     "roles/orgpolicy.policyViewer",
     "roles/run.admin",
     "roles/secretmanager.admin",

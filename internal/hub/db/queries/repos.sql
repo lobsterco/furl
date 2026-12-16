@@ -112,17 +112,18 @@ WHERE c.repo_id = $1
 ORDER BY lower(u.handle);
 
 -- name: UpsertBranchRule :one
-INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (repo_id, pattern) DO UPDATE
 SET require_pr = EXCLUDED.require_pr,
     allow_force_push = EXCLUDED.allow_force_push,
     require_signed = EXCLUDED.require_signed,
+    require_ci = EXCLUDED.require_ci,
     required_approvals = EXCLUDED.required_approvals
 RETURNING id, created_at;
 
 -- name: ListBranchRules :many
-SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals, created_at
+SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, created_at
 FROM branch_rules
 WHERE repo_id = $1
 ORDER BY pattern ASC;

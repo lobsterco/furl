@@ -32,6 +32,7 @@ type BranchRule struct {
 	RequireSigned     bool      `json:"require_signed"`
 	CreatedAt         time.Time `json:"created_at"`
 	RequiredApprovals int32     `json:"required_approvals"`
+	RequireCi         bool      `json:"require_ci"`
 }
 
 type CommitStatus struct {

@@ -189,10 +189,11 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"log": {
-		Synopsis: "furl log [flags]",
-		Summary:  "Show commit history for the current branch, newest first.",
+		Synopsis: "furl log [ref] [path] [flags]",
+		Summary:  "Show commit history, newest first. Optionally start from [ref] and/or filter to commits that changed [path] (or a directory prefix via --path).",
 		Examples: []string{
 			"furl log",
+			"furl log main --path src/train.py",
 			"furl log -n 10 --show-signature",
 			"furl log --json",
 		},
@@ -224,6 +225,15 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl tree --depth 2",
 			"furl tree src/ --ref main",
+		},
+	},
+	"cat": {
+		Synopsis: "furl cat <path> [--ref REF]",
+		Summary:  "Print a file's contents from a snapshot (default HEAD) directly to stdout without touching the working tree. Works for sparse/evicted remote files too.",
+		Examples: []string{
+			"furl cat README.md",
+			"furl cat src/train.py --ref main",
+			"furl cat weights/metrics.json --ref v1.0 > metrics.json",
 		},
 	},
 	"fetch": {
@@ -496,8 +506,8 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr|repo|key|status|diff> [args...]",
-		Summary:  "Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, and diff shares. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|key|status|diff|ci|mirror> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, SSH signing keys, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI setup, and GitHub-to-Hub mirroring. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",
@@ -516,6 +526,8 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl hub pr reopen 1",
 			"furl hub pr merge 1 --delete-branch -y",
 			"furl hub diff share main exp --ttl 7d",
+			"furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404",
+			"furl hub mirror setup --github owner/repo",
 		},
 	},
 	"login": {
@@ -653,15 +665,51 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl hub diff share main exp --hub https://hub.furl.sh --json",
 		},
 	},
+	"hub ci": {
+		Synopsis: "furl hub ci <setup> [args...]",
+		Summary:  "Set up GitHub Actions / Blacksmith CI for a furl Hub repository using Hub repository_dispatch events.",
+		Examples: []string{
+			"furl hub ci setup --github owner/furl-ci",
+			"furl hub ci setup --help",
+		},
+	},
+	"hub ci setup": {
+		Synopsis: "furl hub ci setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--runner LABEL] [--command CMD] [--view NAME] [--branch GLOB] [--github-token PAT | --use-gh-token] [--hub-token TOK] [--create-repo] [--dry-run] [--no-test] [--json]",
+		Summary:  "Configure a GitHub Actions / Blacksmith CI workflow, store the FURL_HUB_TOKEN secret via stdin, register a github_actions integration on Hub, and fire a test repository_dispatch. Orchestrates the gh CLI automatically and never puts tokens in process argv.",
+		Examples: []string{
+			"furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404",
+			"furl hub ci setup --github owner/furl-ci --use-gh-token --create-repo",
+			"furl hub ci setup --github owner/furl-ci --dry-run",
+		},
+	},
+	"hub mirror": {
+		Synopsis: "furl hub mirror <setup> [args...]",
+		Summary:  "Set up one-way GitHub → furl Hub mirroring via a GitHub Actions workflow.",
+		Examples: []string{
+			"furl hub mirror setup --github owner/repo",
+			"furl hub mirror setup --help",
+		},
+	},
+	"hub mirror setup": {
+		Synopsis: "furl hub mirror setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--branch NAME] [--runner LABEL] [--hub-token TOK] [--dry-run] [--json]",
+		Summary:  "Configure a GitHub Actions workflow that checks out the GitHub repo, installs furl, imports Git history incrementally, and pushes to a furl Hub repository. Stores FURL_HUB_TOKEN via stdin using the gh CLI.",
+		Examples: []string{
+			"furl hub mirror setup --github owner/repo",
+			"furl hub mirror setup --github owner/repo --branch main --runner ubuntu-latest",
+			"furl hub mirror setup --github owner/repo --dry-run",
+		},
+	},
 	"pr": {
-		Synopsis: "furl hub pr [ls|list|create|view|comment|merge|close|reopen] [flags]",
-		Summary:  "List, open, inspect, comment on, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
+		Synopsis: "furl hub pr [ls|list|create|view|comment|review|reviews|merge|close|reopen] [flags]",
+		Summary:  "List, open, inspect, comment on, review, close, reopen, and merge pull requests on a configured furl Hub remote (uses the saved Hub token or FURL_HUB_TOKEN). Also accessible via the `furl pr` shortcut.",
 		Examples: []string{
 			"furl hub pr                          # list open pull requests",
 			"furl hub pr ls --state all --json",
 			"furl hub pr create --title \"Add training script\" --head feat-model --base main",
 			"furl hub pr view 1",
 			"furl hub pr comment 1 Looks good to me",
+			"furl hub pr review 1 --approve -m \"Looks good\"",
+			"furl hub pr reviews 1",
 			"furl hub pr close 1",
 			"furl hub pr reopen 1",
 			"furl hub pr merge 1 --delete-branch -y",
@@ -698,6 +746,24 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl hub pr comment 1 Looks good to me",
 			"furl hub pr comment 1 --json \"Ship it\"",
+		},
+	},
+	"pr review": {
+		Synopsis: "furl hub pr review <number> (--approve | --request-changes | --comment) [-m BODY] [--remote name] [--json]",
+		Summary:  "Submit a review verdict on a pull request (approved, changes_requested, or commented). Exactly one of --approve, --request-changes, or --comment is required.",
+		Examples: []string{
+			"furl hub pr review 1 --approve",
+			"furl pr review 1 --approve -m \"Ship it\"",
+			"furl hub pr review 1 --request-changes -m \"Please add tests\"",
+			"furl hub pr review 1 --comment -m \"Question about the retry loop\"",
+		},
+	},
+	"pr reviews": {
+		Synopsis: "furl hub pr reviews <number> [--remote name] [--json]",
+		Summary:  "List reviews on a pull request with the latest-per-reviewer verdict summary.",
+		Examples: []string{
+			"furl hub pr reviews 1",
+			"furl pr reviews 1 --json",
 		},
 	},
 	"pr merge": {
@@ -766,6 +832,17 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl git hooks status",
 			"furl git hooks install --push",
 			"furl git hooks rm -y",
+		},
+	},
+	"update": {
+		Synopsis: "furl update [--check] [--version TAG] [--force] [--json]",
+		Summary:  "Self-update the furl binary from GitHub Releases. Downloads the platform tarball and checksums.txt, verifies the SHA-256 digest, smoke-tests the new binary, and atomically replaces the running executable (resolving symlinks so existing links keep working).",
+		Examples: []string{
+			"furl update                            # update to the latest release",
+			"furl update --check                    # report whether an update is available",
+			"furl update --version v0.4.0           # install a specific release tag",
+			"furl update --force                    # reinstall even when already on the target version",
+			"furl update --check --json             # machine-readable update status",
 		},
 	},
 	"mcp": {

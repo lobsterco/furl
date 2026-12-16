@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
 
 func TestVerifyLocalSeedTarget(t *testing.T) {
 	okCases := []struct {
@@ -48,6 +54,71 @@ func TestVerifyLocalSeedTarget(t *testing.T) {
 	for _, tc := range badCases {
 		if err := verifyLocalSeedTarget(tc.db, tc.base, tc.storage, tc.endpoint, tc.kService); err == nil {
 			t.Fatalf("%s: expected remote/prod target to be rejected", tc.name)
+		}
+	}
+}
+
+func TestBuildLoggerJSONUsesStdoutAndCloudSeverityKeys(t *testing.T) {
+	t.Setenv("HUB_LOG_FORMAT", "json")
+	t.Setenv("K_SERVICE", "")
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	oldStdout := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = oldStdout }()
+
+	logger := buildLogger()
+	logger.Debug("debug-msg")
+	logger.Info("info-msg")
+	logger.Warn("warn-msg")
+	logger.Error("error-msg")
+
+	_ = w.Close()
+	os.Stdout = oldStdout
+	out, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	var recs []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse log line %q: %v", line, err)
+		}
+		recs = append(recs, rec)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("records = %d, want 3 (debug filtered): %s", len(recs), out)
+	}
+	want := []struct {
+		severity string
+		message  string
+	}{
+		{"INFO", "info-msg"},
+		{"WARNING", "warn-msg"},
+		{"ERROR", "error-msg"},
+	}
+	for i, w := range want {
+		rec := recs[i]
+		if rec["severity"] != w.severity {
+			t.Fatalf("record %d severity = %v, want %s", i, rec["severity"], w.severity)
+		}
+		if rec["message"] != w.message {
+			t.Fatalf("record %d message = %v, want %s", i, rec["message"], w.message)
+		}
+		if _, ok := rec["level"]; ok {
+			t.Fatalf("record %d should not contain slog level key: %#v", i, rec)
+		}
+		if _, ok := rec["msg"]; ok {
+			t.Fatalf("record %d should not contain slog msg key: %#v", i, rec)
 		}
 	}
 }

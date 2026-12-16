@@ -3,9 +3,13 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +17,93 @@ import (
 )
 
 var integrationEventNames = []string{"push", "pull_request", "pull_request_comment", "commit_status"}
+
+var githubRepoSlugRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+func validateGitHubRepoSlug(raw string) error {
+	slug := strings.TrimSpace(raw)
+	if !githubRepoSlugRE.MatchString(slug) {
+		return fmt.Errorf("expected <owner/repo> using letters, digits, '.', '_' or '-'")
+	}
+	for _, seg := range strings.Split(slug, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return fmt.Errorf("invalid path segment in %q", raw)
+		}
+	}
+	return nil
+}
+
+func (s *Server) githubAPIBaseURL() string {
+	base := strings.TrimSpace(s.cfg.GitHubAPIBaseURL)
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	return strings.TrimRight(base, "/")
+}
+
+// buildGitHubDispatchPayload renders the GitHub repository_dispatch body.
+// GitHub rejects client_payload objects with more than 10 top-level keys, so
+// only the bounded set below is ever emitted.
+func buildGitHubDispatchPayload(baseURL string, rp *db.Repo, eventType, action string, fields map[string]any) ([]byte, error) {
+	if rp == nil {
+		return nil, errors.New("nil repo")
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://hub.furl.sh"
+	}
+	repoLabel := fmt.Sprintf("%s/%s", rp.OwnerHandle, rp.Name)
+	branch := strings.TrimSpace(fieldString(fields, "branch"))
+	if branch == "" {
+		branch = strings.TrimSpace(fieldString(fields, "ref"))
+	}
+	if branch == "" {
+		branch = strings.TrimSpace(fieldString(fields, "head_branch"))
+	}
+	baseBranch := strings.TrimSpace(fieldString(fields, "base_branch"))
+	snapshot := strings.TrimSpace(fieldString(fields, "snapshot"))
+	if snapshot == "" {
+		if prMap := fieldMap(fields, "pull_request"); prMap != nil {
+			snapshot = strings.TrimSpace(fieldString(prMap, "head_snapshot"))
+		}
+	}
+	prNumber := 0
+	if raw := strings.TrimSpace(fieldString(fields, "number")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			prNumber = n
+		}
+	}
+	sender := strings.TrimSpace(fieldString(fields, "sender"))
+	if sender == "" {
+		sender = strings.TrimSpace(fieldString(fields, "author"))
+	}
+
+	clientPayload := map[string]any{
+		"event":    eventType,
+		"action":   action,
+		"repo":     repoLabel,
+		"hub_url":  base,
+		"branch":   branch,
+		"snapshot": snapshot,
+	}
+	if baseBranch != "" {
+		clientPayload["base_branch"] = baseBranch
+	}
+	if prNumber > 0 {
+		clientPayload["pr_number"] = prNumber
+	}
+	if snapshot != "" {
+		clientPayload["status_url"] = fmt.Sprintf("%s/api/v1/repos/%s/%s/statuses/%s", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(snapshot))
+	}
+	if sender != "" {
+		clientPayload["sender"] = sender
+	}
+	payload := map[string]any{
+		"event_type":     "furl." + eventType,
+		"client_payload": clientPayload,
+	}
+	return json.Marshal(payload)
+}
 
 func isValidIntegrationEvent(name string) bool {
 	for _, ev := range integrationEventNames {
@@ -238,6 +329,154 @@ func (s *Server) redirectSettings(w http.ResponseWriter, r *http.Request, rp *db
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?%s=%s", url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), key, url.QueryEscape(msg)), http.StatusSeeOther)
 }
 
+type integrationInput struct {
+	Kind         string
+	Name         string
+	GitHubRepo   string
+	TargetURL    string
+	Secret       string
+	Events       []string
+	BranchFilter string
+}
+
+func (s *Server) prepareIntegration(repoID string, in integrationInput) (db.RepoIntegration, error) {
+	kind := strings.TrimSpace(in.Kind)
+	if kind != "slack" && kind != "webhook" && kind != "github_actions" {
+		return db.RepoIntegration{}, errors.New("Integration kind must be slack, webhook, or github_actions")
+	}
+	events := in.Events
+	var cleaned []string
+	seen := map[string]struct{}{}
+	for _, raw := range events {
+		ev := strings.TrimSpace(raw)
+		if ev == "" {
+			continue
+		}
+		if !isValidIntegrationEvent(ev) {
+			return db.RepoIntegration{}, fmt.Errorf("Invalid integration event: %s", ev)
+		}
+		if _, dup := seen[ev]; dup {
+			continue
+		}
+		seen[ev] = struct{}{}
+		cleaned = append(cleaned, ev)
+	}
+	if len(cleaned) == 0 {
+		if kind == "github_actions" {
+			cleaned = []string{"push", "pull_request"}
+		} else {
+			cleaned = append([]string(nil), integrationEventNames...)
+		}
+	}
+
+	targetURL := strings.TrimSpace(in.TargetURL)
+	githubRepo := strings.TrimSpace(in.GitHubRepo)
+	secret := strings.TrimSpace(in.Secret)
+	secretEnc := ""
+	if kind == "github_actions" {
+		if githubRepo != "" {
+			if err := validateGitHubRepoSlug(githubRepo); err != nil {
+				return db.RepoIntegration{}, fmt.Errorf("Invalid github_repo: %w", err)
+			}
+			if targetURL == "" {
+				targetURL = s.githubAPIBaseURL() + "/repos/" + githubRepo + "/dispatches"
+			}
+		}
+		if targetURL == "" {
+			return db.RepoIntegration{}, errors.New("github_repo or target_url is required")
+		}
+		if err := s.integrationValidator()(targetURL); err != nil {
+			return db.RepoIntegration{}, fmt.Errorf("Invalid target URL: %w", err)
+		}
+		if secret == "" {
+			return db.RepoIntegration{}, errors.New("GitHub token (secret) is required")
+		}
+		sealed, err := SealSecret(s.integrationSealKey(), secret)
+		if err != nil {
+			return db.RepoIntegration{}, fmt.Errorf("Could not seal secret: %w", err)
+		}
+		secretEnc = sealed
+	} else {
+		if targetURL == "" {
+			return db.RepoIntegration{}, errors.New("Target URL is required")
+		}
+		if err := s.integrationValidator()(targetURL); err != nil {
+			return db.RepoIntegration{}, fmt.Errorf("Invalid target URL: %w", err)
+		}
+		if kind != "slack" && secret != "" {
+			sealed, err := SealSecret(s.integrationSealKey(), secret)
+			if err != nil {
+				return db.RepoIntegration{}, fmt.Errorf("Could not seal secret: %w", err)
+			}
+			secretEnc = sealed
+		}
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		switch kind {
+		case "slack":
+			name = "Slack"
+		case "github_actions":
+			if githubRepo != "" {
+				name = githubRepo
+			} else {
+				name = "GitHub Actions"
+			}
+		default:
+			name = "Webhook"
+		}
+	}
+	return db.RepoIntegration{
+		RepoID:       repoID,
+		Kind:         kind,
+		Name:         name,
+		TargetURL:    targetURL,
+		SecretEnc:    secretEnc,
+		Events:       cleaned,
+		BranchFilter: strings.TrimSpace(in.BranchFilter),
+		Enabled:      true,
+	}, nil
+}
+
+func (s *Server) sendIntegrationTest(ctx context.Context, rp *db.Repo, integ *db.RepoIntegration) (*db.WebhookDelivery, error) {
+	fields := map[string]any{
+		"message": fmt.Sprintf("Test event from %s/%s", rp.OwnerHandle, rp.Name),
+	}
+	var sendBody []byte
+	switch integ.Kind {
+	case "slack":
+		slackBody, err := buildSlackPayload(s.defaultBaseURL(), rp, "test", "test", fields)
+		if err != nil {
+			return nil, errors.New("Could not build Slack test payload")
+		}
+		sendBody = slackBody
+	case "github_actions":
+		ghBody, err := buildGitHubDispatchPayload(s.defaultBaseURL(), rp, "test", "test", fields)
+		if err != nil {
+			return nil, errors.New("Could not build GitHub Actions test payload")
+		}
+		sendBody = ghBody
+	default:
+		payload := map[string]any{
+			"event":     "test",
+			"action":    "test",
+			"owner":     rp.OwnerHandle,
+			"repo":      rp.Name,
+			"timestamp": time.Now().UTC(),
+		}
+		for k, v := range fields {
+			payload[k] = v
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, errors.New("Could not build test payload")
+		}
+		sendBody = body
+	}
+	return s.sendIntegrationPayload(ctx, rp, integ, "test", strings.TrimSpace(integ.TargetURL), sendBody), nil
+}
+
 func (s *Server) handleRepoIntegrationCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.verifySameOrigin(r) {
 		http.Error(w, "invalid origin", http.StatusForbidden)
@@ -248,69 +487,18 @@ func (s *Server) handleRepoIntegrationCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	_ = r.ParseForm()
-	kind := strings.TrimSpace(r.FormValue("kind"))
-	if kind != "slack" && kind != "webhook" {
-		s.redirectSettings(w, r, rp, "err", "Integration kind must be slack or webhook")
+	integ, err := s.prepareIntegration(rp.ID, integrationInput{
+		Kind:         r.FormValue("kind"),
+		Name:         r.FormValue("name"),
+		GitHubRepo:   r.FormValue("github_repo"),
+		TargetURL:    r.FormValue("target_url"),
+		Secret:       r.FormValue("secret"),
+		Events:       r.Form["events"],
+		BranchFilter: r.FormValue("branch_filter"),
+	})
+	if err != nil {
+		s.redirectSettings(w, r, rp, "err", err.Error())
 		return
-	}
-	targetURL := strings.TrimSpace(r.FormValue("target_url"))
-	if targetURL == "" {
-		s.redirectSettings(w, r, rp, "err", "Target URL is required")
-		return
-	}
-	if err := s.integrationValidator()(targetURL); err != nil {
-		s.redirectSettings(w, r, rp, "err", "Invalid target URL: "+err.Error())
-		return
-	}
-	events := r.Form["events"]
-	var cleaned []string
-	seen := map[string]struct{}{}
-	for _, raw := range events {
-		ev := strings.TrimSpace(raw)
-		if ev == "" {
-			continue
-		}
-		if !isValidIntegrationEvent(ev) {
-			s.redirectSettings(w, r, rp, "err", "Invalid integration event: "+ev)
-			return
-		}
-		if _, dup := seen[ev]; dup {
-			continue
-		}
-		seen[ev] = struct{}{}
-		cleaned = append(cleaned, ev)
-	}
-	if len(cleaned) == 0 {
-		cleaned = append([]string(nil), integrationEventNames...)
-	}
-	secretEnc := ""
-	if kind != "slack" {
-		if secret := strings.TrimSpace(r.FormValue("secret")); secret != "" {
-			sealed, err := SealSecret(s.integrationSealKey(), secret)
-			if err != nil {
-				s.redirectSettings(w, r, rp, "err", "Could not seal secret: "+err.Error())
-				return
-			}
-			secretEnc = sealed
-		}
-	}
-	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" {
-		if kind == "slack" {
-			name = "Slack"
-		} else {
-			name = "Webhook"
-		}
-	}
-	integ := db.RepoIntegration{
-		RepoID:       rp.ID,
-		Kind:         kind,
-		Name:         name,
-		TargetURL:    targetURL,
-		SecretEnc:    secretEnc,
-		Events:       cleaned,
-		BranchFilter: strings.TrimSpace(r.FormValue("branch_filter")),
-		Enabled:      true,
 	}
 	if _, err := s.db.CreateRepoIntegration(r.Context(), integ); err != nil {
 		s.redirectSettings(w, r, rp, "err", "Could not create integration: "+err.Error())
@@ -333,36 +521,13 @@ func (s *Server) handleRepoIntegrationTest(w http.ResponseWriter, r *http.Reques
 		s.redirectSettings(w, r, rp, "err", "Integration not found")
 		return
 	}
-	fields := map[string]any{
-		"message": fmt.Sprintf("Test event from %s/%s", rp.OwnerHandle, rp.Name),
-	}
-	payload := map[string]any{
-		"event":     "test",
-		"action":    "test",
-		"owner":     rp.OwnerHandle,
-		"repo":      rp.Name,
-		"timestamp": time.Now().UTC(),
-	}
-	for k, v := range fields {
-		payload[k] = v
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		s.redirectSettings(w, r, rp, "err", "Could not build test payload")
-		return
-	}
-	sendBody := body
-	if integ.Kind == "slack" {
-		slackBody, serr := buildSlackPayload(s.defaultBaseURL(), rp, "test", "test", fields)
-		if serr != nil {
-			s.redirectSettings(w, r, rp, "err", "Could not build Slack test payload")
-			return
-		}
-		sendBody = slackBody
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	rec := s.sendIntegrationPayload(ctx, rp, integ, "test", strings.TrimSpace(integ.TargetURL), sendBody)
+	rec, err := s.sendIntegrationTest(ctx, rp, integ)
+	if err != nil {
+		s.redirectSettings(w, r, rp, "err", err.Error())
+		return
+	}
 	if rec.ErrorText != "" {
 		s.redirectSettings(w, r, rp, "err", "Test delivery failed: "+rec.ErrorText)
 		return
@@ -372,6 +537,137 @@ func (s *Server) handleRepoIntegrationTest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.redirectSettings(w, r, rp, "msg", fmt.Sprintf("Test delivery sent (%d)", rec.StatusCode))
+}
+
+type maskedRepoIntegration struct {
+	ID           string    `json:"id"`
+	Kind         string    `json:"kind"`
+	Name         string    `json:"name"`
+	TargetURL    string    `json:"target_url"`
+	Events       []string  `json:"events"`
+	BranchFilter string    `json:"branch_filter"`
+	Enabled      bool      `json:"enabled"`
+	HasSecret    bool      `json:"has_secret"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func maskRepoIntegration(in db.RepoIntegration) maskedRepoIntegration {
+	events := in.Events
+	if events == nil {
+		events = []string{}
+	}
+	return maskedRepoIntegration{
+		ID:           in.ID,
+		Kind:         in.Kind,
+		Name:         in.Name,
+		TargetURL:    in.TargetURL,
+		Events:       events,
+		BranchFilter: in.BranchFilter,
+		Enabled:      in.Enabled,
+		HasSecret:    strings.TrimSpace(in.SecretEnc) != "",
+		CreatedAt:    in.CreatedAt,
+	}
+}
+
+func (s *Server) handleAPIListIntegrations(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	integs, err := s.db.ListRepoIntegrations(r.Context(), rp.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list integrations")
+		return
+	}
+	out := make([]maskedRepoIntegration, 0, len(integs))
+	for _, in := range integs {
+		out = append(out, maskRepoIntegration(in))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"integrations": out})
+}
+
+func (s *Server) handleAPICreateIntegration(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	var body struct {
+		Kind         string   `json:"kind"`
+		Name         string   `json:"name"`
+		GitHubRepo   string   `json:"github_repo"`
+		TargetURL    string   `json:"target_url"`
+		Secret       string   `json:"secret"`
+		Events       []string `json:"events"`
+		BranchFilter string   `json:"branch_filter"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	integ, err := s.prepareIntegration(rp.ID, integrationInput{
+		Kind:         body.Kind,
+		Name:         body.Name,
+		GitHubRepo:   body.GitHubRepo,
+		TargetURL:    body.TargetURL,
+		Secret:       body.Secret,
+		Events:       body.Events,
+		BranchFilter: body.BranchFilter,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := s.db.CreateRepoIntegration(r.Context(), integ)
+	if err != nil {
+		if errors.Is(err, db.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, "invalid integration")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not create integration")
+		return
+	}
+	writeJSON(w, http.StatusCreated, maskRepoIntegration(*created))
+}
+
+func (s *Server) handleAPITestIntegration(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	integ, err := s.db.GetRepoIntegration(r.Context(), rp.ID, r.PathValue("id"))
+	if err != nil || integ == nil {
+		writeJSONError(w, http.StatusNotFound, "integration not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	rec, err := s.sendIntegrationTest(ctx, rp, integ)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":          rec.ID,
+		"status_code": rec.StatusCode,
+		"error_text":  rec.ErrorText,
+		"duration_ms": rec.DurationMS,
+	})
+}
+
+func (s *Server) handleAPIDeleteIntegration(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	if err := s.db.DeleteRepoIntegration(r.Context(), rp.ID, r.PathValue("id")); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "integration not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not delete integration")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRepoIntegrationToggle(w http.ResponseWriter, r *http.Request) {

@@ -9,6 +9,7 @@ Self-contained Terraform root managing **`lobsterco-furl`** (dedicated GCP proje
   - `furl-tf-plan` (read-only) — runs `terraform plan` on PRs in `terraform.yml`.
   - `furl-tf-apply` (`refs/heads/main` only) — runs `terraform apply` on pushes to `main` in `terraform.yml`.
 - **Cloudflare DNS (`cloudflare.tf`):** manages `furl.sh` Google Search Console TXT verification, Cloud Run apex A/AAAA records, and Resend transactional email records for `mail.furl.sh` (DKIM, SPF CNAMEs, DMARC).
+- **Uptime checks (`monitoring.tf`):** enables the Cloud Monitoring API and creates HTTPS uptime checks (60s interval, `/health`, expecting `ok`) for `https://furl.sh/health` and, when `enable_hub_service = true`, `https://hub.furl.sh/health`.
 
 ## One-time bootstrap (takes ~3 minutes)
 

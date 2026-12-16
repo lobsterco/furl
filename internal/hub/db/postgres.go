@@ -1204,7 +1204,7 @@ func (s *Store) CreateRepoIntegration(ctx context.Context, in RepoIntegration) (
 		in.ID = NewID("int")
 	}
 	in.Kind = strings.TrimSpace(in.Kind)
-	if in.Kind != "slack" && in.Kind != "webhook" {
+	if in.Kind != "slack" && in.Kind != "webhook" && in.Kind != "github_actions" {
 		return nil, ErrInvalidInput
 	}
 	in.TargetURL = strings.TrimSpace(in.TargetURL)
@@ -1430,6 +1430,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 		RequirePr:         rule.RequirePR,
 		AllowForcePush:    rule.AllowForcePush,
 		RequireSigned:     rule.RequireSigned,
+		RequireCi:         rule.RequireCI,
 		RequiredApprovals: int32(rule.RequiredApprovals),
 	})
 	if err != nil {
@@ -1454,6 +1455,7 @@ func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRul
 			RequirePR:         row.RequirePr,
 			AllowForcePush:    row.AllowForcePush,
 			RequireSigned:     row.RequireSigned,
+			RequireCI:         row.RequireCi,
 			RequiredApprovals: int(row.RequiredApprovals),
 			CreatedAt:         row.CreatedAt,
 		})

@@ -100,6 +100,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdLS(normalizeSubcommandHelp(rest)))
 	case "tree":
 		return handleHelpErr(cmdTree(normalizeSubcommandHelp(rest)))
+	case "cat":
+		return handleHelpErr(cmdCat(normalizeSubcommandHelp(rest)))
 	case "fetch":
 		return handleHelpErr(cmdFetch(normalizeSubcommandHelp(rest)))
 	case "evict":
@@ -152,6 +154,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdGit(rest))
 	case "mcp":
 		return handleHelpErr(cmdMCP(normalizeSubcommandHelp(rest)))
+	case "update":
+		return handleHelpErr(cmdUpdate(normalizeSubcommandHelp(rest)))
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -176,16 +180,17 @@ Setup & Remotes:
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
-  hub <login|logout|whoami|pr|repo|key|status|diff>  authenticate & manage repos, keys, PRs, statuses, and shares on furl Hub
+  hub <login|logout|whoami|pr|repo|key|status|diff|ci|mirror>  authenticate & manage repos, keys, PRs, statuses, shares, and CI on furl Hub
 
 Current branch:
   status                             working-tree changes, active view, pending merge links
   commit <msg> [paths...]            record a commit (all changes, or only listed paths)
   diff [a] [b] [paths...]            semantic diff (--stat, --json, --web, --share)
-  log [-n N]                         commit history
+  log [ref] [path] [-n N]            commit history (optionally filtered to a path)
   merge <ref> [paths...]             3-way report & pull (--incoming, --all, --dry-run, --clear)
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
   tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
+  cat <path> [--ref R]               print a file from a snapshot without touching disk
   fetch <path|--view V|--full>       materialize remote files locally
   evict <path>                       drop local copy from disk (keeps file in repo)
   rm <path>                          delete a [local] or [remote] file in the next commit
@@ -202,6 +207,7 @@ Identity, Security & Maintenance:
   check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
+  update [--check] [--version TAG] [--force] [--json]  self-update the furl binary from GitHub Releases
 
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
@@ -655,25 +661,99 @@ func cmdCommit(args []string) error {
 }
 
 func cmdLog(args []string) error {
+	// Split optional `--` path separator before parsing flags/refs so
+	// `furl log -- <path>` works even when the path names a deleted file or
+	// shares a name with a branch.
+	var flagArgs, explicitPaths []string
+	for i, a := range args {
+		if a == "--" {
+			flagArgs = args[:i]
+			explicitPaths = args[i+1:]
+			break
+		}
+	}
+	if explicitPaths == nil {
+		flagArgs = args
+	}
+
 	fs := newFlagSet("log")
 	var limit int
 	intFlag(fs, &limit, "n", "limit", 20, "number of entries")
 	showSig := fs.Bool("show-signature", false, "verify and display SSH commit signatures")
+	showMeta := fs.Bool("meta", true, "show commit metadata")
+	pathFlag := fs.String("path", "", "only show commits touching this path")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	pos, err := parseArgs(fs, args)
+	pos, err := parseArgs(fs, flagArgs)
 	if err != nil {
 		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("log takes no positional arguments (got %q)", pos[0])
 	}
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	ctx := context.Background()
 
-	entries, err := r.LogWithOptions(context.Background(), limit, *showSig)
+	var ref, pathFilter string
+	pathResolved := false
+	if len(explicitPaths) > 0 {
+		if *pathFlag != "" {
+			return fmt.Errorf("log cannot combine --path with -- <path>")
+		}
+		if len(explicitPaths) > 1 {
+			return fmt.Errorf("log accepts only one path after -- (got %d: %q)", len(explicitPaths), explicitPaths)
+		}
+		if len(pos) > 1 {
+			return fmt.Errorf("log accepts at most one ref before -- when a path follows (got %q)", pos[1])
+		}
+		if len(pos) == 1 {
+			ref = pos[0]
+		}
+		// An explicit `-- <path>` is always a path: never probe refs or HEAD
+		// membership, so deleted paths and names colliding with branches work.
+		pathFilter = explicitPaths[0]
+	} else {
+		switch len(pos) {
+		case 0:
+			pathFilter = *pathFlag
+		case 1:
+			if *pathFlag != "" {
+				ref = pos[0]
+				pathFilter = *pathFlag
+			} else if pos[0] == "." || pos[0] == "./" {
+				p, perr := resolveRepoPath(r, pos[0])
+				if perr != nil {
+					return perr
+				}
+				pathFilter = p
+				pathResolved = true
+			} else if _, rerr := r.ResolveRef(ctx, pos[0]); rerr == nil {
+				ref = pos[0]
+			} else if p, perr := resolveRepoPath(r, pos[0]); perr == nil && p != "" && repoPathExistsInHead(r, p) {
+				pathFilter = p
+				pathResolved = true
+			} else {
+				return rerr
+			}
+		case 2:
+			if *pathFlag != "" {
+				return fmt.Errorf("log accepts at most one positional argument when --path is set (got %q)", pos[1])
+			}
+			ref = pos[0]
+			pathFilter = pos[1]
+		default:
+			return fmt.Errorf("log accepts at most two positional arguments ([ref] [path]); got %q", pos[2])
+		}
+	}
+	if pathFilter != "" && !pathResolved {
+		rel, err := resolveRepoPath(r, pathFilter)
+		if err != nil {
+			return err
+		}
+		pathFilter = rel
+	}
+
+	entries, err := r.LogWithFilter(ctx, repo.LogOptions{Limit: limit, Verify: *showSig, Ref: ref, Path: pathFilter})
 	if err != nil {
 		return err
 	}
@@ -704,7 +784,7 @@ func cmdLog(args []string) error {
 		if *showSig && e.Verify != nil && e.Verify.Signed {
 			fmt.Printf("           %s\n", pal.dim(fmt.Sprintf("sig: %s (%s)", e.Verify.Reason, e.Verify.KeyFingerprint)))
 		}
-		if len(e.Meta) > 0 {
+		if *showMeta && len(e.Meta) > 0 {
 			keys := make([]string, 0, len(e.Meta))
 			for k := range e.Meta {
 				keys = append(keys, k)
@@ -718,6 +798,19 @@ func cmdLog(args []string) error {
 		}
 	}
 	return nil
+}
+
+func repoPathExistsInHead(r *repo.Repo, p string) bool {
+	entries, err := r.Tree(context.Background(), "HEAD", p)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Path == p || strings.HasPrefix(e.Path, p+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func cmdBranch(args []string) error {

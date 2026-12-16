@@ -200,6 +200,7 @@ type BranchRule struct {
 	RequirePR         bool
 	AllowForcePush    bool
 	RequireSigned     bool
+	RequireCI         bool
 	RequiredApprovals int
 	CreatedAt         time.Time
 }
@@ -291,7 +292,7 @@ type WebhookDelivery struct {
 type RepoIntegration struct {
 	ID           string    `json:"id"`
 	RepoID       string    `json:"repo_id"`
-	Kind         string    `json:"kind"` // "slack" | "webhook"
+	Kind         string    `json:"kind"` // "slack" | "webhook" | "github_actions"
 	Name         string    `json:"name"`
 	TargetURL    string    `json:"target_url"`
 	SecretEnc    string    `json:"-"`

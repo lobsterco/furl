@@ -946,21 +946,44 @@ func (r *Repo) Log(ctx context.Context, limit int) ([]LogEntry, error) {
 	return r.LogWithOptions(ctx, limit, false)
 }
 
+// LogOptions configures a history walk.
+type LogOptions struct {
+	Limit  int
+	Verify bool
+	Ref    string // starting ref (default HEAD)
+	Path   string // only emit commits that changed this path or directory prefix
+}
+
 // LogWithOptions walks ancestors of head, optionally verifying SSH signatures
 // against .furl/allowed_signers and configured allowed signers.
 func (r *Repo) LogWithOptions(ctx context.Context, limit int, verify bool) ([]LogEntry, error) {
+	return r.LogWithFilter(ctx, LogOptions{Limit: limit, Verify: verify})
+}
+
+// LogWithFilter walks ancestors of opts.Ref (default HEAD), optionally
+// verifying SSH signatures and filtering to commits that changed opts.Path.
+func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, error) {
 	var allowed []furlcrypto.AllowedSigner
-	if verify {
+	if opts.Verify {
 		var err error
 		allowed, err = r.loadAllowedSigners()
 		if err != nil {
 			return nil, err
 		}
 	}
-	cur := r.Info.Head
+	startRef := strings.TrimSpace(opts.Ref)
+	if startRef == "" {
+		startRef = "HEAD"
+	}
+	cur, err := r.ResolveRef(ctx, startRef)
+	if err != nil {
+		return nil, err
+	}
+	filterPath := normalizeLogFilterPath(opts.Path)
+
 	var out []LogEntry
 	seen := map[string]struct{}{}
-	for cur != "" && (limit <= 0 || len(out) < limit) {
+	for cur != "" && (opts.Limit <= 0 || len(out) < opts.Limit) {
 		if _, ok := seen[cur]; ok {
 			break
 		}
@@ -969,28 +992,105 @@ func (r *Repo) LogWithOptions(ctx context.Context, limit int, verify bool) ([]Lo
 		if err != nil {
 			return nil, err
 		}
-		entry := LogEntry{
-			Hash:        cur,
-			Parents:     snap.Parents,
-			Message:     snap.Message,
-			Author:      snap.DisplayAuthor(),
-			AuthorName:  snap.AuthorName,
-			AuthorEmail: snap.AuthorEmail,
-			CreatedAt:   snap.CreatedAt,
-			Meta:        snap.Meta,
-			Signed:      snap.Signature != nil,
+		include := true
+		if filterPath != "" {
+			include, err = r.snapshotTouchesPath(ctx, snap, filterPath)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if verify {
-			vr := snap.Verify(allowed)
-			entry.Verify = &vr
+		if include {
+			entry := LogEntry{
+				Hash:        cur,
+				Parents:     snap.Parents,
+				Message:     snap.Message,
+				Author:      snap.DisplayAuthor(),
+				AuthorName:  snap.AuthorName,
+				AuthorEmail: snap.AuthorEmail,
+				CreatedAt:   snap.CreatedAt,
+				Meta:        snap.Meta,
+				Signed:      snap.Signature != nil,
+			}
+			if opts.Verify {
+				vr := snap.Verify(allowed)
+				entry.Verify = &vr
+			}
+			out = append(out, entry)
 		}
-		out = append(out, entry)
 		if len(snap.Parents) == 0 {
 			break
 		}
 		cur = snap.Parents[0]
 	}
 	return out, nil
+}
+
+func normalizeLogFilterPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func (r *Repo) snapshotTouchesPath(ctx context.Context, snap *manifest.Snapshot, path string) (bool, error) {
+	curEntries, err := r.entriesAtPath(ctx, snap.Manifest, path)
+	if err != nil {
+		return false, err
+	}
+	if len(snap.Parents) == 0 {
+		return len(curEntries) > 0, nil
+	}
+	parent, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap.Parents[0], r.Cipher)
+	if err != nil {
+		return false, err
+	}
+	parentEntries, err := r.entriesAtPath(ctx, parent.Manifest, path)
+	if err != nil {
+		return false, err
+	}
+	return !entriesEqual(curEntries, parentEntries), nil
+}
+
+func (r *Repo) entriesAtPath(ctx context.Context, manifestHash, path string) ([]manifest.Entry, error) {
+	m, err := manifest.LoadSealed(ctx, r.Content, manifestHash, r.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := manifest.WalkPrefixSealed(ctx, r.Content, m, path, r.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	var out []manifest.Entry
+	for _, e := range entries {
+		if e.Path == path || strings.HasPrefix(e.Path, path+"/") {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func entriesEqual(a, b []manifest.Entry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.Path != y.Path ||
+			x.NormalizedKind() != y.NormalizedKind() ||
+			x.Mode != y.Mode ||
+			x.FileHash != y.FileHash ||
+			x.LinkTarget != y.LinkTarget ||
+			x.Size != y.Size {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyReport describes the signature verification outcome for one snapshot.
@@ -1005,10 +1105,25 @@ type VerifyReport struct {
 	furlcrypto.VerifyResult
 }
 
-// ResolveRef resolves a branch name, "HEAD", "remote/<branch>", or snapshot
-// hash prefix to its full snapshot hash.
+// ResolveRef resolves a branch name, tag name, "HEAD", "remote/<branch>", or
+// snapshot hash prefix to its full snapshot hash.
 func (r *Repo) ResolveRef(ctx context.Context, ref string) (string, error) {
-	return r.resolveSnapshot(ctx, ref)
+	snap, err := r.resolveSnapshot(ctx, ref)
+	if err == nil {
+		return snap, nil
+	}
+	name := strings.TrimSpace(ref)
+	if name != "" && name != "HEAD" {
+		if obj, _, terr := manifest.ReadTag(ctx, r.Local, name); terr == nil {
+			return obj.Snapshot, nil
+		}
+		if r.Remote != nil {
+			if obj, _, terr := manifest.ReadTag(ctx, r.Remote, name); terr == nil {
+				return obj.Snapshot, nil
+			}
+		}
+	}
+	return "", err
 }
 
 // Verify checks the SSH signature on a ref or snapshot hash.
