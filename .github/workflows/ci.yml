@@ -23,7 +23,9 @@ jobs:
           cache: true
 
       - name: Pull RustFS emulator image
-        run: docker pull rustfs/rustfs:1.0.3
+        run: |
+          docker pull mirror.gcr.io/rustfs/rustfs:1.0.3
+          docker tag mirror.gcr.io/rustfs/rustfs:1.0.3 rustfs/rustfs:1.0.3
 
       - name: Check formatting
         run: |
@@ -70,7 +72,7 @@ jobs:
         working-directory: web
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres:17-alpine
         env:
           POSTGRES_USER: furl
           POSTGRES_PASSWORD: furl_ci_password
