@@ -5,14 +5,18 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -25,11 +29,12 @@ var semverTagRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+
 
 // Server wires HTTP routes to embedded templates, static assets, and DB health.
 type Server struct {
-	store     store.PluginStore
-	staticFS  fs.FS
-	templates map[string]*template.Template
-	mux       *http.ServeMux
-	version   string
+	store          store.PluginStore
+	staticFS       fs.FS
+	staticVersions map[string]string
+	templates      map[string]*template.Template
+	mux            *http.ServeMux
+	version        string
 }
 
 // New constructs a Server from embedded template and static filesystems.
@@ -40,10 +45,29 @@ func New(st store.PluginStore, tmplFS embed.FS, staticFS fs.FS, latestRelease st
 	if !semverTagRE.MatchString(latestRelease) {
 		return nil, fmt.Errorf("server: invalid latestRelease %q (expected semver tag like v0.1.0)", latestRelease)
 	}
+	staticVersions := map[string]string{}
+	if entries, err := fs.ReadDir(staticFS, "."); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			if data, rerr := fs.ReadFile(staticFS, ent.Name()); rerr == nil {
+				sum := sha256.Sum256(data)
+				staticVersions[ent.Name()] = hex.EncodeToString(sum[:6])
+			}
+		}
+	}
 	hubURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FURL_HUB_URL")), "/")
 	funcs := template.FuncMap{
 		"year":   func() int { return time.Now().UTC().Year() },
 		"hubURL": func() string { return hubURL },
+		"staticURL": func(name string) string {
+			clean := path.Base(strings.TrimSpace(name))
+			if v, ok := staticVersions[clean]; ok && v != "" {
+				return "/static/" + clean + "?v=" + v
+			}
+			return "/static/" + clean
+		},
 	}
 
 	pageFiles := []string{"home.html", "docs.html"}
@@ -61,11 +85,12 @@ func New(st store.PluginStore, tmplFS embed.FS, staticFS fs.FS, latestRelease st
 	}
 
 	s := &Server{
-		store:     st,
-		staticFS:  staticFS,
-		templates: pages,
-		mux:       http.NewServeMux(),
-		version:   latestRelease,
+		store:          st,
+		staticFS:       staticFS,
+		staticVersions: staticVersions,
+		templates:      pages,
+		mux:            http.NewServeMux(),
+		version:        latestRelease,
 	}
 	s.routes()
 	return s, nil
@@ -80,7 +105,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(s.staticFS)))
+	s.mux.HandleFunc("GET /static/{file}", s.handleStaticAsset)
 	s.mux.HandleFunc("GET /favicon.ico", s.serveStaticFile("favicon.ico", "image/x-icon"))
 	s.mux.HandleFunc("GET /apple-touch-icon.png", s.serveStaticFile("apple-touch-icon.png", "image/png"))
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
@@ -91,6 +116,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 }
 
+func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
+	name := path.Base(strings.TrimSpace(r.PathValue("file")))
+	if name == "" || name == "." || name == "/" {
+		http.NotFound(w, r)
+		return
+	}
+	ct := mime.TypeByExtension(path.Ext(name))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	s.serveStaticFile(name, ct)(w, r)
+}
+
 func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		data, err := fs.ReadFile(s.staticFS, name)
@@ -99,7 +137,15 @@ func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		ver := s.staticVersions[name]
+		if ver != "" {
+			w.Header().Set("ETag", `"`+ver+`"`)
+		}
+		if ver != "" && r.URL.Query().Get("v") == ver {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	}
 }

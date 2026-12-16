@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -20,8 +22,7 @@ import (
 )
 
 const (
-	compareStoreCacheVersion           = "v2"
-	compareStoreCacheKeyPrefix         = "hub-cache/compare/" + compareStoreCacheVersion + "/"
+	compareStoreCacheSchemaVersion     = "v2"
 	maxCompareStoreCacheBytes          = 4 << 20  // 4 MiB cap on compressed persistent CompareResult payloads
 	maxCompareStoreDecompressedBytes   = 16 << 20 // 16 MiB cap on decoded CompareResult JSON
 	compareStoreCacheReadTimeout       = 2 * time.Second
@@ -29,6 +30,64 @@ const (
 	compareStoreCacheInvalidateTimeout = time.Second
 	compareStoreCacheMaxTokenLength    = 128
 )
+
+var (
+	compareStoreCacheVersion   = resolveCompareStoreCacheVersion()
+	compareStoreCacheKeyPrefix = "hub-cache/compare/" + compareStoreCacheVersion + "/"
+)
+
+// resolveCompareStoreCacheVersion namespaces the persistent R2 compare cache by
+// the deployed binary revision (Cloud Run K_REVISION, explicit HUB_BUILD_SHA,
+// or embedded Go vcs.revision) so every new deploy automatically gets a clean
+// cache namespace while all instances/cold starts of the same revision share it.
+func resolveCompareStoreCacheVersion() string {
+	raw := strings.TrimSpace(os.Getenv("K_REVISION"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("HUB_BUILD_SHA"))
+	}
+	if raw == "" {
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			var rev, dirty string
+			for _, s := range bi.Settings {
+				switch s.Key {
+				case "vcs.revision":
+					rev = s.Value
+				case "vcs.modified":
+					if s.Value == "true" {
+						dirty = "-dirty"
+					}
+				}
+			}
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			if rev != "" {
+				raw = rev + dirty
+			}
+		}
+	}
+	suffix := sanitizeCompareCacheRevision(raw)
+	if suffix == "" {
+		return compareStoreCacheSchemaVersion
+	}
+	return compareStoreCacheSchemaVersion + "-" + suffix
+}
+
+func sanitizeCompareCacheRevision(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw) && b.Len() < 40; i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
 
 // compareStoreCacheEnvelope binds a cached CompareResult to the repository
 // identity and snapshot pair it was computed for. OwnerHandle/RepoName let a

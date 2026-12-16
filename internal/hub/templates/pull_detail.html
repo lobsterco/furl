@@ -1,435 +1,335 @@
-{{define "content"}}
-{{template "repo_header" .}}
-
-{{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
-{{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
-
-{{if .Stack}}
-<div class="stack-card">
-  <div class="stack-card-head">
-    <span class="mono" style="font-weight:700;">Stacked PRs</span>
-    <span class="muted" style="font-size:12px;">root: <code>{{.Stack.RootBranch}}</code></span>
-  </div>
-  <div class="stack-nodes">
-    <span class="stack-root mono">{{.Stack.RootBranch}}</span>
-    {{range .Stack.Nodes}}
-      <span class="stack-arrow">→</span>
-      <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" class="stack-node{{if .IsCurrent}} stack-current{{end}}" title="{{.Title}}">
-        <span class="mono" style="font-weight:700;">#{{.Number}}</span>
-        <span class="mono stack-branch">{{.HeadBranch}}</span>
-        <span class="pill {{if eq .State "open"}}pill-teal{{else if eq .State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.State}}</span>
-        {{if .IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
-      </a>
-    {{end}}
-  </div>
-  {{if and (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
-    <div class="stack-merge-banner" style="margin-top:10px;">
-      {{if and .Stack.ParentPR (eq .Stack.ParentPR.State "open")}}
-        Targets <strong><code>{{.PR.BaseBranch}}</code></strong> (<a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.Stack.ParentPR.Number}}" style="font-weight:700;text-decoration:underline;">PR #{{.Stack.ParentPR.Number}}</a>), not <code>{{.Repo.DefaultBranch}}</code> — merge PR #{{.Stack.ParentPR.Number}} first to land on <code>{{.Repo.DefaultBranch}}</code>.
-      {{else}}
-        Targets <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
+{{define "stack_branch"}}
+<div class="stack-seg">
+  <a href="/{{.Owner}}/{{.Repo}}/pull/{{.Branch.Node.Number}}" class="stack-node{{if .Branch.Node.IsCurrent}} stack-current{{end}}" title="{{.Branch.Node.Title}}">
+    <span class="mono" style="font-weight:700;">#{{.Branch.Node.Number}}</span>
+    <span class="mono stack-branch">{{.Branch.Node.HeadBranch}}</span>
+    <span class="pill {{if eq .Branch.Node.State "open"}}pill-teal{{else if eq .Branch.Node.State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.Branch.Node.State}}</span>
+    {{if .Branch.Node.IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
+  </a>
+  {{if eq (len .Branch.Children) 1}}
+    <span class="stack-arrow">→</span>
+    {{template "stack_branch" (dict "Owner" .Owner "Repo" .Repo "Branch" (index .Branch.Children 0))}}
+  {{else if gt (len .Branch.Children) 1}}
+    <div class="stack-fork">
+      {{$owner := .Owner}}{{$repo := .Repo}}
+      {{range .Branch.Children}}
+        <div class="stack-fork-arm">
+          <span class="stack-arrow">→</span>
+          {{template "stack_branch" (dict "Owner" $owner "Repo" $repo "Branch" .)}}
+        </div>
       {{end}}
     </div>
   {{end}}
 </div>
 {{end}}
 
-<!-- Top 2-Column Overview: PR Hero on Left, Compact Scrollable Metadata Rail on Right -->
-<div class="pr-grid">
-  <div class="pr-main">
-    <article class="pr-hero" style="margin-bottom:0;">
-      <div class="pr-hero-head">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
-          <div style="flex:1;min-width:220px;">
-            <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
-              <span class="pill {{if eq .PR.State "open"}}pill-teal{{else if eq .PR.State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:12px;padding:4px 11px;">{{.PR.State}}</span>
-              <h1 class="display" style="margin:0;font-size:25px;line-height:1.2;">
-                {{autolinkText .PR.Title .Linear}} <span class="muted mono" style="font-weight:600;font-size:21px;">#{{.PR.Number}}</span>
-              </h1>
-            </div>
-            <p class="muted" style="margin:8px 0 0;font-size:13px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
-              <span><strong class="mono" style="color:var(--navy);">@{{.PR.AuthorHandle}}</strong> wants to merge</span>
-              <span class="pill pill-sky">{{.PR.HeadBranch}}</span>
-              <span>→</span>
-              <span class="pill">{{.PR.BaseBranch}}</span>
-              <span>· opened {{timeAgo .PR.CreatedAt}}</span>
-              {{if .PR.MergedAt}}<span>· merged {{timeAgo .PR.MergedAt}} (<code>{{shortHash .PR.MergedSnapshot}}</code>)</span>{{end}}
-            </p>
-          </div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            {{if .ActiveDiffSnap}}
-              <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink('{{.PermalinkPath}}', this)">Permalink</button>
-            {{end}}
-            {{if .CanEdit}}
-              <button type="button" id="pr-edit-btn" class="btn btn-sm" onclick="togglePREdit(true)">Edit</button>
-            {{end}}
-          </div>
-        </div>
-      </div>
+{{define "content"}}
+{{template "repo_header" .}}
 
-      <!-- Read View -->
-      <div id="pr-desc-view" class="pr-hero-body md-body">
-        {{- if .PR.Body -}}
-          {{autolinkHTML (renderMarkdown .PR.Body) .Linear}}
-        {{- else -}}
-          <p class="muted" style="font-style:italic;font-size:14px;">No description provided.{{if .CanEdit}} Click <strong>Edit</strong> to add one.{{end}}</p>
-        {{- end -}}
-      </div>
+{{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
+{{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
-      <!-- Inline Edit Form with Write / Preview Toggle -->
-      {{if .CanEdit}}
-        <div id="pr-edit-form" style="display:none;padding:18px 20px;background:var(--surface);">
-          {{if eq .PR.State "open"}}
-            <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/base" class="base-edit-form" style="margin:0 0 16px;padding-bottom:14px;border-bottom:1.5px dashed var(--border-soft);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <label for="pr-base-branch" class="field-label" style="margin:0;">Base branch</label>
-              <select id="pr-base-branch" name="base_branch">
-                {{range .StackBranches}}{{if ne .Name $.PR.HeadBranch}}
-                  <option value="{{.Name}}" {{if eq .Name $.PR.BaseBranch}}selected{{end}}>{{.Name}}</option>
-                {{end}}{{end}}
-              </select>
-              <button type="submit" class="btn btn-sm">Update base</button>
-            </form>
-          {{end}}
-          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/edit">
-            <div class="form-row">
-              <label class="field-label" for="pr-edit-title">Title</label>
-              <input id="pr-edit-title" name="title" type="text" value="{{.PR.Title}}" required />
-            </div>
-            <div class="form-row">
-              <div class="card-flat pr-composer" data-md-editor="pr-desc">
-                <div class="pr-composer-head">
-                  <div class="md-tab-group">
-                    <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('pr-desc', false)">Write</button>
-                    <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('pr-desc', true)">Preview</button>
-                  </div>
-                  <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
-                </div>
-                <textarea id="pr-edit-body" name="body" rows="7" class="mono" style="font-size:13px;" placeholder="## Summary&#10;&#10;- What changed and why&#10;- Mention teammates with @handle">{{.PR.Body}}</textarea>
-                <div class="md-preview-pane md-body"></div>
-              </div>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
-              <button type="button" class="btn btn-sm" onclick="togglePREdit(false)">Cancel</button>
-            </div>
-          </form>
-        </div>
-        <script>
-          function togglePREdit(editing) {
-            document.getElementById('pr-desc-view').style.display = editing ? 'none' : 'block';
-            document.getElementById('pr-edit-form').style.display = editing ? 'block' : 'none';
-            document.getElementById('pr-edit-btn').style.display = editing ? 'none' : 'inline-flex';
-            if (editing) {
-              setMarkdownTab('pr-desc', false);
-              document.getElementById('pr-edit-body').focus();
-            }
-          }
-        </script>
-      {{end}}
-
-      <!-- Compact Integrated Merge & Checks Footer -->
-      <div class="pr-hero-foot">
-        {{if and (not .Stack) (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
-          <div class="stack-merge-banner" style="flex-basis:100%;">
-            Targets <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
-          </div>
-        {{end}}
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          {{if eq .PR.State "merged"}}
-            <span class="pill pill-yellow">Merged</span>
-            <span style="font-weight:600;font-size:13px;">Snapshot <code>{{shortHash .PR.MergedSnapshot}}</code> landed on <code>{{.PR.BaseBranch}}</code></span>
-          {{else if eq .PR.State "closed"}}
-            <span class="pill pill-coral">Closed</span>
-            <span class="muted" style="font-size:13px;">Closed without merging.</span>
-          {{else if .Compare}}
-            {{if eq .Compare.MergeStatus "fast-forward"}}
-              <span class="pill pill-teal" title="Fast-forward merge — no conflicts">Ready to merge</span>
-            {{else if eq .Compare.MergeStatus "clean-3way"}}
-              <span class="pill pill-teal" title="Clean 3-way merge — no conflicts">Ready to merge</span>
-            {{else if eq .Compare.MergeStatus "up-to-date"}}
-              <span class="pill">Up to date</span>
-              <span class="muted" style="font-size:13px;">No new commits to merge into <code>{{.PR.BaseBranch}}</code>.</span>
-            {{else if eq .Compare.MergeStatus "conflict"}}
-              <span class="pill pill-coral">Merge conflict</span>
-              <span class="muted" style="font-size:13px;">Resolve locally with <code>furl merge {{.PR.BaseBranch}}</code>: {{range .Compare.ConflictPaths}}<code>{{.}}</code> {{end}}</span>
-            {{else if eq .Compare.MergeStatus "encrypted"}}
-              <span class="pill pill-yellow">Encrypted repo</span>
-              <span class="muted" style="font-size:13px;">Merge locally with <code>furl merge {{.PR.BaseBranch}}</code>.</span>
-            {{else}}
-              <span class="pill pill-coral">Branch missing</span>
-            {{end}}
-          {{end}}
-
-          {{if gt .ReviewSummary.ApprovedCount 0}}
-            <span class="pill pill-teal">✓ {{.ReviewSummary.ApprovedCount}} approved</span>
-          {{end}}
-          {{if gt .ReviewSummary.ChangesRequestedCount 0}}
-            <span class="pill pill-coral">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>
-          {{end}}
-          {{if gt .RequiredApprovals 0}}
-            {{if .ReviewBlocked}}
-              <span class="pill pill-coral">{{if gt .ReviewSummary.ChangesRequestedCount 0}}Changes requested{{else}}Approval required ({{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}}){{end}}</span>
-            {{else}}
-              <span class="pill pill-teal">✓ {{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}} approvals</span>
-            {{end}}
-          {{end}}
-
-          {{range .HeadStatuses}}
-            <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
-          {{end}}
-          {{if .CIRequired}}
-            {{if .CIPassing}}
-              <span class="pill pill-teal">✓ CI passing</span>
-            {{else}}
-              <span class="pill pill-coral">CI required</span>
-              <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
-            {{end}}
-          {{end}}
-        </div>
-
-        {{if .CanWrite}}
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            {{if eq .PR.State "open"}}
-              {{if and .Compare (or (eq .Compare.MergeStatus "fast-forward") (eq .Compare.MergeStatus "clean-3way") (eq .Compare.MergeStatus "up-to-date"))}}
-                <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/merge" style="display:flex;align-items:center;gap:10px;margin:0;flex-wrap:wrap;">
-                  <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Delete {{.PR.HeadBranch}} after merge">
-                    <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete branch
-                  </label>
-                  <button type="submit" class="btn btn-primary btn-sm"{{if .MergeBlocked}} disabled title="{{.MergeBlockReason}}"{{end}}>Merge into {{.PR.BaseBranch}}</button>
-                </form>
-                {{if .MergeBlocked}}
-                  <span class="muted" style="font-size:12px;">{{.MergeBlockReason}}</span>
-                {{end}}
-              {{end}}
-              <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
-              <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/close" style="margin:0;">
-                <button type="submit" class="btn btn-sm">Close PR</button>
-              </form>
-            {{else if eq .PR.State "closed"}}
-              <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/reopen" style="margin:0;">
-                <button type="submit" class="btn btn-accent btn-sm">Reopen PR</button>
-              </form>
-            {{end}}
-          </div>
-        {{else if .User}}
-          <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
-        {{else}}
-          <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm">Sign in to edit or merge</a>
-        {{end}}
-      </div>
-    </article>
+<!-- Standout Stacked PRs Headline Banner (above PR Headliner) -->
+{{if and .Stack .Stack.Root}}
+  <div class="stack-strip">
+    <div class="stack-strip-head">
+      <span class="stack-strip-title">Stacked PRs</span>
+      <span class="muted" style="font-size:12px;">root: <code>{{.Stack.RootBranch}}</code></span>
+    </div>
+    <div class="stack-graph{{if .Stack.IsTree}} stack-tree{{end}}">
+      <span class="stack-root mono">{{.Stack.RootBranch}}</span>
+      <span class="stack-arrow">→</span>
+      {{template "stack_branch" (dict "Owner" .Repo.OwnerHandle "Repo" .Repo.Name "Branch" .Stack.Root)}}
+    </div>
   </div>
+{{end}}
 
-  <!-- Right Metadata Side Panel -->
-  <aside class="pr-rail">
-    <div class="card-flat">
-      <div class="pr-rail-head">
-        <span style="display:inline-flex;align-items:center;gap:6px;">
-          <span>Reviews</span>
-          <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Reviews}}</span>
-        </span>
-        {{if .User}}
-          <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;text-transform:none;letter-spacing:0;" onclick="openReviewModal()">Review</button>
-        {{end}}
+<!-- Cohesive Full-Width PR Headliner Card -->
+<article class="pr-hero pr-headliner">
+  <!-- Thin Full-Width Header -->
+  <div class="pr-hero-head">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:240px;flex-wrap:wrap;">
+        <span class="pill {{if eq .PR.State "open"}}pill-teal{{else if eq .PR.State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:11.5px;padding:3px 10px;">{{.PR.State}}</span>
+        <h1 class="display" style="margin:0;font-size:22px;line-height:1.2;">
+          {{autolinkText .PR.Title .Linear}} <span class="muted mono" style="font-weight:600;font-size:19px;">#{{.PR.Number}}</span>
+        </h1>
       </div>
-      <div class="pr-rail-body">
-        {{if or (gt .ReviewSummary.ApprovedCount 0) (gt .ReviewSummary.ChangesRequestedCount 0) (gt .RequiredApprovals 0)}}
-          <div class="pr-rail-row" style="display:flex;flex-wrap:wrap;gap:5px;">
-            {{if gt .ReviewSummary.ApprovedCount 0}}<span class="pill pill-teal" style="font-size:10.5px;padding:1px 7px;">✓ {{.ReviewSummary.ApprovedCount}} approved</span>{{end}}
-            {{if gt .ReviewSummary.ChangesRequestedCount 0}}<span class="pill pill-coral" style="font-size:10.5px;padding:1px 7px;">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>{{end}}
-            {{if gt .RequiredApprovals 0}}<span class="pill {{if .ReviewBlocked}}pill-yellow{{else}}pill-teal{{end}}" style="font-size:10.5px;padding:1px 7px;">{{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}} required</span>{{end}}
-          </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+        {{if .ActiveDiffSnap}}
+          <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink(PR_PERMALINK_BASE, this)">Permalink</button>
         {{end}}
-        {{range .Reviews}}
-          <div class="pr-rail-row">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong class="mono" style="color:var(--navy);font-size:12px;">@{{.ReviewerHandle}}</strong>
-              {{if eq .State "approved"}}
-                <span class="pill pill-teal" style="font-size:10px;padding:1px 6px;">✓ approved</span>
-              {{else if eq .State "changes_requested"}}
-                <span class="pill pill-coral" style="font-size:10px;padding:1px 6px;">✕ changes requested</span>
-              {{else}}
-                <span class="pill" style="font-size:10px;padding:1px 6px;">commented</span>
-              {{end}}
-            </div>
-            {{if .Body}}<div class="md-body" style="font-size:12.5px;line-height:1.5;margin-top:4px;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>{{end}}
-            <div class="muted" style="font-size:10.5px;margin-top:2px;">{{timeAgo .CreatedAt}}</div>
-          </div>
-        {{else}}
-          <div class="pr-rail-row muted" style="font-size:12px;">No reviews yet.</div>
-        {{end}}
-        {{if not .User}}
-          <div class="pr-rail-row">
-            <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm" style="width:100%;text-align:center;">Sign in to review</a>
-          </div>
+        {{if .CanEdit}}
+          <button type="button" id="pr-edit-btn" class="btn btn-sm" onclick="togglePREdit(true)">Edit</button>
         {{end}}
       </div>
     </div>
+    <p class="muted" style="margin:6px 0 0;font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+      <span><strong class="mono" style="color:var(--ink);">@{{.PR.AuthorHandle}}</strong> wants to merge</span>
+      <span class="pill pill-sky">{{.PR.HeadBranch}}</span>
+      <span>→</span>
+      <span class="pill">{{.PR.BaseBranch}}</span>
+      <span>· opened {{timeAgo .PR.CreatedAt}}</span>
+      {{if .PR.MergedAt}}<span>· merged {{timeAgo .PR.MergedAt}} (<code>{{shortHash .PR.MergedSnapshot}}</code>)</span>{{end}}
+    </p>
+  </div>
 
-    {{if and .Compare .Compare.MetricDeltas}}
-      <div class="card-flat">
-        <div class="pr-rail-head">
-          <span>Metadata (<code>-k</code>)</span>
-          <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Compare.MetricDeltas}}</span>
-        </div>
-        <div class="pr-rail-body">
-          {{range .Compare.MetricDeltas}}
-            <div class="pr-rail-row" style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;">
-              <span class="mono" style="font-weight:700;overflow-wrap:anywhere;">{{.Key}}</span>
-              <span class="mono" style="text-align:right;white-space:nowrap;">
-                {{if eq .Kind "added"}}
-                  <span class="pill pill-teal" style="font-size:11px;padding:1px 7px;">+ {{.New}}</span>
-                {{else if eq .Kind "removed"}}
-                  <span class="pill pill-coral" style="font-size:11px;padding:1px 7px;">- {{.Old}}</span>
-                {{else if eq .Kind "changed"}}
-                  <span class="muted">{{.Old}}</span> <span style="opacity:0.5;">→</span> <strong style="color:var(--navy);">{{.New}}</strong>
-                {{else}}
-                  <span class="muted">{{.New}}</span>
-                {{end}}
-              </span>
-            </div>
-          {{end}}
-        </div>
-      </div>
-    {{end}}
+  <!-- Full-Width PR Description & Optional Inline Edit Form -->
+  <div id="pr-desc-view" class="pr-hero-body md-body">
+    {{- if .PR.Body -}}
+      {{autolinkHTML (renderMarkdown .PR.Body) .Linear}}
+    {{- else -}}
+      <p class="muted" style="font-style:italic;font-size:14px;">No description provided.{{if .CanEdit}} Click <strong>Edit</strong> to add one.{{end}}</p>
+    {{- end -}}
+  </div>
 
-    {{if and .Compare .Compare.Commits}}
-      <div class="card-flat">
-        <div class="pr-rail-head">
-          <span>Commits</span>
-          <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Compare.Commits}}</span>
+  {{if .CanEdit}}
+    <div id="pr-edit-form" style="display:none;padding:18px 20px;background:var(--surface);">
+      {{if eq .PR.State "open"}}
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/base" class="base-edit-form" style="margin:0 0 16px;padding-bottom:14px;border-bottom:1.5px dashed var(--border-soft);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label for="pr-base-branch" class="field-label" style="margin:0;">Base branch</label>
+          <select id="pr-base-branch" name="base_branch">
+            {{range .StackBranches}}{{if ne .Name $.PR.HeadBranch}}
+              <option value="{{.Name}}" {{if eq .Name $.PR.BaseBranch}}selected{{end}}>{{.Name}}</option>
+            {{end}}{{end}}
+          </select>
+          <button type="submit" class="btn btn-sm">Update base</button>
+        </form>
+      {{end}}
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/edit">
+        <div class="form-row">
+          <label class="field-label" for="pr-edit-title">Title</label>
+          <input id="pr-edit-title" name="title" type="text" value="{{.PR.Title}}" required />
         </div>
-        <div class="pr-rail-body">
-          <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="pr-rail-row {{if or (not .PinnedSnapshot) .PinnedScopeAll}}active-commit{{end}}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:700;">
-            <span>All commits</span>
-            <span class="muted mono" style="font-size:11px;">{{if .PinnedScopeAll}}@{{shortHash .PinnedSnapshot}}{{else}}all files{{end}}</span>
-          </a>
-          {{range .Compare.Commits}}
-            <div class="pr-rail-row {{if and (eq .Hash $.PinnedSnapshot) (not $.PinnedScopeAll)}}active-commit{{end}}">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px;">
-                <span class="mono" style="font-weight:700;font-size:12px;">
-                  <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" style="text-decoration:underline;" title="Filter diff to this commit">{{.ShortHash}}</a>
-                  {{if .Signed}}<span class="pill pill-teal" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
-                  {{if .IsSyncMerge}}<span class="pill pill-sync commit-sync-badge" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Sync merge from parent branch">sync</span>{{end}}
-                </span>
-                <span style="display:inline-flex;align-items:center;gap:6px;">
-                  <span class="muted" style="font-size:11px;white-space:nowrap;">{{timeAgo .CreatedAt}}</span>
-                  <button type="button" class="commit-info-btn" title="View full commit message & details"
-                    data-hash="{{.Hash}}"
-                    data-short="{{.ShortHash}}"
-                    data-subject="{{.Subject}}"
-                    data-body="{{.Body}}"
-                    data-author="{{.Author}}"
-                    data-when="{{timeAgo .CreatedAt}}"
-                    data-signed="{{if .Signed}}1{{end}}"
-                    data-tags="{{join .Tags ","}}"
-                    data-filter-url="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}"
-                    data-tree-url="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}"
-                    onclick="openCommitInfoModal(this)">i</button>
-                </span>
+        <div class="form-row">
+          <div class="card-flat pr-composer" data-md-editor="pr-desc">
+            <div class="pr-composer-head">
+              <div class="md-tab-group">
+                <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('pr-desc', false)">Write</button>
+                <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('pr-desc', true)">Preview</button>
               </div>
-              {{if .Tags}}
-                <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px;">
-                  {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="font-size:10px;padding:0 6px;" title="Tag {{.}}">🏷 {{.}}</a>{{end}}
-                </div>
-              {{end}}
-              {{if $.Linear}}
-                <span style="display:block;font-weight:600;font-size:12.5px;line-height:1.35;overflow-wrap:anywhere;">{{autolinkText .Subject $.Linear}}</span>
-              {{else}}
-                <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" style="display:block;font-weight:600;font-size:12.5px;line-height:1.35;overflow-wrap:anywhere;">{{.Subject}}</a>
-              {{end}}
+              <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
             </div>
-          {{end}}
+            <textarea id="pr-edit-body" name="body" rows="7" class="mono" style="font-size:13px;" placeholder="## Summary&#10;&#10;- What changed and why&#10;- Mention teammates with @handle">{{.PR.Body}}</textarea>
+            <div class="md-preview-pane md-body"></div>
+          </div>
         </div>
-      </div>
-    {{end}}
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+          <button type="button" class="btn btn-sm" onclick="togglePREdit(false)">Cancel</button>
+        </div>
+      </form>
+    </div>
+    <script>
+      function togglePREdit(editing) {
+        document.getElementById('pr-desc-view').style.display = editing ? 'none' : 'block';
+        document.getElementById('pr-edit-form').style.display = editing ? 'block' : 'none';
+        document.getElementById('pr-edit-btn').style.display = editing ? 'none' : 'inline-flex';
+        if (editing) {
+          setMarkdownTab('pr-desc', false);
+          document.getElementById('pr-edit-body').focus();
+        }
+      }
+    </script>
+  {{end}}
 
-    {{if and .Compare .Compare.Files}}
-      <div class="card-flat">
-        <div class="pr-rail-head">
-          <span>Changed Files</span>
-          <span class="pill" style="font-size:10px;padding:1px 7px;">{{.Compare.TotalChanged}}</span>
-        </div>
-        <div class="pr-rail-body">
-          {{range $f := .Compare.Files}}
-            <a href="#diff-{{$f.Slug}}" class="pr-file-link" onclick="openDiffFile('diff-{{$f.Slug}}')">
-              <span style="display:flex;align-items:center;gap:7px;min-width:0;">
-                <span class="pr-status-dot {{if eq $f.Status "added"}}pr-status-add{{else if eq $f.Status "deleted"}}pr-status-del{{else}}pr-status-mod{{end}}">
-                  {{- if eq $f.Status "added"}}A{{else if eq $f.Status "deleted"}}D{{else}}M{{end -}}
-                </span>
-                <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="{{$f.Path}}">{{$f.Path}}</span>
-              </span>
-              <span class="muted mono" style="font-size:10.5px;flex-shrink:0;">{{$f.Adapter}}</span>
-            </a>
-          {{end}}
-        </div>
+  {{if and .Compare .Compare.MetricDeltas}}
+    <div class="pr-meta-strip">
+      <span class="mono muted" style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.05em;">Metadata (<code>-k</code>)</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        {{range .Compare.MetricDeltas}}
+          <span class="pr-meta-chip mono">
+            <strong>{{.Key}}</strong>
+            {{if eq .Kind "added"}}
+              <span class="pill pill-teal" style="font-size:10.5px;padding:0 6px;">+ {{.New}}</span>
+            {{else if eq .Kind "removed"}}
+              <span class="pill pill-coral" style="font-size:10.5px;padding:0 6px;">- {{.Old}}</span>
+            {{else if eq .Kind "changed"}}
+              <span class="muted">{{.Old}}</span> <span style="opacity:0.5;">→</span> <strong>{{.New}}</strong>
+            {{else}}
+              <span class="muted">{{.New}}</span>
+            {{end}}
+          </span>
+        {{end}}
       </div>
-    {{end}}
-  </aside>
-</div>
+    </div>
+  {{end}}
 
-<!-- Full-Width Conversation Section -->
-{{if or .Comments .User}}
+  <!-- Full-Width Merge, Reviews & Checks Footer -->
+  <div class="pr-hero-foot">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      {{if eq .PR.State "merged"}}
+        <span class="pill pill-yellow">Merged</span>
+        <span style="font-weight:600;font-size:13px;">Snapshot <code>{{shortHash .PR.MergedSnapshot}}</code> landed on <code>{{.PR.BaseBranch}}</code></span>
+      {{else if eq .PR.State "closed"}}
+        <span class="pill pill-coral">Closed</span>
+        <span class="muted" style="font-size:13px;">Closed without merging.</span>
+      {{else if .Compare}}
+        {{if eq .Compare.MergeStatus "fast-forward"}}
+          <span class="pill pill-teal" title="Fast-forward merge — no conflicts">Ready to merge</span>
+        {{else if eq .Compare.MergeStatus "clean-3way"}}
+          <span class="pill pill-teal" title="Clean 3-way merge — no conflicts">Ready to merge</span>
+        {{else if eq .Compare.MergeStatus "up-to-date"}}
+          <span class="pill">Up to date</span>
+          <span class="muted" style="font-size:13px;">No new commits to merge into <code>{{.PR.BaseBranch}}</code>.</span>
+        {{else if eq .Compare.MergeStatus "conflict"}}
+          <span class="pill pill-coral">Merge conflict</span>
+          <span class="muted" style="font-size:13px;">Resolve locally with <code>furl merge {{.PR.BaseBranch}}</code>: {{range .Compare.ConflictPaths}}<code>{{.}}</code> {{end}}</span>
+        {{else if eq .Compare.MergeStatus "encrypted"}}
+          <span class="pill pill-yellow">Encrypted repo</span>
+          <span class="muted" style="font-size:13px;">Merge locally with <code>furl merge {{.PR.BaseBranch}}</code>.</span>
+        {{else}}
+          <span class="pill pill-coral">Branch missing</span>
+        {{end}}
+      {{end}}
+
+      <!-- Read-Only Review Status Pills -->
+      {{if gt .ReviewSummary.ApprovedCount 0}}
+        <span class="pill pill-teal">✓ {{.ReviewSummary.ApprovedCount}} approved</span>
+      {{end}}
+      {{if gt .ReviewSummary.ChangesRequestedCount 0}}
+        <span class="pill pill-coral">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>
+      {{end}}
+      {{if gt .RequiredApprovals 0}}
+        {{if and .ReviewBlocked (eq .ReviewSummary.ChangesRequestedCount 0)}}
+          <span class="pill pill-yellow" title="{{.ReviewBlockReason}}">Approval required ({{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}})</span>
+        {{end}}
+      {{end}}
+
+      {{range .HeadStatuses}}
+        <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
+      {{end}}
+      {{if .CIRequired}}
+        {{if .CIPassing}}
+          <span class="pill pill-teal">✓ CI passing</span>
+        {{else}}
+          <span class="pill pill-coral">CI required</span>
+          <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
+        {{end}}
+      {{end}}
+    </div>
+
+    {{if .CanWrite}}
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        {{if eq .PR.State "open"}}
+          {{if and .Compare (or (eq .Compare.MergeStatus "fast-forward") (eq .Compare.MergeStatus "clean-3way") (eq .Compare.MergeStatus "up-to-date"))}}
+            <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/merge" style="display:flex;align-items:center;gap:10px;margin:0;flex-wrap:wrap;">
+              <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Delete {{.PR.HeadBranch}} after merge">
+                <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete branch
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm"{{if .MergeBlocked}} disabled title="{{.MergeBlockReason}}"{{end}}>Merge into {{.PR.BaseBranch}}</button>
+            </form>
+            {{if .MergeBlocked}}
+              <span class="muted" style="font-size:12px;">{{.MergeBlockReason}}</span>
+            {{end}}
+          {{end}}
+          <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
+          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/close" style="margin:0;">
+            <button type="submit" class="btn btn-sm">Close PR</button>
+          </form>
+        {{else if eq .PR.State "closed"}}
+          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/reopen" style="margin:0;">
+            <button type="submit" class="btn btn-accent btn-sm">Reopen PR</button>
+          </form>
+        {{end}}
+      </div>
+    {{else if .User}}
+      <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
+    {{else}}
+      <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm">Sign in to edit or merge</a>
+    {{end}}
+  </div>
+</article>
+
+<!-- Full-Width Conversation Section (Comments + Reviews in Chronological Order) -->
+{{if or .Timeline .User}}
   <section id="conversation" style="margin-bottom:28px;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin:0 0 12px;">
       <h2 class="display" style="margin:0;font-size:21px;">
-        Conversation <span id="conversation-count" class="pill">{{len .Comments}}</span>
+        Conversation <span id="conversation-count" class="pill">{{len .Timeline}}</span>
       </h2>
     </div>
 
     <div id="conversation-list">
-    {{range .Comments}}
-      {{$canEditCmt := and $.User (or $.IsAdmin (eq .AuthorID $.User.ID))}}
-      <div id="comment-{{.ID}}" class="card-flat" style="margin-bottom:12px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12.5px;padding:8px 14px;background:var(--cream-dark);border-bottom:1.5px solid rgba(20,33,61,0.16);" class="muted">
-          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
-            <strong class="mono" style="color:var(--navy);">@{{.AuthorHandle}}</strong>
-            {{if .IsInline}}
-              <span>commented on</span>
-              <a href="{{commentPermalink $.Repo $.PR .}}" data-jump-comment="{{.ID}}" onclick="return jumpToCommentInDiff(event, this)" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored comment in diff">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
-              {{if and .SnapshotHash $.Compare (ne .SnapshotHash $.Compare.HeadSnapshot)}}
-                <span class="pill pill-yellow" style="font-size:10px;">pinned {{shortHash .SnapshotHash}}</span>
-              {{end}}
-            {{else}}
-              <span>commented</span>
+    {{range .Timeline}}
+      {{if eq .Kind "review"}}
+        {{with .Review}}
+          <div id="review-{{.ID}}" class="card-flat pr-review-card {{if eq .State "approved"}}pr-review-approved{{else if eq .State "changes_requested"}}pr-review-changes{{end}}" style="margin-bottom:12px;">
+            <div class="pr-review-card-head muted">
+              <div style="display:flex;align-items:center;flex-wrap:wrap;gap:7px;">
+                <strong class="mono" style="color:var(--ink);">@{{.ReviewerHandle}}</strong>
+                {{if eq .State "approved"}}
+                  <span class="pill pill-teal" style="font-size:11px;padding:1px 8px;">✓ approved</span>
+                {{else if eq .State "changes_requested"}}
+                  <span class="pill pill-coral" style="font-size:11px;padding:1px 8px;">✕ requested changes</span>
+                {{else}}
+                  <span class="pill" style="font-size:11px;padding:1px 8px;">reviewed</span>
+                {{end}}
+                <span>· {{timeAgo .CreatedAt}}</span>
+              </div>
+            </div>
+            {{if .Body}}
+              <div style="padding:14px 16px;">
+                <div class="md-body" style="font-size:14px;line-height:1.6;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>
+              </div>
             {{end}}
-            <span>· {{timeAgo .CreatedAt}}</span>
           </div>
-          {{if $canEditCmt}}
-            <div id="cmt-actions-{{.ID}}" style="display:flex;gap:6px;align-items:center;">
-              <button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;" onclick="toggleCommentEdit('{{.ID}}', true)">Edit</button>
-              <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirmCommentFormDelete(event, this)">
-                <button type="submit" class="btn btn-sm btn-del-subtle" style="padding:3px 9px;font-size:11.5px;">Delete</button>
-              </form>
-            </div>
-          {{end}}
-        </div>
-        <div style="padding:14px 16px;">
-          {{if and .IsInline .Quote}}
-            {{if $.Compare}}{{renderDiffQuote . $.Compare.Files}}{{else}}{{renderDiffQuote . nil}}{{end}}
-          {{end}}
-          <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>
-        </div>
-        {{if $canEditCmt}}
-          <form id="cmt-form-{{.ID}}" method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/edit" style="display:none;margin:0;" data-md-editor="cmt-{{.ID}}">
-            <div class="pr-composer">
-              <div class="pr-composer-head" style="background:var(--cream);">
-                <div class="md-tab-group">
-                  <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('cmt-{{.ID}}', false)">Write</button>
-                  <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('cmt-{{.ID}}', true)">Preview</button>
-                </div>
-                <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
-              </div>
-              <textarea name="body" rows="4" class="mono" style="font-size:13px;" required>{{.Body}}</textarea>
-              <div class="md-preview-pane md-body"></div>
-              <div class="pr-composer-foot">
-                <button type="button" class="btn btn-sm" onclick="toggleCommentEdit('{{.ID}}', false)">Cancel</button>
-                <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
-              </div>
-            </div>
-          </form>
         {{end}}
-      </div>
+      {{else}}
+        {{with .Comment}}
+          {{$canEditCmt := and $.User (or $.IsAdmin (eq .AuthorID $.User.ID))}}
+          <div id="comment-{{.ID}}" class="card-flat" style="margin-bottom:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12.5px;padding:8px 14px;background:var(--cream-dark);border-bottom:1.5px solid rgba(20,33,61,0.16);" class="muted">
+              <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+                <strong class="mono" style="color:var(--navy);">@{{.AuthorHandle}}</strong>
+                {{if .IsInline}}
+                  <span>commented on</span>
+                  <a href="{{commentPermalink $.Repo $.PR .}}" data-jump-comment="{{.ID}}" onclick="return jumpToCommentInDiff(event, this)" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored comment in diff">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
+                  {{if and .SnapshotHash $.Compare (ne .SnapshotHash $.Compare.HeadSnapshot)}}
+                    <span class="pill pill-yellow" style="font-size:10px;">pinned {{shortHash .SnapshotHash}}</span>
+                  {{end}}
+                {{else}}
+                  <span>commented</span>
+                {{end}}
+                <span>· {{timeAgo .CreatedAt}}</span>
+              </div>
+              {{if $canEditCmt}}
+                <div id="cmt-actions-{{.ID}}" style="display:flex;gap:6px;align-items:center;">
+                  <button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;" onclick="toggleCommentEdit('{{.ID}}', true)">Edit</button>
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/delete" style="margin:0;" onsubmit="return confirmCommentFormDelete(event, this)">
+                    <button type="submit" class="btn btn-sm btn-del-subtle" style="padding:3px 9px;font-size:11.5px;">Delete</button>
+                  </form>
+                </div>
+              {{end}}
+            </div>
+            <div style="padding:14px 16px;">
+              {{if and .IsInline .Quote}}
+                {{if $.Compare}}{{renderDiffQuote . $.Compare.Files}}{{else}}{{renderDiffQuote . nil}}{{end}}
+              {{end}}
+              <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>
+            </div>
+            {{if $canEditCmt}}
+              <form id="cmt-form-{{.ID}}" method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/edit" style="display:none;margin:0;" data-md-editor="cmt-{{.ID}}">
+                <div class="pr-composer">
+                  <div class="pr-composer-head" style="background:var(--cream);">
+                    <div class="md-tab-group">
+                      <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('cmt-{{.ID}}', false)">Write</button>
+                      <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('cmt-{{.ID}}', true)">Preview</button>
+                    </div>
+                    <span class="muted" style="font-size:11.5px;">Markdown &amp; <code>@mentions</code></span>
+                  </div>
+                  <textarea name="body" rows="4" class="mono" style="font-size:13px;" required>{{.Body}}</textarea>
+                  <div class="md-preview-pane md-body"></div>
+                  <div class="pr-composer-foot">
+                    <button type="button" class="btn btn-sm" onclick="toggleCommentEdit('{{.ID}}', false)">Cancel</button>
+                    <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+                  </div>
+                </div>
+              </form>
+            {{end}}
+          </div>
+        {{end}}
+      {{end}}
     {{end}}
     </div>
 
@@ -474,30 +374,123 @@
   </section>
 {{end}}
 
-<!-- Full-Width Semantic Diff -->
+<!-- First-Class Semantic Diff Workspace with Commit Picker Dropdown & Sticky File Tree -->
 {{if .Compare}}
-  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 12px;">
+<section id="pr-files-section" data-active-diff-snap="{{.ActiveDiffSnap}}" data-permalink-base="{{.PermalinkPath}}">
+  <div class="diff-toolbar">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-      <h2 class="display" style="margin:0;font-size:21px;">
+      {{if .Compare.Files}}
+        <button type="button" id="diff-tree-toggle-btn" class="btn btn-sm diff-tree-icon-btn" onclick="toggleDiffFileTree()" title="Hide file tree" aria-label="Toggle file tree" aria-pressed="true">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.25" width="13" height="11.5" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="6" y1="2.25" x2="6" y2="13.75" stroke="currentColor" stroke-width="1.5"/>
+            <rect class="diff-tree-pane-fill" x="2.25" y="3" width="3" height="10" rx="1" fill="currentColor" opacity="0.22"/>
+          </svg>
+        </button>
+      {{end}}
+      <h2 class="display" style="margin:0;font-size:21px;line-height:1.1;">
         Files Changed <span class="pill">{{.Compare.TotalChanged}}</span>
       </h2>
       {{if and .PinnedSnapshot (not .PinnedScopeAll)}}
         <span class="pill pill-yellow">{{shortHash .PinnedSnapshot}}</span>
-        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm" style="padding:2px 8px;font-size:11.5px;">× All commits</a>
+        <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" data-commit-swap="1" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;">× All commits</a>
       {{else}}
-        <span class="muted" style="font-size:12px;">Click or drag any lines/rows (or Shift+click) to comment or copy a permalink.</span>
+        <span class="muted" style="font-size:12px;">Drag lines or rows to comment.</span>
       {{end}}
     </div>
-    {{if .Compare.Files}}
-      <div style="display:flex;gap:6px;">
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      {{if .Compare.Commits}}
+        <details id="pr-commits-dropdown" class="pr-commit-picker">
+          <summary class="btn btn-sm pr-commit-picker-btn">
+            {{if and .PinnedSnapshot (not .PinnedScopeAll)}}
+              <span>Commit</span>
+              <code class="mono" style="font-weight:700;">{{shortHash .PinnedSnapshot}}</code>
+            {{else}}
+              <span>Commits</span>
+              <span class="muted mono" style="font-size:11px;">({{len .Compare.Commits}})</span>
+            {{end}}
+            <span class="pr-commit-picker-chev" aria-hidden="true">▾</span>
+          </summary>
+          <div class="pr-commit-popover card-flat">
+            <div class="pr-commit-popover-head">
+              <span class="mono" style="font-weight:800;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;">Filter diff by commit</span>
+              <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" data-commit-swap="1" class="mono {{if or (not .PinnedSnapshot) .PinnedScopeAll}}pr-commits-all-active{{else}}muted{{end}}" style="font-size:11.5px;font-weight:700;">
+                All commits ({{len .Compare.Commits}})
+              </a>
+            </div>
+            <div class="pr-commits-list">
+              {{range .Compare.Commits}}
+                <div class="pr-commit-row {{if and (eq .Hash $.PinnedSnapshot) (not $.PinnedScopeAll)}}active-commit{{end}}">
+                  <div class="pr-commit-main">
+                    <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" data-commit-swap="1" class="mono pr-commit-hash" title="Filter diff to this commit">{{.ShortHash}}</a>
+                    {{if .Signed}}<span class="pill pill-teal" style="font-size:10px;padding:0 6px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="font-size:10px;padding:0 6px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
+                    {{if .IsSyncMerge}}<span class="pill pill-sync commit-sync-badge" style="font-size:10px;padding:0 6px;" title="Sync merge from parent branch">sync</span>{{end}}
+                    {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="font-size:10px;padding:0 6px;" title="Tag {{.}}">🏷 {{.}}</a>{{end}}
+                    {{if $.Linear}}
+                      <span class="pr-commit-subj">{{autolinkText .Subject $.Linear}}</span>
+                    {{else}}
+                      <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" data-commit-swap="1" class="pr-commit-subj">{{.Subject}}</a>
+                    {{end}}
+                  </div>
+                  <div class="pr-commit-meta">
+                    {{if .Author}}<span class="muted mono" style="font-size:11px;">{{.Author}}</span>{{end}}
+                    <span class="muted" style="font-size:11px;white-space:nowrap;">{{timeAgo .CreatedAt}}</span>
+                    <button type="button" class="commit-info-btn" title="View full commit message & details"
+                      data-hash="{{.Hash}}"
+                      data-short="{{.ShortHash}}"
+                      data-subject="{{.Subject}}"
+                      data-body="{{.Body}}"
+                      data-author="{{.Author}}"
+                      data-when="{{timeAgo .CreatedAt}}"
+                      data-signed="{{if .Signed}}1{{end}}"
+                      data-tags="{{join .Tags ","}}"
+                      data-filter-url="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}"
+                      data-tree-url="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}"
+                      onclick="openCommitInfoModal(this)">i</button>
+                  </div>
+                </div>
+              {{end}}
+            </div>
+          </div>
+        </details>
+      {{end}}
+      {{if .Compare.Files}}
         <button type="button" id="diff-expand-all-btn" class="btn btn-sm" style="display:none;" onclick="setAllDiffFiles(true)">Expand all</button>
         <button type="button" id="diff-collapse-all-btn" class="btn btn-sm" onclick="setAllDiffFiles(false)">Collapse all</button>
-      </div>
-    {{end}}
+      {{end}}
+    </div>
   </div>
 
   {{if .Compare.DiffTruncated}}
     <div class="alert alert-ok">Showing rich semantic diffs for the first 40 of {{.Compare.TotalChanged}} changed files.</div>
+  {{end}}
+
+  {{if .Compare.Files}}
+  <div id="diff-workspace" class="diff-workspace">
+    <!-- Sticky Filterable File Tree Sidebar -->
+    <aside id="diff-tree-rail" class="diff-tree-rail card-flat">
+      <div class="diff-tree-search">
+        <input id="diff-file-filter" type="search" placeholder="Filter files or format…" aria-label="Filter changed files" oninput="filterDiffFileTree(this.value)" />
+        <span id="diff-tree-count" class="muted mono" style="display:none;font-size:11px;margin-top:5px;"></span>
+      </div>
+      <div id="diff-tree-list" class="diff-tree-list">
+        {{range $f := .Compare.Files}}
+          <a href="#diff-{{$f.Slug}}" class="pr-file-link diff-tree-item" data-file-filter="{{$f.Path}} {{$f.Adapter}} {{$f.Status}}" onclick="openDiffFile('diff-{{$f.Slug}}')">
+            <span style="display:flex;align-items:center;gap:7px;min-width:0;">
+              <span class="pr-status-dot {{if eq $f.Status "added"}}pr-status-add{{else if eq $f.Status "deleted"}}pr-status-del{{else}}pr-status-mod{{end}}">
+                {{- if eq $f.Status "added"}}A{{else if eq $f.Status "deleted"}}D{{else}}M{{end -}}
+              </span>
+              <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="{{$f.Path}}">{{$f.Path}}</span>
+            </span>
+            <span class="muted mono" style="font-size:10.5px;flex-shrink:0;">{{$f.Adapter}}</span>
+          </a>
+        {{end}}
+      </div>
+      <div id="diff-tree-empty" class="muted" style="display:none;padding:12px;font-size:12px;text-align:center;">No matching files.</div>
+    </aside>
+
+    <!-- Full-Width Diff Cards Column -->
+    <div class="diff-workspace-main">
   {{end}}
 
   {{range $f := .Compare.Files}}
@@ -686,6 +679,11 @@
   {{else}}
     <div class="card"><p class="muted" style="margin:0;">No file differences between these snapshots.</p></div>
   {{end}}
+  {{if .Compare.Files}}
+    </div>
+  </div>
+  {{end}}
+</section>
 {{end}}
 
 <!-- Commit Details Modal (opened via `i` button in the Commits rail) -->
@@ -716,13 +714,13 @@
     <button type="button" id="cm-copy-btn" class="btn btn-sm">Copy full hash</button>
     <div style="display:flex;gap:8px;align-items:center;">
       <a id="cm-tree-link" href="#" class="btn btn-sm">Browse tree</a>
-      <a id="cm-filter-link" href="#" class="btn btn-primary btn-sm">Filter PR to this commit</a>
+      <a id="cm-filter-link" href="#" data-commit-swap="1" class="btn btn-primary btn-sm">Filter PR to this commit</a>
     </div>
   </div>
 </dialog>
 
 {{if .User}}
-<!-- Submit Review Modal (opened from the wide PR action bar or Reviews rail) -->
+<!-- Submit Review Modal (opened from the Submit review button) -->
 {{$isAuthor := and .PR.AuthorID (eq .PR.AuthorID .User.ID)}}
 <dialog id="submit-review-modal" class="fmodal" onclick="if(event.target===this)this.close()">
   <div class="fmodal-head">
@@ -854,15 +852,165 @@
     syncDiffToggleButtons();
   }
 
+  function syncDiffTreeToggleBtn(hidden) {
+    var btn = document.getElementById('diff-tree-toggle-btn');
+    if (!btn) return;
+    btn.setAttribute('aria-pressed', hidden ? 'false' : 'true');
+    btn.setAttribute('title', hidden ? 'Show file tree' : 'Hide file tree');
+    btn.classList.toggle('is-collapsed', !!hidden);
+  }
+
+  function toggleDiffFileTree() {
+    var ws = document.getElementById('diff-workspace');
+    if (!ws) return;
+    var hidden = ws.classList.toggle('tree-hidden');
+    syncDiffTreeToggleBtn(hidden);
+  }
+
+  document.addEventListener('click', function(e) {
+    var dd = document.getElementById('pr-commits-dropdown');
+    if (dd && dd.open && !dd.contains(e.target)) {
+      dd.open = false;
+    }
+  });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') {
+      var dd = document.getElementById('pr-commits-dropdown');
+      if (dd && dd.open) dd.open = false;
+    }
+  });
+
+  function filterDiffFileTree(q) {
+    var term = (q || '').trim().toLowerCase();
+    var items = document.querySelectorAll('#diff-tree-list .diff-tree-item');
+    var shown = 0;
+    items.forEach(function(el) {
+      var hay = (el.getAttribute('data-file-filter') || '').toLowerCase();
+      var ok = !term || hay.indexOf(term) !== -1;
+      el.style.display = ok ? '' : 'none';
+      if (ok) shown++;
+    });
+    var cnt = document.getElementById('diff-tree-count');
+    if (cnt) {
+      cnt.textContent = shown + ' of ' + items.length + ' files';
+      cnt.style.display = term ? 'block' : 'none';
+    }
+    var empty = document.getElementById('diff-tree-empty');
+    if (empty) empty.style.display = shown === 0 ? 'block' : 'none';
+  }
+
   function openDiffFile(id) {
     var el = document.getElementById(id);
     if (el) { el.open = true; syncDiffToggleButtons(); }
   }
 
-  document.querySelectorAll('details.diff-file').forEach(function(el) {
-    el.addEventListener('toggle', syncDiffToggleButtons);
+  function bindDiffFileToggles() {
+    document.querySelectorAll('details.diff-file').forEach(function(el) {
+      el.addEventListener('toggle', syncDiffToggleButtons);
+    });
+    syncDiffToggleButtons();
+  }
+  bindDiffFileToggles();
+
+  var prSwapSeq = 0;
+  var prSwapAbort = null;
+  var prCurrentFilesURL = window.location.pathname + window.location.search;
+
+  function swapPRFilesSection(url, pushHistory) {
+    var parsed;
+    try {
+      parsed = new URL(url, window.location.origin);
+    } catch (_) {
+      return;
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== window.location.origin) {
+      return;
+    }
+    var safeURL = parsed.pathname + parsed.search;
+    var sec = document.getElementById('pr-files-section');
+    if (!sec || !window.fetch || !window.DOMParser) {
+      window.location.href = safeURL;
+      return;
+    }
+    var dd = document.getElementById('pr-commits-dropdown');
+    if (dd) dd.open = false;
+    var cm = document.getElementById('commit-info-modal');
+    if (cm && cm.open && typeof cm.close === 'function') cm.close();
+    if (prSwapAbort && typeof prSwapAbort.abort === 'function') {
+      prSwapAbort.abort();
+    }
+    prSwapAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    var seq = ++prSwapSeq;
+    var wsPrev = document.getElementById('diff-workspace');
+    var wasTreeHidden = !!(wsPrev && wsPrev.classList.contains('tree-hidden'));
+    sec.style.opacity = '0.55';
+    sec.style.transition = 'opacity 0.12s ease';
+    var fetchOpts = { credentials: 'same-origin', headers: { 'Accept': 'text/html' } };
+    if (prSwapAbort) fetchOpts.signal = prSwapAbort.signal;
+    fetch(safeURL, fetchOpts)
+      .then(function(res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .then(function(html) {
+        if (seq !== prSwapSeq) return;
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var next = doc.getElementById('pr-files-section');
+        var curSec = document.getElementById('pr-files-section');
+        if (!next || !curSec) {
+          window.location.href = safeURL;
+          return;
+        }
+        diffSel = null;
+        isDraggingDiff = false;
+        curSec.replaceWith(next);
+        prCurrentFilesURL = safeURL;
+        if (next.dataset.permalinkBase) {
+          PR_PERMALINK_BASE = next.dataset.permalinkBase;
+        }
+        var tpl = document.getElementById('inline-cmt-template');
+        if (tpl && tpl.content) {
+          if (next.dataset.activeDiffSnap) {
+            var snapInput = tpl.content.querySelector('input[name="snapshot_hash"]');
+            if (snapInput) snapInput.value = next.dataset.activeDiffSnap;
+          }
+          var retInput = tpl.content.querySelector('input[name="return_to"]');
+          if (retInput) retInput.value = safeURL;
+        }
+        if (wasTreeHidden) {
+          var wsNext = document.getElementById('diff-workspace');
+          if (wsNext) wsNext.classList.add('tree-hidden');
+          syncDiffTreeToggleBtn(true);
+        }
+        bindDiffFileToggles();
+        if (pushHistory && window.history && window.history.pushState) {
+          window.history.pushState({ prFilesURL: safeURL }, '', safeURL);
+        }
+      })
+      .catch(function(err) {
+        if (err && err.name === 'AbortError') return;
+        if (seq !== prSwapSeq) return;
+        window.location.href = safeURL;
+      });
+  }
+
+  document.addEventListener('click', function(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var link = e.target && e.target.closest ? e.target.closest('a[data-commit-swap="1"]') : null;
+    if (!link) return;
+    var href = link.getAttribute('href');
+    if (!href || href === '#') return;
+    e.preventDefault();
+    swapPRFilesSection(href, true);
   });
-  syncDiffToggleButtons();
+
+  window.addEventListener('popstate', function() {
+    var nextURL = window.location.pathname + window.location.search;
+    if (nextURL === prCurrentFilesURL) return;
+    if (document.getElementById('pr-files-section')) {
+      swapPRFilesSection(nextURL, false);
+    }
+  });
 
   function openReviewModal() {
     var dlg = document.getElementById('submit-review-modal');

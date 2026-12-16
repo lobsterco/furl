@@ -43,6 +43,13 @@ func init() {
 		Run:     seedStackedPR,
 	})
 	Register(Seed{
+		Name:    "stacked-tree",
+		Summary: "4-PR fan-out stacked tree (main <- #1 feat/core <- {#2 feat/ingest <- #4 feat/metrics, #3 feat/eval})",
+		Details: "Creates taylor/stacked-tree-demo demonstrating a non-linear stacked PR tree where #2 and #3 both branch off #1, and #4 stacks on top of #2.",
+		Tags:    []string{"prs", "stacked", "tree"},
+		Run:     seedStackedTree,
+	})
+	Register(Seed{
 		Name:    "merge-torture",
 		Summary: "5 targeted PRs for every 3-way web merge edge case (FF, diverged clean, conflicts, file/dir collision, empty)",
 		Details: "Creates taylor/merge-lab with five open PRs designed to exercise fast-forward merge, non-conflicting diverged 3-way merge, text+JSON+binary conflicts, file-vs-directory collision, and identical-tree edge case.",
@@ -952,6 +959,94 @@ func seedStackedPR(ctx context.Context, env *Env) (*Result, error) {
 	}
 
 	_ = m2
+	return &Result{
+		Users: team.Users,
+		Repos: []SeededRepo{rb.Summary()},
+	}, nil
+}
+
+// --- Seed 7: stacked-tree ---
+
+func seedStackedTree(ctx context.Context, env *Env) (*Result, error) {
+	team, err := env.EnsureTeam(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rb, err := env.RecreateRepo(ctx, team.Owner, "stacked-tree-demo",
+		"Four-PR non-linear fan-out stacked tree (main <- #1 <- {#2 <- #4, #3})",
+		"public",
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := rb.AddCollaborator(ctx, team.Alice, "write"); err != nil {
+		return nil, err
+	}
+	if err := rb.AddCollaborator(ctx, team.Bob, "write"); err != nil {
+		return nil, err
+	}
+
+	base := FileTree{}.
+		SetString("README.md", "# Stacked Tree Demo\n\nDemonstrates a fan-out stacked PR tree.\n")
+	m1, err := rb.Commit(ctx, "main", team.Owner, "chore: initial baseline", nil, base)
+	if err != nil {
+		return nil, err
+	}
+
+	// PR #1: feat/core -> main
+	coreTree := base.Clone().
+		SetString("core/schema.sql", "CREATE TABLE runs (id TEXT PRIMARY KEY, model TEXT NOT NULL);\n")
+	c1, err := rb.Commit(ctx, "feat/core", team.Alice, "feat(core): add runs schema", []string{m1}, coreTree)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := rb.OpenPR(ctx, team.Alice,
+		"Add core runs schema",
+		"Root PR of a 4-PR fan-out tree (`#2` and `#3` both branch from `feat/core`, and `#4` stacks on `#2`).",
+		"feat/core", "main", "open — tree root"); err != nil {
+		return nil, err
+	}
+
+	// PR #2: feat/ingest -> feat/core
+	ingestTree := coreTree.Clone().
+		SetString("ingest/load.py", "def load_runs():\n    return []\n")
+	b1, err := rb.Commit(ctx, "feat/ingest", team.Bob, "feat(ingest): add run loader", []string{c1}, ingestTree)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := rb.OpenPR(ctx, team.Bob,
+		"Add run ingestion loader",
+		"First sibling branch off `feat/core`; PR `#4` stacks on top of this branch.",
+		"feat/ingest", "feat/core", "open — sibling 1 (has child #4)"); err != nil {
+		return nil, err
+	}
+
+	// PR #3: feat/eval -> feat/core (sibling of #2!)
+	evalTree := coreTree.Clone().
+		SetString("eval/score.py", "def score(preds):\n    return 0.95\n")
+	if _, err := rb.Commit(ctx, "feat/eval", team.Alice, "feat(eval): add scoring script", []string{c1}, evalTree); err != nil {
+		return nil, err
+	}
+	if _, err := rb.OpenPR(ctx, team.Alice,
+		"Add evaluation scoring harness",
+		"Second sibling branch off `feat/core` (creates a fan-out tree alongside PR `#2`).",
+		"feat/eval", "feat/core", "open — sibling 2"); err != nil {
+		return nil, err
+	}
+
+	// PR #4: feat/metrics -> feat/ingest (3rd level under #2!)
+	metricsTree := ingestTree.Clone().
+		SetString("ingest/metrics.py", "def summarize(rows):\n    return {'count': len(rows)}\n")
+	if _, err := rb.Commit(ctx, "feat/metrics", team.Bob, "feat(metrics): add ingest summary stats", []string{b1}, metricsTree); err != nil {
+		return nil, err
+	}
+	if _, err := rb.OpenPR(ctx, team.Bob,
+		"Add ingestion summary metrics",
+		"Stacks on top of `feat/ingest` (`#2`) to show multi-level tree connectors (`│  └─`).",
+		"feat/metrics", "feat/ingest", "open — child of #2"); err != nil {
+		return nil, err
+	}
+
 	return &Result{
 		Users: team.Users,
 		Repos: []SeededRepo{rb.Summary()},
