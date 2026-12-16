@@ -461,12 +461,18 @@ func (s *Server) computeCompareCached(ctx context.Context, st store.Store, rp *d
 			return hit, nil
 		}
 	}
+	if hit, ok := s.getCompareStoreCache(ctx, rp, baseSnap, headSnap, baseRef, headRef, tagsBySnap); ok {
+		return hit, nil
+	}
 	res, err := computeCompareInner(ctx, st, s.db, rp, baseRef, headRef, baseSnap, headSnap, true, tagsBySnap)
 	if err != nil {
 		return nil, err
 	}
 	if s.compareCache != nil && ctx.Err() == nil && !res.degraded {
 		s.compareCache.Put(cacheKey, res)
+	}
+	if ctx.Err() == nil {
+		s.putCompareStoreCache(ctx, rp, baseSnap, headSnap, res)
 	}
 	return res, nil
 }

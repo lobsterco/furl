@@ -378,7 +378,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	newAccessLogHandler(http.HandlerFunc(s.serveHTTP), logger).ServeHTTP(w, r)
+	newAccessLogHandler(withHubSecurityHeaders(http.HandlerFunc(s.serveHTTP), s.cfg.EnableDuckDB), logger).ServeHTTP(w, r)
 }
 
 // serveHTTP applies baseline security headers, resolves the authenticated user,
@@ -595,6 +595,8 @@ func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "hub.css":
 		ct = "text/css; charset=utf-8"
+	case "theme.js", "hub.js":
+		ct = "text/javascript; charset=utf-8"
 	case "favicon.svg":
 		ct = "image/svg+xml"
 	case "favicon.ico":
