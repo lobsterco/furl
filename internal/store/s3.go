@@ -495,6 +495,80 @@ func (s *S3) ListAfter(ctx context.Context, prefix, startAfter string) ([]Object
 	return out, nil
 }
 
+// ListPage returns one bounded lexicographical page starting strictly after
+// startAfter using at most O(limit) objects per request instead of draining
+// the rest of the bucket.
+func (s *S3) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectInfo, bool, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	startAfterKey := ""
+	if startAfter != "" {
+		startAfterKey = s.key(startAfter)
+	}
+	var token *string
+	out := make([]ObjectInfo, 0, limit)
+	for {
+		remaining := limit - len(out) + 1
+		maxKeys := remaining
+		if maxKeys > 1000 {
+			maxKeys = 1000
+		}
+		input := &s3.ListObjectsV2Input{
+			Bucket:  aws.String(s.bucket),
+			Prefix:  aws.String(s.key(prefix)),
+			MaxKeys: aws.Int32(int32(maxKeys)),
+		}
+		if token != nil {
+			input.ContinuationToken = token
+		} else if startAfterKey != "" {
+			input.StartAfter = aws.String(startAfterKey)
+		}
+		page, err := s.client.ListObjectsV2(ctx, input)
+		if err != nil {
+			return nil, false, s.wrapBucket(mapGetError(err))
+		}
+		truncated := false
+		for _, obj := range page.Contents {
+			key := s.trim(aws.ToString(obj.Key))
+			if key == "" || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if startAfter != "" && key <= startAfter {
+				continue
+			}
+			out = append(out, ObjectInfo{
+				Key:          key,
+				Size:         aws.ToInt64(obj.Size),
+				ETag:         normalizeETag(obj.ETag),
+				LastModified: aws.ToTime(obj.LastModified),
+			})
+			if len(out) > limit {
+				truncated = true
+				break
+			}
+		}
+		if truncated {
+			return out[:limit], true, nil
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			return out, false, nil
+		}
+		if tok := aws.ToString(page.NextContinuationToken); tok != "" {
+			token = aws.String(tok)
+			continue
+		}
+		if len(page.Contents) == 0 {
+			return out, false, nil
+		}
+		startAfterKey = aws.ToString(page.Contents[len(page.Contents)-1].Key)
+		token = nil
+	}
+}
+
 func (s *S3) Delete(ctx context.Context, key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
