@@ -93,7 +93,7 @@ func buildGitHubDispatchPayload(baseURL string, rp *db.Repo, eventType, action s
 		clientPayload["pr_number"] = prNumber
 	}
 	if snapshot != "" {
-		clientPayload["status_url"] = fmt.Sprintf("%s/%s/%s/commits/%s", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(snapshot))
+		clientPayload["status_url"] = fmt.Sprintf("%s/api/v1/repos/%s/%s/statuses/%s", base, url.PathEscape(rp.OwnerHandle), url.PathEscape(rp.Name), url.PathEscape(snapshot))
 	}
 	if sender != "" {
 		clientPayload["sender"] = sender

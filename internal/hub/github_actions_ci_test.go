@@ -68,7 +68,7 @@ func TestBuildGitHubDispatchPayloadCapsClientPayloadProps(t *testing.T) {
 		"base_branch": "main",
 		"snapshot":    "abcdef123456",
 		"pr_number":   float64(7),
-		"status_url":  "https://hub.example.test/taylor/reef/commits/abcdef123456",
+		"status_url":  "https://hub.example.test/api/v1/repos/taylor/reef/statuses/abcdef123456",
 		"sender":      "taylor",
 	}
 	for k, v := range want {
@@ -341,6 +341,28 @@ func TestGitHubActionsIntegrationAPIRESTAndDispatch(t *testing.T) {
 	cp, _ := evPayload["client_payload"].(map[string]any)
 	if len(cp) > 10 || cp["pr_number"] != float64(7) || cp["branch"] != "feat/ci" || cp["base_branch"] != "main" {
 		t.Fatalf("unexpected pull_request client_payload: %+v", cp)
+	}
+	// End-to-end verification: POSTing a status payload directly to the
+	// dispatched client_payload.status_url succeeds with HTTP 200 and records
+	// the commit status on Hub.
+	dispatchedStatusURL, _ := cp["status_url"].(string)
+	wantStatusURL := "https://hub.example.test/api/v1/repos/taylor/reef/statuses/abcdef123456"
+	if dispatchedStatusURL != wantStatusURL {
+		t.Fatalf("dispatched status_url = %q, want %q", dispatchedStatusURL, wantStatusURL)
+	}
+	liveStatusURL := strings.Replace(dispatchedStatusURL, "https://hub.example.test", ts.URL, 1)
+	stCode, stBody := apiJSONRequest(t, ts.Client(), http.MethodPost, liveStatusURL, adminTok, map[string]string{
+		"context":     "github-actions",
+		"state":       "success",
+		"description": "GitHub Actions CI passed",
+		"target_url":  "https://github.com/taylor/furl-ci/actions/runs/123",
+	})
+	if stCode != http.StatusOK {
+		t.Fatalf("POST dispatched status_url = %d: %s", stCode, string(stBody))
+	}
+	recordedStatuses, err := pg.ListCommitStatuses(ctx, rp.ID, "abcdef123456")
+	if err != nil || len(recordedStatuses) != 1 || recordedStatuses[0].State != "success" || recordedStatuses[0].Context != "github-actions" {
+		t.Fatalf("ListCommitStatuses after POST to status_url = (%+v, %v)", recordedStatuses, err)
 	}
 	waitWebhookDelivery(t, pg, rp.ID, "github_actions PR delivery", func(d db.WebhookDelivery) bool {
 		return d.EventType == "pull_request" && d.IntegrationID == integ.ID && d.Kind == "github_actions" && d.StatusCode == http.StatusNoContent

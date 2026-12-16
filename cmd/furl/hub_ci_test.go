@@ -130,7 +130,8 @@ func TestHubCISetupDryRunAndValidation(t *testing.T) {
 		`runs-on: "blacksmith-4vcpu-ubuntu-2404"`,
 		`furl clone https://hub.example.test/taylor/reef repo --branch "$BRANCH" --view dev`,
 		"go test ./...",
-		`curl -fsS -X POST "$FURL_STATUS_URL"`,
+		`STATUS_URL=https://hub.example.test/api/v1/repos/taylor/reef/statuses"/${FURL_SNAPSHOT}"`,
+		`curl -fsS -X POST "$STATUS_URL"`,
 		"Authorization: Bearer $FURL_HUB_TOKEN",
 		"GitHub Actions CI passed",
 		"gh auth status",
@@ -149,7 +150,6 @@ func TestHubCISetupDryRunAndValidation(t *testing.T) {
 		"FURL_BRANCH: ${{ github.event.client_payload.branch }}",
 		"FURL_BASE_BRANCH: ${{ github.event.client_payload.base_branch }}",
 		"FURL_SNAPSHOT: ${{ github.event.client_payload.snapshot }}",
-		"FURL_STATUS_URL: ${{ github.event.client_payload.status_url }}",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("dry-run output missing env binding %q:\n%s", want, got)

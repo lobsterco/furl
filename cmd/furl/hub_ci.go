@@ -748,18 +748,35 @@ func indentWorkflowBlock(text, prefix string) string {
 	return b.String()
 }
 
-func ciStatusReportStep(name, condition, state, description string) string {
+func statusAPIBaseFromRepoURL(hubRepoURL string) string {
+	u, err := url.Parse(strings.TrimSpace(hubRepoURL))
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.Trim(u.Path, "/")
+	owner, repo, ok := strings.Cut(trimmed, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return ""
+	}
+	origin := u.Scheme + "://" + u.Host
+	return fmt.Sprintf("%s/api/v1/repos/%s/%s/statuses", origin, url.PathEscape(owner), url.PathEscape(repo))
+}
+
+func ciStatusReportStep(statusAPIBase, name, condition, state, description string) string {
 	var b strings.Builder
 	b.WriteString("      - name: " + name + "\n")
 	b.WriteString("        if: " + condition + "\n")
 	b.WriteString("        run: |\n")
-	b.WriteString("          if [ -z \"$FURL_STATUS_URL\" ]; then\n")
-	b.WriteString("            echo \"No status_url in payload; skipping CI status report\"\n")
-	b.WriteString("            exit 0\n")
-	b.WriteString("          fi\n")
+	b.WriteString("          case \"$FURL_SNAPSHOT\" in\n")
+	b.WriteString("            \"\"|*[!A-Za-z0-9._-]*|*..*)\n")
+	b.WriteString("              echo \"No valid snapshot in payload; skipping CI status report\"\n")
+	b.WriteString("              exit 0\n")
+	b.WriteString("              ;;\n")
+	b.WriteString("          esac\n")
+	b.WriteString("          STATUS_URL=" + shellQuoteArg(statusAPIBase) + "\"/${FURL_SNAPSHOT}\"\n")
 	b.WriteString("          TARGET_URL=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"\n")
 	b.WriteString("          PAYLOAD=$(printf '{\"context\":\"" + githubActionsContext + "\",\"state\":\"%s\",\"description\":\"%s\",\"target_url\":\"%s\"}' \"" + state + "\" \"" + description + "\" \"$TARGET_URL\")\n")
-	b.WriteString("          curl -fsS -X POST \"$FURL_STATUS_URL\" \\\n")
+	b.WriteString("          curl -fsS -X POST \"$STATUS_URL\" \\\n")
 	b.WriteString("            -H \"Authorization: Bearer $FURL_HUB_TOKEN\" \\\n")
 	b.WriteString("            -H \"Content-Type: application/json\" \\\n")
 	b.WriteString("            -d \"$PAYLOAD\"\n")
@@ -767,6 +784,7 @@ func ciStatusReportStep(name, condition, state, description string) string {
 }
 
 func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) string {
+	statusAPIBase := statusAPIBaseFromRepoURL(hubRepoURL)
 	var b strings.Builder
 	b.WriteString("name: furl CI\n\n")
 	b.WriteString("on:\n")
@@ -783,7 +801,6 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	b.WriteString("      FURL_BRANCH: ${{ github.event.client_payload.branch }}\n")
 	b.WriteString("      FURL_BASE_BRANCH: ${{ github.event.client_payload.base_branch }}\n")
 	b.WriteString("      FURL_SNAPSHOT: ${{ github.event.client_payload.snapshot }}\n")
-	b.WriteString("      FURL_STATUS_URL: ${{ github.event.client_payload.status_url }}\n")
 	b.WriteString("    steps:\n")
 	b.WriteString("      - name: Install furl\n")
 	b.WriteString("        run: |\n")
@@ -812,8 +829,8 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	} else {
 		b.WriteString(indentWorkflowBlock(command, "          "))
 	}
-	b.WriteString(ciStatusReportStep("Report CI success", "success()", "success", "GitHub Actions CI passed"))
-	b.WriteString(ciStatusReportStep("Report CI failure", "failure()", "failure", "GitHub Actions CI failed"))
+	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI success", "success()", "success", "GitHub Actions CI passed"))
+	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI failure", "failure()", "failure", "GitHub Actions CI failed"))
 	return b.String()
 }
 
