@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -237,6 +238,8 @@ func cmdPr(args []string) error {
 			return cmdPrList(rest)
 		case "create":
 			return cmdPrCreate(rest)
+		case "edit":
+			return cmdPrEdit(rest)
 		case "view", "show":
 			return cmdPrView(rest)
 		case "comment":
@@ -253,7 +256,7 @@ func cmdPr(args []string) error {
 			return cmdPrReopen(rest)
 		default:
 			printCommandHelpTo(os.Stderr, "pr")
-			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, view, comment, review, reviews, merge, close, or reopen)", sub)
+			return fmt.Errorf("unknown pr subcommand %q (expected ls, create, edit, view, comment, review, reviews, merge, close, or reopen)", sub)
 		}
 	}
 	return cmdPrList(args)
@@ -318,7 +321,7 @@ func cmdPrCreate(args []string) error {
 	stringFlag(fs, &title, "t", "title", "", "pull request title")
 	body := fs.String("body", "", "pull request description")
 	head := fs.String("head", "", "head branch (default: current branch)")
-	base := fs.String("base", "main", "base branch")
+	base := fs.String("base", "", "base branch (default: tracked stack parent, else main)")
 	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
@@ -328,6 +331,12 @@ func cmdPrCreate(args []string) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("pr create takes no positional arguments (got %q)", pos[0])
 	}
+	baseExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "base" {
+			baseExplicit = true
+		}
+	})
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return fmt.Errorf("pr create requires --title")
@@ -345,8 +354,14 @@ func cmdPrCreate(args []string) error {
 		return fmt.Errorf("detached HEAD: pass --head <branch>")
 	}
 	baseBranch := strings.TrimSpace(*base)
-	if baseBranch == "" {
-		baseBranch = "main"
+	baseFromStack := false
+	if !baseExplicit || baseBranch == "" {
+		if parent := strings.TrimSpace(r.BranchParent(headBranch)); parent != "" && parent != headBranch {
+			baseBranch = parent
+			baseFromStack = true
+		} else {
+			baseBranch = "main"
+		}
 	}
 	client, err := resolvePRClient(r, *remote)
 	if err != nil {
@@ -372,9 +387,83 @@ func cmdPrCreate(args []string) error {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return err
 	}
+	if baseFromStack && !*asJSON {
+		fmt.Printf("base: %s (from local stack)\n", baseBranch)
+	}
 	fmt.Printf("opened pull request #%d: %s\n", out.Number, out.Title)
 	if out.URL != "" {
 		fmt.Println(out.URL)
+	}
+	return nil
+}
+
+func cmdPrEdit(args []string) error {
+	fs := newFlagSet("pr edit")
+	title := fs.String("title", "", "new pull request title")
+	body := fs.String("body", "", "new pull request description")
+	base := fs.String("base", "", "new base branch")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("pr edit requires <number>")
+	}
+	num, err := parsePRNumber(pos[0])
+	if err != nil {
+		return err
+	}
+	payload := map[string]string{}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "title":
+			payload["title"] = strings.TrimSpace(*title)
+		case "body":
+			payload["body"] = strings.TrimSpace(*body)
+		case "base":
+			payload["base_branch"] = strings.TrimSpace(*base)
+		}
+	})
+	if len(payload) == 0 {
+		return fmt.Errorf("pr edit requires at least one of --title, --body, or --base")
+	}
+	if v, ok := payload["title"]; ok && v == "" {
+		return fmt.Errorf("--title cannot be empty")
+	}
+	if v, ok := payload["base_branch"]; ok && v == "" {
+		return fmt.Errorf("--base cannot be empty")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	client, err := resolvePRClient(r, *remote)
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodPatch, fmt.Sprintf("/pulls/%d", num), payload)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Number     int    `json:"number"`
+		Title      string `json:"title"`
+		BaseBranch string `json:"base_branch"`
+	}
+	_ = json.Unmarshal(data, &out)
+	if out.Number == 0 {
+		out.Number = num
+	}
+	if out.BaseBranch != "" {
+		fmt.Printf("updated pull request #%d (base: %s)\n", out.Number, out.BaseBranch)
+	} else {
+		fmt.Printf("updated pull request #%d\n", out.Number)
 	}
 	return nil
 }

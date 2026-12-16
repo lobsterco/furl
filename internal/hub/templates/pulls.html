@@ -34,6 +34,9 @@
             {{else}}
               <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" style="font-weight:700;text-decoration:underline;">#{{.Number}} {{.Title}}</a>
             {{end}}
+            {{if eq .State "open"}}{{with index $.StackParents .Number}}
+              <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.}}" class="pill pill-sky stack-parent-pill" style="font-size:10px;padding:1px 6px;margin-left:6px;text-decoration:none;" title="Stacked on PR #{{.}}">stacked on #{{.}}</a>
+            {{end}}{{end}}
           </td>
           <td class="mono" style="font-size:12px;">{{.HeadBranch}} → {{.BaseBranch}}</td>
           <td class="mono muted" style="font-size:12.5px;">@{{.AuthorHandle}}</td>

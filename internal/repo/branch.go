@@ -319,6 +319,10 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	if err := store.ValidateRefName(name); err != nil {
 		return "", fmt.Errorf("repo: invalid branch name %q", name)
 	}
+	parentBranch := r.forkParentBranch(ctx, from)
+	if parentBranch == name {
+		parentBranch = ""
+	}
 	target, err := r.resolveSnapshot(ctx, from)
 	if err != nil {
 		return "", err
@@ -345,11 +349,15 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 			return "", err
 		}
 		r.Info.Branch = name
+		r.Info.ParentBranch = parentBranch
 		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 			return "", err
 		}
 		if err := r.register(); err != nil {
 			return "", err
+		}
+		if parentBranch != "" {
+			_ = r.SetBranchParent(name, parentBranch)
 		}
 		return r.Dir, nil
 	}
@@ -369,17 +377,21 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	}
 
 	info := workspace.CheckoutInfo{
-		CheckoutID: workspace.NewID("chk"),
-		RepoRoot:   r.RepoRoot,
-		Branch:     name,
-		Head:       target,
-		View:       spec,
+		CheckoutID:   workspace.NewID("chk"),
+		RepoRoot:     r.RepoRoot,
+		Branch:       name,
+		Head:         target,
+		ParentBranch: parentBranch,
+		View:         spec,
 	}
 	if err := workspace.SaveCheckout(abs, info); err != nil {
 		return "", err
 	}
 	if err := r.setLocalRef(ctx, name, target); err != nil {
 		return "", err
+	}
+	if parentBranch != "" {
+		_ = r.SetBranchParent(name, parentBranch)
 	}
 
 	matcher, err := matcherFor(r.RepoRoot, spec)
@@ -736,6 +748,7 @@ func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool
 		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return "", err
 		}
+		r.reparentChildrenAfterDelete(branch)
 		return "branch " + branch, nil
 	}
 	if !force && samePath(forkRow.DirPath, r.Dir) {
@@ -766,6 +779,7 @@ func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool
 		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return "", err
 		}
+		r.reparentChildrenAfterDelete(branch)
 	}
 	return forkRow.DirPath, nil
 }

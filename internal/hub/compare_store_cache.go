@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	compareStoreCacheVersion           = "v1"
+	compareStoreCacheVersion           = "v2"
 	compareStoreCacheKeyPrefix         = "hub-cache/compare/" + compareStoreCacheVersion + "/"
 	maxCompareStoreCacheBytes          = 4 << 20  // 4 MiB cap on compressed persistent CompareResult payloads
 	maxCompareStoreDecompressedBytes   = 16 << 20 // 16 MiB cap on decoded CompareResult JSON

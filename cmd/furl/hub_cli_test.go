@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lobsterco/furl/internal/hub"
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/internal/store"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -1332,6 +1338,253 @@ func TestBlackBoxHubPRReviewCLI(t *testing.T) {
 		{[]string{"pr", "review", "--help"}, "furl hub pr review"},
 		{[]string{"pr", "reviews", "--help"}, "furl hub pr reviews"},
 		{[]string{"help", "pr", "review"}, "furl hub pr review"},
+	} {
+		out := mustFurl(t, bin, dir, nil, tc.args...)
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("furl %v missing %q:\n%s", tc.args, tc.want, out)
+		}
+	}
+}
+
+func TestBlackBoxStackCLI(t *testing.T) {
+	bin := furlBinary(t)
+	ctx := context.Background()
+
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "stack-cli-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := hub.New(hub.Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("blackbox-stack-cli-secret-key-32b!!"),
+		InviteOnly:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	pwHash, _ := hub.HashPassword("password1234")
+	admin, err := pg.CreateUser(ctx, db.CreateUserParams{
+		Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rp, err := pg.CreateRepo(ctx, db.Repo{
+		OwnerID: admin.ID, Name: "stackrepo", Visibility: "private", StorageMode: "managed",
+	})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	tok, prefix, hash := hub.NewAPIToken()
+	if _, err := pg.CreateAPIToken(ctx, db.APIToken{
+		UserID: admin.ID, Name: "blackbox-stack", TokenPrefix: prefix, TokenHash: hash, Scopes: "repo:write",
+	}); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	t.Setenv("FURL_HUB_TOKEN", tok)
+
+	remoteURI := ts.URL + "/taylor/stackrepo"
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init", remoteURI)
+	writeDemoFile(t, dir, "README.md", "# Stack CLI\n")
+	mustFurl(t, bin, dir, nil, "commit", "initial")
+	mustFurl(t, bin, dir, nil, "push")
+
+	// Fork feat/schema from main (records parent=main).
+	schemaDir := strings.TrimSpace(mustFurl(t, bin, dir, nil, "branch", "fork", "feat/schema"))
+	writeDemoFile(t, schemaDir, "schema.sql", "create table v1;\n")
+	mustFurl(t, bin, schemaDir, nil, "commit", "add schema")
+	// Fork feat/ingest from feat/schema, feat/eval from feat/ingest.
+	ingestDir := strings.TrimSpace(mustFurl(t, bin, dir, nil, "branch", "fork", "feat/ingest", "--from", "feat/schema"))
+	writeDemoFile(t, ingestDir, "ingest.py", "def load(): pass\n")
+	mustFurl(t, bin, ingestDir, nil, "commit", "add ingest")
+	evalDir := strings.TrimSpace(mustFurl(t, bin, dir, nil, "branch", "fork", "feat/eval", "--from", "feat/ingest"))
+	writeDemoFile(t, evalDir, "eval.py", "print('eval')\n")
+	mustFurl(t, bin, evalDir, nil, "commit", "add eval")
+
+	// stack.json lives inside .furl and is not tracked by commits.
+	if _, err := os.Stat(filepath.Join(dir, ".furl", "stack.json")); err != nil {
+		t.Fatalf("stack.json missing: %v", err)
+	}
+
+	// `furl stack ls --json` shows the full tree with recorded parents.
+	lsOut := mustFurl(t, bin, dir, nil, "stack", "ls", "--json")
+	var nodes []repo.StackNode
+	if err := json.Unmarshal([]byte(lsOut), &nodes); err != nil {
+		t.Fatalf("stack ls --json invalid: %v\n%s", err, lsOut)
+	}
+	parents := map[string]string{}
+	for _, n := range nodes {
+		if n.Parent != "" {
+			parents[n.Branch] = n.Parent
+		}
+	}
+	if parents["feat/schema"] != "main" || parents["feat/ingest"] != "feat/schema" || parents["feat/eval"] != "feat/ingest" {
+		t.Fatalf("recorded stack parents = %v", parents)
+	}
+	lsHuman := mustFurl(t, bin, dir, nil, "stack", "ls")
+	if !strings.Contains(lsHuman, "* main") || !strings.Contains(lsHuman, "feat/ingest") {
+		t.Fatalf("stack ls human output unexpected:\n%s", lsHuman)
+	}
+
+	// `furl stack parent` inspect, cycle-safe set, unset, restore.
+	parentOut := strings.TrimSpace(mustFurl(t, bin, dir, nil, "stack", "parent", "feat/ingest"))
+	if parentOut != "feat/ingest -> feat/schema" {
+		t.Fatalf("stack parent output = %q", parentOut)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "stack", "parent", "feat/ingest", "--set", "feat/ingest"); err == nil || !strings.Contains(stderr, "own parent") {
+		t.Fatalf("expected self-parent rejection, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "stack", "parent", "feat/schema", "--set", "feat/eval"); err == nil || !strings.Contains(stderr, "cycle") {
+		t.Fatalf("expected cycle rejection, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "stack", "parent", "feat/ingest", "--unset")
+	if got := strings.TrimSpace(mustFurl(t, bin, dir, nil, "stack", "parent", "feat/ingest")); !strings.Contains(got, "no tracked parent") {
+		t.Fatalf("expected cleared parent, got %q", got)
+	}
+	mustFurl(t, bin, dir, nil, "stack", "parent", "feat/ingest", "--set", "feat/schema")
+
+	// `furl pr create` auto-selects the local stack parent as --base.
+	mustFurl(t, bin, schemaDir, nil, "push")
+	pr1Out := mustFurl(t, bin, schemaDir, nil, "pr", "create", "--title", "Add schema", "--json")
+	var created struct {
+		Number     int    `json:"number"`
+		BaseBranch string `json:"base_branch"`
+	}
+	if err := json.Unmarshal([]byte(pr1Out), &created); err != nil {
+		t.Fatalf("pr create #1 json: %v\n%s", err, pr1Out)
+	}
+	if created.Number != 1 || created.BaseBranch != "main" {
+		t.Fatalf("PR #1 = %+v, want #1 base main", created)
+	}
+	mustFurl(t, bin, ingestDir, nil, "push")
+	pr2Out := mustFurl(t, bin, ingestDir, nil, "pr", "create", "--title", "Add ingest", "--json")
+	if err := json.Unmarshal([]byte(pr2Out), &created); err != nil {
+		t.Fatalf("pr create #2 json: %v\n%s", err, pr2Out)
+	}
+	if created.Number != 2 || created.BaseBranch != "feat/schema" {
+		t.Fatalf("PR #2 = %+v, want #2 base feat/schema (from local stack)", created)
+	}
+	// `furl pr edit 2 --base main` retargets via PATCH.
+	editOut := mustFurl(t, bin, ingestDir, nil, "pr", "edit", "2", "--base", "main", "--json")
+	var edited struct {
+		Number     int    `json:"number"`
+		BaseBranch string `json:"base_branch"`
+	}
+	if err := json.Unmarshal([]byte(editOut), &edited); err != nil {
+		t.Fatalf("pr edit json: %v\n%s", err, editOut)
+	}
+	if edited.Number != 2 || edited.BaseBranch != "main" {
+		t.Fatalf("pr edit #2 = %+v, want base main", edited)
+	}
+	pr2DB, err := pg.GetPullRequestByNumber(ctx, rp.ID, 2)
+	if err != nil || pr2DB.BaseBranch != "main" {
+		t.Fatalf("PR #2 after edit = (%+v, %v), want base main", pr2DB, err)
+	}
+
+	// Advance feat/schema, then `furl stack sync` merges forward bottom-up.
+	writeDemoFile(t, schemaDir, "schema.sql", "create table v1;\ncreate index idx on v1(id);\n")
+	mustFurl(t, bin, schemaDir, nil, "commit", "schema review fix")
+	syncOut := mustFurl(t, bin, dir, nil, "stack", "sync", "--json")
+	var syncRes struct {
+		Synced []struct {
+			Branch string `json:"branch"`
+			Parent string `json:"parent"`
+		} `json:"synced"`
+	}
+	if err := json.Unmarshal([]byte(syncOut), &syncRes); err != nil {
+		t.Fatalf("stack sync json: %v\n%s", err, syncOut)
+	}
+	if len(syncRes.Synced) != 2 || syncRes.Synced[0].Branch != "feat/ingest" || syncRes.Synced[1].Branch != "feat/eval" {
+		t.Fatalf("stack sync result = %+v, want ingest then eval", syncRes)
+	}
+	lsAfter := mustFurl(t, bin, dir, nil, "stack", "ls", "--json")
+	if err := json.Unmarshal([]byte(lsAfter), &nodes); err != nil {
+		t.Fatalf("stack ls after sync invalid: %v", err)
+	}
+	for _, n := range nodes {
+		if n.Branch == "feat/ingest" || n.Branch == "feat/eval" {
+			if n.NeedsSync {
+				t.Fatalf("branch %s still needs sync after stack sync", n.Branch)
+			}
+		}
+	}
+
+	// `furl stack submit --yes --json` pushes all branches and ensures PRs
+	// targeting each local parent (retargeting #2 back to feat/schema, creating #3).
+	submitOut := mustFurl(t, bin, dir, nil, "stack", "submit", "--yes", "--json")
+	var submitRes struct {
+		Stack []struct {
+			Number int    `json:"number"`
+			Branch string `json:"branch"`
+			Parent string `json:"parent"`
+			URL    string `json:"url"`
+			Action string `json:"action"`
+		} `json:"stack"`
+	}
+	if err := json.Unmarshal([]byte(submitOut), &submitRes); err != nil {
+		t.Fatalf("stack submit json: %v\n%s", err, submitOut)
+	}
+	if len(submitRes.Stack) != 3 {
+		t.Fatalf("submit stack entries = %+v, want 3", submitRes.Stack)
+	}
+	submitByBranch := map[string]int{}
+	for _, e := range submitRes.Stack {
+		submitByBranch[e.Branch] = e.Number
+		if !strings.Contains(e.URL, fmt.Sprintf("/taylor/stackrepo/pull/%d", e.Number)) {
+			t.Fatalf("submit URL unexpected: %+v", e)
+		}
+	}
+	if submitByBranch["feat/schema"] != 1 || submitByBranch["feat/ingest"] != 2 || submitByBranch["feat/eval"] != 3 {
+		t.Fatalf("submit branch PR map = %v", submitByBranch)
+	}
+	pr2Final, _ := pg.GetPullRequestByNumber(ctx, rp.ID, 2)
+	if pr2Final.BaseBranch != "feat/schema" {
+		t.Fatalf("stack submit did not retarget PR #2 back to feat/schema: %q", pr2Final.BaseBranch)
+	}
+	pr3, err := pg.GetPullRequestByNumber(ctx, rp.ID, 3)
+	if err != nil || pr3.BaseBranch != "feat/ingest" || pr3.HeadBranch != "feat/eval" {
+		t.Fatalf("stack submit PR #3 = (%+v, %v), want feat/eval -> feat/ingest", pr3, err)
+	}
+
+	// Omitting --remote still pushes to the Hub remote when the default remote
+	// (origin) is a raw bucket.
+	mustFurl(t, bin, dir, nil, "remote", "rename", "origin", "hub")
+	rawBucketDir := filepath.Join(t.TempDir(), "raw-origin")
+	mustFurl(t, bin, dir, nil, "remote", "add", "origin", "file://"+rawBucketDir, "--default")
+	extraDir := strings.TrimSpace(mustFurl(t, bin, dir, nil, "branch", "fork", "feat/extra", "--from", "main"))
+	writeDemoFile(t, extraDir, "extra.txt", "extra\n")
+	mustFurl(t, bin, extraDir, nil, "commit", "add extra")
+	mustFurl(t, bin, extraDir, nil, "stack", "submit", "--yes", "--json")
+	repoSt, err := store.SubStore(blobRoot, rp.StoragePrefix)
+	if err != nil {
+		t.Fatalf("SubStore: %v", err)
+	}
+	extraRef, _, err := manifest.ReadRef(ctx, repoSt, "feat/extra")
+	if err != nil || extraRef.Snapshot == "" {
+		t.Fatalf("stack submit without --remote did not push feat/extra to Hub remote: ref=%+v err=%v", extraRef, err)
+	}
+	rawSt, err := store.NewLocalFS(rawBucketDir)
+	if err != nil {
+		t.Fatalf("NewLocalFS(raw origin): %v", err)
+	}
+	if _, _, rerr := manifest.ReadRef(ctx, rawSt, "feat/extra"); rerr == nil {
+		t.Fatalf("stack submit pushed feat/extra to raw bucket default remote instead of Hub remote")
+	}
+
+	// Help topics exist for stack and pr edit.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"stack", "--help"}, "furl stack"},
+		{[]string{"stack", "sync", "--help"}, "furl stack sync"},
+		{[]string{"pr", "edit", "--help"}, "furl hub pr edit"},
 	} {
 		out := mustFurl(t, bin, dir, nil, tc.args...)
 		if !strings.Contains(out, tc.want) {

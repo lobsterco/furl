@@ -929,6 +929,67 @@ func (q *Queries) NextPullRequestNumber(ctx context.Context, repoID string) (int
 	return column_1, err
 }
 
+const retargetOpenChildPullRequests = `-- name: RetargetOpenChildPullRequests :many
+UPDATE pull_requests
+SET base_branch = $3, base_snapshot = $4, updated_at = now()
+WHERE repo_id = $1
+  AND state = 'open'
+  AND base_branch = $2
+  AND head_branch <> $3
+RETURNING id, repo_id, number, title, body, author_id,
+          head_branch, base_branch, head_snapshot, base_snapshot,
+          state, merged_snapshot, merged_by, merged_at, created_at, updated_at
+`
+
+type RetargetOpenChildPullRequestsParams struct {
+	RepoID       string `json:"repo_id"`
+	BaseBranch   string `json:"base_branch"`
+	BaseBranch_2 string `json:"base_branch_2"`
+	BaseSnapshot string `json:"base_snapshot"`
+}
+
+func (q *Queries) RetargetOpenChildPullRequests(ctx context.Context, arg RetargetOpenChildPullRequestsParams) ([]PullRequest, error) {
+	rows, err := q.db.Query(ctx, retargetOpenChildPullRequests,
+		arg.RepoID,
+		arg.BaseBranch,
+		arg.BaseBranch_2,
+		arg.BaseSnapshot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PullRequest{}
+	for rows.Next() {
+		var i PullRequest
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.Number,
+			&i.Title,
+			&i.Body,
+			&i.AuthorID,
+			&i.HeadBranch,
+			&i.BaseBranch,
+			&i.HeadSnapshot,
+			&i.BaseSnapshot,
+			&i.State,
+			&i.MergedSnapshot,
+			&i.MergedBy,
+			&i.MergedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setPullRequestState = `-- name: SetPullRequestState :execrows
 UPDATE pull_requests
 SET state = $3, updated_at = now()
@@ -981,6 +1042,26 @@ type UpdatePullRequestParams struct {
 
 func (q *Queries) UpdatePullRequest(ctx context.Context, arg UpdatePullRequestParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updatePullRequest, arg.ID, arg.Title, arg.Body)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updatePullRequestBaseBranch = `-- name: UpdatePullRequestBaseBranch :execrows
+UPDATE pull_requests
+SET base_branch = $2, base_snapshot = $3, updated_at = now()
+WHERE id = $1 AND state = 'open'
+`
+
+type UpdatePullRequestBaseBranchParams struct {
+	ID           string `json:"id"`
+	BaseBranch   string `json:"base_branch"`
+	BaseSnapshot string `json:"base_snapshot"`
+}
+
+func (q *Queries) UpdatePullRequestBaseBranch(ctx context.Context, arg UpdatePullRequestBaseBranchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updatePullRequestBaseBranch, arg.ID, arg.BaseBranch, arg.BaseSnapshot)
 	if err != nil {
 		return 0, err
 	}
