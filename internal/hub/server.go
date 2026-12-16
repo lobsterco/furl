@@ -80,6 +80,7 @@ type Server struct {
 	secureCookies bool
 	adminEmails   map[string]struct{}
 	staticFS      fs.FS
+	assetVersion  string
 	templates     map[string]*template.Template
 	mux           *http.ServeMux
 	shareLimiter  *shareRateLimiter
@@ -288,6 +289,14 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("hub: static fs: %w", err)
 	}
+	assetHasher := sha256.New()
+	for _, assetName := range []string{"hub.css", "hub.js", "theme.js"} {
+		if b, rerr := fs.ReadFile(staticSub, assetName); rerr == nil {
+			_, _ = assetHasher.Write([]byte(assetName))
+			_, _ = assetHasher.Write(b)
+		}
+	}
+	assetVersion := hex.EncodeToString(assetHasher.Sum(nil)[:6])
 
 	s := &Server{
 		cfg:                 cfg,
@@ -299,6 +308,7 @@ func New(cfg Config) (*Server, error) {
 		secureCookies:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:         adminEmails,
 		staticFS:            staticSub,
+		assetVersion:        assetVersion,
 		templates:           pages,
 		mux:                 http.NewServeMux(),
 		shareLimiter:        newShareRateLimiter(20, time.Hour),
@@ -671,6 +681,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 		}
 	}
 	data["BaseURL"] = s.baseURL(r)
+	data["AssetVersion"] = s.assetVersion
 	if _, ok := data["PrivateAlpha"]; !ok {
 		data["PrivateAlpha"] = s.cfg.PrivateAlpha
 	}

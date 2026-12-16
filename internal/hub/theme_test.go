@@ -60,8 +60,8 @@ func TestHubStylesheetThemeAndMobileControls(t *testing.T) {
 	}
 	html := string(htmlBytes)
 	for _, want := range []string{
-		`<link rel="stylesheet" href="/static/hub.css" />`,
-		`<script src="/static/theme.js"></script>`,
+		`<link rel="stylesheet" href="/static/hub.css?v=`,
+		`<script src="/static/theme.js?v=`,
 		`id="theme-toggle"`,
 		`id="nav-toggle"`,
 		`aria-controls="hub-nav"`,

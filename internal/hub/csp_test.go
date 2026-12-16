@@ -170,8 +170,8 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 
 	_, html := getCSPTestBody(t, client, ts.URL+"/login")
 	for _, want := range []string{
-		`<script src="/static/theme.js"></script>`,
-		`<script src="/static/hub.js"></script>`,
+		`<script src="/static/theme.js?v=`,
+		`<script src="/static/hub.js?v=`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /login missing %q", want)
@@ -191,10 +191,10 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 func TestDarkModeThemeInitScriptInHead(t *testing.T) {
 	_, _, ts := newTestHub(t)
 	_, html := getCSPTestBody(t, ts.Client(), ts.URL+"/login")
-	themeTag := `<script src="/static/theme.js"></script>`
+	themeTag := `<script src="/static/theme.js?v=`
 	themeIdx := strings.Index(html, themeTag)
 	headEnd := strings.Index(html, "</head>")
-	cssIdx := strings.Index(html, `<link rel="stylesheet" href="/static/hub.css" />`)
+	cssIdx := strings.Index(html, `<link rel="stylesheet" href="/static/hub.css?v=`)
 	if themeIdx < 0 || headEnd < 0 || cssIdx < 0 {
 		t.Fatalf("layout missing theme script (%d), </head> (%d), or hub.css (%d)", themeIdx, headEnd, cssIdx)
 	}

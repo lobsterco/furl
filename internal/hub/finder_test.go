@@ -307,7 +307,7 @@ func TestFinderRepoPageIncludesTriggerAndModal(t *testing.T) {
 		`data-owner="taylor"`,
 		`data-repo="monorepo-atlas"`,
 		`data-ref="main"`,
-		`<script src="/static/hub.js"></script>`,
+		`<script src="/static/hub.js?v=`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("repo page missing expected fuzzy finder markup %q", want)
