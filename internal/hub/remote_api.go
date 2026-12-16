@@ -27,6 +27,7 @@ const (
 	maxCASBytes          = 4 << 20
 	maxSignBatchKeys     = 100
 	maxSignBatchBodySize = 64 << 10
+	maxListLimit         = 5000
 )
 
 // maxPutBytesForKey caps immutable objects: packs may be up to 32 MiB while
@@ -588,11 +589,29 @@ func (s *Server) handleAPIListObjects(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	prefix := r.URL.Query().Get("prefix")
-	after := r.URL.Query().Get("after")
+	q := r.URL.Query()
+	prefix := q.Get("prefix")
+	after := q.Get("after")
+	if after == "" {
+		after = q.Get("start_after")
+	}
 	if err := store.ValidateKeyPrefix(prefix); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid prefix")
 		return
+	}
+	limit := 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		if n > 0 {
+			if n > maxListLimit {
+				n = maxListLimit
+			}
+			limit = n
+		}
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	if err != nil {
@@ -600,9 +619,19 @@ func (s *Server) handleAPIListObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var infos []store.ObjectInfo
-	if after != "" {
+	truncated := false
+	nextStartAfter := ""
+	switch {
+	case limit > 0:
 		infos, err = st.ListAfter(r.Context(), prefix, after)
-	} else {
+		if len(infos) > limit {
+			infos = infos[:limit]
+			truncated = true
+			nextStartAfter = infos[limit-1].Key
+		}
+	case after != "":
+		infos, err = st.ListAfter(r.Context(), prefix, after)
+	default:
 		infos, err = st.List(r.Context(), prefix)
 	}
 	if err != nil {
@@ -624,7 +653,11 @@ func (s *Server) handleAPIListObjects(w http.ResponseWriter, r *http.Request) {
 			LastModified: info.LastModified,
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"objects": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"objects":          out,
+		"truncated":        truncated,
+		"next_start_after": nextStartAfter,
+	})
 }
 
 func (s *Server) handleAPIObjectCAS(w http.ResponseWriter, r *http.Request) {

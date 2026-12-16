@@ -39,6 +39,31 @@ func BenchmarkTextAdapter1000Lines(b *testing.B) {
 	}
 }
 
+func BenchmarkTextAdapter10000LinesSmallEdit(b *testing.B) {
+	dir := b.TempDir()
+	var a, c strings.Builder
+	for i := 0; i < 10000; i++ {
+		if i == 2500 || i == 7500 {
+			fmt.Fprintf(&a, "line %05d content\n", i)
+			fmt.Fprintf(&c, "line %05d MODIFIED\n", i)
+		} else {
+			fmt.Fprintf(&a, "line %05d content\n", i)
+			fmt.Fprintf(&c, "line %05d content\n", i)
+		}
+	}
+	p1 := filepath.Join(dir, "a.txt")
+	p2 := filepath.Join(dir, "b.txt")
+	_ = os.WriteFile(p1, []byte(a.String()), 0o644)
+	_ = os.WriteFile(p2, []byte(c.String()), 0o644)
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := TextAdapter(ctx, p1, p2, "a.txt", dir); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkCSVAdapter5000Rows(b *testing.B) {
 	dir := b.TempDir()
 	var a, c strings.Builder
