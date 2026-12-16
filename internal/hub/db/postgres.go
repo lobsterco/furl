@@ -14,9 +14,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+
+	"github.com/lobsterco/furl/internal/hub/db/sqlcdb"
 )
 
 //go:embed migrations/*.sql
@@ -24,7 +27,8 @@ var migrationsFS embed.FS
 
 // Store wraps a pgx connection pool for the furl Hub control plane.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	queries *sqlcdb.Queries
 }
 
 // Open connects to Postgres and applies embedded Goose migrations.
@@ -58,7 +62,7 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, queries: sqlcdb.New(pool)}, nil
 }
 
 // Migrate runs embedded Goose migrations up to the latest version using an
@@ -93,6 +97,23 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
+// PurgeExpiredRecords deletes expired sessions, email tokens, device codes,
+// and shared diffs, returning the total number of deleted rows.
+func (s *Store) PurgeExpiredRecords(ctx context.Context) (int64, error) {
+	n, err := s.q().PurgeExpiredRecords(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Store) q() *sqlcdb.Queries {
+	if s.queries != nil {
+		return s.queries
+	}
+	return sqlcdb.New(s.pool)
+}
+
 func mapPGError(err error) error {
 	if err == nil {
 		return nil
@@ -120,6 +141,187 @@ func derefString(p *string) string {
 		return ""
 	}
 	return *p
+}
+
+func timePtr(t pgtype.Timestamptz) *time.Time {
+	if !t.Valid {
+		return nil
+	}
+	v := t.Time
+	return &v
+}
+
+func pgTime(t *time.Time) pgtype.Timestamptz {
+	if t == nil {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: *t, Valid: true}
+}
+
+func userFromModel(u sqlcdb.User) User {
+	return User{
+		ID:              u.ID,
+		Handle:          u.Handle,
+		Email:           derefString(u.Email),
+		EmailVerifiedAt: timePtr(u.EmailVerifiedAt),
+		DisplayName:     u.DisplayName,
+		AvatarURL:       u.AvatarUrl,
+		PasswordHash:    derefString(u.PasswordHash),
+		GitHubID:        u.GithubID,
+		GitHubLogin:     derefString(u.GithubLogin),
+		IsAdmin:         u.IsAdmin,
+		InvitedBy:       derefString(u.InvitedBy),
+		SuspendedAt:     timePtr(u.SuspendedAt),
+		CreatedAt:       u.CreatedAt,
+		UpdatedAt:       u.UpdatedAt,
+	}
+}
+
+func inviteFromModel(i sqlcdb.Invite) Invite {
+	return Invite{
+		Code:       i.Code,
+		CreatedBy:  derefString(i.CreatedBy),
+		Note:       i.Note,
+		TargetHint: i.TargetHint,
+		MaxUses:    int(i.MaxUses),
+		Uses:       int(i.Uses),
+		ExpiresAt:  timePtr(i.ExpiresAt),
+		RevokedAt:  timePtr(i.RevokedAt),
+		CreatedAt:  i.CreatedAt,
+	}
+}
+
+func apiTokenFromModel(t sqlcdb.ApiToken) APIToken {
+	return APIToken{
+		ID:          t.ID,
+		UserID:      t.UserID,
+		Name:        t.Name,
+		TokenPrefix: t.TokenPrefix,
+		TokenHash:   t.TokenHash,
+		Scopes:      t.Scopes,
+		LastUsedAt:  timePtr(t.LastUsedAt),
+		ExpiresAt:   timePtr(t.ExpiresAt),
+		RevokedAt:   timePtr(t.RevokedAt),
+		CreatedAt:   t.CreatedAt,
+	}
+}
+
+func repoFromFields(
+	id, ownerID, ownerHandle, name, description, visibility,
+	storageMode, storagePrefix, storageURI, storageEndpoint string,
+	storagePathStyle bool,
+	defaultBranch, webhookURL, webhookSecret string,
+	starCount int32, logicalBytes, physicalBytes int64,
+	lastPushAt pgtype.Timestamptz, createdAt, updatedAt time.Time,
+) Repo {
+	return Repo{
+		ID:               id,
+		OwnerID:          ownerID,
+		OwnerHandle:      ownerHandle,
+		Name:             name,
+		Description:      description,
+		Visibility:       visibility,
+		StorageMode:      storageMode,
+		StoragePrefix:    storagePrefix,
+		StorageURI:       storageURI,
+		StorageEndpoint:  storageEndpoint,
+		StoragePathStyle: storagePathStyle,
+		DefaultBranch:    defaultBranch,
+		WebhookURL:       webhookURL,
+		WebhookSecret:    webhookSecret,
+		StarCount:        int(starCount),
+		LogicalBytes:     logicalBytes,
+		PhysicalBytes:    physicalBytes,
+		LastPushAt:       timePtr(lastPushAt),
+		CreatedAt:        createdAt,
+		UpdatedAt:        updatedAt,
+	}
+}
+
+func prFromFields(
+	id, repoID string, number int32, title, body string,
+	authorID *string, authorHandle, headBranch, baseBranch, headSnapshot, baseSnapshot string,
+	state, mergedSnapshot string, mergedBy *string, mergedAt pgtype.Timestamptz,
+	createdAt, updatedAt time.Time,
+) PullRequest {
+	return PullRequest{
+		ID:             id,
+		RepoID:         repoID,
+		Number:         int(number),
+		Title:          title,
+		Body:           body,
+		AuthorID:       derefString(authorID),
+		AuthorHandle:   authorHandle,
+		HeadBranch:     headBranch,
+		BaseBranch:     baseBranch,
+		HeadSnapshot:   headSnapshot,
+		BaseSnapshot:   baseSnapshot,
+		State:          state,
+		MergedSnapshot: mergedSnapshot,
+		MergedBy:       derefString(mergedBy),
+		MergedAt:       timePtr(mergedAt),
+		CreatedAt:      createdAt,
+		UpdatedAt:      updatedAt,
+	}
+}
+
+func repoIntegrationFromModel(in sqlcdb.RepoIntegration) RepoIntegration {
+	return RepoIntegration{
+		ID:           in.ID,
+		RepoID:       in.RepoID,
+		Kind:         in.Kind,
+		Name:         in.Name,
+		TargetURL:    in.TargetUrl,
+		SecretEnc:    in.SecretEnc,
+		Events:       in.Events,
+		BranchFilter: in.BranchFilter,
+		Enabled:      in.Enabled,
+		CreatedAt:    in.CreatedAt,
+		UpdatedAt:    in.UpdatedAt,
+	}
+}
+
+func linearIntegrationFromModel(c sqlcdb.RepoLinearIntegration) RepoLinearIntegration {
+	return RepoLinearIntegration{
+		RepoID:            c.RepoID,
+		WorkspaceSlug:     c.WorkspaceSlug,
+		TeamKeys:          c.TeamKeys,
+		APIKeyEnc:         c.ApiKeyEnc,
+		AutoAttachPR:      c.AutoAttachPr,
+		TransitionOnOpen:  c.TransitionOnOpen,
+		TransitionOnMerge: c.TransitionOnMerge,
+		OnlyClosingWords:  c.OnlyClosingWords,
+		LastSyncStatus:    c.LastSyncStatus,
+		LastSyncAt:        timePtr(c.LastSyncAt),
+		CreatedAt:         c.CreatedAt,
+		UpdatedAt:         c.UpdatedAt,
+	}
+}
+
+func commitStatusFromModel(cs sqlcdb.CommitStatus) CommitStatus {
+	return CommitStatus{
+		ID:           cs.ID,
+		RepoID:       cs.RepoID,
+		SnapshotHash: cs.SnapshotHash,
+		Context:      cs.Context,
+		State:        cs.State,
+		Description:  cs.Description,
+		TargetURL:    cs.TargetUrl,
+		CreatorID:    derefString(cs.CreatorID),
+		CreatedAt:    cs.CreatedAt,
+		UpdatedAt:    cs.UpdatedAt,
+	}
+}
+
+func waitlistFromModel(req sqlcdb.WaitlistRequest) WaitlistRequest {
+	return WaitlistRequest{
+		ID:        req.ID,
+		Email:     req.Email,
+		Note:      req.Note,
+		Status:    req.Status,
+		CreatedAt: req.CreatedAt,
+		InvitedAt: timePtr(req.InvitedAt),
+	}
 }
 
 // --- Users & Invites ---
@@ -152,13 +354,14 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
 	if p.BootstrapFirstAdmin {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(73829104)`); err != nil {
+		if err := q.LockBootstrap(ctx); err != nil {
 			return nil, err
 		}
-		var n int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&n); err != nil {
+		n, err := q.CountUsers(ctx)
+		if err != nil {
 			return nil, err
 		}
 		if n > 0 {
@@ -171,16 +374,7 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 
 	var invitedBy *string
 	if code := strings.TrimSpace(p.InviteCode); code != "" {
-		var creator *string
-		err := tx.QueryRow(ctx, `
-			UPDATE invites
-			SET uses = uses + 1
-			WHERE code = $1
-			  AND revoked_at IS NULL
-			  AND (expires_at IS NULL OR expires_at > now())
-			  AND uses < max_uses
-			RETURNING created_by
-		`, code).Scan(&creator)
+		creator, err := q.ConsumeInvite(ctx, code)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, ErrInvalidInvite
@@ -208,52 +402,46 @@ func (s *Store) CreateUser(ctx context.Context, p CreateUserParams) (*User, erro
 		IsAdmin:         p.IsAdmin,
 		InvitedBy:       derefString(invitedBy),
 	}
-	err = tx.QueryRow(ctx, `
-		INSERT INTO users (id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING created_at, updated_at
-	`, u.ID, u.Handle, nullString(u.Email), verifiedAt, u.DisplayName, u.AvatarURL, nullString(u.PasswordHash),
-		u.GitHubID, nullString(u.GitHubLogin), u.IsAdmin, invitedBy).Scan(&u.CreatedAt, &u.UpdatedAt)
+	row, err := q.InsertUser(ctx, sqlcdb.InsertUserParams{
+		ID:              u.ID,
+		Handle:          u.Handle,
+		Email:           nullString(u.Email),
+		EmailVerifiedAt: pgTime(verifiedAt),
+		DisplayName:     u.DisplayName,
+		AvatarUrl:       u.AvatarURL,
+		PasswordHash:    nullString(u.PasswordHash),
+		GithubID:        u.GitHubID,
+		GithubLogin:     nullString(u.GitHubLogin),
+		IsAdmin:         u.IsAdmin,
+		InvitedBy:       invitedBy,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	u.CreatedAt = row.CreatedAt
+	u.UpdatedAt = row.UpdatedAt
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
-func scanUser(row pgx.Row) (*User, error) {
-	var (
-		u         User
-		email     *string
-		pwHash    *string
-		ghLogin   *string
-		invitedBy *string
-	)
-	err := row.Scan(
-		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
-		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy, &u.SuspendedAt,
-		&u.CreatedAt, &u.UpdatedAt,
-	)
+func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
+	row, err := s.q().GetUserByID(ctx, id)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	u.Email = derefString(email)
-	u.PasswordHash = derefString(pwHash)
-	u.GitHubLogin = derefString(ghLogin)
-	u.InvitedBy = derefString(invitedBy)
+	u := userFromModel(row)
 	return &u, nil
 }
 
-const userColumns = `id, handle, email, email_verified_at, display_name, avatar_url, password_hash, github_id, github_login, is_admin, invited_by, suspended_at, created_at, updated_at`
-
-func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id))
-}
-
 func (s *Store) GetUserByHandle(ctx context.Context, handle string) (*User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE lower(handle) = lower($1)`, strings.TrimSpace(handle)))
+	row, err := s.q().GetUserByHandle(ctx, strings.TrimSpace(handle))
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u := userFromModel(row)
+	return &u, nil
 }
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
@@ -261,53 +449,58 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error)
 	if email == "" {
 		return nil, ErrNotFound
 	}
-	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE lower(email) = lower($1) LIMIT 1`, email))
+	row, err := s.q().GetUserByEmail(ctx, email)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u := userFromModel(row)
+	return &u, nil
 }
 
 func (s *Store) GetUserByLogin(ctx context.Context, login string) (*User, error) {
-	login = strings.TrimSpace(login)
-	return scanUser(s.pool.QueryRow(ctx, `
-		SELECT `+userColumns+` FROM users
-		WHERE lower(handle) = lower($1) OR lower(email) = lower($1)
-		LIMIT 1
-	`, login))
+	row, err := s.q().GetUserByLogin(ctx, strings.TrimSpace(login))
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u := userFromModel(row)
+	return &u, nil
 }
 
 func (s *Store) GetUserByGitHubID(ctx context.Context, ghID int64) (*User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE github_id = $1`, ghID))
+	row, err := s.q().GetUserByGitHubID(ctx, &ghID)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u := userFromModel(row)
+	return &u, nil
 }
 
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
-	var n int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&n); err != nil {
+	n, err := s.q().CountUsers(ctx)
+	if err != nil {
 		return 0, err
 	}
-	return n, nil
+	return int(n), nil
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+userColumns+` FROM users ORDER BY created_at ASC LIMIT 500`)
+	rows, err := s.q().ListUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []User
-	for rows.Next() {
-		u, err := scanUser(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *u)
+	out := make([]User, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, userFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) SetUserAdmin(ctx context.Context, userID string, isAdmin bool) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE users SET is_admin = $2, updated_at = now() WHERE id = $1`, userID, isAdmin)
+	n, err := s.q().SetUserAdmin(ctx, sqlcdb.SetUserAdminParams{ID: userID, IsAdmin: isAdmin})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -321,21 +514,17 @@ func (s *Store) SetUserSuspended(ctx context.Context, userID string, suspended b
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
-	var tag pgconn.CommandTag
-	if suspended {
-		tag, err = tx.Exec(ctx, `UPDATE users SET suspended_at = now(), updated_at = now() WHERE id = $1`, userID)
-	} else {
-		tag, err = tx.Exec(ctx, `UPDATE users SET suspended_at = NULL, updated_at = now() WHERE id = $1`, userID)
-	}
+	n, err := q.SetUserSuspended(ctx, sqlcdb.SetUserSuspendedParams{ID: userID, Suspended: suspended})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	if suspended {
-		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		if err := q.DeleteSessionsByUser(ctx, userID); err != nil {
 			return err
 		}
 	}
@@ -345,11 +534,11 @@ func (s *Store) SetUserSuspended(ctx context.Context, userID string, suspended b
 // DeleteUser removes a user row; foreign keys cascade or null out dependent
 // records according to the schema.
 func (s *Store) DeleteUser(ctx context.Context, userID string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	n, err := s.q().DeleteUser(ctx, userID)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -359,13 +548,16 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 // token's bound email, optionally granting is_admin=true when the verified
 // address matches HUB_ADMIN_EMAILS.
 func (s *Store) MarkEmailVerified(ctx context.Context, userID, email string, grantAdmin bool) (*User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `
-		UPDATE users
-		SET email_verified_at = coalesce(email_verified_at, now()),
-		    is_admin = CASE WHEN $3 THEN TRUE ELSE is_admin END,
-		    updated_at = now()
-		WHERE id = $1 AND lower(email) = lower($2)
-		RETURNING `+userColumns, userID, strings.TrimSpace(email), grantAdmin))
+	row, err := s.q().MarkEmailVerified(ctx, sqlcdb.MarkEmailVerifiedParams{
+		ID:      userID,
+		Lower:   strings.TrimSpace(email),
+		Column3: grantAdmin,
+	})
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	u := userFromModel(row)
+	return &u, nil
 }
 
 // UpdateUserPasswordAndInvalidateSessions updates a user's password hash,
@@ -377,98 +569,83 @@ func (s *Store) UpdateUserPasswordAndInvalidateSessions(ctx context.Context, use
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE users
-		SET password_hash = $2,
-		    email_verified_at = coalesce(email_verified_at, now()),
-		    is_admin = CASE WHEN $4 THEN TRUE ELSE is_admin END,
-		    updated_at = now()
-		WHERE id = $1 AND lower(email) = lower($3)
-	`, userID, passwordHash, strings.TrimSpace(email), grantAdmin)
+	n, err := q.UpdateUserPassword(ctx, sqlcdb.UpdateUserPasswordParams{
+		ID:           userID,
+		PasswordHash: &passwordHash,
+		Lower:        strings.TrimSpace(email),
+		Column4:      grantAdmin,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+	if err := q.DeleteSessionsByUser(ctx, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, userID); err != nil {
+	if err := q.RevokeAPITokensByUser(ctx, userID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func (s *Store) CreateEmailToken(ctx context.Context, tokenHash, userID, email, purpose string, expiresAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO email_tokens (token_hash, user_id, email, purpose, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
-	`, tokenHash, userID, strings.TrimSpace(email), purpose, expiresAt)
+	err := s.q().InsertEmailToken(ctx, sqlcdb.InsertEmailTokenParams{
+		TokenHash: tokenHash,
+		UserID:    userID,
+		Email:     strings.TrimSpace(email),
+		Purpose:   purpose,
+		ExpiresAt: expiresAt,
+	})
 	return mapPGError(err)
 }
 
 // ConsumeEmailToken atomically marks a matching unused, unexpired token as
 // used and returns its (userID, email).
 func (s *Store) ConsumeEmailToken(ctx context.Context, tokenHash, purpose string) (userID, email string, err error) {
-	err = s.pool.QueryRow(ctx, `
-		UPDATE email_tokens
-		SET used_at = now()
-		WHERE token_hash = $1
-		  AND purpose = $2
-		  AND used_at IS NULL
-		  AND expires_at > now()
-		RETURNING user_id, email
-	`, tokenHash, purpose).Scan(&userID, &email)
+	row, err := s.q().ConsumeEmailToken(ctx, sqlcdb.ConsumeEmailTokenParams{TokenHash: tokenHash, Purpose: purpose})
 	if err != nil {
 		return "", "", mapPGError(err)
 	}
-	return userID, email, nil
+	return row.UserID, row.Email, nil
 }
 
 // PeekEmailToken checks whether an email token is currently valid without
 // consuming it (used by GET confirmation pages so email link-scanners cannot
 // burn single-use tokens).
 func (s *Store) PeekEmailToken(ctx context.Context, tokenHash, purpose string) (userID, email string, err error) {
-	err = s.pool.QueryRow(ctx, `
-		SELECT user_id, email
-		FROM email_tokens
-		WHERE token_hash = $1
-		  AND purpose = $2
-		  AND used_at IS NULL
-		  AND expires_at > now()
-	`, tokenHash, purpose).Scan(&userID, &email)
+	row, err := s.q().PeekEmailToken(ctx, sqlcdb.PeekEmailTokenParams{TokenHash: tokenHash, Purpose: purpose})
 	if err != nil {
 		return "", "", mapPGError(err)
 	}
-	return userID, email, nil
+	return row.UserID, row.Email, nil
 }
 
 // RecentEmailTokenCount counts tokens issued for (userID, purpose) since cutoff
 // to bound outgoing email sends per account.
 func (s *Store) RecentEmailTokenCount(ctx context.Context, userID, purpose string, since time.Time) (int, error) {
-	var n int
-	err := s.pool.QueryRow(ctx, `
-		SELECT count(*) FROM email_tokens
-		WHERE user_id = $1 AND purpose = $2 AND created_at >= $3
-	`, userID, purpose, since).Scan(&n)
-	return n, err
+	n, err := s.q().CountRecentEmailTokens(ctx, sqlcdb.CountRecentEmailTokensParams{
+		UserID:    userID,
+		Purpose:   purpose,
+		CreatedAt: since,
+	})
+	return int(n), err
 }
 
 func (s *Store) LinkGitHubAccount(ctx context.Context, userID string, ghID int64, ghLogin, avatarURL string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE users
-		SET github_id = $2,
-		    github_login = $3,
-		    avatar_url = CASE WHEN avatar_url = '' THEN $4 ELSE avatar_url END,
-		    updated_at = now()
-		WHERE id = $1 AND (github_id IS NULL OR github_id = $2)
-	`, userID, ghID, ghLogin, avatarURL)
+	n, err := s.q().LinkGitHubAccount(ctx, sqlcdb.LinkGitHubAccountParams{
+		ID:          userID,
+		GithubID:    &ghID,
+		GithubLogin: &ghLogin,
+		AvatarUrl:   avatarURL,
+	})
 	if err != nil {
 		return mapPGError(err)
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrConflict
 	}
 	return nil
@@ -482,58 +659,41 @@ func (s *Store) CreateInvite(ctx context.Context, inv Invite) (*Invite, error) {
 	if inv.MaxUses <= 0 {
 		inv.MaxUses = 1
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO invites (code, created_by, note, target_hint, max_uses, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING uses, created_at
-	`, inv.Code, nullString(inv.CreatedBy), inv.Note, inv.TargetHint, inv.MaxUses, inv.ExpiresAt).
-		Scan(&inv.Uses, &inv.CreatedAt)
+	row, err := s.q().InsertInvite(ctx, sqlcdb.InsertInviteParams{
+		Code:       inv.Code,
+		CreatedBy:  nullString(inv.CreatedBy),
+		Note:       inv.Note,
+		TargetHint: inv.TargetHint,
+		MaxUses:    int32(inv.MaxUses),
+		ExpiresAt:  pgTime(inv.ExpiresAt),
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	inv.Uses = int(row.Uses)
+	inv.CreatedAt = row.CreatedAt
 	return &inv, nil
 }
 
 func (s *Store) GetInvite(ctx context.Context, code string) (*Invite, error) {
-	var (
-		inv       Invite
-		createdBy *string
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
-		FROM invites WHERE code = $1
-	`, strings.TrimSpace(code)).Scan(
-		&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
-		&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt,
-	)
+	row, err := s.q().GetInvite(ctx, strings.TrimSpace(code))
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	inv.CreatedBy = derefString(createdBy)
+	inv := inviteFromModel(row)
 	return &inv, nil
 }
 
 func (s *Store) ListInvites(ctx context.Context) ([]Invite, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
-		FROM invites ORDER BY created_at DESC LIMIT 200
-	`)
+	rows, err := s.q().ListInvites(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Invite
-	for rows.Next() {
-		var inv Invite
-		var createdBy *string
-		if err := rows.Scan(&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
-			&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt); err != nil {
-			return nil, err
-		}
-		inv.CreatedBy = derefString(createdBy)
-		out = append(out, inv)
+	out := make([]Invite, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, inviteFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // FindActiveInviteByEmail returns the newest active invite targeting email.
@@ -542,66 +702,43 @@ func (s *Store) FindActiveInviteByEmail(ctx context.Context, email string) (*Inv
 	if email == "" {
 		return nil, ErrNotFound
 	}
-	var (
-		inv       Invite
-		createdBy *string
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT code, created_by, note, target_hint, max_uses, uses, expires_at, revoked_at, created_at
-		FROM invites
-		WHERE lower(target_hint) = lower($1)
-		  AND revoked_at IS NULL
-		  AND uses < max_uses
-		  AND (expires_at IS NULL OR expires_at > now())
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, email).Scan(
-		&inv.Code, &createdBy, &inv.Note, &inv.TargetHint, &inv.MaxUses,
-		&inv.Uses, &inv.ExpiresAt, &inv.RevokedAt, &inv.CreatedAt,
-	)
+	row, err := s.q().FindActiveInviteByEmail(ctx, email)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	inv.CreatedBy = derefString(createdBy)
+	inv := inviteFromModel(row)
 	return &inv, nil
 }
 
 func (s *Store) RevokeInvite(ctx context.Context, code string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE invites SET revoked_at = now() WHERE code = $1 AND revoked_at IS NULL`, code)
-	return err
+	return s.q().RevokeInvite(ctx, code)
 }
 
 // --- Sessions, API Tokens & CLI Device Codes ---
 
 func (s *Store) CreateSession(ctx context.Context, tokenHash, userID, userAgent string, expiresAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sessions (token_hash, user_id, user_agent, expires_at)
-		VALUES ($1, $2, $3, $4)
-	`, tokenHash, userID, userAgent, expiresAt)
-	return err
+	return s.q().InsertSession(ctx, sqlcdb.InsertSessionParams{
+		TokenHash: tokenHash,
+		UserID:    userID,
+		UserAgent: userAgent,
+		ExpiresAt: expiresAt,
+	})
 }
 
 func (s *Store) GetUserBySessionHash(ctx context.Context, tokenHash string) (*User, error) {
-	u, err := scanUser(s.pool.QueryRow(ctx, `
-		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
-		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
-		       u.suspended_at, u.created_at, u.updated_at
-		FROM sessions s
-		JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = $1 AND s.expires_at > now()
-	`, tokenHash))
+	row, err := s.q().GetUserBySessionHash(ctx, tokenHash)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
+	u := userFromModel(row)
 	if u.SuspendedAt != nil {
 		return nil, ErrNotFound
 	}
-	return u, nil
+	return &u, nil
 }
 
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, tokenHash)
-	return err
+	return s.q().DeleteSession(ctx, tokenHash)
 }
 
 func (s *Store) CreateAPIToken(ctx context.Context, t APIToken) (*APIToken, error) {
@@ -611,93 +748,78 @@ func (s *Store) CreateAPIToken(ctx context.Context, t APIToken) (*APIToken, erro
 	if t.Scopes == "" {
 		t.Scopes = "repo:write"
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING created_at
-	`, t.ID, t.UserID, t.Name, t.TokenPrefix, t.TokenHash, t.Scopes, t.ExpiresAt).Scan(&t.CreatedAt)
+	createdAt, err := s.q().InsertAPIToken(ctx, sqlcdb.InsertAPITokenParams{
+		ID:          t.ID,
+		UserID:      t.UserID,
+		Name:        t.Name,
+		TokenPrefix: t.TokenPrefix,
+		TokenHash:   t.TokenHash,
+		Scopes:      t.Scopes,
+		ExpiresAt:   pgTime(t.ExpiresAt),
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	t.CreatedAt = createdAt
 	return &t, nil
 }
 
 func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*User, *APIToken, error) {
-	var (
-		u         User
-		tok       APIToken
-		email     *string
-		pwHash    *string
-		ghLogin   *string
-		invitedBy *string
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.handle, u.email, u.email_verified_at, u.display_name, u.avatar_url,
-		       u.password_hash, u.github_id, u.github_login, u.is_admin, u.invited_by,
-		       u.suspended_at, u.created_at, u.updated_at,
-		       t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scopes,
-		       t.last_used_at, t.expires_at, t.revoked_at, t.created_at
-		FROM api_tokens t
-		JOIN users u ON u.id = t.user_id
-		WHERE t.token_hash = $1
-		  AND t.revoked_at IS NULL
-		  AND (t.expires_at IS NULL OR t.expires_at > now())
-	`, tokenHash).Scan(
-		&u.ID, &u.Handle, &email, &u.EmailVerifiedAt, &u.DisplayName, &u.AvatarURL,
-		&pwHash, &u.GitHubID, &ghLogin, &u.IsAdmin, &invitedBy, &u.SuspendedAt,
-		&u.CreatedAt, &u.UpdatedAt,
-		&tok.ID, &tok.UserID, &tok.Name, &tok.TokenPrefix, &tok.TokenHash, &tok.Scopes,
-		&tok.LastUsedAt, &tok.ExpiresAt, &tok.RevokedAt, &tok.CreatedAt,
-	)
+	row, err := s.q().AuthenticateAPIToken(ctx, tokenHash)
 	if err != nil {
 		return nil, nil, mapPGError(err)
 	}
-	u.Email = derefString(email)
-	u.PasswordHash = derefString(pwHash)
-	u.GitHubLogin = derefString(ghLogin)
-	u.InvitedBy = derefString(invitedBy)
+	u := userFromModel(sqlcdb.User{
+		ID:              row.UserID,
+		Handle:          row.UserHandle,
+		Email:           row.Email,
+		EmailVerifiedAt: row.EmailVerifiedAt,
+		DisplayName:     row.DisplayName,
+		AvatarUrl:       row.AvatarUrl,
+		PasswordHash:    row.PasswordHash,
+		GithubID:        row.GithubID,
+		GithubLogin:     row.GithubLogin,
+		IsAdmin:         row.IsAdmin,
+		InvitedBy:       row.InvitedBy,
+		SuspendedAt:     row.SuspendedAt,
+		CreatedAt:       row.UserCreatedAt,
+		UpdatedAt:       row.UserUpdatedAt,
+	})
+	tok := APIToken{
+		ID:          row.TokenID,
+		UserID:      row.TokenUserID,
+		Name:        row.TokenName,
+		TokenPrefix: row.TokenPrefix,
+		TokenHash:   row.TokenHash,
+		Scopes:      row.Scopes,
+		LastUsedAt:  timePtr(row.LastUsedAt),
+		ExpiresAt:   timePtr(row.ExpiresAt),
+		RevokedAt:   timePtr(row.RevokedAt),
+		CreatedAt:   row.TokenCreatedAt,
+	}
 	if u.SuspendedAt != nil {
 		return nil, nil, ErrNotFound
 	}
 	if tok.LastUsedAt == nil || time.Since(*tok.LastUsedAt) >= 5*time.Minute {
-		_, _ = s.pool.Exec(ctx, `
-			UPDATE api_tokens SET last_used_at = now()
-			WHERE id = $1
-			  AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
-		`, tok.ID)
+		_ = s.q().UpdateAPITokenLastUsed(ctx, tok.ID)
 	}
 	return &u, &tok, nil
 }
 
 func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]APIToken, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_id, name, token_prefix, token_hash, scopes, last_used_at, expires_at, revoked_at, created_at
-		FROM api_tokens
-		WHERE user_id = $1 AND revoked_at IS NULL
-		ORDER BY created_at DESC
-	`, userID)
+	rows, err := s.q().ListAPITokens(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []APIToken
-	for rows.Next() {
-		var t APIToken
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.TokenPrefix, &t.TokenHash, &t.Scopes,
-			&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt, &t.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
+	out := make([]APIToken, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, apiTokenFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) RevokeAPIToken(ctx context.Context, userID, tokenID string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE api_tokens SET revoked_at = now()
-		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
-	`, tokenID, userID)
-	return err
+	return s.q().RevokeAPIToken(ctx, sqlcdb.RevokeAPITokenParams{ID: tokenID, UserID: userID})
 }
 
 // --- User SSH Signing Keys ---
@@ -713,48 +835,45 @@ func (s *Store) CreateUserSSHKey(ctx context.Context, key UserSSHKey) (*UserSSHK
 	if key.ID == "" {
 		key.ID = NewID("key")
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO user_ssh_keys (id, user_id, title, public_key, fingerprint)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING created_at
-	`, key.ID, key.UserID, key.Title, key.PublicKey, key.Fingerprint).Scan(&key.CreatedAt)
+	createdAt, err := s.q().InsertUserSSHKey(ctx, sqlcdb.InsertUserSSHKeyParams{
+		ID:          key.ID,
+		UserID:      key.UserID,
+		Title:       key.Title,
+		PublicKey:   key.PublicKey,
+		Fingerprint: key.Fingerprint,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	key.CreatedAt = createdAt
 	return &key, nil
 }
 
 func (s *Store) ListUserSSHKeys(ctx context.Context, userID string) ([]UserSSHKey, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_id, title, public_key, fingerprint, created_at
-		FROM user_ssh_keys
-		WHERE user_id = $1
-		ORDER BY created_at DESC, id DESC
-	`, userID)
+	rows, err := s.q().ListUserSSHKeys(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []UserSSHKey
-	for rows.Next() {
-		var k UserSSHKey
-		if err := rows.Scan(&k.ID, &k.UserID, &k.Title, &k.PublicKey, &k.Fingerprint, &k.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
+	out := make([]UserSSHKey, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, UserSSHKey{
+			ID:          row.ID,
+			UserID:      row.UserID,
+			Title:       row.Title,
+			PublicKey:   row.PublicKey,
+			Fingerprint: row.Fingerprint,
+			CreatedAt:   row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) DeleteUserSSHKey(ctx context.Context, userID, keyID string) error {
-	tag, err := s.pool.Exec(ctx, `
-		DELETE FROM user_ssh_keys
-		WHERE id = $1 AND user_id = $2
-	`, keyID, userID)
+	n, err := s.q().DeleteUserSSHKey(ctx, sqlcdb.DeleteUserSSHKeyParams{ID: keyID, UserID: userID})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -764,59 +883,39 @@ func (s *Store) DeleteUserSSHKey(ctx context.Context, userID, keyID string) erro
 // repository owner and collaborators with write/admin role, excluding
 // suspended users.
 func (s *Store) ListAllowedSigningKeysForRepo(ctx context.Context, repoID string) ([]RepoSigningKey, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT k.public_key, COALESCE(u.email, ''), u.handle
-		FROM user_ssh_keys k
-		JOIN users u ON u.id = k.user_id
-		JOIN repos r ON r.id = $1
-		WHERE u.suspended_at IS NULL
-		  AND (
-			r.owner_id = u.id
-			OR EXISTS (
-				SELECT 1 FROM repo_collaborators c
-				WHERE c.repo_id = r.id
-				  AND c.user_id = u.id
-				  AND c.role IN ('write', 'admin')
-			)
-		  )
-		ORDER BY k.created_at ASC, k.id ASC
-	`, repoID)
+	rows, err := s.q().ListAllowedSigningKeysForRepo(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []RepoSigningKey
-	for rows.Next() {
-		var k RepoSigningKey
-		if err := rows.Scan(&k.PublicKey, &k.UserEmail, &k.UserHandle); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
+	out := make([]RepoSigningKey, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, RepoSigningKey{
+			PublicKey:  row.PublicKey,
+			UserEmail:  row.UserEmail,
+			UserHandle: row.UserHandle,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) CreateDeviceCode(ctx context.Context, deviceCodeHash, userCode string, expiresAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO device_codes (device_code_hash, user_code, expires_at)
-		VALUES ($1, $2, $3)
-	`, deviceCodeHash, strings.ToUpper(strings.TrimSpace(userCode)), expiresAt)
+	err := s.q().InsertDeviceCode(ctx, sqlcdb.InsertDeviceCodeParams{
+		DeviceCodeHash: deviceCodeHash,
+		UserCode:       strings.ToUpper(strings.TrimSpace(userCode)),
+		ExpiresAt:      expiresAt,
+	})
 	return mapPGError(err)
 }
 
 func (s *Store) ApproveDeviceCode(ctx context.Context, userCode, userID string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE device_codes
-		SET user_id = $2, approved_at = now()
-		WHERE user_code = $1
-		  AND approved_at IS NULL
-		  AND consumed_at IS NULL
-		  AND expires_at > now()
-	`, strings.ToUpper(strings.TrimSpace(userCode)), userID)
+	n, err := s.q().ApproveDeviceCode(ctx, sqlcdb.ApproveDeviceCodeParams{
+		UserCode: strings.ToUpper(strings.TrimSpace(userCode)),
+		UserID:   &userID,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -825,16 +924,7 @@ func (s *Store) ApproveDeviceCode(ctx context.Context, userCode, userID string) 
 // ConsumeApprovedDeviceCode atomically consumes an approved device code and
 // returns the approving user's ID. Returns (userID, approved, err).
 func (s *Store) ConsumeApprovedDeviceCode(ctx context.Context, deviceCodeHash string) (string, bool, error) {
-	var userID *string
-	err := s.pool.QueryRow(ctx, `
-		UPDATE device_codes
-		SET consumed_at = now()
-		WHERE device_code_hash = $1
-		  AND approved_at IS NOT NULL
-		  AND consumed_at IS NULL
-		  AND expires_at > now()
-		RETURNING user_id
-	`, deviceCodeHash).Scan(&userID)
+	userID, err := s.q().ConsumeApprovedDeviceCode(ctx, deviceCodeHash)
 	if err == nil {
 		return derefString(userID), true, nil
 	}
@@ -842,13 +932,8 @@ func (s *Store) ConsumeApprovedDeviceCode(ctx context.Context, deviceCodeHash st
 		return "", false, err
 	}
 	// Check whether the device code still exists and is merely pending.
-	var exists bool
-	if err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM device_codes
-			WHERE device_code_hash = $1 AND consumed_at IS NULL AND expires_at > now()
-		)
-	`, deviceCodeHash).Scan(&exists); err != nil {
+	exists, err := s.q().DeviceCodeActiveExists(ctx, deviceCodeHash)
+	if err != nil {
 		return "", false, err
 	}
 	if !exists {
@@ -879,153 +964,132 @@ func (s *Store) CreateRepo(ctx context.Context, r Repo) (*Repo, error) {
 	if r.DefaultBranch == "" {
 		r.DefaultBranch = "main"
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO repos (
-			id, owner_id, name, description, visibility, storage_mode,
-			storage_prefix, storage_uri, storage_endpoint, storage_path_style,
-			default_branch, webhook_url, webhook_secret
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-		RETURNING created_at, updated_at
-	`, r.ID, r.OwnerID, r.Name, r.Description, r.Visibility, r.StorageMode,
-		r.StoragePrefix, r.StorageURI, r.StorageEndpoint, r.StoragePathStyle,
-		r.DefaultBranch, r.WebhookURL, r.WebhookSecret).Scan(&r.CreatedAt, &r.UpdatedAt)
+	_, err := s.q().InsertRepo(ctx, sqlcdb.InsertRepoParams{
+		ID:               r.ID,
+		OwnerID:          r.OwnerID,
+		Name:             r.Name,
+		Description:      r.Description,
+		Visibility:       r.Visibility,
+		StorageMode:      r.StorageMode,
+		StoragePrefix:    r.StoragePrefix,
+		StorageUri:       r.StorageURI,
+		StorageEndpoint:  r.StorageEndpoint,
+		StoragePathStyle: r.StoragePathStyle,
+		DefaultBranch:    r.DefaultBranch,
+		WebhookUrl:       r.WebhookURL,
+		WebhookSecret:    r.WebhookSecret,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
 	return s.GetRepoByID(ctx, r.ID)
 }
 
-const repoSelect = `
-	SELECT r.id, r.owner_id, u.handle, r.name, r.description, r.visibility,
-	       r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
-	       r.default_branch, r.webhook_url, r.webhook_secret, r.star_count, r.logical_bytes, r.physical_bytes,
-	       r.last_push_at, r.created_at, r.updated_at
-	FROM repos r
-	JOIN users u ON u.id = r.owner_id
-`
-
-func scanRepo(row pgx.Row) (*Repo, error) {
-	var r Repo
-	err := row.Scan(
-		&r.ID, &r.OwnerID, &r.OwnerHandle, &r.Name, &r.Description, &r.Visibility,
-		&r.StorageMode, &r.StoragePrefix, &r.StorageURI, &r.StorageEndpoint, &r.StoragePathStyle,
-		&r.DefaultBranch, &r.WebhookURL, &r.WebhookSecret, &r.StarCount, &r.LogicalBytes, &r.PhysicalBytes,
-		&r.LastPushAt, &r.CreatedAt, &r.UpdatedAt,
-	)
+func (s *Store) GetRepoByID(ctx context.Context, id string) (*Repo, error) {
+	row, err := s.q().GetRepoByID(ctx, id)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	r := repoFromFields(
+		row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+		row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+		row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+		row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+	)
 	return &r, nil
 }
 
-func (s *Store) GetRepoByID(ctx context.Context, id string) (*Repo, error) {
-	return scanRepo(s.pool.QueryRow(ctx, repoSelect+` WHERE r.id = $1`, id))
-}
-
 func (s *Store) GetRepoByOwnerName(ctx context.Context, ownerHandle, repoName string) (*Repo, error) {
-	return scanRepo(s.pool.QueryRow(ctx, repoSelect+` WHERE lower(u.handle) = lower($1) AND lower(r.name) = lower($2)`,
-		strings.TrimSpace(ownerHandle), strings.TrimSpace(repoName)))
+	row, err := s.q().GetRepoByOwnerName(ctx, sqlcdb.GetRepoByOwnerNameParams{
+		Lower:   strings.TrimSpace(ownerHandle),
+		Lower_2: strings.TrimSpace(repoName),
+	})
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	r := repoFromFields(
+		row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+		row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+		row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+		row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+	)
+	return &r, nil
 }
 
 func (s *Store) ListReposForUser(ctx context.Context, userID string) ([]Repo, error) {
-	rows, err := s.pool.Query(ctx, repoSelect+`
-		WHERE r.owner_id = $1
-		   OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1)
-		ORDER BY coalesce(r.last_push_at, r.updated_at) DESC
-	`, userID)
+	rows, err := s.q().ListReposForUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Repo
-	for rows.Next() {
-		r, err := scanRepo(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *r)
+	out := make([]Repo, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, repoFromFields(
+			row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+			row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+			row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+			row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+		))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) CountReposByOwner(ctx context.Context, userID string) (int, error) {
-	var n int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM repos WHERE owner_id = $1`, userID).Scan(&n)
-	return n, err
+	n, err := s.q().CountReposByOwner(ctx, userID)
+	return int(n), err
 }
 
 func (s *Store) ListPublicRepos(ctx context.Context, limit int) ([]Repo, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, repoSelect+`
-		WHERE r.visibility = 'public'
-		ORDER BY r.star_count DESC, coalesce(r.last_push_at, r.updated_at) DESC
-		LIMIT $1
-	`, limit)
+	rows, err := s.q().ListPublicRepos(ctx, int32(limit))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Repo
-	for rows.Next() {
-		r, err := scanRepo(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *r)
+	out := make([]Repo, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, repoFromFields(
+			row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+			row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+			row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+			row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+		))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) ListStarredRepos(ctx context.Context, userID string) ([]Repo, error) {
-	rows, err := s.pool.Query(ctx, repoSelect+`
-		JOIN stars st ON st.repo_id = r.id
-		WHERE st.user_id = $1
-		  AND (
-		    r.visibility = 'public'
-		    OR r.owner_id = $1
-		    OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1)
-		  )
-		ORDER BY st.created_at DESC
-	`, userID)
+	rows, err := s.q().ListStarredRepos(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Repo
-	for rows.Next() {
-		r, err := scanRepo(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *r)
+	out := make([]Repo, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, repoFromFields(
+			row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+			row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+			row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+			row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+		))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) UpdateRepoSettings(ctx context.Context, repoID, description, visibility, defaultBranch, webhookURL string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE repos
-		SET description = $2,
-		    visibility = $3,
-		    default_branch = $4,
-		    webhook_url = $5,
-		    updated_at = now()
-		WHERE id = $1
-	`, repoID, description, visibility, defaultBranch, webhookURL)
-	return err
+	return s.q().UpdateRepoSettings(ctx, sqlcdb.UpdateRepoSettingsParams{
+		ID:            repoID,
+		Description:   description,
+		Visibility:    visibility,
+		DefaultBranch: defaultBranch,
+		WebhookUrl:    webhookURL,
+	})
 }
 
 func (s *Store) UpdateRepoWebhookSecret(ctx context.Context, repoID, secret string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE repos
-		SET webhook_secret = $2,
-		    updated_at = now()
-		WHERE id = $1
-	`, repoID, strings.TrimSpace(secret))
-	return err
+	return s.q().UpdateRepoWebhookSecret(ctx, sqlcdb.UpdateRepoWebhookSecretParams{
+		ID:            repoID,
+		WebhookSecret: strings.TrimSpace(secret),
+	})
 }
 
 func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) (*WebhookDelivery, error) {
@@ -1035,18 +1099,23 @@ func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) (*
 	if strings.TrimSpace(d.Kind) == "" {
 		d.Kind = "webhook"
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO webhook_deliveries (
-			id, repo_id, integration_id, kind, event_type, target_url, payload_json,
-			status_code, response_excerpt, error_text, duration_ms
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-		RETURNING delivered_at
-	`, d.ID, d.RepoID, nullString(d.IntegrationID), d.Kind, d.EventType, d.TargetURL, d.PayloadJSON,
-		d.StatusCode, d.ResponseExcerpt, d.ErrorText, d.DurationMS).Scan(&d.DeliveredAt)
+	deliveredAt, err := s.q().InsertWebhookDelivery(ctx, sqlcdb.InsertWebhookDeliveryParams{
+		ID:              d.ID,
+		RepoID:          d.RepoID,
+		IntegrationID:   nullString(d.IntegrationID),
+		Kind:            d.Kind,
+		EventType:       d.EventType,
+		TargetUrl:       d.TargetURL,
+		PayloadJson:     d.PayloadJSON,
+		StatusCode:      int32(d.StatusCode),
+		ResponseExcerpt: d.ResponseExcerpt,
+		ErrorText:       d.ErrorText,
+		DurationMs:      d.DurationMS,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	d.DeliveredAt = deliveredAt
 	return &d, nil
 }
 
@@ -1057,85 +1126,74 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, repoID string, limit 
 	if limit > 200 {
 		limit = 200
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, coalesce(integration_id, ''), kind, event_type, target_url, payload_json,
-		       status_code, response_excerpt, error_text, duration_ms, delivered_at
-		FROM webhook_deliveries
-		WHERE repo_id = $1
-		ORDER BY delivered_at DESC, id DESC
-		LIMIT $2
-	`, repoID, limit)
+	rows, err := s.q().ListWebhookDeliveries(ctx, sqlcdb.ListWebhookDeliveriesParams{
+		RepoID: repoID,
+		Limit:  int32(limit),
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []WebhookDelivery
-	for rows.Next() {
-		var d WebhookDelivery
-		if err := rows.Scan(
-			&d.ID, &d.RepoID, &d.IntegrationID, &d.Kind, &d.EventType, &d.TargetURL, &d.PayloadJSON,
-			&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
+	out := make([]WebhookDelivery, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, WebhookDelivery{
+			ID:              row.ID,
+			RepoID:          row.RepoID,
+			IntegrationID:   row.IntegrationID,
+			Kind:            row.Kind,
+			EventType:       row.EventType,
+			TargetURL:       row.TargetUrl,
+			PayloadJSON:     row.PayloadJson,
+			StatusCode:      int(row.StatusCode),
+			ResponseExcerpt: row.ResponseExcerpt,
+			ErrorText:       row.ErrorText,
+			DurationMS:      row.DurationMs,
+			DeliveredAt:     row.DeliveredAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) GetWebhookDelivery(ctx context.Context, repoID, deliveryID string) (*WebhookDelivery, error) {
-	var d WebhookDelivery
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, repo_id, coalesce(integration_id, ''), kind, event_type, target_url, payload_json,
-		       status_code, response_excerpt, error_text, duration_ms, delivered_at
-		FROM webhook_deliveries
-		WHERE repo_id = $1 AND id = $2
-	`, repoID, deliveryID).Scan(
-		&d.ID, &d.RepoID, &d.IntegrationID, &d.Kind, &d.EventType, &d.TargetURL, &d.PayloadJSON,
-		&d.StatusCode, &d.ResponseExcerpt, &d.ErrorText, &d.DurationMS, &d.DeliveredAt,
-	)
+	row, err := s.q().GetWebhookDelivery(ctx, sqlcdb.GetWebhookDeliveryParams{RepoID: repoID, ID: deliveryID})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	return &d, nil
+	return &WebhookDelivery{
+		ID:              row.ID,
+		RepoID:          row.RepoID,
+		IntegrationID:   row.IntegrationID,
+		Kind:            row.Kind,
+		EventType:       row.EventType,
+		TargetURL:       row.TargetUrl,
+		PayloadJSON:     row.PayloadJson,
+		StatusCode:      int(row.StatusCode),
+		ResponseExcerpt: row.ResponseExcerpt,
+		ErrorText:       row.ErrorText,
+		DurationMS:      row.DurationMs,
+		DeliveredAt:     row.DeliveredAt,
+	}, nil
 }
 
 // --- Repo Integrations (Slack & Custom Signed Webhooks) ---
 
 func (s *Store) ListRepoIntegrations(ctx context.Context, repoID string) ([]RepoIntegration, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled, created_at, updated_at
-		FROM repo_integrations
-		WHERE repo_id = $1
-		ORDER BY created_at ASC, id ASC
-	`, repoID)
+	rows, err := s.q().ListRepoIntegrations(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []RepoIntegration
-	for rows.Next() {
-		var in RepoIntegration
-		if err := rows.Scan(&in.ID, &in.RepoID, &in.Kind, &in.Name, &in.TargetURL, &in.SecretEnc,
-			&in.Events, &in.BranchFilter, &in.Enabled, &in.CreatedAt, &in.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, in)
+	out := make([]RepoIntegration, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, repoIntegrationFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) GetRepoIntegration(ctx context.Context, repoID, id string) (*RepoIntegration, error) {
-	var in RepoIntegration
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled, created_at, updated_at
-		FROM repo_integrations
-		WHERE repo_id = $1 AND id = $2
-	`, repoID, id).Scan(&in.ID, &in.RepoID, &in.Kind, &in.Name, &in.TargetURL, &in.SecretEnc,
-		&in.Events, &in.BranchFilter, &in.Enabled, &in.CreatedAt, &in.UpdatedAt)
+	row, err := s.q().GetRepoIntegration(ctx, sqlcdb.GetRepoIntegrationParams{RepoID: repoID, ID: id})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	in := repoIntegrationFromModel(row)
 	return &in, nil
 }
 
@@ -1156,39 +1214,46 @@ func (s *Store) CreateRepoIntegration(ctx context.Context, in RepoIntegration) (
 	if len(in.Events) == 0 {
 		in.Events = append([]string(nil), defaultIntegrationEvents...)
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO repo_integrations (id, repo_id, kind, name, target_url, secret_enc, events, branch_filter, enabled)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-		RETURNING created_at, updated_at
-	`, in.ID, in.RepoID, in.Kind, strings.TrimSpace(in.Name), in.TargetURL, in.SecretEnc,
-		in.Events, strings.TrimSpace(in.BranchFilter), in.Enabled).
-		Scan(&in.CreatedAt, &in.UpdatedAt)
+	row, err := s.q().InsertRepoIntegration(ctx, sqlcdb.InsertRepoIntegrationParams{
+		ID:           in.ID,
+		RepoID:       in.RepoID,
+		Kind:         in.Kind,
+		Name:         strings.TrimSpace(in.Name),
+		TargetUrl:    in.TargetURL,
+		SecretEnc:    in.SecretEnc,
+		Events:       in.Events,
+		BranchFilter: strings.TrimSpace(in.BranchFilter),
+		Enabled:      in.Enabled,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	in.CreatedAt = row.CreatedAt
+	in.UpdatedAt = row.UpdatedAt
 	return &in, nil
 }
 
 func (s *Store) DeleteRepoIntegration(ctx context.Context, repoID, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM repo_integrations WHERE repo_id = $1 AND id = $2`, repoID, id)
+	n, err := s.q().DeleteRepoIntegration(ctx, sqlcdb.DeleteRepoIntegrationParams{RepoID: repoID, ID: id})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
 }
 
 func (s *Store) ToggleRepoIntegration(ctx context.Context, repoID, id string, enabled bool) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE repo_integrations SET enabled = $3, updated_at = now()
-		WHERE repo_id = $1 AND id = $2
-	`, repoID, id, enabled)
+	n, err := s.q().ToggleRepoIntegration(ctx, sqlcdb.ToggleRepoIntegrationParams{
+		RepoID:  repoID,
+		ID:      id,
+		Enabled: enabled,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -1197,19 +1262,11 @@ func (s *Store) ToggleRepoIntegration(ctx context.Context, repoID, id string, en
 // --- Linear Integration ---
 
 func (s *Store) GetRepoLinearIntegration(ctx context.Context, repoID string) (*RepoLinearIntegration, error) {
-	var cfg RepoLinearIntegration
-	err := s.pool.QueryRow(ctx, `
-		SELECT repo_id, workspace_slug, team_keys, api_key_enc,
-		       auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words,
-		       last_sync_status, last_sync_at, created_at, updated_at
-		FROM repo_linear_integrations
-		WHERE repo_id = $1
-	`, repoID).Scan(&cfg.RepoID, &cfg.WorkspaceSlug, &cfg.TeamKeys, &cfg.APIKeyEnc,
-		&cfg.AutoAttachPR, &cfg.TransitionOnOpen, &cfg.TransitionOnMerge, &cfg.OnlyClosingWords,
-		&cfg.LastSyncStatus, &cfg.LastSyncAt, &cfg.CreatedAt, &cfg.UpdatedAt)
+	row, err := s.q().GetRepoLinearIntegration(ctx, repoID)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	cfg := linearIntegrationFromModel(row)
 	return &cfg, nil
 }
 
@@ -1218,42 +1275,28 @@ func (s *Store) UpsertRepoLinearIntegration(ctx context.Context, cfg RepoLinearI
 	if teamKeys == nil {
 		teamKeys = []string{}
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO repo_linear_integrations (
-			repo_id, workspace_slug, team_keys, api_key_enc,
-			auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		ON CONFLICT (repo_id) DO UPDATE SET
-			workspace_slug = EXCLUDED.workspace_slug,
-			team_keys = EXCLUDED.team_keys,
-			api_key_enc = EXCLUDED.api_key_enc,
-			auto_attach_pr = EXCLUDED.auto_attach_pr,
-			transition_on_open = EXCLUDED.transition_on_open,
-			transition_on_merge = EXCLUDED.transition_on_merge,
-			only_closing_words = EXCLUDED.only_closing_words,
-			updated_at = now()
-		RETURNING repo_id, workspace_slug, team_keys, api_key_enc,
-		          auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words,
-		          last_sync_status, last_sync_at, created_at, updated_at
-	`, cfg.RepoID, cfg.WorkspaceSlug, teamKeys, cfg.APIKeyEnc,
-		cfg.AutoAttachPR, cfg.TransitionOnOpen, cfg.TransitionOnMerge, cfg.OnlyClosingWords).
-		Scan(&cfg.RepoID, &cfg.WorkspaceSlug, &cfg.TeamKeys, &cfg.APIKeyEnc,
-			&cfg.AutoAttachPR, &cfg.TransitionOnOpen, &cfg.TransitionOnMerge, &cfg.OnlyClosingWords,
-			&cfg.LastSyncStatus, &cfg.LastSyncAt, &cfg.CreatedAt, &cfg.UpdatedAt)
+	row, err := s.q().UpsertRepoLinearIntegration(ctx, sqlcdb.UpsertRepoLinearIntegrationParams{
+		RepoID:            cfg.RepoID,
+		WorkspaceSlug:     cfg.WorkspaceSlug,
+		TeamKeys:          teamKeys,
+		ApiKeyEnc:         cfg.APIKeyEnc,
+		AutoAttachPr:      cfg.AutoAttachPR,
+		TransitionOnOpen:  cfg.TransitionOnOpen,
+		TransitionOnMerge: cfg.TransitionOnMerge,
+		OnlyClosingWords:  cfg.OnlyClosingWords,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	return &cfg, nil
+	out := linearIntegrationFromModel(row)
+	return &out, nil
 }
 
 func (s *Store) UpdateLinearSyncStatus(ctx context.Context, repoID, status string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE repo_linear_integrations
-		SET last_sync_status = $2, last_sync_at = now(), updated_at = now()
-		WHERE repo_id = $1
-	`, repoID, truncateStatus(status))
-	return err
+	return s.q().UpdateLinearSyncStatus(ctx, sqlcdb.UpdateLinearSyncStatusParams{
+		RepoID:         repoID,
+		LastSyncStatus: truncateStatus(status),
+	})
 }
 
 func truncateStatus(s string) string {
@@ -1273,48 +1316,45 @@ func truncateStatus(s string) string {
 }
 
 func (s *Store) DeleteRepoLinearIntegration(ctx context.Context, repoID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM repo_linear_integrations WHERE repo_id = $1`, repoID)
-	return err
+	return s.q().DeleteRepoLinearIntegration(ctx, repoID)
 }
 
 // ListOpenPullRequestsByHeadSnapshot returns open pull requests whose current
 // head snapshot matches snapshotHash (used to refresh Linear attachments when
 // commit statuses change).
 func (s *Store) ListOpenPullRequestsByHeadSnapshot(ctx context.Context, repoID, snapshotHash string) ([]PullRequest, error) {
-	rows, err := s.pool.Query(ctx, prSelect+`
-		WHERE p.repo_id = $1 AND p.state = 'open' AND p.head_snapshot = $2
-		ORDER BY p.number DESC LIMIT 50
-	`, repoID, snapshotHash)
+	rows, err := s.q().ListOpenPullRequestsByHeadSnapshot(ctx, sqlcdb.ListOpenPullRequestsByHeadSnapshotParams{
+		RepoID:       repoID,
+		HeadSnapshot: snapshotHash,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []PullRequest
-	for rows.Next() {
-		pr, err := scanPR(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *pr)
+	out := make([]PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prFromFields(
+			row.ID, row.RepoID, row.Number, row.Title, row.Body,
+			row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+			row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+		))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) TouchRepoPush(ctx context.Context, repoID string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE repos SET last_push_at = now(), updated_at = now() WHERE id = $1`, repoID)
-	return err
+	return s.q().TouchRepoPush(ctx, repoID)
 }
 
 func (s *Store) UpdateRepoStats(ctx context.Context, repoID string, logicalBytes, physicalBytes int64) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE repos SET logical_bytes = $2, physical_bytes = $3, updated_at = now() WHERE id = $1
-	`, repoID, logicalBytes, physicalBytes)
-	return err
+	return s.q().UpdateRepoStats(ctx, sqlcdb.UpdateRepoStatsParams{
+		ID:            repoID,
+		LogicalBytes:  logicalBytes,
+		PhysicalBytes: physicalBytes,
+	})
 }
 
 func (s *Store) DeleteRepo(ctx context.Context, repoID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM repos WHERE id = $1`, repoID)
-	return err
+	return s.q().DeleteRepo(ctx, repoID)
 }
 
 // EffectiveRole returns "admin", "write", "read", or "" for userID on repo.
@@ -1323,10 +1363,10 @@ func (s *Store) EffectiveRole(ctx context.Context, repo *Repo, user *User) (stri
 		if user.IsAdmin || repo.OwnerID == user.ID {
 			return "admin", nil
 		}
-		var role string
-		err := s.pool.QueryRow(ctx, `
-			SELECT role FROM repo_collaborators WHERE repo_id = $1 AND user_id = $2
-		`, repo.ID, user.ID).Scan(&role)
+		role, err := s.q().GetCollaboratorRole(ctx, sqlcdb.GetCollaboratorRoleParams{
+			RepoID: repo.ID,
+			UserID: user.ID,
+		})
 		if err == nil {
 			return role, nil
 		}
@@ -1341,40 +1381,36 @@ func (s *Store) EffectiveRole(ctx context.Context, repo *Repo, user *User) (stri
 }
 
 func (s *Store) UpsertCollaborator(ctx context.Context, repoID, userID, role string) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO repo_collaborators (repo_id, user_id, role)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (repo_id, user_id) DO UPDATE SET role = EXCLUDED.role
-	`, repoID, userID, role)
-	return err
+	return s.q().UpsertCollaborator(ctx, sqlcdb.UpsertCollaboratorParams{
+		RepoID: repoID,
+		UserID: userID,
+		Role:   role,
+	})
 }
 
 func (s *Store) RemoveCollaborator(ctx context.Context, repoID, userID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM repo_collaborators WHERE repo_id = $1 AND user_id = $2`, repoID, userID)
-	return err
+	return s.q().RemoveCollaborator(ctx, sqlcdb.RemoveCollaboratorParams{
+		RepoID: repoID,
+		UserID: userID,
+	})
 }
 
 func (s *Store) ListCollaborators(ctx context.Context, repoID string) ([]Collaborator, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT c.repo_id, c.user_id, u.handle, c.role, c.created_at
-		FROM repo_collaborators c
-		JOIN users u ON u.id = c.user_id
-		WHERE c.repo_id = $1
-		ORDER BY lower(u.handle)
-	`, repoID)
+	rows, err := s.q().ListCollaborators(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Collaborator
-	for rows.Next() {
-		var c Collaborator
-		if err := rows.Scan(&c.RepoID, &c.UserID, &c.UserHandle, &c.Role, &c.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
+	out := make([]Collaborator, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, Collaborator{
+			RepoID:     row.RepoID,
+			UserID:     row.UserID,
+			UserHandle: row.UserHandle,
+			Role:       row.Role,
+			CreatedAt:  row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // --- Branch Rules ---
@@ -1387,49 +1423,48 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 	if rule.Pattern == "" {
 		return nil, ErrInvalidInput
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (repo_id, pattern) DO UPDATE
-		SET require_pr = EXCLUDED.require_pr,
-		    allow_force_push = EXCLUDED.allow_force_push,
-		    require_signed = EXCLUDED.require_signed,
-		    require_ci = EXCLUDED.require_ci,
-		    required_approvals = EXCLUDED.required_approvals
-		RETURNING id, created_at
-	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned, rule.RequireCI, rule.RequiredApprovals).
-		Scan(&rule.ID, &rule.CreatedAt)
+	row, err := s.q().UpsertBranchRule(ctx, sqlcdb.UpsertBranchRuleParams{
+		ID:                rule.ID,
+		RepoID:            rule.RepoID,
+		Pattern:           rule.Pattern,
+		RequirePr:         rule.RequirePR,
+		AllowForcePush:    rule.AllowForcePush,
+		RequireSigned:     rule.RequireSigned,
+		RequireCi:         rule.RequireCI,
+		RequiredApprovals: int32(rule.RequiredApprovals),
+	})
 	if err != nil {
 		return nil, err
 	}
+	rule.ID = row.ID
+	rule.CreatedAt = row.CreatedAt
 	return &rule, nil
 }
 
 func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRule, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, created_at
-		FROM branch_rules
-		WHERE repo_id = $1
-		ORDER BY pattern ASC
-	`, repoID)
+	rows, err := s.q().ListBranchRules(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []BranchRule
-	for rows.Next() {
-		var r BranchRule
-		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.RequireCI, &r.RequiredApprovals, &r.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
+	out := make([]BranchRule, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, BranchRule{
+			ID:                row.ID,
+			RepoID:            row.RepoID,
+			Pattern:           row.Pattern,
+			RequirePR:         row.RequirePr,
+			AllowForcePush:    row.AllowForcePush,
+			RequireSigned:     row.RequireSigned,
+			RequireCI:         row.RequireCi,
+			RequiredApprovals: int(row.RequiredApprovals),
+			CreatedAt:         row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) DeleteBranchRule(ctx context.Context, repoID, ruleID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM branch_rules WHERE id = $1 AND repo_id = $2`, ruleID, repoID)
-	return err
+	return s.q().DeleteBranchRule(ctx, sqlcdb.DeleteBranchRuleParams{ID: ruleID, RepoID: repoID})
 }
 
 // --- Stars ---
@@ -1440,31 +1475,31 @@ func (s *Store) ToggleStar(ctx context.Context, userID, repoID string) (starred 
 		return false, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
-	tag, err := tx.Exec(ctx, `DELETE FROM stars WHERE user_id = $1 AND repo_id = $2`, userID, repoID)
+	n, err := q.DeleteStar(ctx, sqlcdb.DeleteStarParams{UserID: userID, RepoID: repoID})
 	if err != nil {
 		return false, 0, err
 	}
-	if tag.RowsAffected() > 0 {
-		err = tx.QueryRow(ctx, `UPDATE repos SET star_count = GREATEST(star_count - 1, 0) WHERE id = $1 RETURNING star_count`, repoID).Scan(&count)
+	if n > 0 {
+		cnt, err := q.DecrementStarCount(ctx, repoID)
 		if err != nil {
 			return false, 0, err
 		}
-		return false, count, tx.Commit(ctx)
+		return false, int(cnt), tx.Commit(ctx)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO stars (user_id, repo_id) VALUES ($1, $2)`, userID, repoID); err != nil {
+	if err := q.InsertStar(ctx, sqlcdb.InsertStarParams{UserID: userID, RepoID: repoID}); err != nil {
 		return false, 0, err
 	}
-	if err := tx.QueryRow(ctx, `UPDATE repos SET star_count = star_count + 1 WHERE id = $1 RETURNING star_count`, repoID).Scan(&count); err != nil {
+	cnt, err := q.IncrementStarCount(ctx, repoID)
+	if err != nil {
 		return false, 0, err
 	}
-	return true, count, tx.Commit(ctx)
+	return true, int(cnt), tx.Commit(ctx)
 }
 
 func (s *Store) IsStarred(ctx context.Context, userID, repoID string) (bool, error) {
-	var ok bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM stars WHERE user_id = $1 AND repo_id = $2)`, userID, repoID).Scan(&ok)
-	return ok, err
+	return s.q().IsStarred(ctx, sqlcdb.IsStarredParams{UserID: userID, RepoID: repoID})
 }
 
 // --- Commit Statuses ---
@@ -1473,47 +1508,38 @@ func (s *Store) UpsertCommitStatus(ctx context.Context, st CommitStatus) (*Commi
 	if st.ID == "" {
 		st.ID = NewID("cst")
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO commit_statuses (id, repo_id, snapshot_hash, context, state, description, target_url, creator_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		ON CONFLICT (repo_id, snapshot_hash, context) DO UPDATE
-		SET state = EXCLUDED.state,
-		    description = EXCLUDED.description,
-		    target_url = EXCLUDED.target_url,
-		    creator_id = EXCLUDED.creator_id,
-		    updated_at = now()
-		RETURNING id, created_at, updated_at
-	`, st.ID, st.RepoID, st.SnapshotHash, st.Context, st.State, st.Description, st.TargetURL, nullString(st.CreatorID)).
-		Scan(&st.ID, &st.CreatedAt, &st.UpdatedAt)
+	row, err := s.q().UpsertCommitStatus(ctx, sqlcdb.UpsertCommitStatusParams{
+		ID:           st.ID,
+		RepoID:       st.RepoID,
+		SnapshotHash: st.SnapshotHash,
+		Context:      st.Context,
+		State:        st.State,
+		Description:  st.Description,
+		TargetUrl:    st.TargetURL,
+		CreatorID:    nullString(st.CreatorID),
+	})
 	if err != nil {
 		return nil, err
 	}
+	st.ID = row.ID
+	st.CreatedAt = row.CreatedAt
+	st.UpdatedAt = row.UpdatedAt
 	return &st, nil
 }
 
 func (s *Store) ListCommitStatuses(ctx context.Context, repoID, snapshotHash string) ([]CommitStatus, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, snapshot_hash, context, state, description, target_url, creator_id, created_at, updated_at
-		FROM commit_statuses
-		WHERE repo_id = $1 AND snapshot_hash = $2
-		ORDER BY context ASC
-	`, repoID, snapshotHash)
+	rows, err := s.q().ListCommitStatuses(ctx, sqlcdb.ListCommitStatusesParams{
+		RepoID:       repoID,
+		SnapshotHash: snapshotHash,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []CommitStatus
-	for rows.Next() {
-		var cs CommitStatus
-		var creator *string
-		if err := rows.Scan(&cs.ID, &cs.RepoID, &cs.SnapshotHash, &cs.Context, &cs.State,
-			&cs.Description, &cs.TargetURL, &creator, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
-			return nil, err
-		}
-		cs.CreatorID = derefString(creator)
-		out = append(out, cs)
+	out := make([]CommitStatus, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, commitStatusFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListCommitStatusesForSnapshots fetches commit statuses for multiple snapshot
@@ -1524,57 +1550,21 @@ func (s *Store) ListCommitStatusesForSnapshots(ctx context.Context, repoID strin
 	if len(snapshotHashes) == 0 {
 		return out, nil
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, snapshot_hash, context, state, description, target_url, creator_id, created_at, updated_at
-		FROM commit_statuses
-		WHERE repo_id = $1 AND snapshot_hash = ANY($2)
-		ORDER BY snapshot_hash ASC, context ASC
-	`, repoID, snapshotHashes)
+	rows, err := s.q().ListCommitStatusesForSnapshots(ctx, sqlcdb.ListCommitStatusesForSnapshotsParams{
+		RepoID:         repoID,
+		SnapshotHashes: snapshotHashes,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var cs CommitStatus
-		var creator *string
-		if err := rows.Scan(&cs.ID, &cs.RepoID, &cs.SnapshotHash, &cs.Context, &cs.State,
-			&cs.Description, &cs.TargetURL, &creator, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
-			return nil, err
-		}
-		cs.CreatorID = derefString(creator)
+	for _, row := range rows {
+		cs := commitStatusFromModel(row)
 		out[cs.SnapshotHash] = append(out[cs.SnapshotHash], cs)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // --- Pull Requests & Comments ---
-
-const prSelect = `
-	SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id, coalesce(u.handle, 'deleted'),
-	       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
-	       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at
-	FROM pull_requests p
-	LEFT JOIN users u ON u.id = p.author_id
-`
-
-func scanPR(row pgx.Row) (*PullRequest, error) {
-	var (
-		pr       PullRequest
-		authorID *string
-		mergedBy *string
-	)
-	err := row.Scan(
-		&pr.ID, &pr.RepoID, &pr.Number, &pr.Title, &pr.Body, &authorID, &pr.AuthorHandle,
-		&pr.HeadBranch, &pr.BaseBranch, &pr.HeadSnapshot, &pr.BaseSnapshot,
-		&pr.State, &pr.MergedSnapshot, &mergedBy, &pr.MergedAt, &pr.CreatedAt, &pr.UpdatedAt,
-	)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	pr.AuthorID = derefString(authorID)
-	pr.MergedBy = derefString(mergedBy)
-	return &pr, nil
-}
 
 // CreatePullRequest allocates the next sequential per-repo PR number atomically
 // and inserts the new open pull request.
@@ -1594,28 +1584,31 @@ func (s *Store) CreatePullRequest(ctx context.Context, pr PullRequest) (*PullReq
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
 	// Serialize PR numbering per repository via row lock on repos.
-	var lockedID string
-	if err := tx.QueryRow(ctx, `SELECT id FROM repos WHERE id = $1 FOR UPDATE`, pr.RepoID).Scan(&lockedID); err != nil {
+	if _, err := q.LockRepoForPullNumber(ctx, pr.RepoID); err != nil {
 		return nil, mapPGError(err)
 	}
-	var nextNum int
-	if err := tx.QueryRow(ctx, `SELECT coalesce(max(number), 0) + 1 FROM pull_requests WHERE repo_id = $1`, pr.RepoID).Scan(&nextNum); err != nil {
+	nextNum, err := q.NextPullRequestNumber(ctx, pr.RepoID)
+	if err != nil {
 		return nil, err
 	}
-	pr.Number = nextNum
+	pr.Number = int(nextNum)
 	pr.State = "open"
 
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO pull_requests (
-			id, repo_id, number, title, body, author_id,
-			head_branch, base_branch, head_snapshot, base_snapshot, state
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'open')
-		RETURNING created_at, updated_at
-	`, pr.ID, pr.RepoID, pr.Number, pr.Title, pr.Body, nullString(pr.AuthorID),
-		pr.HeadBranch, pr.BaseBranch, pr.HeadSnapshot, pr.BaseSnapshot).Scan(&pr.CreatedAt, &pr.UpdatedAt); err != nil {
+	if _, err := q.InsertPullRequest(ctx, sqlcdb.InsertPullRequestParams{
+		ID:           pr.ID,
+		RepoID:       pr.RepoID,
+		Number:       int32(pr.Number),
+		Title:        pr.Title,
+		Body:         pr.Body,
+		AuthorID:     nullString(pr.AuthorID),
+		HeadBranch:   pr.HeadBranch,
+		BaseBranch:   pr.BaseBranch,
+		HeadSnapshot: pr.HeadSnapshot,
+		BaseSnapshot: pr.BaseSnapshot,
+	}); err != nil {
 		return nil, mapPGError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1625,89 +1618,100 @@ func (s *Store) CreatePullRequest(ctx context.Context, pr PullRequest) (*PullReq
 }
 
 func (s *Store) GetPullRequestByNumber(ctx context.Context, repoID string, number int) (*PullRequest, error) {
-	return scanPR(s.pool.QueryRow(ctx, prSelect+` WHERE p.repo_id = $1 AND p.number = $2`, repoID, number))
+	row, err := s.q().GetPullRequestByNumber(ctx, sqlcdb.GetPullRequestByNumberParams{
+		RepoID: repoID,
+		Number: int32(number),
+	})
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	pr := prFromFields(
+		row.ID, row.RepoID, row.Number, row.Title, row.Body,
+		row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+		row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+	)
+	return &pr, nil
 }
 
 func (s *Store) ListPullRequests(ctx context.Context, repoID, state string) ([]PullRequest, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
 	if state == "" || state == "all" {
-		rows, err = s.pool.Query(ctx, prSelect+` WHERE p.repo_id = $1 ORDER BY p.number DESC LIMIT 200`, repoID)
-	} else {
-		rows, err = s.pool.Query(ctx, prSelect+` WHERE p.repo_id = $1 AND p.state = $2 ORDER BY p.number DESC LIMIT 200`, repoID, state)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []PullRequest
-	for rows.Next() {
-		pr, err := scanPR(rows)
+		rows, err := s.q().ListPullRequests(ctx, repoID)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, *pr)
+		out := make([]PullRequest, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, prFromFields(
+				row.ID, row.RepoID, row.Number, row.Title, row.Body,
+				row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+				row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+			))
+		}
+		return out, nil
 	}
-	return out, rows.Err()
+	rows, err := s.q().ListPullRequestsByState(ctx, sqlcdb.ListPullRequestsByStateParams{
+		RepoID: repoID,
+		State:  state,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prFromFields(
+			row.ID, row.RepoID, row.Number, row.Title, row.Body,
+			row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+			row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+		))
+	}
+	return out, nil
 }
 
 func (s *Store) CountPullRequestsByState(ctx context.Context, repoID string) (openCount, mergedCount, closedCount int, err error) {
-	rows, err := s.pool.Query(ctx, `SELECT state, count(*) FROM pull_requests WHERE repo_id = $1 GROUP BY state`, repoID)
+	rows, err := s.q().CountPullRequestsByState(ctx, repoID)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var st string
-		var cnt int
-		if err := rows.Scan(&st, &cnt); err != nil {
-			return 0, 0, 0, err
-		}
-		switch st {
+	for _, row := range rows {
+		switch row.State {
 		case "open":
-			openCount = cnt
+			openCount = int(row.Count)
 		case "merged":
-			mergedCount = cnt
+			mergedCount = int(row.Count)
 		case "closed":
-			closedCount = cnt
+			closedCount = int(row.Count)
 		}
 	}
-	return openCount, mergedCount, closedCount, rows.Err()
+	return openCount, mergedCount, closedCount, nil
 }
 
 func (s *Store) MarkPullRequestMerged(ctx context.Context, prID, headSnap, baseSnap, mergedSnap, mergedByUserID string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE pull_requests
-		SET state = 'merged',
-		    head_snapshot = $2,
-		    base_snapshot = $3,
-		    merged_snapshot = $4,
-		    merged_by = $5,
-		    merged_at = now(),
-		    updated_at = now()
-		WHERE id = $1 AND state = 'open'
-	`, prID, headSnap, baseSnap, mergedSnap, nullString(mergedByUserID))
+	n, err := s.q().MarkPullRequestMerged(ctx, sqlcdb.MarkPullRequestMergedParams{
+		ID:             prID,
+		HeadSnapshot:   headSnap,
+		BaseSnapshot:   baseSnap,
+		MergedSnapshot: mergedSnap,
+		MergedBy:       nullString(mergedByUserID),
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrConflict
 	}
 	return nil
 }
 
 func (s *Store) SetPullRequestState(ctx context.Context, prID, expectedState, newState string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE pull_requests
-		SET state = $3, updated_at = now()
-		WHERE id = $1 AND state = $2
-	`, prID, expectedState, newState)
+	n, err := s.q().SetPullRequestState(ctx, sqlcdb.SetPullRequestStateParams{
+		ID:      prID,
+		State:   expectedState,
+		State_2: newState,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrConflict
 	}
 	return nil
@@ -1718,15 +1722,15 @@ func (s *Store) UpdatePullRequest(ctx context.Context, prID, title, body string)
 	if title == "" {
 		return ErrInvalidInput
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE pull_requests
-		SET title = $2, body = $3, updated_at = now()
-		WHERE id = $1
-	`, prID, title, body)
+	n, err := s.q().UpdatePullRequest(ctx, sqlcdb.UpdatePullRequestParams{
+		ID:    prID,
+		Title: title,
+		Body:  body,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -1748,18 +1752,23 @@ func (s *Store) CreatePRCommentAnchored(ctx context.Context, c PRComment) (*PRCo
 	if c.ID == "" {
 		c.ID = NewID("prc")
 	}
-	if err := s.pool.QueryRow(ctx, `
-		INSERT INTO pr_comments (
-			id, pr_id, author_id, body,
-			snapshot_hash, file_path, anchor_kind, side, line_start, line_end, quote
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING created_at
-	`, c.ID, c.PRID, nullString(c.AuthorID), c.Body,
-		c.SnapshotHash, c.FilePath, c.AnchorKind, c.Side, c.LineStart, c.LineEnd, c.Quote,
-	).Scan(&c.CreatedAt); err != nil {
+	createdAt, err := s.q().InsertPRComment(ctx, sqlcdb.InsertPRCommentParams{
+		ID:           c.ID,
+		PrID:         c.PRID,
+		AuthorID:     nullString(c.AuthorID),
+		Body:         c.Body,
+		SnapshotHash: c.SnapshotHash,
+		FilePath:     c.FilePath,
+		AnchorKind:   c.AnchorKind,
+		Side:         c.Side,
+		LineStart:    int32(c.LineStart),
+		LineEnd:      int32(c.LineEnd),
+		Quote:        c.Quote,
+	})
+	if err != nil {
 		return nil, mapPGError(err)
 	}
+	c.CreatedAt = createdAt
 	if c.AuthorID != "" {
 		if u, err := s.GetUserByID(ctx, c.AuthorID); err == nil {
 			c.AuthorHandle = u.Handle
@@ -1769,57 +1778,51 @@ func (s *Store) CreatePRCommentAnchored(ctx context.Context, c PRComment) (*PRCo
 }
 
 func (s *Store) ListPRComments(ctx context.Context, prID string) ([]PRComment, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body,
-		       c.snapshot_hash, c.file_path, c.anchor_kind, c.side, c.line_start, c.line_end, c.quote,
-		       c.created_at
-		FROM pr_comments c
-		LEFT JOIN users u ON u.id = c.author_id
-		WHERE c.pr_id = $1
-		ORDER BY c.created_at ASC
-		LIMIT 500
-	`, prID)
+	rows, err := s.q().ListPRComments(ctx, prID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []PRComment
-	for rows.Next() {
-		var c PRComment
-		var authorID *string
-		if err := rows.Scan(
-			&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body,
-			&c.SnapshotHash, &c.FilePath, &c.AnchorKind, &c.Side, &c.LineStart, &c.LineEnd, &c.Quote,
-			&c.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		c.AuthorID = derefString(authorID)
-		out = append(out, c)
+	out := make([]PRComment, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, PRComment{
+			ID:           row.ID,
+			PRID:         row.PrID,
+			AuthorID:     derefString(row.AuthorID),
+			AuthorHandle: row.AuthorHandle,
+			Body:         row.Body,
+			SnapshotHash: row.SnapshotHash,
+			FilePath:     row.FilePath,
+			AnchorKind:   row.AnchorKind,
+			Side:         row.Side,
+			LineStart:    int(row.LineStart),
+			LineEnd:      int(row.LineEnd),
+			Quote:        row.Quote,
+			CreatedAt:    row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) GetPRCommentByID(ctx context.Context, prID, commentID string) (*PRComment, error) {
-	var c PRComment
-	var authorID *string
-	err := s.pool.QueryRow(ctx, `
-		SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted'), c.body,
-		       c.snapshot_hash, c.file_path, c.anchor_kind, c.side, c.line_start, c.line_end, c.quote,
-		       c.created_at
-		FROM pr_comments c
-		LEFT JOIN users u ON u.id = c.author_id
-		WHERE c.pr_id = $1 AND c.id = $2
-	`, prID, commentID).Scan(
-		&c.ID, &c.PRID, &authorID, &c.AuthorHandle, &c.Body,
-		&c.SnapshotHash, &c.FilePath, &c.AnchorKind, &c.Side, &c.LineStart, &c.LineEnd, &c.Quote,
-		&c.CreatedAt,
-	)
+	row, err := s.q().GetPRCommentByID(ctx, sqlcdb.GetPRCommentByIDParams{PrID: prID, ID: commentID})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	c.AuthorID = derefString(authorID)
-	return &c, nil
+	return &PRComment{
+		ID:           row.ID,
+		PRID:         row.PrID,
+		AuthorID:     derefString(row.AuthorID),
+		AuthorHandle: row.AuthorHandle,
+		Body:         row.Body,
+		SnapshotHash: row.SnapshotHash,
+		FilePath:     row.FilePath,
+		AnchorKind:   row.AnchorKind,
+		Side:         row.Side,
+		LineStart:    int(row.LineStart),
+		LineEnd:      int(row.LineEnd),
+		Quote:        row.Quote,
+		CreatedAt:    row.CreatedAt,
+	}, nil
 }
 
 func (s *Store) UpdatePRComment(ctx context.Context, prID, commentID, body string) error {
@@ -1827,26 +1830,26 @@ func (s *Store) UpdatePRComment(ctx context.Context, prID, commentID, body strin
 	if body == "" {
 		return ErrInvalidInput
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE pr_comments SET body = $3 WHERE pr_id = $1 AND id = $2
-	`, prID, commentID, body)
+	n, err := s.q().UpdatePRComment(ctx, sqlcdb.UpdatePRCommentParams{
+		PrID: prID,
+		ID:   commentID,
+		Body: body,
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
 }
 
 func (s *Store) DeletePRComment(ctx context.Context, prID, commentID string) error {
-	tag, err := s.pool.Exec(ctx, `
-		DELETE FROM pr_comments WHERE pr_id = $1 AND id = $2
-	`, prID, commentID)
+	n, err := s.q().DeletePRComment(ctx, sqlcdb.DeletePRCommentParams{PrID: prID, ID: commentID})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -1868,13 +1871,18 @@ func (s *Store) CreatePRReview(ctx context.Context, rev PRReview) (*PRReview, er
 	}
 	rev.Body = strings.TrimSpace(rev.Body)
 	rev.SnapshotHash = strings.TrimSpace(rev.SnapshotHash)
-	if err := s.pool.QueryRow(ctx, `
-		INSERT INTO pr_reviews (id, pr_id, reviewer_id, state, body, snapshot_hash)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING created_at
-	`, rev.ID, rev.PRID, rev.ReviewerID, rev.State, rev.Body, rev.SnapshotHash).Scan(&rev.CreatedAt); err != nil {
+	createdAt, err := s.q().InsertPRReview(ctx, sqlcdb.InsertPRReviewParams{
+		ID:           rev.ID,
+		PrID:         rev.PRID,
+		ReviewerID:   &rev.ReviewerID,
+		State:        rev.State,
+		Body:         rev.Body,
+		SnapshotHash: rev.SnapshotHash,
+	})
+	if err != nil {
 		return nil, mapPGError(err)
 	}
+	rev.CreatedAt = createdAt
 	if u, err := s.GetUserByID(ctx, rev.ReviewerID); err == nil {
 		rev.ReviewerHandle = u.Handle
 	}
@@ -1882,31 +1890,24 @@ func (s *Store) CreatePRReview(ctx context.Context, rev PRReview) (*PRReview, er
 }
 
 func (s *Store) ListPRReviews(ctx context.Context, prID string) ([]PRReview, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.pr_id, r.reviewer_id, coalesce(u.handle, 'deleted'), r.state, r.body, r.snapshot_hash, r.created_at
-		FROM pr_reviews r
-		LEFT JOIN users u ON u.id = r.reviewer_id
-		WHERE r.pr_id = $1
-		ORDER BY r.created_at ASC, r.id ASC
-		LIMIT 500
-	`, prID)
+	rows, err := s.q().ListPRReviews(ctx, prID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []PRReview
-	for rows.Next() {
-		var r PRReview
-		var reviewerID *string
-		if err := rows.Scan(
-			&r.ID, &r.PRID, &reviewerID, &r.ReviewerHandle, &r.State, &r.Body, &r.SnapshotHash, &r.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		r.ReviewerID = derefString(reviewerID)
-		out = append(out, r)
+	out := make([]PRReview, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, PRReview{
+			ID:             row.ID,
+			PRID:           row.PrID,
+			ReviewerID:     derefString(row.ReviewerID),
+			ReviewerHandle: row.ReviewerHandle,
+			State:          row.State,
+			Body:           row.Body,
+			SnapshotHash:   row.SnapshotHash,
+			CreatedAt:      row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListBindingPRReviews returns the latest binding (approved or
@@ -1915,48 +1916,27 @@ func (s *Store) ListPRReviews(ctx context.Context, prID string) ([]PRReview, err
 // reviewers who no longer hold write/admin access to the repository. There is
 // intentionally no LIMIT so merge gating can never be truncated.
 func (s *Store) ListBindingPRReviews(ctx context.Context, repoID, prID string) ([]PRReview, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (r.reviewer_id)
-		       r.id, r.pr_id, r.reviewer_id, coalesce(u.handle, 'deleted'), r.state, r.body, r.snapshot_hash, r.created_at
-		FROM pr_reviews r
-		JOIN users u ON u.id = r.reviewer_id
-		JOIN pull_requests p ON p.id = r.pr_id
-		JOIN repos rp ON rp.id = p.repo_id
-		WHERE p.repo_id = $1
-		  AND r.pr_id = $2
-		  AND r.state IN ('approved', 'changes_requested')
-		  AND u.suspended_at IS NULL
-		  AND r.reviewer_id IS NOT NULL
-		  AND r.reviewer_id <> coalesce(p.author_id, '')
-		  AND (
-			rp.owner_id = u.id
-			OR u.is_admin = TRUE
-			OR EXISTS (
-				SELECT 1 FROM repo_collaborators c
-				WHERE c.repo_id = $1
-				  AND c.user_id = u.id
-				  AND c.role IN ('write', 'admin')
-			)
-		  )
-		ORDER BY r.reviewer_id, r.created_at DESC, r.id DESC
-	`, repoID, prID)
+	rows, err := s.q().ListBindingPRReviews(ctx, sqlcdb.ListBindingPRReviewsParams{
+		RepoID: repoID,
+		PrID:   prID,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []PRReview
-	for rows.Next() {
-		var r PRReview
-		var reviewerID *string
-		if err := rows.Scan(
-			&r.ID, &r.PRID, &reviewerID, &r.ReviewerHandle, &r.State, &r.Body, &r.SnapshotHash, &r.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		r.ReviewerID = derefString(reviewerID)
-		out = append(out, r)
+	out := make([]PRReview, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, PRReview{
+			ID:             row.ID,
+			PRID:           row.PrID,
+			ReviewerID:     derefString(row.ReviewerID),
+			ReviewerHandle: row.ReviewerHandle,
+			State:          row.State,
+			Body:           row.Body,
+			SnapshotHash:   row.SnapshotHash,
+			CreatedAt:      row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // --- Early-Access Waitlist ---
@@ -1967,53 +1947,37 @@ func (s *Store) UpsertWaitlistRequest(ctx context.Context, email, note string) (
 		return nil, ErrInvalidInput
 	}
 	note = strings.TrimSpace(note)
-	var req WaitlistRequest
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO waitlist_requests (id, email, note, status)
-		VALUES ($1, $2, $3, 'pending')
-		ON CONFLICT (lower(email)) DO UPDATE
-		SET note = CASE WHEN waitlist_requests.status = 'pending' THEN EXCLUDED.note ELSE waitlist_requests.note END
-		RETURNING id, email, note, status, created_at, invited_at
-	`, NewID("wl"), email, note).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	row, err := s.q().UpsertWaitlistRequest(ctx, sqlcdb.UpsertWaitlistRequestParams{
+		ID:    NewID("wl"),
+		Email: email,
+		Note:  note,
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	req := waitlistFromModel(row)
 	return &req, nil
 }
 
 func (s *Store) GetWaitlistRequest(ctx context.Context, id string) (*WaitlistRequest, error) {
-	var req WaitlistRequest
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, note, status, created_at, invited_at
-		FROM waitlist_requests
-		WHERE id = $1
-	`, id).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	row, err := s.q().GetWaitlistRequest(ctx, id)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	req := waitlistFromModel(row)
 	return &req, nil
 }
 
 func (s *Store) ListWaitlistRequests(ctx context.Context) ([]WaitlistRequest, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, email, note, status, created_at, invited_at
-		FROM waitlist_requests
-		ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
-		LIMIT 500
-	`)
+	rows, err := s.q().ListWaitlistRequests(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []WaitlistRequest
-	for rows.Next() {
-		var req WaitlistRequest
-		if err := rows.Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, req)
+	out := make([]WaitlistRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, waitlistFromModel(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // MarkWaitlistStatus transitions a pending waitlist request to a new status.
@@ -2026,18 +1990,13 @@ func (s *Store) MarkWaitlistStatus(ctx context.Context, id, status string) error
 	default:
 		return ErrInvalidInput
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE waitlist_requests
-		SET status = $2,
-		    invited_at = CASE WHEN $2 = 'invited' THEN now() ELSE invited_at END
-		WHERE id = $1 AND status = 'pending'
-	`, id, status)
+	n, err := s.q().MarkWaitlistStatus(ctx, sqlcdb.MarkWaitlistStatusParams{ID: id, Status: status})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		var exists bool
-		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM waitlist_requests WHERE id = $1)`, id).Scan(&exists); err != nil {
+	if n == 0 {
+		exists, err := s.q().WaitlistRequestExists(ctx, id)
+		if err != nil {
 			return err
 		}
 		if exists {
@@ -2063,20 +2022,17 @@ func (s *Store) ApproveWaitlistAndCreateInvite(ctx context.Context, waitlistID, 
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q().WithTx(tx)
 
-	var req WaitlistRequest
-	err = tx.QueryRow(ctx, `
-		UPDATE waitlist_requests
-		SET status = 'invited', invited_at = now()
-		WHERE id = $1 AND status = 'pending'
-		RETURNING id, email, note, status, created_at, invited_at
-	`, waitlistID).Scan(&req.ID, &req.Email, &req.Note, &req.Status, &req.CreatedAt, &req.InvitedAt)
+	reqRow, err := q.MarkWaitlistInvited(ctx, waitlistID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrConflict
 		}
 		return nil, nil, mapPGError(err)
 	}
+	req := waitlistFromModel(reqRow)
+
 	inv := Invite{
 		Code:       NewID("inv"),
 		CreatedBy:  createdByUserID,
@@ -2084,14 +2040,19 @@ func (s *Store) ApproveWaitlistAndCreateInvite(ctx context.Context, waitlistID, 
 		TargetHint: req.Email,
 		MaxUses:    1,
 	}
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO invites (code, created_by, note, target_hint, max_uses, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING uses, created_at
-	`, inv.Code, nullString(inv.CreatedBy), inv.Note, inv.TargetHint, inv.MaxUses, inv.ExpiresAt).
-		Scan(&inv.Uses, &inv.CreatedAt); err != nil {
+	row, err := q.InsertInvite(ctx, sqlcdb.InsertInviteParams{
+		Code:       inv.Code,
+		CreatedBy:  nullString(inv.CreatedBy),
+		Note:       inv.Note,
+		TargetHint: inv.TargetHint,
+		MaxUses:    int32(inv.MaxUses),
+		ExpiresAt:  pgTime(inv.ExpiresAt),
+	})
+	if err != nil {
 		return nil, nil, mapPGError(err)
 	}
+	inv.Uses = int(row.Uses)
+	inv.CreatedAt = row.CreatedAt
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}

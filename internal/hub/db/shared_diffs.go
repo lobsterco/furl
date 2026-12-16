@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"strings"
+
+	"github.com/lobsterco/furl/internal/hub/db/sqlcdb"
 )
 
 // CreateSharedDiff records metadata for a shared diff. The report payload and
@@ -14,14 +16,17 @@ func (s *Store) CreateSharedDiff(ctx context.Context, sd SharedDiff) (*SharedDif
 	if sd.ShortID == "" || sd.BlobKey == "" {
 		return nil, ErrInvalidInput
 	}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO shared_diffs (short_id, blob_key, title, created_by, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING created_at
-	`, sd.ShortID, sd.BlobKey, sd.Title, nullString(sd.CreatedBy), sd.ExpiresAt).Scan(&sd.CreatedAt)
+	createdAt, err := s.q().InsertSharedDiff(ctx, sqlcdb.InsertSharedDiffParams{
+		ShortID:   sd.ShortID,
+		BlobKey:   sd.BlobKey,
+		Title:     sd.Title,
+		CreatedBy: nullString(sd.CreatedBy),
+		ExpiresAt: pgTime(sd.ExpiresAt),
+	})
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	sd.CreatedAt = createdAt
 	return &sd, nil
 }
 
@@ -31,18 +36,17 @@ func (s *Store) GetSharedDiff(ctx context.Context, shortID string) (*SharedDiff,
 	if shortID == "" {
 		return nil, ErrNotFound
 	}
-	var (
-		sd        SharedDiff
-		createdBy *string
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT short_id, blob_key, title, created_by, expires_at, created_at
-		FROM shared_diffs
-		WHERE short_id = $1
-	`, shortID).Scan(&sd.ShortID, &sd.BlobKey, &sd.Title, &createdBy, &sd.ExpiresAt, &sd.CreatedAt)
+	row, err := s.q().GetSharedDiff(ctx, shortID)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	sd.CreatedBy = derefString(createdBy)
+	sd := SharedDiff{
+		ShortID:   row.ShortID,
+		BlobKey:   row.BlobKey,
+		Title:     row.Title,
+		CreatedBy: derefString(row.CreatedBy),
+		ExpiresAt: timePtr(row.ExpiresAt),
+		CreatedAt: row.CreatedAt,
+	}
 	return &sd, nil
 }
