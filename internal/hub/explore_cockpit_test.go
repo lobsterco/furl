@@ -494,3 +494,61 @@ func TestSignedInHomeCockpitAndPublicExplore(t *testing.T) {
 		t.Fatal("GET /explore PrivateAlpha signed-in missing directory")
 	}
 }
+
+func TestRepoPullsSearchAndAuthorFilter(t *testing.T) {
+	_, pg, ts := newTestHub(t)
+	ctx := context.Background()
+
+	alice := mustCreateTestUser(t, pg, "alice")
+	bob := mustCreateTestUser(t, pg, "bobby")
+	rp := mustCreateTestRepo(t, pg, alice, "ocean", "Ocean repo", "public")
+
+	pr1 := mustCreateTestPR(t, pg, rp.ID, alice.ID, "Add retry backoff 100%")
+	pr2 := mustCreateTestPR(t, pg, rp.ID, bob.ID, "Emit p95 latency histogram")
+	pr3 := mustCreateTestPR(t, pg, rp.ID, bob.ID, "Historical merged cleanup")
+	if err := pg.SetPullRequestState(ctx, pr3.ID, "open", "merged"); err != nil {
+		t.Fatalf("SetPullRequestState: %v", err)
+	}
+	_ = pr1
+	_ = pr2
+
+	// 1. Search by title + wildcard escaping ('%' matches literal 100% only).
+	got, err := pg.SearchPullRequests(ctx, rp.ID, "open", "100%", "")
+	if err != nil || len(got) != 1 || got[0].Title != "Add retry backoff 100%" {
+		t.Fatalf("SearchPullRequests(100%%) = (%+v, %v)", got, err)
+	}
+	// 2. Search by #number across all states.
+	got, err = pg.SearchPullRequests(ctx, rp.ID, "all", "#3", "")
+	if err != nil || len(got) != 1 || got[0].Title != "Historical merged cleanup" {
+		t.Fatalf("SearchPullRequests(#3) = (%+v, %v)", got, err)
+	}
+	// 3. Filter by exact author handle (accepting optional leading '@').
+	got, err = pg.SearchPullRequests(ctx, rp.ID, "open", "", "@bobby")
+	if err != nil || len(got) != 1 || got[0].Title != "Emit p95 latency histogram" {
+		t.Fatalf("SearchPullRequests(author=@bobby) = (%+v, %v)", got, err)
+	}
+	// 4. Authors list includes both distinct authors sorted alphabetically.
+	authors, err := pg.ListPullRequestAuthors(ctx, rp.ID)
+	if err != nil || len(authors) != 2 || authors[0] != "alice" || authors[1] != "bobby" {
+		t.Fatalf("ListPullRequestAuthors = (%v, %v), want [alice bobby]", authors, err)
+	}
+
+	// 5. HTTP GET /{owner}/{repo}/pulls?state=open&q=latency&author=bobby renders matching PR + removable chips.
+	resp, body := getBody(t, ts.Client(), ts.URL+"/alice/ocean/pulls?state=open&q=latency&author=bobby", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET pulls search = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		"Emit p95 latency histogram",
+		`<span>"latency"</span>`,
+		"@bobby",
+		"Clear all",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET pulls search missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Add retry backoff 100%") {
+		t.Fatal("GET pulls search included non-matching PR")
+	}
+}

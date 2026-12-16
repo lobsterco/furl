@@ -1,17 +1,51 @@
 {{define "content"}}
 {{template "repo_header" .}}
 
-<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=open" class="btn btn-sm {{if eq .State "open"}}btn-accent{{end}}">Open ({{.OpenCount}})</a>
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=merged" class="btn btn-sm {{if eq .State "merged"}}btn-accent{{end}}">Merged ({{.MergedCount}})</a>
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=closed" class="btn btn-sm {{if eq .State "closed"}}btn-accent{{end}}">Closed ({{.ClosedCount}})</a>
-    <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls?state=all" class="btn btn-sm {{if eq .State "all"}}btn-accent{{end}}">All</a>
+    <a href="{{.OpenURL}}" class="btn btn-sm {{if eq .State "open"}}btn-accent{{end}}">Open ({{.OpenCount}})</a>
+    <a href="{{.MergedURL}}" class="btn btn-sm {{if eq .State "merged"}}btn-accent{{end}}">Merged ({{.MergedCount}})</a>
+    <a href="{{.ClosedURL}}" class="btn btn-sm {{if eq .State "closed"}}btn-accent{{end}}">Closed ({{.ClosedCount}})</a>
+    <a href="{{.AllURL}}" class="btn btn-sm {{if eq .State "all"}}btn-accent{{end}}">All</a>
   </div>
   {{if .CanWrite}}
     <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls/new" class="btn btn-primary btn-sm">+ New Pull Request</a>
   {{end}}
 </div>
+
+<form method="GET" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="cockpit-search-row" style="margin-bottom:10px;">
+  <input type="hidden" name="state" value="{{.State}}" />
+  <input type="text" name="q" value="{{.Query}}" placeholder="Search pull requests by title, #number, branch, or @author…" aria-label="Search pull requests" />
+  {{if gt (len .Authors) 1}}
+    <select name="author" aria-label="Filter by author" class="mono" style="width:auto;max-width:170px;padding:7px 10px;font-size:12.5px;">
+      <option value="">All authors</option>
+      {{range .Authors}}
+        <option value="{{.}}" {{if eq . $.Author}}selected{{end}}>@{{.}}</option>
+      {{end}}
+    </select>
+  {{end}}
+  <button type="submit" class="btn btn-sm">Search</button>
+</form>
+
+{{if or .Query .Author}}
+  <div class="cockpit-chips" style="margin-bottom:12px;">
+    {{if .Query}}
+      <span class="cockpit-chip">
+        <span>"{{.Query}}"</span>
+        <a href="{{.ClearQueryURL}}" class="cockpit-chip-x" aria-label="Clear search query" style="text-decoration:none;">×</a>
+      </span>
+    {{end}}
+    {{if .Author}}
+      <span class="cockpit-chip">
+        <span>@{{.Author}}</span>
+        <a href="{{.ClearAuthorURL}}" class="cockpit-chip-x" aria-label="Clear author filter" style="text-decoration:none;">×</a>
+      </span>
+    {{end}}
+    {{if and .Query .Author}}
+      <a href="{{.ClearAllURL}}" class="cockpit-clear">Clear all</a>
+    {{end}}
+  </div>
+{{end}}
 
 <div class="card-flat">
   <table class="tbl">
@@ -40,7 +74,7 @@
           <td class="muted" style="font-size:12px;white-space:nowrap;">{{timeAgo .UpdatedAt}}</td>
         </tr>
       {{else}}
-        <tr><td colspan="4" class="muted" style="padding:24px;text-align:center;">No {{.State}} pull requests yet.</td></tr>
+        <tr><td colspan="4" class="muted" style="padding:24px;text-align:center;">{{if or .Query .Author}}No {{.State}} pull requests match your search.{{else}}No {{.State}} pull requests yet.{{end}}</td></tr>
       {{end}}
     </tbody>
   </table>
