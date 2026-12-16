@@ -70,6 +70,44 @@ func requiredApprovalsForBranch(rules []db.BranchRule, branch string) int {
 	return maxApprovals
 }
 
+func requireCIForBranch(rules []db.BranchRule, branch string) bool {
+	for _, rule := range rules {
+		if matchBranchPattern(rule.Pattern, branch) && rule.RequireCI {
+			return true
+		}
+	}
+	return false
+}
+
+// ciGateState maps a snapshot's commit statuses to the merge-gate state
+// label used in error messages and PR UI: success, pending, failing, or missing.
+func ciGateState(statuses []db.CommitStatus, err error) (string, bool) {
+	if err != nil || len(statuses) == 0 {
+		return "missing", false
+	}
+	switch summarizeCommitStatuses(statuses) {
+	case "success":
+		return "success", true
+	case "pending":
+		return "pending", false
+	case "failure":
+		return "failing", false
+	default:
+		return "missing", false
+	}
+}
+
+// ciGateError is returned when a PR's base branch requires passing CI checks
+// and the head snapshot's aggregate status is not success.
+type ciGateError struct {
+	Branch string
+	State  string
+}
+
+func (e *ciGateError) Error() string {
+	return fmt.Sprintf("base branch %q requires passing CI checks (CI status: %s)", e.Branch, e.State)
+}
+
 func normalizeReviewState(raw string) string {
 	switch strings.TrimSpace(raw) {
 	case "approved", "changes_requested", "commented":

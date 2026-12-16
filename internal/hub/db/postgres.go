@@ -1146,7 +1146,7 @@ func (s *Store) CreateRepoIntegration(ctx context.Context, in RepoIntegration) (
 		in.ID = NewID("int")
 	}
 	in.Kind = strings.TrimSpace(in.Kind)
-	if in.Kind != "slack" && in.Kind != "webhook" {
+	if in.Kind != "slack" && in.Kind != "webhook" && in.Kind != "github_actions" {
 		return nil, ErrInvalidInput
 	}
 	in.TargetURL = strings.TrimSpace(in.TargetURL)
@@ -1388,15 +1388,16 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 		return nil, ErrInvalidInput
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (repo_id, pattern) DO UPDATE
 		SET require_pr = EXCLUDED.require_pr,
 		    allow_force_push = EXCLUDED.allow_force_push,
 		    require_signed = EXCLUDED.require_signed,
+		    require_ci = EXCLUDED.require_ci,
 		    required_approvals = EXCLUDED.required_approvals
 		RETURNING id, created_at
-	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned, rule.RequiredApprovals).
+	`, rule.ID, rule.RepoID, rule.Pattern, rule.RequirePR, rule.AllowForcePush, rule.RequireSigned, rule.RequireCI, rule.RequiredApprovals).
 		Scan(&rule.ID, &rule.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -1406,7 +1407,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 
 func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRule, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, required_approvals, created_at
+		SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, created_at
 		FROM branch_rules
 		WHERE repo_id = $1
 		ORDER BY pattern ASC
@@ -1418,7 +1419,7 @@ func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRul
 	var out []BranchRule
 	for rows.Next() {
 		var r BranchRule
-		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.RequiredApprovals, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.RepoID, &r.Pattern, &r.RequirePR, &r.AllowForcePush, &r.RequireSigned, &r.RequireCI, &r.RequiredApprovals, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

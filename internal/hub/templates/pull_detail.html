@@ -124,6 +124,14 @@
           {{range .HeadStatuses}}
             <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
           {{end}}
+          {{if .CIRequired}}
+            {{if .CIPassing}}
+              <span class="pill pill-teal">✓ CI passing</span>
+            {{else}}
+              <span class="pill pill-coral">CI required</span>
+              <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
+            {{end}}
+          {{end}}
         </div>
 
         {{if .CanWrite}}
@@ -134,8 +142,11 @@
                   <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                     <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete <code>{{.PR.HeadBranch}}</code>
                   </label>
-                  <button type="submit" class="btn btn-primary btn-sm">Merge Pull Request</button>
+                  <button type="submit" class="btn btn-primary btn-sm"{{if and .CIRequired (not .CIPassing)}} disabled title="{{.CIBlockReason}}"{{end}}>Merge Pull Request</button>
                 </form>
+                {{if and .CIRequired (not .CIPassing)}}
+                  <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
+                {{end}}
               {{end}}
               <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/close" style="margin:0;">
                 <button type="submit" class="btn btn-sm">Close PR</button>

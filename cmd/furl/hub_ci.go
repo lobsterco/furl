@@ -1,0 +1,778 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	furlconfig "github.com/lobsterco/furl/internal/config"
+	"github.com/lobsterco/furl/internal/store"
+)
+
+const (
+	defaultCIRunner      = "blacksmith-4vcpu-ubuntu-2404"
+	defaultMirrorRunner  = "ubuntu-latest"
+	defaultCICommand     = "./scripts/ci.sh"
+	githubPATCreateURL   = "https://github.com/settings/personal-access-tokens/new"
+	ciWorkflowPath       = ".github/workflows/furl-ci.yml"
+	mirrorWorkflowPath   = ".github/workflows/furl-mirror.yml"
+	githubActionsContext = "github-actions"
+)
+
+var githubRepoSlugRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// execRunner abstracts `gh` CLI invocation so unit tests can mock GitHub
+// without touching live repositories.
+type execRunner interface {
+	Run(name string, args []string, stdin string) (stdout, stderr string, err error)
+}
+
+type osExecRunner struct{}
+
+func (osExecRunner) Run(name string, args []string, stdin string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+var hubCIExecRunner execRunner = osExecRunner{}
+
+func validateHubGitHubSlug(raw string) (string, error) {
+	slug := strings.TrimSpace(raw)
+	if !githubRepoSlugRE.MatchString(slug) {
+		return "", fmt.Errorf("invalid --github %q: expected <owner/repo>", raw)
+	}
+	for _, seg := range strings.Split(slug, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return "", fmt.Errorf("invalid --github %q: path segments cannot contain '..'", raw)
+		}
+	}
+	return slug, nil
+}
+
+type hubCITarget struct {
+	Owner   string
+	Repo    string
+	BaseURL string
+	Token   string
+}
+
+type hubCITargetOptions struct {
+	RepoFlag   string
+	HubFlag    string
+	TokenFlag  string
+	RequireTok bool
+}
+
+func resolveHubCITarget(opts hubCITargetOptions) (hubCITarget, error) {
+	var out hubCITarget
+	var remoteBase string
+	if r, err := open(); err == nil {
+		defer func() { _ = r.Close() }()
+		if rc, _, ok := lookupRemoteConfig(r, ""); ok && store.IsHubURI(rc.URI) {
+			if ref, perr := store.ParseHubURI(rc.URI); perr == nil {
+				remoteBase = ref.BaseURL
+				if strings.TrimSpace(opts.RepoFlag) == "" {
+					out.Owner = ref.Owner
+					out.Repo = ref.Repo
+				}
+			}
+		}
+	}
+	if raw := strings.TrimSpace(opts.RepoFlag); raw != "" {
+		owner, repoName, err := parseHubOwnerRepo(raw)
+		if err != nil {
+			return out, fmt.Errorf("invalid --repo %q: %w", raw, err)
+		}
+		out.Owner = owner
+		out.Repo = repoName
+	}
+	if out.Owner == "" || out.Repo == "" {
+		return out, fmt.Errorf("--repo <owner/repo> is required (could not detect a furl Hub remote in the current directory)")
+	}
+
+	rawHub := strings.TrimSpace(opts.HubFlag)
+	if rawHub == "" {
+		if env := strings.TrimSpace(os.Getenv("FURL_HUB_URL")); env != "" {
+			rawHub = env
+		} else if remoteBase != "" {
+			rawHub = remoteBase
+		} else if detected, derr := detectHubHostFromCredentials(); derr == nil && detected != "" {
+			rawHub = detected
+		}
+	}
+	_, baseURL, err := furlconfig.NormalizeHubHost(rawHub)
+	if err != nil {
+		return out, err
+	}
+	out.BaseURL = baseURL
+
+	if tok := strings.TrimSpace(opts.TokenFlag); tok != "" {
+		out.Token = tok
+	} else {
+		out.Token = furlconfig.LookupHubToken(baseURL)
+	}
+	if opts.RequireTok && out.Token == "" {
+		return out, fmt.Errorf("no furl Hub token found for %s: run `furl hub login` or pass --hub-token / FURL_HUB_TOKEN", baseURL)
+	}
+	return out, nil
+}
+
+func detectHubHostFromCredentials() (string, error) {
+	creds, err := furlconfig.ListHubCredentials()
+	if err != nil {
+		return "", err
+	}
+	if len(creds) == 0 {
+		return "", nil
+	}
+	if cred, ok := creds["hub.furl.sh"]; ok {
+		scheme := strings.TrimSpace(cred.Scheme)
+		if scheme == "" {
+			scheme = "https"
+		}
+		return scheme + "://hub.furl.sh", nil
+	}
+	keys := make([]string, 0, len(creds))
+	for k := range creds {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) != 1 {
+		return "", fmt.Errorf("multiple saved Hub credentials found; pass --hub <url>")
+	}
+	key := keys[0]
+	scheme := strings.TrimSpace(creds[key].Scheme)
+	if scheme == "" {
+		scheme = "https"
+	}
+	return scheme + "://" + key, nil
+}
+
+func (t hubCITarget) repoLabel() string { return t.Owner + "/" + t.Repo }
+func (t hubCITarget) repoURL() string {
+	return strings.TrimRight(t.BaseURL, "/") + "/" + t.Owner + "/" + t.Repo
+}
+
+func cmdHubCI(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdHubCI([]string{args[1], "--help"})
+		}
+		printCommandHelpTo(os.Stdout, "hub ci")
+		return nil
+	}
+	if len(args) == 0 {
+		printCommandHelpTo(os.Stdout, "hub ci")
+		return nil
+	}
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+	switch sub {
+	case "setup":
+		return cmdHubCISetup(rest)
+	default:
+		printCommandHelpTo(os.Stderr, "hub ci")
+		return fmt.Errorf("unknown hub ci subcommand %q (expected setup)", sub)
+	}
+}
+
+func cmdHubMirror(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdHubMirror([]string{args[1], "--help"})
+		}
+		printCommandHelpTo(os.Stdout, "hub mirror")
+		return nil
+	}
+	if len(args) == 0 {
+		printCommandHelpTo(os.Stdout, "hub mirror")
+		return nil
+	}
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+	switch sub {
+	case "setup":
+		return cmdHubMirrorSetup(rest)
+	default:
+		printCommandHelpTo(os.Stderr, "hub mirror")
+		return fmt.Errorf("unknown hub mirror subcommand %q (expected setup)", sub)
+	}
+}
+
+func cmdHubCISetup(args []string) error {
+	return runHubCISetup(args, hubCIExecRunner, os.Stdout)
+}
+
+func cmdHubMirrorSetup(args []string) error {
+	return runHubMirrorSetup(args, hubCIExecRunner, os.Stdout)
+}
+
+func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
+	fs := newFlagSet("hub ci setup")
+	githubFlag := fs.String("github", "", "GitHub runner repo (<owner/repo>) for the workflow + repository_dispatch")
+	repoFlag := fs.String("repo", "", "furl Hub repo (<owner/repo>; auto-detected from current repo remote)")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (auto-detected from repo remote or credentials)")
+	runnerFlag := fs.String("runner", defaultCIRunner, "GitHub Actions runner label (e.g. blacksmith-4vcpu-ubuntu-2404, ubuntu-latest)")
+	commandFlag := fs.String("command", defaultCICommand, "test command run in the workflow")
+	viewFlag := fs.String("view", "", "optional sparse view for `furl clone --view <name>` in CI")
+	branchFlag := fs.String("branch", "", "optional branch filter glob for the Hub integration")
+	githubTokenFlag := fs.String("github-token", "", "GitHub PAT for repository_dispatch (or FURL_GITHUB_PAT)")
+	useGHToken := fs.Bool("use-gh-token", false, "use `gh auth token` as the GitHub PAT for instant testing")
+	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
+	createRepo := fs.Bool("create-repo", false, "create the GitHub runner repo if it does not exist")
+	dryRun := fs.Bool("dry-run", false, "print the generated workflow and gh commands without changing anything")
+	noTest := fs.Bool("no-test", false, "skip the initial test repository_dispatch")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("hub ci setup takes no positional arguments (got %q)", pos[0])
+	}
+	ghRepo, err := validateHubGitHubSlug(*githubFlag)
+	if err != nil {
+		return err
+	}
+	runnerLabel := strings.TrimSpace(*runnerFlag)
+	if runnerLabel == "" {
+		return fmt.Errorf("--runner cannot be empty")
+	}
+	command := strings.TrimSpace(*commandFlag)
+	if command == "" {
+		command = defaultCICommand
+	}
+	viewName := strings.TrimSpace(*viewFlag)
+	branchFilter := strings.TrimSpace(*branchFlag)
+	if err := validateSingleLine("--runner", runnerLabel); err != nil {
+		return err
+	}
+	if err := validateSingleLine("--view", viewName); err != nil {
+		return err
+	}
+	if err := validateSingleLine("--branch", branchFilter); err != nil {
+		return err
+	}
+
+	target, err := resolveHubCITarget(hubCITargetOptions{
+		RepoFlag:   *repoFlag,
+		HubFlag:    *hubFlag,
+		TokenFlag:  *hubTokenFlag,
+		RequireTok: !*dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	workflow := buildFurlCIWorkflow(target.repoURL(), runnerLabel, command, viewName)
+
+	if *dryRun {
+		displayTokenPlaceholder := "<github-pat>"
+		ghToken := strings.TrimSpace(*githubTokenFlag)
+		if ghToken == "" {
+			ghToken = strings.TrimSpace(os.Getenv("FURL_GITHUB_PAT"))
+		}
+		if ghToken != "" {
+			displayTokenPlaceholder = "<github-pat>"
+		}
+		commands := dryRunCICommands(target, ghRepo, workflow, runnerLabel, *createRepo, displayTokenPlaceholder)
+		return writeHubCIResult(out, *asJSON, map[string]any{
+			"dry_run":       true,
+			"repo":          target.repoLabel(),
+			"hub_url":       target.BaseURL,
+			"github_repo":   ghRepo,
+			"workflow_path": ciWorkflowPath,
+			"workflow":      workflow,
+			"runner":        runnerLabel,
+			"command":       command,
+			"view":          viewName,
+			"branch_filter": branchFilter,
+			"commands":      commands,
+		}, func(w io.Writer) {
+			fmt.Fprintln(w, "--- "+ciWorkflowPath+" ---")
+			fmt.Fprint(w, workflow)
+			if !strings.HasSuffix(workflow, "\n") {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintln(w, "\n--- gh commands ---")
+			for _, c := range commands {
+				fmt.Fprintln(w, c)
+			}
+		})
+	}
+
+	if err := ensureGitHubCLIAuth(runner); err != nil {
+		return err
+	}
+	githubToken, err := resolveGitHubPAT(*githubTokenFlag, *useGHToken, runner, ghRepo)
+	if err != nil {
+		return err
+	}
+	if *createRepo {
+		if _, errOut, cerr := runner.Run("gh", []string{"repo", "create", ghRepo, "--private"}, ""); cerr != nil {
+			return fmt.Errorf("gh repo create %s failed: %w: %s", ghRepo, cerr, strings.TrimSpace(errOut))
+		}
+	}
+	if err := putGitHubWorkflow(runner, ghRepo, ciWorkflowPath, workflow, "chore: configure furl CI workflow"); err != nil {
+		return err
+	}
+	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
+		return err
+	}
+	client := &hubAPIClient{
+		baseURL: target.BaseURL,
+		token:   target.Token,
+		http:    &http.Client{Timeout: 30 * time.Second},
+		ctx:     context.Background(),
+	}
+	createBody := map[string]any{
+		"kind":        "github_actions",
+		"name":        "GitHub Actions",
+		"github_repo": ghRepo,
+		"secret":      githubToken,
+	}
+	if branchFilter != "" {
+		createBody["branch_filter"] = branchFilter
+	}
+	integrationsPath := fmt.Sprintf("/api/v1/repos/%s/%s/integrations", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
+	raw, err := client.do(http.MethodPost, integrationsPath, createBody)
+	if err != nil {
+		return fmt.Errorf("register Hub integration: %w", err)
+	}
+	var integ struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &integ); err != nil || strings.TrimSpace(integ.ID) == "" {
+		return fmt.Errorf("Hub integration response missing id: %s", strings.TrimSpace(string(raw)))
+	}
+
+	var testDelivery map[string]any
+	if !*noTest {
+		testRaw, terr := client.do(http.MethodPost, integrationsPath+"/"+url.PathEscape(integ.ID)+"/test", nil)
+		if terr != nil {
+			return fmt.Errorf("integration created (%s) but test dispatch failed: %w", integ.ID, terr)
+		}
+		var delivery struct {
+			ID         string `json:"id"`
+			StatusCode int    `json:"status_code"`
+			ErrorText  string `json:"error_text"`
+			DurationMS int64  `json:"duration_ms"`
+		}
+		if err := json.Unmarshal(testRaw, &delivery); err != nil {
+			return fmt.Errorf("decode test dispatch response: %w", err)
+		}
+		if delivery.ErrorText != "" {
+			return fmt.Errorf("integration created (%s) but test dispatch failed: %s", integ.ID, delivery.ErrorText)
+		}
+		if delivery.StatusCode <= 0 || delivery.StatusCode >= 400 {
+			return fmt.Errorf("integration created (%s) but test dispatch failed with HTTP %d", integ.ID, delivery.StatusCode)
+		}
+		testDelivery = map[string]any{
+			"id":          delivery.ID,
+			"status_code": delivery.StatusCode,
+			"error_text":  delivery.ErrorText,
+			"duration_ms": delivery.DurationMS,
+		}
+	}
+
+	summary := map[string]any{
+		"repo":           target.repoLabel(),
+		"hub_url":        target.BaseURL,
+		"github_repo":    ghRepo,
+		"workflow_path":  ciWorkflowPath,
+		"runner":         runnerLabel,
+		"command":        command,
+		"view":           viewName,
+		"branch_filter":  branchFilter,
+		"integration_id": integ.ID,
+		"test_delivery":  testDelivery,
+	}
+	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
+		fmt.Fprintf(w, "configured GitHub Actions CI for %s\n", target.repoLabel())
+		fmt.Fprintf(w, "  repository: %s\n", ghRepo)
+		fmt.Fprintf(w, "  workflow: %s\n", ciWorkflowPath)
+		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
+		fmt.Fprintf(w, "  integration: %s\n", integ.ID)
+		if testDelivery != nil {
+			fmt.Fprintf(w, "test dispatch sent (HTTP %v)\n", testDelivery["status_code"])
+		} else {
+			fmt.Fprintln(w, "test dispatch skipped (--no-test)")
+		}
+	})
+}
+
+func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
+	fs := newFlagSet("hub mirror setup")
+	githubFlag := fs.String("github", "", "GitHub repo (<owner/repo>) to mirror from")
+	repoFlag := fs.String("repo", "", "furl Hub repo (<owner/repo>; auto-detected from current repo remote)")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (auto-detected from repo remote or credentials)")
+	branchFlag := fs.String("branch", "main", "Git branch to mirror")
+	runnerFlag := fs.String("runner", defaultMirrorRunner, "GitHub Actions runner label")
+	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
+	dryRun := fs.Bool("dry-run", false, "print the generated workflow and gh commands without changing anything")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("hub mirror setup takes no positional arguments (got %q)", pos[0])
+	}
+	ghRepo, err := validateHubGitHubSlug(*githubFlag)
+	if err != nil {
+		return err
+	}
+	branch := strings.TrimSpace(*branchFlag)
+	if branch == "" {
+		return fmt.Errorf("--branch cannot be empty")
+	}
+	if err := store.ValidateRefName(branch); err != nil {
+		return fmt.Errorf("invalid --branch %q: %w", branch, err)
+	}
+	runnerLabel := strings.TrimSpace(*runnerFlag)
+	if runnerLabel == "" {
+		return fmt.Errorf("--runner cannot be empty")
+	}
+	if err := validateSingleLine("--runner", runnerLabel); err != nil {
+		return err
+	}
+
+	target, err := resolveHubCITarget(hubCITargetOptions{
+		RepoFlag:   *repoFlag,
+		HubFlag:    *hubFlag,
+		TokenFlag:  *hubTokenFlag,
+		RequireTok: !*dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	workflow := buildFurlMirrorWorkflow(target.repoURL(), branch, runnerLabel)
+
+	if *dryRun {
+		commands := dryRunMirrorCommands(target, ghRepo, workflow, false, branch, runnerLabel)
+		return writeHubCIResult(out, *asJSON, map[string]any{
+			"dry_run":       true,
+			"repo":          target.repoLabel(),
+			"hub_url":       target.BaseURL,
+			"github_repo":   ghRepo,
+			"workflow_path": mirrorWorkflowPath,
+			"workflow":      workflow,
+			"branch":        branch,
+			"runner":        runnerLabel,
+			"commands":      commands,
+		}, func(w io.Writer) {
+			fmt.Fprintln(w, "--- "+mirrorWorkflowPath+" ---")
+			fmt.Fprint(w, workflow)
+			if !strings.HasSuffix(workflow, "\n") {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintln(w, "\n--- gh commands ---")
+			for _, c := range commands {
+				fmt.Fprintln(w, c)
+			}
+		})
+	}
+
+	if err := ensureGitHubCLIAuth(runner); err != nil {
+		return err
+	}
+	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
+		return err
+	}
+	if err := putGitHubWorkflow(runner, ghRepo, mirrorWorkflowPath, workflow, "chore: configure furl mirror workflow"); err != nil {
+		return err
+	}
+	summary := map[string]any{
+		"repo":          target.repoLabel(),
+		"hub_url":       target.BaseURL,
+		"github_repo":   ghRepo,
+		"workflow_path": mirrorWorkflowPath,
+		"branch":        branch,
+		"runner":        runnerLabel,
+	}
+	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
+		fmt.Fprintf(w, "configured GitHub → Hub mirror for %s\n", target.repoLabel())
+		fmt.Fprintf(w, "  repository: %s\n", ghRepo)
+		fmt.Fprintf(w, "  workflow: %s\n", mirrorWorkflowPath)
+		fmt.Fprintf(w, "  branch: %s\n", branch)
+		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
+	})
+}
+
+func validateSingleLine(flagName, value string) error {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("%s cannot contain newlines or NUL bytes", flagName)
+	}
+	return nil
+}
+
+func writeHubCIResult(w io.Writer, asJSON bool, payload any, human func(io.Writer)) error {
+	if asJSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payload)
+	}
+	human(w)
+	return nil
+}
+
+func ensureGitHubCLIAuth(runner execRunner) error {
+	_, errOut, err := runner.Run("gh", []string{"auth", "status"}, "")
+	if err != nil {
+		msg := strings.TrimSpace(errOut)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("GitHub CLI (`gh`) is not authenticated: run `gh auth login` first (%s)", msg)
+	}
+	return nil
+}
+
+func resolveGitHubPAT(flagValue string, useGH bool, runner execRunner, ghRepo string) (string, error) {
+	if tok := strings.TrimSpace(flagValue); tok != "" {
+		return tok, nil
+	}
+	if tok := strings.TrimSpace(os.Getenv("FURL_GITHUB_PAT")); tok != "" {
+		return tok, nil
+	}
+	if useGH {
+		out, errOut, err := runner.Run("gh", []string{"auth", "token"}, "")
+		if err != nil {
+			return "", fmt.Errorf("gh auth token failed: %w: %s", err, strings.TrimSpace(errOut))
+		}
+		tok := strings.TrimSpace(out)
+		if tok == "" {
+			return "", fmt.Errorf("gh auth token returned an empty token")
+		}
+		return tok, nil
+	}
+	guidance := func() error {
+		return fmt.Errorf("GitHub PAT required for repository_dispatch: create one at %s (Contents: Read and write for %s), then pass --github-token, set FURL_GITHUB_PAT, or use --use-gh-token", githubPATCreateURL, ghRepo)
+	}
+	if !isTerminal(os.Stdin) {
+		return "", guidance()
+	}
+	fmt.Fprintf(os.Stderr, "Create a GitHub fine-grained PAT with Contents: Read and write for %s:\n  %s\n", ghRepo, githubPATCreateURL)
+	fmt.Fprint(os.Stderr, "Paste GitHub token: ")
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && len(strings.TrimSpace(line)) == 0 {
+		return "", guidance()
+	}
+	tok := strings.TrimSpace(line)
+	if tok == "" {
+		return "", guidance()
+	}
+	return tok, nil
+}
+
+func setGitHubSecret(runner execRunner, ghRepo, name, secretValue string) error {
+	if strings.TrimSpace(secretValue) == "" {
+		return fmt.Errorf("refusing to set empty GitHub secret %s", name)
+	}
+	_, errOut, err := runner.Run("gh", []string{"secret", "set", name, "--repo", ghRepo, "--body", "-"}, secretValue)
+	if err != nil {
+		return fmt.Errorf("gh secret set %s failed: %w: %s", name, err, strings.TrimSpace(errOut))
+	}
+	return nil
+}
+
+func putGitHubWorkflow(runner execRunner, ghRepo, workflowPath, content, message string) error {
+	contentPath := "repos/" + ghRepo + "/contents/" + strings.TrimPrefix(workflowPath, "/")
+	sha := ""
+	if out, _, err := runner.Run("gh", []string{"api", contentPath}, ""); err == nil {
+		var meta struct {
+			SHA string `json:"sha"`
+		}
+		if json.Unmarshal([]byte(out), &meta) == nil {
+			sha = strings.TrimSpace(meta.SHA)
+		}
+	}
+	args := []string{
+		"api", "--method", "PUT", contentPath,
+		"-f", "message=" + message,
+		"-f", "content=" + base64.StdEncoding.EncodeToString([]byte(content)),
+	}
+	if sha != "" {
+		args = append(args, "-f", "sha="+sha)
+	}
+	if _, errOut, err := runner.Run("gh", args, ""); err != nil {
+		msg := strings.TrimSpace(errOut)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("gh api PUT %s failed: %s", contentPath, msg)
+	}
+	return nil
+}
+
+func dryRunCICommands(target hubCITarget, ghRepo, workflow string, runnerLabel string, createRepo bool, githubTokenPlaceholder string) []string {
+	commands := []string{"gh auth status"}
+	if createRepo {
+		commands = append(commands, fmt.Sprintf("gh repo create %s --private", ghRepo))
+	}
+	contentPath := "repos/" + ghRepo + "/contents/" + ciWorkflowPath
+	commands = append(commands, "gh api "+contentPath)
+	putArgs := []string{
+		"gh", "api", "--method", "PUT", contentPath,
+		"-f", "message=chore: configure furl CI workflow",
+		"-f", "content=" + base64.StdEncoding.EncodeToString([]byte(workflow)),
+	}
+	commands = append(commands, joinCommandArgs(putArgs))
+	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s --body -  # value %s via stdin", ghRepo, "<hub-token>"))
+	commands = append(commands, fmt.Sprintf("# POST %s/api/v1/repos/%s/%s/integrations  (kind=github_actions, github_repo=%s, secret=%s)", strings.TrimRight(target.BaseURL, "/"), target.Owner, target.Repo, ghRepo, githubTokenPlaceholder))
+	commands = append(commands, fmt.Sprintf("# POST %s/api/v1/repos/%s/%s/integrations/{id}/test", strings.TrimRight(target.BaseURL, "/"), target.Owner, target.Repo))
+	return commands
+}
+
+func dryRunMirrorCommands(target hubCITarget, ghRepo, workflow string, createRepo bool, branch, runnerLabel string) []string {
+	commands := []string{"gh auth status"}
+	contentPath := "repos/" + ghRepo + "/contents/" + mirrorWorkflowPath
+	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s --body -  # value <hub-token> via stdin", ghRepo))
+	commands = append(commands, "gh api "+contentPath)
+	putArgs := []string{
+		"gh", "api", "--method", "PUT", contentPath,
+		"-f", "message=chore: configure furl mirror workflow",
+		"-f", "content=" + base64.StdEncoding.EncodeToString([]byte(workflow)),
+	}
+	commands = append(commands, joinCommandArgs(putArgs))
+	return commands
+}
+
+func joinCommandArgs(args []string) string {
+	quoted := make([]string, 0, len(args))
+	for _, a := range args {
+		quoted = append(quoted, shellQuoteArg(a))
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '-' || r == '.' || r == '/' || r == ':' || r == '=' || r == '@' || r == '+' {
+			continue
+		}
+		safe = false
+		break
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func indentWorkflowBlock(text, prefix string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	var b strings.Builder
+	for _, line := range lines {
+		if line == "" {
+			b.WriteString(prefix + "\n")
+			continue
+		}
+		b.WriteString(prefix + line + "\n")
+	}
+	return b.String()
+}
+
+func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) string {
+	var b strings.Builder
+	b.WriteString("name: furl CI\n\n")
+	b.WriteString("on:\n")
+	b.WriteString("  repository_dispatch:\n")
+	b.WriteString("    types:\n")
+	for _, t := range []string{"furl.test", "furl.push", "furl.pull_request", "furl.pull_request_comment", "furl.commit_status"} {
+		b.WriteString("      - " + t + "\n")
+	}
+	b.WriteString("\njobs:\n")
+	b.WriteString("  ci:\n")
+	b.WriteString("    runs-on: " + runnerLabel + "\n")
+	b.WriteString("    env:\n")
+	b.WriteString("      FURL_HUB_TOKEN: ${{ secrets.FURL_HUB_TOKEN }}\n")
+	b.WriteString("    steps:\n")
+	b.WriteString("      - name: Install furl\n")
+	b.WriteString("        run: |\n")
+	b.WriteString("          curl -fsSL https://furl.sh/install.sh | sh\n")
+	b.WriteString("          echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"\n")
+	b.WriteString("      - name: Checkout furl snapshot\n")
+	b.WriteString("        run: |\n")
+	b.WriteString("          BRANCH=\"${{ github.event.client_payload.branch }}\"\n")
+	b.WriteString("          if [ -z \"$BRANCH\" ]; then\n")
+	b.WriteString("            BRANCH=\"${{ github.event.client_payload.base_branch || 'main' }}\"\n")
+	b.WriteString("          fi\n")
+	b.WriteString("          furl clone " + hubRepoURL + " repo --branch \"$BRANCH\"")
+	if viewName != "" {
+		b.WriteString(" --view " + viewName)
+	}
+	b.WriteString("\n")
+	b.WriteString("      - name: Run tests\n")
+	b.WriteString("        working-directory: repo\n")
+	b.WriteString("        run: |\n")
+	if command == defaultCICommand {
+		b.WriteString("          if [ -f ./scripts/ci.sh ]; then\n")
+		b.WriteString("            sh ./scripts/ci.sh\n")
+		b.WriteString("          else\n")
+		b.WriteString("            go test ./...\n")
+		b.WriteString("          fi\n")
+	} else {
+		b.WriteString(indentWorkflowBlock(command, "          "))
+	}
+	b.WriteString("      - name: Report CI success\n")
+	b.WriteString("        if: success()\n")
+	b.WriteString("        working-directory: repo\n")
+	b.WriteString("        run: furl hub status set " + githubActionsContext + " success --description \"GitHub Actions CI passed\"\n")
+	b.WriteString("      - name: Report CI failure\n")
+	b.WriteString("        if: failure()\n")
+	b.WriteString("        working-directory: repo\n")
+	b.WriteString("        run: furl hub status set " + githubActionsContext + " failure --description \"GitHub Actions CI failed\"\n")
+	return b.String()
+}
+
+func buildFurlMirrorWorkflow(hubRepoURL, branch, runnerLabel string) string {
+	var b strings.Builder
+	b.WriteString("name: furl mirror\n\n")
+	b.WriteString("on:\n")
+	b.WriteString("  push:\n")
+	b.WriteString("    branches: [" + branch + "]\n")
+	b.WriteString("\njobs:\n")
+	b.WriteString("  mirror:\n")
+	b.WriteString("    runs-on: " + runnerLabel + "\n")
+	b.WriteString("    steps:\n")
+	b.WriteString("      - uses: actions/checkout@v4\n")
+	b.WriteString("        with:\n")
+	b.WriteString("          fetch-depth: 0\n")
+	b.WriteString("      - name: Install furl\n")
+	b.WriteString("        run: |\n")
+	b.WriteString("          curl -fsSL https://furl.sh/install.sh | sh\n")
+	b.WriteString("          echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"\n")
+	b.WriteString("      - name: Mirror to furl Hub\n")
+	b.WriteString("        env:\n")
+	b.WriteString("          FURL_HUB_TOKEN: ${{ secrets.FURL_HUB_TOKEN }}\n")
+	b.WriteString("        run: |\n")
+	b.WriteString("          furl init " + hubRepoURL + "\n")
+	b.WriteString("          furl import git --incremental -b " + branch + " --resolve-lfs .\n")
+	b.WriteString("          furl push\n")
+	return b.String()
+}

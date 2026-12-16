@@ -174,7 +174,7 @@
             {{range .Integrations}}
               <tr>
                 <td>
-                  <span class="pill {{if eq .Kind "slack"}}pill-sky{{else}}pill-yellow{{end}}">{{.Kind}}</span>
+                  <span class="pill {{if eq .Kind "slack"}}pill-sky{{else if eq .Kind "github_actions"}}pill-teal{{else}}pill-yellow{{end}}">{{.Kind}}</span>
                   {{if .Name}}<strong style="margin-left:6px;">{{.Name}}</strong>{{end}}
                   <div class="mono muted" style="font-size:11px;overflow-wrap:anywhere;">{{.TargetURL}}</div>
                   <div class="muted" style="font-size:11px;">events: {{join .Events ", "}}{{if .BranchFilter}} · branch: <code>{{.BranchFilter}}</code>{{end}}</div>
@@ -199,10 +199,28 @@
           </tbody>
         </table>
       {{else}}
-        <p class="muted" style="font-size:13px;margin:0;">No Slack or webhook integrations configured yet.</p>
+        <p class="muted" style="font-size:13px;margin:0;">No Slack, webhook, or GitHub Actions integrations configured yet.</p>
       {{end}}
     </section>
   </div>
+
+  <section style="margin-top:16px;padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+      <h3 class="display" style="margin:0;font-size:17px;">GitHub Actions / Blacksmith CI</h3>
+      <span class="pill pill-teal">repository_dispatch</span>
+    </div>
+    <p class="muted" style="margin:0 0 12px;font-size:12px;">Run CI on GitHub Actions or Blacksmith runners triggered by Hub <code>repository_dispatch</code> events, and report commit statuses back to Hub. The CLI writes the workflow, stores the secret, and registers the integration automatically:</p>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+        <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404</div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">Configure a GitHub Actions / Blacksmith CI workflow + <code>github_actions</code> integration for this repo.</div>
+      </div>
+      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+        <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub mirror setup --github owner/repo</div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">Mirror pushes one-way from GitHub to Hub with <code>furl import git --incremental</code> and <code>furl push</code>.</div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <div class="grid-2">
@@ -216,6 +234,7 @@
       </div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;">
         <label><input type="checkbox" name="require_pr" checked style="width:auto;margin-right:6px;" /> Require Pull Request (block direct pushes)</label>
+        <label><input type="checkbox" name="require_ci" style="width:auto;margin-right:6px;" /> Require passing CI status checks before merging PRs</label>
         <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>) — signers must register their key at <a href="/settings/keys">/settings/keys</a></label>
         <label><input type="checkbox" name="allow_force_push" style="width:auto;margin-right:6px;" /> Allow non-fast-forward force pushes</label>
       </div>
@@ -234,6 +253,7 @@
               <td class="mono" style="font-weight:700;">{{.Pattern}}</td>
               <td>
                 {{if .RequirePR}}<span class="pill pill-yellow">require PR</span>{{end}}
+                {{if .RequireCI}}<span class="pill pill-teal">require CI</span>{{end}}
                 {{if gt .RequiredApprovals 0}}<span class="pill pill-sky">{{.RequiredApprovals}} approvals</span>{{end}}
                 {{if not .AllowForcePush}}<span class="pill pill-teal">no force</span>{{end}}
                 {{if .RequireSigned}}<span class="pill pill-sky">signed</span>{{end}}
@@ -310,7 +330,7 @@
       <tbody>
         {{range .WebhookDeliveries}}
           <tr>
-            <td><span class="pill {{if eq .Kind "slack"}}pill-sky{{else}}pill-yellow{{end}}">{{if .Kind}}{{.Kind}}{{else}}webhook{{end}}</span></td>
+            <td><span class="pill {{if eq .Kind "slack"}}pill-sky{{else if eq .Kind "github_actions"}}pill-teal{{else}}pill-yellow{{end}}">{{if .Kind}}{{.Kind}}{{else}}webhook{{end}}</span></td>
             <td class="mono" style="font-weight:700;">{{.EventType}}</td>
             <td class="mono" style="font-size:11.5px;max-width:220px;overflow-wrap:anywhere;">{{.TargetURL}}</td>
             <td>
