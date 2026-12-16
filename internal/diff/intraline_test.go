@@ -277,20 +277,37 @@ func TestRenderWebEmitsInlineWordDiffMarks(t *testing.T) {
 	}
 	out := sb.String()
 	for _, want := range []string{
-		`<mark class="diff-word-del">10</mark>`,
-		`<mark class="diff-word-add">20</mark>`,
+		`\u003cmark class="diff-word-del">10\u003c/mark>`,
+		`\u003cmark class="diff-word-add">20\u003c/mark>`,
 		`mark.diff-word-add`,
 		`mark.diff-word-del`,
-		`--diff-word-add-bg: #86EFAC`,
-		`--diff-word-add-bg: #1F6F4A`,
+		`:root { --diff-word-add-bg: #1F6F4A; --diff-word-del-bg: #7A2338; }`,
 		`INLINE_DIFF`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("RenderWeb output missing %q", want)
 		}
 	}
+	for _, unwanted := range []string{
+		`--diff-word-add-bg: #86EFAC`,
+		`--diff-word-del-bg: #FDA4AF`,
+	} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("RenderWeb output still contains low-contrast highlight %q", unwanted)
+		}
+	}
 	if !strings.Contains(out, `"calc.go"`) {
 		t.Fatal("RenderWeb output missing embedded report path")
+	}
+}
+
+func TestJSTemplateLiteralEscapesScriptBreakout(t *testing.T) {
+	got := jsTemplateLiteral("</script><!--")
+	if strings.Contains(got, "<") {
+		t.Fatalf("jsTemplateLiteral left raw < in output: %q", got)
+	}
+	if !strings.Contains(got, `\u003c/script>`) || !strings.Contains(got, `\u003c!--`) {
+		t.Fatalf("jsTemplateLiteral missing escaped breakout sequences: %q", got)
 	}
 }
 

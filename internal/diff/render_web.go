@@ -22,8 +22,10 @@ import (
 var webFS embed.FS
 
 // webInlineCSS styles intra-line word-diff marks in the self-contained viewer.
+// The .code-box surface is dark in both themes, so highlights use dark
+// backgrounds with sufficient contrast against the light add/del foregrounds.
 const webInlineCSS = `
-  :root { --diff-word-add-bg: #86EFAC; --diff-word-del-bg: #FDA4AF; }
+  :root { --diff-word-add-bg: #1F6F4A; --diff-word-del-bg: #7A2338; }
   [data-theme="dark"] { --diff-word-add-bg: #1F6F4A; --diff-word-del-bg: #7A2338; }
   mark.diff-word-add { background: var(--diff-word-add-bg); color: inherit; border-radius: 3px; padding: 0 1px; }
   mark.diff-word-del { background: var(--diff-word-del-bg); color: inherit; border-radius: 3px; padding: 0 1px; }
@@ -125,6 +127,8 @@ func jsTemplateLiteral(s string) string {
 			b.WriteString(`\n`)
 		case r == '\r':
 			b.WriteString(`\r`)
+		case r == '<':
+			b.WriteString(`\u003c`)
 		case r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029':
 			fmt.Fprintf(&b, `\u%04x`, r)
 		default:
@@ -136,7 +140,8 @@ func jsTemplateLiteral(s string) string {
 }
 
 // encodeInlineJS serializes the inline-HTML map as a JS object literal with
-// template-literal values so the generated HTML keeps readable <mark> tags.
+// template-literal values; jsTemplateLiteral escapes '<' so the payload cannot
+// break out of its <script> element.
 func encodeInlineJS(m map[string]string) template.JS {
 	if len(m) == 0 {
 		return template.JS("{}")

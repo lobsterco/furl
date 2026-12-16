@@ -187,7 +187,7 @@ func TestInlineBuildWebTextHunksAndTemplatePreservesPlainText(t *testing.T) {
 	}
 	// Plain data-line-text must preserve the raw line text (attribute-escaped)
 	// rather than containing embedded <mark> markup.
-	if strings.Contains(out, `data-line-text="`) && !strings.Contains(out, `data-line-text="-say(&#34;x&#34;) &lt;script&gt;alert(1)&lt;/script&gt;"`) {
+	if !strings.Contains(out, `data-line-text="-say(&#34;x&#34;) &lt;script&gt;alert(1)&lt;/script&gt;"`) {
 		// html/template escapes quotes as &#34; in attributes.
 		t.Fatalf("data-line-text did not retain plain escaped text:\n%s", out)
 	}
