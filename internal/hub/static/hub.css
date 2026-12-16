@@ -605,8 +605,11 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
 .pr-commit-row:last-child { border-bottom: 0; }
 .pr-commit-row:hover { background: var(--bg); }
 .pr-commit-row.active-commit {
-  background: var(--highlight-bg);
+  background: rgba(255, 209, 102, 0.32);
   box-shadow: inset 3px 0 0 var(--border);
+}
+[data-theme="dark"] .pr-commit-row.active-commit {
+  background: rgba(255, 209, 102, 0.16);
 }
 .pr-commit-main {
   display: flex;
@@ -652,8 +655,8 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
 }
 .diff-tree-rail {
   position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 32px);
+  top: 80px;
+  max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1370,35 +1373,82 @@ a.pr-file-link:hover { background: var(--bg); }
   letter-spacing: 0.05em;
   color: var(--ink);
 }
-.stack-nodes {
+.stack-graph {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  align-items: flex-start;
+  flex-wrap: nowrap;
   gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
 }
-.stack-tree {
+.stack-graph > .stack-root,
+.stack-graph > .stack-arrow {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.stack-seg {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.stack-seg > .stack-arrow {
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.stack-fork {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  position: relative;
+  padding-left: 16px;
+  margin-left: 2px;
 }
-.stack-tree-root {
+/* Horizontal stub leaving the parent pill into the fork trunk */
+.stack-fork::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 15px;
+  width: 6px;
+  border-top: 2px solid var(--border-medium);
+}
+.stack-fork-arm {
+  position: relative;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 0 0 8px 6px;
 }
-.stack-tree-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 2px;
-  min-width: 0;
-}
-.stack-tree-branch {
-  white-space: pre;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1;
-  user-select: none;
+.stack-fork-arm > .stack-arrow {
+  margin-top: 4px;
   flex-shrink: 0;
+}
+.stack-fork-arm:last-child {
+  padding-bottom: 0;
+}
+/* Horizontal connector into each forked child arrow */
+.stack-fork-arm::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 15px;
+  width: 18px;
+  border-top: 2px solid var(--border-medium);
+}
+/* Vertical trunk connecting the first arm down to the last arm */
+.stack-fork-arm::after {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 0;
+  bottom: 0;
+  border-left: 2px solid var(--border-medium);
+}
+.stack-fork-arm:first-child::after {
+  top: 15px;
+}
+.stack-fork-arm:last-child::after {
+  bottom: calc(100% - 17px);
 }
 .stack-root {
   font-weight: 700;

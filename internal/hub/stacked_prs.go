@@ -32,13 +32,21 @@ type PRStackNode struct {
 	ChangesRequestedCount int    `json:"changes_requested_count,omitempty"`
 }
 
+// PRStackBranch is a recursive tree node used to render horizontal-first
+// linear chains that fork downward only where a PR has 2+ children.
+type PRStackBranch struct {
+	Node     PRStackNode      `json:"node"`
+	Children []*PRStackBranch `json:"children,omitempty"`
+}
+
 // PRStackView describes the stack (linear chain or fan-out tree) a PR belongs to.
 type PRStackView struct {
-	RootBranch string        `json:"root_branch"`
-	IsTree     bool          `json:"is_tree,omitempty"`
-	Nodes      []PRStackNode `json:"nodes"`
-	ParentPR   *PRStackNode  `json:"parent_pr,omitempty"`
-	ChildPRs   []PRStackNode `json:"child_prs,omitempty"`
+	RootBranch string         `json:"root_branch"`
+	IsTree     bool           `json:"is_tree,omitempty"`
+	Root       *PRStackBranch `json:"root,omitempty"`
+	Nodes      []PRStackNode  `json:"nodes"`
+	ParentPR   *PRStackNode   `json:"parent_pr,omitempty"`
+	ChildPRs   []PRStackNode  `json:"child_prs,omitempty"`
 }
 
 func stackMoreRecentMerged(a, b db.PullRequest) bool {
@@ -140,12 +148,8 @@ func buildPRStack(allPRs []db.PullRequest, current *db.PullRequest) *PRStackView
 
 	rootPR := activePath[0]
 	treeVisitedPR := map[int]bool{rootPR.Number: true}
-	treeVisitedBranch := map[string]bool{}
-	if rootPR.HeadBranch != "" {
-		treeVisitedBranch[rootPR.HeadBranch] = true
-	}
 
-	collectChildren := func(parent db.PullRequest) []db.PullRequest {
+	collectChildren := func(parent db.PullRequest, pathBranches map[string]bool) []db.PullRequest {
 		var out []db.PullRequest
 		for _, p := range prs {
 			if treeVisitedPR[p.Number] {
@@ -159,13 +163,36 @@ func buildPRStack(allPRs []db.PullRequest, current *db.PullRequest) *PRStackView
 			if p.HeadBranch == p.BaseBranch || p.BaseBranch != parent.HeadBranch {
 				continue
 			}
-			if p.HeadBranch != "" && treeVisitedBranch[p.HeadBranch] {
+			if p.HeadBranch != "" && pathBranches[p.HeadBranch] {
 				continue
 			}
 			out = append(out, p)
 		}
-		sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
-		return out
+		sort.Slice(out, func(i, j int) bool {
+			// When duplicate head branches share the same parent, prioritize
+			// the node on the active ancestor->current path so current is never
+			// shadowed by a sibling sharing the same head branch.
+			ai, aj := activePathPR[out[i].Number], activePathPR[out[j].Number]
+			if ai != aj {
+				return ai
+			}
+			return out[i].Number < out[j].Number
+		})
+		// Deduplicate duplicate head branches under the same parent (keeping
+		// active-path first, then lowest PR number) while restoring Number order.
+		seenHead := map[string]bool{}
+		dedup := make([]db.PullRequest, 0, len(out))
+		for _, ch := range out {
+			if ch.HeadBranch != "" && seenHead[ch.HeadBranch] {
+				continue
+			}
+			if ch.HeadBranch != "" {
+				seenHead[ch.HeadBranch] = true
+			}
+			dedup = append(dedup, ch)
+		}
+		sort.Slice(dedup, func(i, j int) bool { return dedup[i].Number < dedup[j].Number })
+		return dedup
 	}
 
 	toNode := func(p db.PullRequest, depth, parentNum int, prefix string) PRStackNode {
@@ -186,29 +213,23 @@ func buildPRStack(allPRs []db.PullRequest, current *db.PullRequest) *PRStackView
 	parentOf := map[int]int{}
 	isTree := false
 
-	var walkTree func(p db.PullRequest, depth, parentNum int, ancestorPrefix string, isLast bool)
-	walkTree = func(p db.PullRequest, depth, parentNum int, ancestorPrefix string, isLast bool) {
+	var walkTree func(p db.PullRequest, depth, parentNum int, ancestorPrefix string, isLast bool, pathBranches map[string]bool) *PRStackBranch
+	walkTree = func(p db.PullRequest, depth, parentNum int, ancestorPrefix string, isLast bool, pathBranches map[string]bool) *PRStackBranch {
 		connector := "├─ "
 		if isLast {
 			connector = "└─ "
 		}
-		nodes = append(nodes, toNode(p, depth, parentNum, ancestorPrefix+connector))
+		node := toNode(p, depth, parentNum, ancestorPrefix+connector)
+		nodes = append(nodes, node)
+		branch := &PRStackBranch{Node: node}
 
-		children := collectChildren(p)
-		if len(children) > 1 {
-			isTree = true
-		}
-		// Reserve all direct children before recursing so duplicate head branches
-		// cannot be re-visited by a sibling subtree.
+		children := collectChildren(p, pathBranches)
 		accepted := make([]db.PullRequest, 0, len(children))
 		for _, ch := range children {
-			if treeVisitedPR[ch.Number] || (ch.HeadBranch != "" && treeVisitedBranch[ch.HeadBranch]) {
+			if treeVisitedPR[ch.Number] {
 				continue
 			}
 			treeVisitedPR[ch.Number] = true
-			if ch.HeadBranch != "" {
-				treeVisitedBranch[ch.HeadBranch] = true
-			}
 			parentOf[ch.Number] = p.Number
 			accepted = append(accepted, ch)
 		}
@@ -220,10 +241,22 @@ func buildPRStack(allPRs []db.PullRequest, current *db.PullRequest) *PRStackView
 			childIndent = ancestorPrefix + "   "
 		}
 		for i, ch := range accepted {
-			walkTree(ch, depth+1, p.Number, childIndent, i == len(accepted)-1)
+			nextPath := make(map[string]bool, len(pathBranches)+1)
+			for k, v := range pathBranches {
+				nextPath[k] = v
+			}
+			if ch.HeadBranch != "" {
+				nextPath[ch.HeadBranch] = true
+			}
+			branch.Children = append(branch.Children, walkTree(ch, depth+1, p.Number, childIndent, i == len(accepted)-1, nextPath))
 		}
+		return branch
 	}
-	walkTree(rootPR, 0, 0, "", true)
+	rootBranches := map[string]bool{}
+	if rootPR.HeadBranch != "" {
+		rootBranches[rootPR.HeadBranch] = true
+	}
+	rootTree := walkTree(rootPR, 0, 0, "", true, rootBranches)
 
 	if len(nodes) < 2 {
 		return nil
@@ -232,6 +265,7 @@ func buildPRStack(allPRs []db.PullRequest, current *db.PullRequest) *PRStackView
 	view := &PRStackView{
 		RootBranch: rootPR.BaseBranch,
 		IsTree:     isTree,
+		Root:       rootTree,
 		Nodes:      nodes,
 	}
 	if len(ancestors) > 0 {
@@ -358,6 +392,21 @@ func (s *Server) populateStackMetrics(ctx context.Context, rp *db.Repo, prs []db
 		if m, ok := metrics[view.ChildPRs[i].Number]; ok {
 			view.ChildPRs[i] = m
 		}
+	}
+	if view.Root != nil {
+		var syncBranch func(b *PRStackBranch)
+		syncBranch = func(b *PRStackBranch) {
+			if b == nil {
+				return
+			}
+			if m, ok := metrics[b.Node.Number]; ok {
+				b.Node = m
+			}
+			for _, ch := range b.Children {
+				syncBranch(ch)
+			}
+		}
+		syncBranch(view.Root)
 	}
 }
 

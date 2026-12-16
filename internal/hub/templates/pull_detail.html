@@ -1,3 +1,28 @@
+{{define "stack_branch"}}
+<div class="stack-seg">
+  <a href="/{{.Owner}}/{{.Repo}}/pull/{{.Branch.Node.Number}}" class="stack-node{{if .Branch.Node.IsCurrent}} stack-current{{end}}" title="{{.Branch.Node.Title}}">
+    <span class="mono" style="font-weight:700;">#{{.Branch.Node.Number}}</span>
+    <span class="mono stack-branch">{{.Branch.Node.HeadBranch}}</span>
+    <span class="pill {{if eq .Branch.Node.State "open"}}pill-teal{{else if eq .Branch.Node.State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.Branch.Node.State}}</span>
+    {{if .Branch.Node.IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
+  </a>
+  {{if eq (len .Branch.Children) 1}}
+    <span class="stack-arrow">→</span>
+    {{template "stack_branch" (dict "Owner" .Owner "Repo" .Repo "Branch" (index .Branch.Children 0))}}
+  {{else if gt (len .Branch.Children) 1}}
+    <div class="stack-fork">
+      {{$owner := .Owner}}{{$repo := .Repo}}
+      {{range .Branch.Children}}
+        <div class="stack-fork-arm">
+          <span class="stack-arrow">→</span>
+          {{template "stack_branch" (dict "Owner" $owner "Repo" $repo "Branch" .)}}
+        </div>
+      {{end}}
+    </div>
+  {{end}}
+</div>
+{{end}}
+
 {{define "content"}}
 {{template "repo_header" .}}
 
@@ -5,41 +30,17 @@
 {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
 <!-- Standout Stacked PRs Headline Banner (above PR Headliner) -->
-{{if .Stack}}
+{{if and .Stack .Stack.Root}}
   <div class="stack-strip">
     <div class="stack-strip-head">
       <span class="stack-strip-title">Stacked PRs</span>
       <span class="muted" style="font-size:12px;">root: <code>{{.Stack.RootBranch}}</code></span>
     </div>
-    {{if .Stack.IsTree}}
-      <div class="stack-tree">
-        <div class="stack-tree-root"><span class="stack-root mono">{{.Stack.RootBranch}}</span></div>
-        {{range .Stack.Nodes}}
-          <div class="stack-tree-row">
-            <span class="stack-tree-branch mono" aria-hidden="true">{{.TreePrefix}}</span>
-            <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" class="stack-node{{if .IsCurrent}} stack-current{{end}}" title="{{.Title}}">
-              <span class="mono" style="font-weight:700;">#{{.Number}}</span>
-              <span class="mono stack-branch">{{.HeadBranch}}</span>
-              <span class="pill {{if eq .State "open"}}pill-teal{{else if eq .State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.State}}</span>
-              {{if .IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
-            </a>
-          </div>
-        {{end}}
-      </div>
-    {{else}}
-      <div class="stack-nodes">
-        <span class="stack-root mono">{{.Stack.RootBranch}}</span>
-        {{range .Stack.Nodes}}
-          <span class="stack-arrow">→</span>
-          <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" class="stack-node{{if .IsCurrent}} stack-current{{end}}" title="{{.Title}}">
-            <span class="mono" style="font-weight:700;">#{{.Number}}</span>
-            <span class="mono stack-branch">{{.HeadBranch}}</span>
-            <span class="pill {{if eq .State "open"}}pill-teal{{else if eq .State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.State}}</span>
-            {{if .IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
-          </a>
-        {{end}}
-      </div>
-    {{end}}
+    <div class="stack-graph{{if .Stack.IsTree}} stack-tree{{end}}">
+      <span class="stack-root mono">{{.Stack.RootBranch}}</span>
+      <span class="stack-arrow">→</span>
+      {{template "stack_branch" (dict "Owner" .Repo.OwnerHandle "Repo" .Repo.Name "Branch" .Stack.Root)}}
+    </div>
   </div>
 {{end}}
 
@@ -56,7 +57,7 @@
       </div>
       <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
         {{if .ActiveDiffSnap}}
-          <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink('{{.PermalinkPath}}', this)">Permalink</button>
+          <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink(PR_PERMALINK_BASE, this)">Permalink</button>
         {{end}}
         {{if .CanEdit}}
           <button type="button" id="pr-edit-btn" class="btn btn-sm" onclick="togglePREdit(true)">Edit</button>
@@ -911,40 +912,70 @@
   }
   bindDiffFileToggles();
 
+  var prSwapSeq = 0;
+  var prSwapAbort = null;
+  var prCurrentFilesURL = window.location.pathname + window.location.search;
+
   function swapPRFilesSection(url, pushHistory) {
+    var parsed;
+    try {
+      parsed = new URL(url, window.location.origin);
+    } catch (_) {
+      return;
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== window.location.origin) {
+      return;
+    }
+    var safeURL = parsed.pathname + parsed.search;
     var sec = document.getElementById('pr-files-section');
     if (!sec || !window.fetch || !window.DOMParser) {
-      window.location.href = url;
+      window.location.href = safeURL;
       return;
     }
     var dd = document.getElementById('pr-commits-dropdown');
     if (dd) dd.open = false;
     var cm = document.getElementById('commit-info-modal');
     if (cm && cm.open && typeof cm.close === 'function') cm.close();
+    if (prSwapAbort && typeof prSwapAbort.abort === 'function') {
+      prSwapAbort.abort();
+    }
+    prSwapAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    var seq = ++prSwapSeq;
     var wsPrev = document.getElementById('diff-workspace');
     var wasTreeHidden = !!(wsPrev && wsPrev.classList.contains('tree-hidden'));
     sec.style.opacity = '0.55';
     sec.style.transition = 'opacity 0.12s ease';
-    fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } })
+    var fetchOpts = { credentials: 'same-origin', headers: { 'Accept': 'text/html' } };
+    if (prSwapAbort) fetchOpts.signal = prSwapAbort.signal;
+    fetch(safeURL, fetchOpts)
       .then(function(res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.text();
       })
       .then(function(html) {
+        if (seq !== prSwapSeq) return;
         var doc = new DOMParser().parseFromString(html, 'text/html');
         var next = doc.getElementById('pr-files-section');
-        if (!next) {
-          window.location.href = url;
+        var curSec = document.getElementById('pr-files-section');
+        if (!next || !curSec) {
+          window.location.href = safeURL;
           return;
         }
-        sec.replaceWith(next);
+        diffSel = null;
+        isDraggingDiff = false;
+        curSec.replaceWith(next);
+        prCurrentFilesURL = safeURL;
         if (next.dataset.permalinkBase) {
           PR_PERMALINK_BASE = next.dataset.permalinkBase;
         }
         var tpl = document.getElementById('inline-cmt-template');
-        if (tpl && tpl.content && next.dataset.activeDiffSnap) {
-          var snapInput = tpl.content.querySelector('input[name="snapshot_hash"]');
-          if (snapInput) snapInput.value = next.dataset.activeDiffSnap;
+        if (tpl && tpl.content) {
+          if (next.dataset.activeDiffSnap) {
+            var snapInput = tpl.content.querySelector('input[name="snapshot_hash"]');
+            if (snapInput) snapInput.value = next.dataset.activeDiffSnap;
+          }
+          var retInput = tpl.content.querySelector('input[name="return_to"]');
+          if (retInput) retInput.value = safeURL;
         }
         if (wasTreeHidden) {
           var wsNext = document.getElementById('diff-workspace');
@@ -953,11 +984,13 @@
         }
         bindDiffFileToggles();
         if (pushHistory && window.history && window.history.pushState) {
-          window.history.pushState({ prFilesURL: url }, '', url);
+          window.history.pushState({ prFilesURL: safeURL }, '', safeURL);
         }
       })
-      .catch(function() {
-        window.location.href = url;
+      .catch(function(err) {
+        if (err && err.name === 'AbortError') return;
+        if (seq !== prSwapSeq) return;
+        window.location.href = safeURL;
       });
   }
 
@@ -972,8 +1005,10 @@
   });
 
   window.addEventListener('popstate', function() {
+    var nextURL = window.location.pathname + window.location.search;
+    if (nextURL === prCurrentFilesURL) return;
     if (document.getElementById('pr-files-section')) {
-      swapPRFilesSection(window.location.pathname + window.location.search, false);
+      swapPRFilesSection(nextURL, false);
     }
   });
 

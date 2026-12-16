@@ -787,17 +787,17 @@ func TestStackedPRFanOutTreeWebRenderAndAutoRetarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Viewing #1, #2, and #3 must ALL show the tree view with all 3 PRs visible
-	// and never render horizontal stack-arrow chains between siblings.
+	// Viewing #1, #2, and #3 must ALL show the horizontal-first forking graph
+	// with all 3 PRs visible and a fork splitting into 2 sibling arms.
 	for _, num := range []int{pr1.Number, pr2.Number, pr3.Number} {
 		html := env.getHTML(t, fmt.Sprintf("/taylor/stacked-tree/pull/%d", num))
-		for _, want := range []string{`class="stack-tree"`, "feat/schema", "feat/ingest", "feat/eval", "├─ ", "└─ "} {
+		for _, want := range []string{`stack-graph stack-tree`, `class="stack-fork"`, `class="stack-fork-arm"`, "feat/schema", "feat/ingest", "feat/eval"} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("PR #%d tree HTML missing %q", num, want)
 			}
 		}
-		if strings.Contains(html, `class="stack-arrow"`) {
-			t.Fatalf("PR #%d fan-out tree should render tree view, not linear stack-arrow", num)
+		if gotArms := strings.Count(html, `class="stack-fork-arm"`); gotArms != 2 {
+			t.Fatalf("PR #%d stack-fork-arm count = %d, want 2", num, gotArms)
 		}
 	}
 

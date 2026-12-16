@@ -107,4 +107,51 @@ func TestBuildPRStackFanOutTreeStableAcrossSiblings(t *testing.T) {
 			}
 		}
 	}
+
+	// Duplicate head_branch under the same parent must never drop current or
+	// falsely set IsTree = true when deduplicated to a single child.
+	dupSameParent := []db.PullRequest{
+		{Number: 1, HeadBranch: "feat/a", BaseBranch: "main", State: "open"},
+		{Number: 2, HeadBranch: "feat/b", BaseBranch: "feat/a", State: "open"},
+		{Number: 3, HeadBranch: "feat/b", BaseBranch: "feat/a", State: "open"},
+	}
+	st3 := buildPRStack(dupSameParent, &dupSameParent[2])
+	if st3 == nil {
+		t.Fatal("dupSameParent PR #3 stack = nil")
+	}
+	if st3.IsTree {
+		t.Fatalf("dupSameParent PR #3 IsTree = true, want false after duplicate head dedup")
+	}
+	foundCurrent := false
+	for _, n := range st3.Nodes {
+		if n.Number == 3 && n.IsCurrent {
+			foundCurrent = true
+		}
+	}
+	if !foundCurrent {
+		t.Fatalf("dupSameParent PR #3 missing from its own stack nodes: %+v", st3.Nodes)
+	}
+
+	// Cross-branch duplicate head_branch in a fan-out tree must keep current
+	// (#5) present even after sibling subtree visits #4 with the same head.
+	dupCross := []db.PullRequest{
+		{Number: 1, HeadBranch: "feat/a", BaseBranch: "main", State: "open"},
+		{Number: 2, HeadBranch: "feat/b", BaseBranch: "feat/a", State: "open"},
+		{Number: 3, HeadBranch: "feat/c", BaseBranch: "feat/a", State: "open"},
+		{Number: 4, HeadBranch: "feat/shared", BaseBranch: "feat/b", State: "open"},
+		{Number: 5, HeadBranch: "feat/shared", BaseBranch: "feat/c", State: "open"},
+	}
+	st5 := buildPRStack(dupCross, &dupCross[4])
+	if st5 == nil {
+		t.Fatal("dupCross PR #5 stack = nil")
+	}
+	found5 := false
+	for _, n := range st5.Nodes {
+		if n.Number == 5 && n.IsCurrent {
+			found5 = true
+		}
+	}
+	if !found5 {
+		t.Fatalf("dupCross PR #5 dropped from its own stack nodes: %+v", st5.Nodes)
+	}
 }
