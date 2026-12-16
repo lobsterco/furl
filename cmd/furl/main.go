@@ -146,6 +146,8 @@ func run(args []string) error {
 		return handleHelpErr(cmdWhoami(normalizeSubcommandHelp(rest)))
 	case "pr":
 		return handleHelpErr(cmdPr(normalizeSubcommandHelp(rest)))
+	case "stack":
+		return handleHelpErr(cmdStack(normalizeSubcommandHelp(rest)))
 	case "import":
 		return handleHelpErr(cmdImport(rest))
 	case "export":
@@ -181,6 +183,10 @@ Setup & Remotes:
   push [remote]                      upload commits and fast-forward the remote branch
   pull [remote]                      fast-forward the current branch from a remote
   hub <login|logout|whoami|pr|repo|key|status|diff|ci|mirror>  authenticate & manage repos, keys, PRs, statuses, shares, and CI on furl Hub
+
+Stacked Branches & Pull Requests:
+  stack [ls|parent|sync|submit]      inspect, track, merge-forward, and submit stacked branches
+  pr <ls|create|edit|view|merge>     manage stacked pull requests on a furl Hub remote
 
 Current branch:
   status                             working-tree changes, active view, pending merge links

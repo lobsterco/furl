@@ -527,6 +527,11 @@ func TestRepoPullsSearchAndAuthorFilter(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Title != "Emit p95 latency histogram" {
 		t.Fatalf("SearchPullRequests(author=@bobby) = (%+v, %v)", got, err)
 	}
+	// 3b. Search query q also matches @author handle (as advertised in the placeholder).
+	got, err = pg.SearchPullRequests(ctx, rp.ID, "open", "@bobby", "")
+	if err != nil || len(got) != 1 || got[0].Title != "Emit p95 latency histogram" {
+		t.Fatalf("SearchPullRequests(q=@bobby) = (%+v, %v)", got, err)
+	}
 	// 4. Authors list includes both distinct authors sorted alphabetically.
 	authors, err := pg.ListPullRequestAuthors(ctx, rp.ID)
 	if err != nil || len(authors) != 2 || authors[0] != "alice" || authors[1] != "bobby" {

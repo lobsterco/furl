@@ -158,8 +158,22 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 		if ct := resp.Header.Get("Content-Type"); ct != "text/javascript; charset=utf-8" {
 			t.Fatalf("GET %s Content-Type = %q, want text/javascript; charset=utf-8", tc.path, ct)
 		}
-		if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=86400" {
-			t.Fatalf("GET %s Cache-Control = %q, want public, max-age=86400", tc.path, cc)
+		if cc := resp.Header.Get("Cache-Control"); cc != "public, no-cache" {
+			t.Fatalf("GET %s Cache-Control = %q, want public, no-cache", tc.path, cc)
+		}
+		etag := resp.Header.Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag header", tc.path)
+		}
+		req304, _ := http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
+		req304.Header.Set("If-None-Match", etag)
+		resp304, err := client.Do(req304)
+		if err != nil {
+			t.Fatalf("conditional GET %s: %v", tc.path, err)
+		}
+		_ = resp304.Body.Close()
+		if resp304.StatusCode != http.StatusNotModified {
+			t.Fatalf("conditional GET %s = %d, want 304", tc.path, resp304.StatusCode)
 		}
 		for _, want := range tc.contains {
 			if !strings.Contains(body, want) {

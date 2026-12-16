@@ -144,15 +144,27 @@ func (r *Repo) Push(ctx context.Context) error {
 // migrations (`clone s3://... && remote add r2 r2://... && push r2`) work in
 // one command.
 func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
+	if r.Info.Branch == "" {
+		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
+	}
+	return r.pushBranchTo(ctx, r.Info.Branch, remoteName)
+}
+
+// PushBranchTo pushes the named local branch to the named remote ("" means the
+// default remote), fast-forwarding only (CAS, never force-push).
+func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return fmt.Errorf("repo: branch name is required")
+	}
+	return r.pushBranchTo(ctx, branch, remoteName)
+}
+
+func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) error {
 	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
 		return err
 	}
-	if r.Info.Branch == "" {
-		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
-	}
-
-	branch := r.Info.Branch
 	localRef, _, err := manifest.ReadRef(ctx, r.Local, branch)
 	if err != nil {
 		return fmt.Errorf("repo: read local branch %q: %w", branch, err)

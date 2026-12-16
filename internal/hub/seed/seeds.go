@@ -36,6 +36,13 @@ func init() {
 		Run:     seedLargeTree,
 	})
 	Register(Seed{
+		Name:    "stacked-pr",
+		Summary: "3-PR native stack (feat/schema -> feat/ingest -> feat/eval) with a 2-parent sync merge and concurrent main tweak",
+		Details: "Creates taylor/stacked-ml-pipeline with main (M1 baseline + M2 concurrent README tweak), PR #1 feat/schema -> main (schema/events_v2.sql + config.json + review fix), PR #2 feat/ingest -> feat/schema (ingest/loader.py + data/sample.csv plus a 2-parent merge-forward sync pulling A3 in), and PR #3 feat/eval -> feat/ingest (eval/benchmark.py + eval/report.md).",
+		Tags:    []string{"prs", "stacked", "sync", "merge"},
+		Run:     seedStackedPR,
+	})
+	Register(Seed{
 		Name:    "merge-torture",
 		Summary: "5 targeted PRs for every 3-way web merge edge case (FF, diverged clean, conflicts, file/dir collision, empty)",
 		Details: "Creates taylor/merge-lab with five open PRs designed to exercise fast-forward merge, non-conflicting diverged 3-way merge, text+JSON+binary conflicts, file-vs-directory collision, and identical-tree edge case.",
@@ -826,6 +833,125 @@ func seedMergeTorture(ctx context.Context, env *Env) (*Result, error) {
 		return nil, err
 	}
 
+	return &Result{
+		Users: team.Users,
+		Repos: []SeededRepo{rb.Summary()},
+	}, nil
+}
+
+// --- Seed 6: stacked-pr ---
+
+func seedStackedPR(ctx context.Context, env *Env) (*Result, error) {
+	team, err := env.EnsureTeam(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rb, err := env.RecreateRepo(ctx, team.Owner, "stacked-ml-pipeline",
+		"Three-PR native stack with merge-forward sync commits and concurrent main work",
+		"public",
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := rb.AddCollaborator(ctx, team.Alice, "write"); err != nil {
+		return nil, err
+	}
+	if err := rb.AddCollaborator(ctx, team.Bob, "write"); err != nil {
+		return nil, err
+	}
+
+	// M1: baseline on main.
+	base := FileTree{}.
+		SetString("README.md", "# Stacked ML Pipeline\n\nBaseline pipeline tracked with furl stacked PRs.\n").
+		SetString("pipeline/__init__.py", "\"\"\"Stacked ML pipeline.\"\"\"\n\n__version__ = \"0.1.0\"\n")
+	m1, err := rb.Commit(ctx, "main", team.Owner, "chore: baseline stacked-ml-pipeline", nil, base)
+	if err != nil {
+		return nil, err
+	}
+
+	// M2: concurrent tweak on main's README.
+	mainTree := base.Clone().
+		SetString("README.md", "# Stacked ML Pipeline\n\nBaseline pipeline tracked with furl stacked PRs.\n\n## Operations\n\nRun `furl stack ls` to inspect the active stack.\n")
+	m2, err := rb.Commit(ctx, "main", team.Owner, "docs: add stack workflow note to README", []string{m1}, mainTree)
+	if err != nil {
+		return nil, err
+	}
+
+	// PR #1 branch feat/schema: A1 -> A2 -> A3 (review fix).
+	a1Tree := base.Clone().
+		SetString("schema/events_v2.sql", "CREATE TABLE events_v2 (\n  id TEXT PRIMARY KEY,\n  kind TEXT NOT NULL,\n  payload JSONB NOT NULL,\n  created_at TIMESTAMPTZ NOT NULL\n);\n")
+	a1, err := rb.Commit(ctx, "feat/schema", team.Alice, "feat(schema): add events_v2 table", []string{m1}, a1Tree)
+	if err != nil {
+		return nil, err
+	}
+	a2Tree := a1Tree.Clone().
+		SetString("config.json", "{\n  \"schema_version\": 2,\n  \"events_table\": \"events_v2\",\n  \"batch_size\": 500\n}\n")
+	a2, err := rb.Commit(ctx, "feat/schema", team.Alice, "feat(schema): add pipeline config for events_v2", []string{a1}, a2Tree)
+	if err != nil {
+		return nil, err
+	}
+	a3Tree := a2Tree.Clone().
+		SetString("schema/events_v2.sql", "CREATE TABLE events_v2 (\n  id TEXT PRIMARY KEY,\n  kind TEXT NOT NULL,\n  payload JSONB NOT NULL,\n  created_at TIMESTAMPTZ NOT NULL\n);\n\nCREATE INDEX idx_events_v2_kind_created ON events_v2 (kind, created_at);\n")
+	a3, err := rb.Commit(ctx, "feat/schema", team.Alice, "fix(schema): index events_v2 by kind and created_at", []string{a2}, a3Tree)
+	if err != nil {
+		return nil, err
+	}
+	pr1, err := rb.OpenPR(ctx, team.Alice,
+		"Add events_v2 schema and pipeline config",
+		"Introduces `schema/events_v2.sql` and `config.json` for the v2 event pipeline, with a review fix adding the `(kind, created_at)` index.\n\nThis is the base of a 3-PR stack.",
+		"feat/schema", "main", "open — stack root (base main, diverged from M2)")
+	if err != nil {
+		return nil, err
+	}
+	_ = pr1
+
+	// PR #2 branch feat/ingest: B1 -> B2 -> B3 (2-parent sync merge with A3).
+	b1Tree := a1Tree.Clone().
+		SetString("ingest/loader.py", "import csv\n\ndef load(path):\n    with open(path, newline=\"\") as f:\n        return list(csv.DictReader(f))\n").
+		SetString("data/sample.csv", "id,kind,payload\n1,click,{\"x\":1}\n2,view,{\"x\":2}\n")
+	b1, err := rb.Commit(ctx, "feat/ingest", team.Bob, "feat(ingest): add CSV loader and sample data", []string{a1}, b1Tree)
+	if err != nil {
+		return nil, err
+	}
+	b2Tree := b1Tree.Clone().
+		SetString("ingest/loader.py", "import csv\n\ndef load(path, limit=None):\n    with open(path, newline=\"\") as f:\n        rows = list(csv.DictReader(f))\n    if limit is not None:\n        return rows[:limit]\n    return rows\n")
+	b2, err := rb.Commit(ctx, "feat/ingest", team.Bob, "feat(ingest): support optional row limit", []string{b1}, b2Tree)
+	if err != nil {
+		return nil, err
+	}
+	// Merge-forward sync of feat/schema (A3) into feat/ingest: 2-parent merge commit.
+	b3Tree := b2Tree.Clone().
+		Set("schema/events_v2.sql", a3Tree["schema/events_v2.sql"]).
+		Set("config.json", a3Tree["config.json"])
+	b3, err := rb.Commit(ctx, "feat/ingest", team.Bob, "Merge branch 'feat/schema' into feat/ingest (sync)", []string{b2, a3}, b3Tree)
+	if err != nil {
+		return nil, err
+	}
+	_, err = rb.OpenPR(ctx, team.Bob,
+		"Add ingest loader and sample CSV with sync merge from feat/schema",
+		"Adds `ingest/loader.py` and `data/sample.csv`. Includes a 2-parent merge-forward sync commit pulling `feat/schema` (A3) in; the Hub should show a `sync` badge and a diff containing only ingest files.",
+		"feat/ingest", "feat/schema", "open — stacked on #1 with 2-parent sync merge")
+	if err != nil {
+		return nil, err
+	}
+
+	// PR #3 branch feat/eval from B3.
+	e1Tree := b3Tree.Clone().
+		SetString("eval/benchmark.py", "from ingest.loader import load\n\ndef main():\n    rows = load(\"data/sample.csv\")\n    print(f\"loaded {len(rows)} events\")\n\nif __name__ == \"__main__\":\n    main()\n").
+		SetString("eval/report.md", "# Evaluation Report\n\nSample events parsed: 2\n")
+	_, err = rb.Commit(ctx, "feat/eval", team.Alice, "feat(eval): add benchmark script and report template", []string{b3}, e1Tree)
+	if err != nil {
+		return nil, err
+	}
+	_, err = rb.OpenPR(ctx, team.Alice,
+		"Add evaluation benchmark and report template",
+		"Adds `eval/benchmark.py` and `eval/report.md`, stacked on top of `feat/ingest`.",
+		"feat/eval", "feat/ingest", "open — top of stack (base feat/ingest)")
+	if err != nil {
+		return nil, err
+	}
+
+	_ = m2
 	return &Result{
 		Users: team.Users,
 		Repos: []SeededRepo{rb.Summary()},

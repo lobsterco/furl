@@ -112,7 +112,8 @@ func TestAllSeedsIdempotencyDiffRenderingAndWebMerge(t *testing.T) {
 		t.Fatalf("ml-workbench PR #2 unexpectedly treated as encrypted repo")
 	}
 	for _, want := range []string{
-		"Ready to merge (clean 3-way)",
+		"Ready to merge",
+		"Clean 3-way merge",
 		"ci/eval-gate: success",
 		"ci/unit: success",
 		"ci/parquet-schema: success",

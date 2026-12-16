@@ -695,7 +695,7 @@ func TestCompareStoreCacheCorruptAndOversizedEntriesFailGracefully(t *testing.T)
 		t.Fatal("decodeCompareStoreCacheEnvelope accepted invalid payload")
 	}
 	var env compareStoreCacheEnvelope
-	_ = json.Unmarshal([]byte(`{"version":"v1","result":null}`), &env)
+	_ = json.Unmarshal([]byte(`{"version":"v2","result":null}`), &env)
 	if env.Result != nil {
 		t.Fatal("expected nil result from empty JSON result")
 	}

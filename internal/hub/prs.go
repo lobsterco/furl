@@ -569,7 +569,7 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	if stopSnap == "" {
 		stopSnap = baseSnap
 	}
-	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp, headSnap, stopSnap, 50, tagsBySnap)
+	commits, walkDegraded := walkCommitsUntil(ctx, st, hubDB, rp, headSnap, stopSnap, baseSnap, 50, tagsBySnap)
 	res.Commits = commits
 	if walkDegraded {
 		res.degraded = true
@@ -618,18 +618,68 @@ func computeCompareInner(ctx context.Context, st store.Store, hubDB *db.Store, r
 	return res, nil
 }
 
-func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, headHash, stopHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, bool) {
+// maxBaseAncestors bounds the BFS over base-branch ancestry used to stop PR
+// commit walks at any ancestor of the base (e.g. a merge-forward sync parent)
+// instead of only Parents[0].
+const maxBaseAncestors = 1024
+
+// collectBaseAncestors returns the set of snapshots reachable from seeds
+// (inclusive), bounded to max nodes.
+func collectBaseAncestors(ctx context.Context, st store.Store, seeds []string, max int) map[string]struct{} {
+	out := map[string]struct{}{}
+	var queue []string
+	for _, s := range seeds {
+		if s == "" {
+			continue
+		}
+		if _, ok := out[s]; ok {
+			continue
+		}
+		out[s] = struct{}{}
+		queue = append(queue, s)
+	}
+	read := 0
+	for len(queue) > 0 && read < max {
+		cur := queue[0]
+		queue = queue[1:]
+		read++
+		snap, err := manifest.ReadSnapshot(ctx, st, cur)
+		if err != nil {
+			continue
+		}
+		for _, p := range snap.Parents {
+			if p == "" {
+				continue
+			}
+			if _, ok := out[p]; ok {
+				continue
+			}
+			if len(out) >= max {
+				continue
+			}
+			out[p] = struct{}{}
+			queue = append(queue, p)
+		}
+	}
+	return out
+}
+
+func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, headHash, stopHash, baseHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, bool) {
 	cur := headHash
 	seen := map[string]struct{}{}
 	if tagsBySnap == nil {
 		_, tagsBySnap, _ = listRepoTags(ctx, st)
 	}
+	baseAncestors := collectBaseAncestors(ctx, st, []string{stopHash, baseHash}, maxBaseAncestors)
 	var out []BrowseCommit
 	var hashes []string
 	degraded := false
 	allowed := allowedSignersForRepo(ctx, hubDB, rp)
-	for cur != "" && cur != stopHash && len(out) < limit {
+	for cur != "" && len(out) < limit {
 		if _, dup := seen[cur]; dup {
+			break
+		}
+		if _, inBase := baseAncestors[cur]; inBase {
 			break
 		}
 		seen[cur] = struct{}{}
@@ -640,6 +690,15 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, rp *
 		}
 		hashes = append(hashes, cur)
 		signed, unverified := verifyCommitSignature(snap, allowed)
+		isSyncMerge := false
+		if len(snap.Parents) > 1 {
+			for _, p := range snap.Parents[1:] {
+				if _, ok := baseAncestors[p]; ok {
+					isSyncMerge = true
+					break
+				}
+			}
+		}
 		out = append(out, BrowseCommit{
 			Hash:             cur,
 			ShortHash:        shortHash(cur),
@@ -649,6 +708,7 @@ func walkCommitsUntil(ctx context.Context, st store.Store, hubDB *db.Store, rp *
 			CreatedAt:        snap.CreatedAt,
 			Signed:           signed,
 			SignedUnverified: unverified,
+			IsSyncMerge:      isSyncMerge,
 			Tags:             tagsBySnap[cur],
 			Meta:             snap.Meta,
 		})
@@ -1584,6 +1644,7 @@ func (s *Server) executePRMerge(ctx context.Context, rp *db.Repo, pr *db.PullReq
 	if err := s.db.MarkPullRequestMerged(ctx, pr.ID, headSnap, baseSnap, mergedSnap, actor.ID); err != nil {
 		return "", "", "", errors.New("pull request was already merged or closed")
 	}
+	s.retargetStackedChildPRs(ctx, rp, pr, actor, mergedSnap)
 	if deleteHead && pr.HeadBranch != rp.DefaultBranch {
 		protected := false
 		if rules, rerr := s.db.ListBranchRules(ctx, rp.ID); rerr == nil {
@@ -1711,6 +1772,8 @@ func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
+	openPRs, _ := s.db.ListPullRequests(r.Context(), rp.ID, "open")
+	stackParents := stackParentByPRNumber(openPRs)
 	s.render(w, r, "pulls.html", map[string]any{
 		"Title":          fmt.Sprintf("Pull Requests · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
 		"Repo":           rp,
@@ -1719,6 +1782,7 @@ func (s *Server) handleRepoPullsList(w http.ResponseWriter, r *http.Request) {
 		"CanWrite":       roleAtLeast(role, "write"),
 		"Starred":        starred,
 		"Pulls":          prs,
+		"StackParents":   stackParents,
 		"State":          state,
 		"Query":          q,
 		"Author":         author,
@@ -2044,6 +2108,13 @@ func snapshotInPR(ctx context.Context, st store.Store, pr *db.PullRequest, cmp *
 		}
 		if cmp.HeadSnapshot != "" {
 			if ok, err := manifest.IsAncestor(ctx, st, snap, cmp.HeadSnapshot); err == nil && ok {
+				// Exclude base-branch ancestry (e.g. a parent stacked PR's
+				// commits) so pinned permalinks stay within this PR's range.
+				if cmp.BaseSnapshot != "" && snap != cmp.HeadSnapshot {
+					if baseAnc, berr := manifest.IsAncestor(ctx, st, snap, cmp.BaseSnapshot); berr == nil && baseAnc {
+						return false
+					}
+				}
 				return true
 			}
 		}
@@ -2101,6 +2172,15 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 			}
 			activeDiffSnap = pinnedSnap
 			pinnedSigned, pinnedUnverified := verifyCommitSignature(snapObj, allowedSignersForRepo(r.Context(), s.db, rp))
+			pinnedIsSync := false
+			if cmp != nil {
+				for _, c := range cmp.Commits {
+					if c.Hash == pinnedSnap {
+						pinnedIsSync = c.IsSyncMerge
+						break
+					}
+				}
+			}
 			pinnedCommit = &BrowseCommit{
 				Hash:             pinnedSnap,
 				ShortHash:        shortHash(pinnedSnap),
@@ -2110,6 +2190,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 				CreatedAt:        snapObj.CreatedAt,
 				Signed:           pinnedSigned,
 				SignedUnverified: pinnedUnverified,
+				IsSyncMerge:      pinnedIsSync,
 				Meta:             snapObj.Meta,
 			}
 			if cmp != nil && !cmp.Encrypted {
@@ -2152,12 +2233,40 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 			ciBlockReason = (&ciGateError{Branch: pr.BaseBranch, State: state}).Error()
 		}
 	}
+	reviewBlocked := false
+	reviewBlockReason := ""
+	if requiredApprovals > 0 {
+		if reviewSummary.ChangesRequestedCount > 0 {
+			reviewBlocked = true
+			reviewBlockReason = "cannot merge while changes are requested"
+		} else if reviewSummary.ApprovedCount < requiredApprovals {
+			reviewBlocked = true
+			reviewBlockReason = fmt.Sprintf("base branch %q requires %d approval(s) (have %d)", pr.BaseBranch, requiredApprovals, reviewSummary.ApprovedCount)
+		}
+	}
+	mergeBlocked := (ciRequired && !ciPassing) || reviewBlocked
+	mergeBlockReason := ""
+	if ciRequired && !ciPassing {
+		mergeBlockReason = ciBlockReason
+	} else if reviewBlocked {
+		mergeBlockReason = reviewBlockReason
+	}
 
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
 	}
 	canEdit := u != nil && (roleAtLeast(role, "write") || (pr.AuthorID != "" && pr.AuthorID == u.ID))
+	allPRs, _ := s.db.ListPullRequests(r.Context(), rp.ID, "all")
+	stack := buildPRStack(allPRs, pr)
+	s.populateStackMetrics(r.Context(), rp, allPRs, pr, stack)
+	var stackBranches []BrowseBranch
+	if canEdit && pr.State == "open" {
+		if st, serr := s.repoStoreFor(r.Context(), rp); serr == nil {
+			rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+			stackBranches, _ = listRepoBranches(r.Context(), st, rules)
+		}
+	}
 	data := map[string]any{
 		"Title":             fmt.Sprintf("#%d %s · %s/%s · furl hub", pr.Number, pr.Title, rp.OwnerHandle, rp.Name),
 		"Repo":              rp,
@@ -2171,10 +2280,16 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Reviews":           reviews,
 		"ReviewSummary":     reviewSummary,
 		"RequiredApprovals": requiredApprovals,
+		"ReviewBlocked":     reviewBlocked,
+		"ReviewBlockReason": reviewBlockReason,
+		"MergeBlocked":      mergeBlocked,
+		"MergeBlockReason":  mergeBlockReason,
 		"CIRequired":        ciRequired,
 		"CIPassing":         ciPassing,
 		"CIBlockReason":     ciBlockReason,
 		"Compare":           cmp,
+		"Stack":             stack,
+		"StackBranches":     stackBranches,
 		"HeadStatuses":      headStatuses,
 		"OpenCount":         openCnt,
 		"PinnedSnapshot":    pinnedSnap,

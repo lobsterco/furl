@@ -29,7 +29,7 @@
           <span class="cockpit-filter-badge" hidden>0</span>
         </button>
         <div id="my-repos-list-popover" class="cockpit-popover" hidden>
-          {{if .StarredRepos}}
+          {{if and .MyRepos .StarredRepos}}
           <div class="cockpit-pop-group">
             <div class="cockpit-pop-label">Scope</div>
             <div class="cockpit-pop-opts">
@@ -112,7 +112,7 @@
           {{if gt (len .OpenPRRepos) 1}}
           <div class="cockpit-pop-group">
             <label class="cockpit-pop-label" for="open-prs-repo-select" style="display:block;">Repository</label>
-            <select id="open-prs-repo-select" class="cockpit-pop-select mono" data-filter-select data-filter-key="repo">
+            <select id="open-prs-repo-select" class="cockpit-pop-select mono" data-native-select data-filter-select data-filter-key="repo">
               <option value="">All repositories</option>
               {{range .OpenPRRepos}}
                 <option value="{{.}}">{{.}}</option>

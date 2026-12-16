@@ -11,20 +11,19 @@
 
   <form method="GET" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pulls" class="cockpit-search-row" style="flex:1;min-width:220px;margin-bottom:0;">
     <input type="hidden" name="state" value="{{.State}}" />
-    {{if .Author}}<input type="hidden" name="author" value="{{.Author}}" />{{end}}
     <input type="text" name="q" value="{{.Query}}" data-filter-list="repo-pulls-list" placeholder="Filter PRs by title, #number, branch, or @author…" aria-label="Filter pull requests" />
     {{if gt (len .Authors) 1}}
-      <button type="button" class="cockpit-filter-btn" data-filter-popover-toggle="repo-pulls-list" aria-label="Filter by author" aria-expanded="false" aria-controls="repo-pulls-list-popover" title="Filter by author">
+      <button type="button" class="cockpit-filter-btn{{if .Author}} has-filters{{end}}" data-filter-popover-toggle="repo-pulls-list" aria-label="Filter by author" aria-expanded="false" aria-controls="repo-pulls-list-popover" title="Filter by author">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
-        <span class="cockpit-filter-badge" hidden>0</span>
+        <span class="cockpit-filter-badge" {{if not .Author}}hidden{{end}}>{{if .Author}}1{{else}}0{{end}}</span>
       </button>
       <div id="repo-pulls-list-popover" class="cockpit-popover" hidden>
         <div class="cockpit-pop-group">
           <label class="cockpit-pop-label" for="repo-pulls-author-select" style="display:block;">Author</label>
-          <select id="repo-pulls-author-select" class="cockpit-pop-select mono" data-filter-select data-filter-key="author">
+          <select id="repo-pulls-author-select" name="author" class="cockpit-pop-select mono" data-native-select data-auto-submit>
             <option value="">All authors</option>
             {{range .Authors}}
-              <option value="{{.}}">@{{.}}</option>
+              <option value="{{.}}" {{if eq . $.Author}}selected{{end}}>@{{.}}</option>
             {{end}}
           </select>
         </div>
@@ -56,7 +55,6 @@
     {{end}}
   </div>
 {{end}}
-<div id="repo-pulls-list-chips" class="cockpit-chips" hidden></div>
 
 <div class="card-flat">
   <table class="tbl">
@@ -79,6 +77,9 @@
             {{else}}
               <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" style="font-weight:700;text-decoration:underline;">#{{.Number}} {{.Title}}</a>
             {{end}}
+            {{if eq .State "open"}}{{with index $.StackParents .Number}}
+              <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.}}" class="pill pill-sky stack-parent-pill" style="font-size:10px;padding:1px 6px;margin-left:6px;text-decoration:none;" title="Stacked on PR #{{.}}">stacked on #{{.}}</a>
+            {{end}}{{end}}
           </td>
           <td class="mono" style="font-size:12px;">{{.HeadBranch}} → {{.BaseBranch}}</td>
           <td class="mono muted" style="font-size:12.5px;">@{{.AuthorHandle}}</td>

@@ -607,6 +607,12 @@ function copyText(text, btn) {
     syncOptionButtons();
     applyFilter();
   });
+
+  document.querySelectorAll('select[data-auto-submit]').forEach(function(sel) {
+    sel.addEventListener('change', function() {
+      if (sel.form) sel.form.submit();
+    });
+  });
 })();
 (function() {
   if (!window.history || !window.history.replaceState) return;
@@ -624,8 +630,8 @@ function copyText(text, btn) {
   function closeAllSelects() {
     if (activeMenu) {
       activeMenu.classList.remove('open');
-      if (activeMenu.parentNode === document.body) {
-        document.body.removeChild(activeMenu);
+      if (activeMenu.parentNode) {
+        activeMenu.parentNode.removeChild(activeMenu);
       }
       activeMenu = null;
     }
@@ -651,7 +657,7 @@ function copyText(text, btn) {
   }
 
   function enhanceSelect(sel) {
-    if (sel.dataset.fselectInit || sel.dataset.nativeSelect) return;
+    if (sel.dataset.fselectInit || sel.hasAttribute('data-native-select')) return;
     sel.dataset.fselectInit = '1';
 
     var wrap = document.createElement('div');
@@ -746,7 +752,8 @@ function copyText(text, btn) {
       }
       closeAllSelects();
       buildOptions();
-      document.body.appendChild(menu);
+      var host = (btn.closest && btn.closest('dialog[open]')) || document.body;
+      host.appendChild(menu);
       menu.classList.add('open');
       positionMenu(btn, menu);
       btn.setAttribute('aria-expanded', 'true');
@@ -777,6 +784,7 @@ function copyText(text, btn) {
       var curIdx = opts.indexOf(document.activeElement);
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         closeAllSelects();
         btn.focus();
       } else if (e.key === 'ArrowDown') {
@@ -794,6 +802,7 @@ function copyText(text, btn) {
       document.querySelectorAll('label[for="' + sel.id + '"]').forEach(function(lbl) {
         lbl.addEventListener('click', function(e) {
           e.preventDefault();
+          e.stopPropagation();
           btn.focus();
           openMenu();
         });

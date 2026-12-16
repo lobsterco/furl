@@ -55,11 +55,11 @@ WHERE p.repo_id = sqlc.arg(repo_id)::text
   AND (sqlc.arg(author)::text = '' OR lower(coalesce(u.handle, '')) = lower(sqlc.arg(author)::text))
   AND (
     sqlc.arg(q)::text = ''
-    OR p.title ILIKE '%' || sqlc.arg(q)::text || '%' ESCAPE '\'
-    OR p.head_branch ILIKE '%' || sqlc.arg(q)::text || '%' ESCAPE '\'
-    OR p.base_branch ILIKE '%' || sqlc.arg(q)::text || '%' ESCAPE '\'
-    OR coalesce(u.handle, '') ILIKE '%' || sqlc.arg(q)::text || '%' ESCAPE '\'
-    OR ('#' || p.number::text) ILIKE '%' || sqlc.arg(q)::text || '%' ESCAPE '\'
+    OR p.title ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR p.head_branch ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR p.base_branch ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR ('@' || coalesce(u.handle, '')) ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR ('#' || p.number::text) ILIKE sqlc.arg(q)::text ESCAPE '\'
   )
 ORDER BY p.number DESC
 LIMIT 200;
@@ -128,6 +128,22 @@ WHERE id = $1 AND state = $2;
 UPDATE pull_requests
 SET title = $2, body = $3, updated_at = now()
 WHERE id = $1;
+
+-- name: UpdatePullRequestBaseBranch :execrows
+UPDATE pull_requests
+SET base_branch = $2, base_snapshot = $3, updated_at = now()
+WHERE id = $1 AND state = 'open';
+
+-- name: RetargetOpenChildPullRequests :many
+UPDATE pull_requests
+SET base_branch = $3, base_snapshot = $4, updated_at = now()
+WHERE repo_id = $1
+  AND state = 'open'
+  AND base_branch = $2
+  AND head_branch <> $3
+RETURNING id, repo_id, number, title, body, author_id,
+          head_branch, base_branch, head_snapshot, base_snapshot,
+          state, merged_snapshot, merged_by, merged_at, created_at, updated_at;
 
 -- name: InsertPRComment :one
 INSERT INTO pr_comments (

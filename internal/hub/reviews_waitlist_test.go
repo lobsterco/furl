@@ -349,7 +349,7 @@ func TestPRReviewsVerdictsAndRequiredApprovals(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /pull/1 = %d, want 200", resp.StatusCode)
 	}
-	for _, want := range []string{"✓ 1 approved", "✕ 1 changes requested", "Please fix tests", "Submit review", "@bob", "@alice"} {
+	for _, want := range []string{"✓ 1 approved", "✕ 1 changes requested", "Please fix tests", "Submit review", "@bob", "@alice", `id="submit-review-modal"`, `disabled title="cannot merge while changes are requested"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /pull/1 missing %q", want)
 		}

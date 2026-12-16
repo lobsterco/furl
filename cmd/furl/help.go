@@ -783,10 +783,63 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"pr create": {
 		Synopsis: "furl hub pr create --title \"...\" [--body \"...\"] [--head branch] [--base main] [--remote name] [--json]",
-		Summary:  "Open a pull request on the Hub. --head defaults to the current checkout branch.",
+		Summary:  "Open a pull request on the Hub. --head defaults to the current checkout branch and --base defaults to the branch's tracked stack parent (recorded by `furl branch fork`), falling back to main.",
 		Examples: []string{
 			"furl hub pr create --title \"Add training script\"",
 			"furl hub pr create --title \"Fix loss\" --body \"Details\" --head fix/loss --base main",
+			"furl pr create --title \"Add loader\"   # base inferred from local stack parent",
+		},
+	},
+	"pr edit": {
+		Synopsis: "furl hub pr edit <number> [--title T] [--body B] [--base BRANCH] [--remote name] [--json]",
+		Summary:  "Update an open pull request's title, description, and/or base branch (retarget stacked PRs).",
+		Examples: []string{
+			"furl pr edit 11 --base main",
+			"furl pr edit 11 --title \"New title\" --body \"Updated description\"",
+		},
+	},
+	"stack": {
+		Synopsis: "furl stack [ls|list|parent|sync|submit] [flags]",
+		Summary:  "Manage stacked branches locally and on furl Hub. Local parent relationships are stored in .furl/stack.json (never uploaded).",
+		Examples: []string{
+			"furl stack ls",
+			"furl stack sync",
+			"furl stack submit --yes",
+			"furl stack parent feat/ingest --set feat/schema",
+		},
+	},
+	"stack ls": {
+		Synopsis: "furl stack ls [--json]",
+		Summary:  "Show the local branch stack as an indented tree with current-branch marker, short hashes, and needs-sync badges.",
+		Examples: []string{
+			"furl stack ls",
+			"furl stack ls --json",
+		},
+	},
+	"stack parent": {
+		Synopsis: "furl stack parent [<branch>] [--set PARENT | --unset] [--json]",
+		Summary:  "Inspect or manually set/clear a branch's tracked parent in .furl/stack.json.",
+		Examples: []string{
+			"furl stack parent",
+			"furl stack parent feat/ingest --set feat/schema",
+			"furl stack parent feat/ingest --unset",
+		},
+	},
+	"stack sync": {
+		Synopsis: "furl stack sync [--branch NAME] [--json]",
+		Summary:  "Merge parent branch updates forward into stacked branches bottom-up using append-only 2-parent merge snapshots (never force-push). Refuses dirty checkouts and stops cleanly on conflicts.",
+		Examples: []string{
+			"furl stack sync",
+			"furl stack sync --branch feat/ingest",
+			"furl stack sync --json",
+		},
+	},
+	"stack submit": {
+		Synopsis: "furl stack submit [--remote NAME] [--yes] [--json]",
+		Summary:  "Push every stacked branch bottom-up and ensure an open pull request exists for each branch targeting its parent branch.",
+		Examples: []string{
+			"furl stack submit --yes",
+			"furl stack submit --remote origin --yes --json",
 		},
 	},
 	"pr view": {
