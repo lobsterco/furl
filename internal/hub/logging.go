@@ -53,6 +53,10 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *statusResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

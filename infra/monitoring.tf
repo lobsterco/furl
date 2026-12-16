@@ -9,7 +9,7 @@ resource "google_project_service" "monitoring" {
 
 resource "google_monitoring_uptime_check_config" "web" {
   project      = var.project_id
-  display_name = "furl.sh /health"
+  display_name = "${var.domain} /health"
   timeout      = "10s"
   period       = "60s"
 
@@ -24,7 +24,7 @@ resource "google_monitoring_uptime_check_config" "web" {
     type = "uptime_url"
     labels = {
       project_id = var.project_id
-      host       = "furl.sh"
+      host       = var.domain
     }
   }
 
@@ -33,7 +33,7 @@ resource "google_monitoring_uptime_check_config" "web" {
     matcher = "CONTAINS_STRING"
   }
 
-  depends_on = [google_project_service.monitoring]
+  depends_on = [google_project_service.monitoring, google_project_iam_member.tf_apply_roles]
 }
 
 resource "google_monitoring_uptime_check_config" "hub" {
@@ -63,5 +63,5 @@ resource "google_monitoring_uptime_check_config" "hub" {
     matcher = "CONTAINS_STRING"
   }
 
-  depends_on = [google_project_service.monitoring]
+  depends_on = [google_project_service.monitoring, google_project_iam_member.tf_apply_roles]
 }

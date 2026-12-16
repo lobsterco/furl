@@ -366,13 +366,42 @@ func openManagedStore(ctx context.Context) (store.Store, error) {
 	}
 }
 
+func cloudSeverity(level slog.Level) string {
+	switch {
+	case level >= slog.LevelError:
+		return "ERROR"
+	case level >= slog.LevelWarn:
+		return "WARNING"
+	case level >= slog.LevelInfo:
+		return "INFO"
+	default:
+		return "DEBUG"
+	}
+}
+
 func buildLogger() *slog.Logger {
 	format := strings.ToLower(strings.TrimSpace(os.Getenv("HUB_LOG_FORMAT")))
 	useJSON := strings.TrimSpace(os.Getenv("K_SERVICE")) != "" || format == "json"
-	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	opts := &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) > 0 {
+				return a
+			}
+			switch a.Key {
+			case slog.LevelKey:
+				if lvl, ok := a.Value.Any().(slog.Level); ok {
+					return slog.String("severity", cloudSeverity(lvl))
+				}
+			case slog.MessageKey:
+				return slog.String("message", a.Value.String())
+			}
+			return a
+		},
+	}
 	var h slog.Handler
 	if useJSON {
-		h = slog.NewJSONHandler(os.Stderr, opts)
+		h = slog.NewJSONHandler(os.Stdout, opts)
 	} else {
 		h = slog.NewTextHandler(os.Stderr, opts)
 	}

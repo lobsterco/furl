@@ -144,6 +144,101 @@ func TestPanicRecoveryLogsStructuredErrorAndReturns500(t *testing.T) {
 	}
 }
 
+func TestPanicAfterResponseStartedDoesNotCorruptResponse(t *testing.T) {
+	t.Run("after headers and body written", func(t *testing.T) {
+		logger, buf := newOpsLogger()
+		handler := newAccessLogHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial-body"))
+			panic("boom after write")
+		}), logger)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stream", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if body := rec.Body.String(); body != "partial-body" {
+			t.Fatalf("body = %q, want partial-body (must not append 500 error)", body)
+		}
+		recs := opsRecords(t, buf)
+		var access map[string]any
+		for _, r := range recs {
+			if r["msg"] == "http request" {
+				access = r
+			}
+		}
+		if access == nil {
+			t.Fatalf("missing access log record; raw: %s", buf.String())
+		}
+		if access["status"] != float64(http.StatusOK) {
+			t.Fatalf("logged status = %v, want 200", access["status"])
+		}
+	})
+
+	t.Run("after flush", func(t *testing.T) {
+		logger, buf := newOpsLogger()
+		handler := newAccessLogHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			f, ok := w.(http.Flusher)
+			if !ok {
+				t.Errorf("wrapped ResponseWriter does not implement http.Flusher")
+				return
+			}
+			f.Flush()
+			panic("boom after flush")
+		}), logger)
+
+		rec := &opsFlushRecorder{ResponseRecorder: *httptest.NewRecorder()}
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stream", nil))
+
+		if !rec.flushed {
+			t.Fatalf("underlying Flush was not called")
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if body := rec.Body.String(); strings.Contains(body, "Internal Server Error") {
+			t.Fatalf("flushed response was corrupted with 500 error: %q", body)
+		}
+		recs := opsRecords(t, buf)
+		var access map[string]any
+		for _, r := range recs {
+			if r["msg"] == "http request" {
+				access = r
+			}
+		}
+		if access == nil {
+			t.Fatalf("missing access log record; raw: %s", buf.String())
+		}
+		if access["status"] != float64(http.StatusOK) {
+			t.Fatalf("logged status = %v, want 200", access["status"])
+		}
+	})
+}
+
+func TestAccessLogOmitsBearerToken(t *testing.T) {
+	logger, buf := newOpsLogger()
+	const bearer = "furl_pat_supersecrettokenvalue12345"
+	handler := newAccessLogHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}), logger)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/whoami?token=querysecret", nil)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	raw := buf.String()
+	if strings.Contains(raw, bearer) || strings.Contains(raw, "Bearer") {
+		t.Fatalf("access log leaked bearer token: %s", raw)
+	}
+	if strings.Contains(raw, "querysecret") {
+		t.Fatalf("access log leaked query token: %s", raw)
+	}
+}
+
 func TestAccessLogOmitsSensitiveQueryAndSkipsHealthyHealthz(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/health") {
@@ -299,6 +394,43 @@ func (p *opsFakePurger) callCount() int {
 	return p.calls
 }
 
+func TestReaperNilPurgerReturnsClosedDone(t *testing.T) {
+	logger, _ := newOpsLogger()
+	done := StartReaper(context.Background(), nil, 10*time.Millisecond, logger)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartReaper with nil purger did not close done immediately")
+	}
+}
+
+func TestReaperNonPositiveIntervalDefaultsWithoutImmediateTick(t *testing.T) {
+	logger, buf := newOpsLogger()
+	purger := &opsFakePurger{deleted: 1, callCh: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := StartReaper(ctx, purger, 0, logger)
+
+	select {
+	case <-purger.callCh:
+		t.Fatal("reaper with interval <= 0 ticked immediately instead of using default interval")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := purger.callCount(); got != 0 {
+		t.Fatalf("calls = %d, want 0", got)
+	}
+	if strings.TrimSpace(buf.String()) != "" {
+		t.Fatalf("unexpected log output before first default tick: %s", buf.String())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reaper did not stop after context cancellation")
+	}
+}
+
 func TestReaperPurgesOnTickLogsCountAndStopsCleanly(t *testing.T) {
 	logger, buf := newOpsLogger()
 	purger := &opsFakePurger{deleted: 7, callCh: make(chan struct{}, 1)}
@@ -438,6 +570,9 @@ func TestOpsServerServeHTTPLogsRequestsAndSkipsHealthyHealthz(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "secret123") {
 		t.Fatalf("log output leaked query secret: %s", buf.String())
+	}
+	if strings.Contains(buf.String(), plainTok) {
+		t.Fatalf("log output leaked bearer token: %s", buf.String())
 	}
 	rec := opsWaitForRecord(t, buf, 2*time.Second, func(r map[string]any) bool {
 		return r["msg"] == "http request" && r["path"] == "/api/v1/whoami"
