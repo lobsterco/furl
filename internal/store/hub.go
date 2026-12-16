@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,6 +98,9 @@ const (
 	signBatchMaxKeys = 100
 	// Hub presigns with a 15-minute TTL; cache conservatively for 10 minutes.
 	putURLCacheTTL = 10 * time.Minute
+
+	hubListPageLimit = 1000
+	hubListMaxPages  = 1000
 )
 
 // NewHub constructs a Hub remote store for uri using an optional bearer token.
@@ -597,7 +601,9 @@ func (h *Hub) CompareAndSwap(ctx context.Context, key string, expectedETag strin
 }
 
 type hubListResponse struct {
-	Objects []hubObjectJSON `json:"objects"`
+	Objects        []hubObjectJSON `json:"objects"`
+	Truncated      bool            `json:"truncated"`
+	NextStartAfter string          `json:"next_start_after"`
 }
 
 type hubObjectJSON struct {
@@ -611,37 +617,58 @@ func (h *Hub) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	return h.ListAfter(ctx, prefix, "")
 }
 
+// ListAfter pages through GET /objects using limit + next_start_after until
+// the Hub reports truncated=false. Older Hub servers ignore limit and return
+// everything with truncated=false, which completes in a single page.
 func (h *Hub) ListAfter(ctx context.Context, prefix, startAfter string) ([]ObjectInfo, error) {
 	if err := ValidateKeyPrefix(prefix); err != nil {
 		return nil, err
 	}
+	var out []ObjectInfo
+	cursor := startAfter
+	for page := 0; page < hubListMaxPages; page++ {
+		objs, truncated, next, err := h.listObjects(ctx, prefix, cursor)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, objs...)
+		if !truncated {
+			return out, nil
+		}
+		if next == "" || next <= cursor {
+			return nil, fmt.Errorf("store: hub list pagination did not advance (cursor %q, next %q)", cursor, next)
+		}
+		cursor = next
+	}
+	return nil, fmt.Errorf("store: hub list exceeded %d pages", hubListMaxPages)
+}
+
+func (h *Hub) listObjects(ctx context.Context, prefix, startAfter string) ([]ObjectInfo, bool, string, error) {
 	q := url.Values{}
+	q.Set("limit", strconv.Itoa(hubListPageLimit))
 	if prefix != "" {
 		q.Set("prefix", prefix)
 	}
 	if startAfter != "" {
 		q.Set("after", startAfter)
 	}
-	endpoint := h.repoAPI("/objects")
-	if enc := q.Encode(); enc != "" {
-		endpoint += "?" + enc
-	}
+	endpoint := h.repoAPI("/objects") + "?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, "", err
 	}
 	h.setAuth(req)
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, decodeHubError(resp)
+		return nil, false, "", decodeHubError(resp)
 	}
 	var lr hubListResponse
 	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
-		return nil, fmt.Errorf("store: decode hub list response: %w", err)
+		return nil, false, "", fmt.Errorf("store: decode hub list response: %w", err)
 	}
 	out := make([]ObjectInfo, len(lr.Objects))
 	for i, o := range lr.Objects {
@@ -652,7 +679,7 @@ func (h *Hub) ListAfter(ctx context.Context, prefix, startAfter string) ([]Objec
 			LastModified: o.LastModified,
 		}
 	}
-	return out, nil
+	return out, lr.Truncated, lr.NextStartAfter, nil
 }
 
 func (h *Hub) Delete(ctx context.Context, key string) error {

@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -416,6 +417,213 @@ func TestPluginDiscoveryAndFallback(t *testing.T) {
 	}
 	if _, err := RunPlugin(context.Background(), brokenPlugin, "", brokenTarget, "file.broken", dir, 0); err == nil {
 		t.Fatal("expected plugin failure")
+	}
+}
+
+func reconstructOps(ops []lineOp) (oldLines, newLines []string) {
+	for _, op := range ops {
+		switch op.kind {
+		case ' ':
+			oldLines = append(oldLines, op.text)
+			newLines = append(newLines, op.text)
+		case '-':
+			oldLines = append(oldLines, op.text)
+		case '+':
+			newLines = append(newLines, op.text)
+		}
+	}
+	return oldLines, newLines
+}
+
+func assertReconstructs(t *testing.T, a, b []string, ops []lineOp) {
+	t.Helper()
+	gotOld, gotNew := reconstructOps(ops)
+	if strings.Join(gotOld, "\x00") != strings.Join(a, "\x00") {
+		t.Fatalf("old reconstruction mismatch:\n got=%q\nwant=%q", gotOld, a)
+	}
+	if strings.Join(gotNew, "\x00") != strings.Join(b, "\x00") {
+		t.Fatalf("new reconstruction mismatch:\n got=%q\nwant=%q", gotNew, b)
+	}
+}
+
+func TestTextAdapterMyersLargeFileScatteredEdits(t *testing.T) {
+	dir := t.TempDir()
+	const total = 5000
+	var oldB, newB strings.Builder
+	for i := 0; i < total; i++ {
+		line := fmt.Sprintf("line %04d content", i)
+		oldB.WriteString(line)
+		oldB.WriteByte('\n')
+		if i == 1000 || i == 4000 {
+			fmt.Fprintf(&newB, "line %04d MODIFIED\n", i)
+		} else {
+			fmt.Fprintf(&newB, "%s\n", line)
+		}
+	}
+	oldPath := write(t, dir, "old.txt", oldB.String())
+	newPath := write(t, dir, "new.txt", newB.String())
+
+	fd, err := TextAdapter(context.Background(), oldPath, newPath, "big.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Summary != "+2 −2 lines" {
+		t.Fatalf("summary = %q, want %q", fd.Summary, "+2 −2 lines")
+	}
+	if fd.Stats["lines_added"] != 2 || fd.Stats["lines_removed"] != 2 {
+		t.Fatalf("stats = %+v, want lines_added=2 lines_removed=2", fd.Stats)
+	}
+	if len(fd.Sections) != 1 {
+		t.Fatalf("sections = %d, want 1", len(fd.Sections))
+	}
+	hunks := fd.Sections[0].Hunks
+	if len(hunks) != 2 {
+		t.Fatalf("hunks = %d, want 2 (compact hunks around the two edits)", len(hunks))
+	}
+	for i, h := range hunks {
+		var minus, plus int
+		for _, l := range h.Lines {
+			switch {
+			case strings.HasPrefix(l, "-"):
+				minus++
+			case strings.HasPrefix(l, "+"):
+				plus++
+			}
+		}
+		if minus != 1 || plus != 1 {
+			t.Fatalf("hunk %d has %d removed and %d added lines, want 1 and 1: %v", i, minus, plus, h.Lines)
+		}
+	}
+	if hunks[0].OldStart != 998 || hunks[0].NewStart != 998 {
+		t.Fatalf("hunk 0 starts at (%d,%d), want (998,998)", hunks[0].OldStart, hunks[0].NewStart)
+	}
+	if hunks[1].OldStart != 3998 || hunks[1].NewStart != 3998 {
+		t.Fatalf("hunk 1 starts at (%d,%d), want (3998,3998)", hunks[1].OldStart, hunks[1].NewStart)
+	}
+}
+
+func TestTextAdapterIdenticalAndEmptyFiles(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := write(t, dir, "same-old.txt", "a\nb\nc\n")
+	newPath := write(t, dir, "same-new.txt", "a\nb\nc\n")
+	fd, err := TextAdapter(context.Background(), oldPath, newPath, "same.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Status != StatusModified || fd.Summary != "+0 −0 lines" {
+		t.Fatalf("identical file diff = (%q, %q), want modified +0 −0 lines", fd.Status, fd.Summary)
+	}
+	if len(fd.Sections) != 0 {
+		t.Fatalf("identical file should have no sections: %+v", fd.Sections)
+	}
+
+	emptyOld := write(t, dir, "empty-old.txt", "")
+	emptyNew := write(t, dir, "empty-new.txt", "")
+	fd, err = TextAdapter(context.Background(), emptyOld, emptyNew, "empty.txt", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.Summary != "+0 −0 lines" || len(fd.Sections) != 0 {
+		t.Fatalf("empty file diff = (%q, %+v), want no changes", fd.Summary, fd.Sections)
+	}
+}
+
+func TestDiffLinesReconstructionInvariant(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b []string
+	}{
+		{"both-empty", nil, nil},
+		{"identical", []string{"a", "b", "c"}, []string{"a", "b", "c"}},
+		{"added", nil, []string{"x", "y"}},
+		{"deleted", []string{"x", "y"}, nil},
+		{"single-line", []string{"a"}, []string{"b"}},
+		{"single-line-equal", []string{"a"}, []string{"a"}},
+		{"repeated-blocks", []string{"A", "B", "C", "A", "B", "C", "D"}, []string{"C", "B", "A", "C", "B", "A", "X"}},
+		{"reordered", []string{"one", "two", "three", "four"}, []string{"four", "one", "three", "two"}},
+		{"insert-front", []string{"b", "c"}, []string{"a", "b", "c"}},
+		{"append-end", []string{"a", "b"}, []string{"a", "b", "c"}},
+		{"prefix-suffix-preserved", []string{"p1", "p2", "mid-old", "s1", "s2"}, []string{"p1", "p2", "mid-new", "s1", "s2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := diffLines(tc.a, tc.b)
+			assertReconstructs(t, tc.a, tc.b, ops)
+		})
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	alphabet := []string{"a", "b", "c", "d", ""}
+	for iter := 0; iter < 500; iter++ {
+		a := make([]string, rng.Intn(12))
+		b := make([]string, rng.Intn(12))
+		for i := range a {
+			a[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		for i := range b {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		ops := diffLines(a, b)
+		assertReconstructs(t, a, b, ops)
+	}
+}
+
+func TestMyersDiffRespectsMaxD(t *testing.T) {
+	a := []string{"x1", "x2", "x3"}
+	b := []string{"y1", "y2", "y3"}
+	if _, ok := myersDiff(a, b, 5); ok {
+		t.Fatal("myersDiff succeeded beyond maxD (shortest script is 6 edits)")
+	}
+	ops, ok := myersDiff(a, b, 6)
+	if !ok {
+		t.Fatal("myersDiff failed at exact edit distance 6")
+	}
+	assertReconstructs(t, a, b, ops)
+}
+
+func TestDiffLinesFallbackPreservesPrefixAndSuffix(t *testing.T) {
+	const mid = 2500
+	prefix := []string{"head 0", "head 1", "head 2"}
+	suffix := []string{"tail 0", "tail 1", "tail 2"}
+	a := append([]string{}, prefix...)
+	b := append([]string{}, prefix...)
+	for i := 0; i < mid; i++ {
+		a = append(a, fmt.Sprintf("old %05d", i))
+		b = append(b, fmt.Sprintf("new %05d", i))
+	}
+	a = append(a, suffix...)
+	b = append(b, suffix...)
+
+	ops := diffLines(a, b)
+	assertReconstructs(t, a, b, ops)
+
+	var shared, added, removed int
+	for _, op := range ops {
+		switch op.kind {
+		case ' ':
+			shared++
+		case '+':
+			added++
+		case '-':
+			removed++
+		}
+	}
+	if shared != len(prefix)+len(suffix) {
+		t.Fatalf("shared lines = %d, want %d (prefix+suffix preserved)", shared, len(prefix)+len(suffix))
+	}
+	if added != mid || removed != mid {
+		t.Fatalf("fallback ops = +%d −%d, want +%d −%d", added, removed, mid, mid)
+	}
+	for i, line := range prefix {
+		if ops[i].kind != ' ' || ops[i].text != line {
+			t.Fatalf("prefix op[%d] = %+v, want shared %q", i, ops[i], line)
+		}
+	}
+	tailStart := len(ops) - len(suffix)
+	for i, line := range suffix {
+		if ops[tailStart+i].kind != ' ' || ops[tailStart+i].text != line {
+			t.Fatalf("suffix op[%d] = %+v, want shared %q", i, ops[tailStart+i], line)
+		}
 	}
 }
 

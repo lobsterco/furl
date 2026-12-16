@@ -113,6 +113,29 @@ func AsPutPrefetcher(s Store) PutPrefetcher {
 	return nil
 }
 
+// PageLister is an optional capability implemented by stores that can
+// return one bounded lexicographical page of objects starting strictly
+// after startAfter without scanning the rest of the bucket.
+type PageLister interface {
+	ListPage(ctx context.Context, prefix, startAfter string, limit int) (items []ObjectInfo, truncated bool, err error)
+}
+
+// AsPageLister unwraps wrapper stores (such as RetryStore) to locate an
+// underlying PageLister implementation, returning nil when unsupported.
+func AsPageLister(s Store) PageLister {
+	for s != nil {
+		if p, ok := s.(PageLister); ok {
+			return p
+		}
+		u, ok := s.(interface{ Unwrap() Store })
+		if !ok {
+			return nil
+		}
+		s = u.Unwrap()
+	}
+	return nil
+}
+
 // PreflightPush runs a remote push preflight check when supported by s.
 func PreflightPush(ctx context.Context, s Store, branch string, signed bool) error {
 	for cur := s; cur != nil; {
