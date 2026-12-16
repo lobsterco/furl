@@ -250,6 +250,17 @@ input[type=text], input[type=email], input[type=password], input[type=number], i
 input:focus, select:focus, textarea:focus { outline: none; box-shadow: 0 0 0 3px var(--yellow); }
 .form-row { margin-bottom: 14px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.cockpit-card { display: flex; flex-direction: column; min-width: 0; }
+.cockpit-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 440px;
+  overflow-y: auto;
+  padding: 2px 4px 2px 0;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
 table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.tbl th, table.tbl td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border-soft); }
 table.tbl th { background: var(--surface-alt); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-family: "JetBrains Mono", monospace; }

@@ -15,18 +15,18 @@
 </div>
 
 {{if .User}}
-<div class="grid-2" style="margin-bottom:18px;">
-  <section class="card">
+<div class="grid-2" style="margin-bottom:18px;align-items:start;">
+  <section class="card cockpit-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <h2 class="display" style="margin:0;font-size:20px;">Your Repositories</h2>
       <span class="pill">{{len .MyRepos}}</span>
     </div>
     {{if .MyRepos}}
       <input type="text" data-filter-list="my-repos-list" placeholder="Filter repositories…" aria-label="Filter repositories" style="margin-bottom:10px;font-size:13px;" />
-      <div id="my-repos-list" style="display:flex;flex-direction:column;gap:10px;">
+      <div id="my-repos-list" class="cockpit-scroll">
         {{range .MyRepos}}
-          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}}" style="display:flex;justify-content:space-between;align-items:center;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
-            <div>
+          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}} {{.Visibility}} {{.StorageMode}}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+            <div style="min-width:0;">
               <div class="mono" style="font-weight:700;font-size:14px;">{{.OwnerHandle}}/{{.Name}}</div>
               {{if .Description}}<div class="muted" style="font-size:12.5px;margin-top:2px;">{{.Description}}</div>{{end}}
             </div>
@@ -38,6 +38,7 @@
           </a>
         {{end}}
       </div>
+      <p id="my-repos-list-empty" class="muted" style="font-size:13px;margin:8px 0 0;" hidden>No repositories match your filter.</p>
     {{else}}
       <p class="muted" style="font-size:13.5px;">No repositories yet. Create a managed R2 repo or connect an existing S3/R2/GCS bucket.</p>
       <a href="/new" class="btn btn-accent btn-sm">Create your first repo →</a>
@@ -52,15 +53,16 @@
     {{end}}
   </section>
 
-  <section class="card">
+  <section class="card cockpit-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <h2 class="display" style="margin:0;font-size:20px;">Open Pull Requests</h2>
       <span class="pill">{{len .OpenPRs}}</span>
     </div>
     {{if .OpenPRs}}
-      <div style="display:flex;flex-direction:column;gap:10px;">
+      <input type="text" data-filter-list="open-prs-list" placeholder="Filter pull requests…" aria-label="Filter pull requests" style="margin-bottom:10px;font-size:13px;" />
+      <div id="open-prs-list" class="cockpit-scroll">
         {{range .OpenPRs}}
-          <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+          <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" data-filter-item data-filter-text="{{.RepoOwner}}/{{.RepoName}} #{{.Number}} {{.Title}} {{.HeadBranch}} {{.BaseBranch}} @{{.AuthorHandle}} {{if eq .AuthorID $.User.ID}}yours{{else}}review{{end}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
             <div style="min-width:0;">
               <div class="mono" style="font-weight:700;font-size:13px;">{{.RepoOwner}}/{{.RepoName}} #{{.Number}}</div>
               <div style="font-weight:600;font-size:13.5px;margin-top:2px;">{{.Title}}</div>
@@ -76,6 +78,7 @@
           </a>
         {{end}}
       </div>
+      <p id="open-prs-list-empty" class="muted" style="font-size:13px;margin:8px 0 0;" hidden>No pull requests match your filter.</p>
     {{else}}
       <p class="muted" style="font-size:13.5px;margin:0;">No open pull requests right now.</p>
     {{end}}
