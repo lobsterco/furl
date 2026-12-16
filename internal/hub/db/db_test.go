@@ -116,3 +116,72 @@ func TestPurgeExpiredRecords(t *testing.T) {
 		t.Fatalf("second PurgeExpiredRecords deleted = %d, want 0", deleted)
 	}
 }
+
+func TestRenameRepo(t *testing.T) {
+	st := db.OpenTestDB(t)
+	ctx := context.Background()
+
+	owner, err := st.CreateUser(ctx, db.CreateUserParams{
+		Handle:       "renamer",
+		Email:        "renamer@example.com",
+		PasswordHash: "argon2id$dummy",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	repo, err := st.CreateRepo(ctx, db.Repo{
+		OwnerID:     owner.ID,
+		Name:        "old-name",
+		Visibility:  "private",
+		StorageMode: "managed",
+	})
+	if err != nil {
+		t.Fatalf("CreateRepo old-name: %v", err)
+	}
+	if _, err := st.CreateRepo(ctx, db.Repo{
+		OwnerID:     owner.ID,
+		Name:        "taken-name",
+		Visibility:  "private",
+		StorageMode: "managed",
+	}); err != nil {
+		t.Fatalf("CreateRepo taken-name: %v", err)
+	}
+
+	// Valid rename updates the row and keeps the same ID/storage coordinates.
+	if err := st.RenameRepo(ctx, repo.ID, "new-name"); err != nil {
+		t.Fatalf("RenameRepo success: %v", err)
+	}
+	reloaded, err := st.GetRepoByID(ctx, repo.ID)
+	if err != nil {
+		t.Fatalf("GetRepoByID after rename: %v", err)
+	}
+	if reloaded.Name != "new-name" || reloaded.StoragePrefix != repo.StoragePrefix {
+		t.Fatalf("renamed repo = %+v, want name=new-name prefix=%q", reloaded, repo.StoragePrefix)
+	}
+	if _, err := st.GetRepoByOwnerName(ctx, owner.Handle, "new-name"); err != nil {
+		t.Fatalf("GetRepoByOwnerName(new-name): %v", err)
+	}
+	if _, err := st.GetRepoByOwnerName(ctx, owner.Handle, "old-name"); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("GetRepoByOwnerName(old-name) = %v, want ErrNotFound", err)
+	}
+
+	// Case-insensitive collision under the same owner returns ErrConflict.
+	if err := st.RenameRepo(ctx, repo.ID, "TAKEN-NAME"); !errors.Is(err, db.ErrConflict) {
+		t.Fatalf("RenameRepo(conflict) = %v, want ErrConflict", err)
+	}
+	if still, err := st.GetRepoByID(ctx, repo.ID); err != nil || still.Name != "new-name" {
+		t.Fatalf("repo after conflict = (%+v, %v), want unchanged name new-name", still, err)
+	}
+
+	// Invalid names are rejected before touching the database.
+	for _, bad := range []string{"", "bad name", "..", "-leading", "foo/bar"} {
+		if err := st.RenameRepo(ctx, repo.ID, bad); !errors.Is(err, db.ErrInvalidInput) {
+			t.Fatalf("RenameRepo(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+	}
+
+	// Unknown repo id returns ErrNotFound.
+	if err := st.RenameRepo(ctx, "rep_missing", "whatever"); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("RenameRepo(missing) = %v, want ErrNotFound", err)
+	}
+}

@@ -42,6 +42,8 @@ func cmdHub(args []string) error {
 		return cmdPr(rest)
 	case "repo":
 		return cmdHubRepo(rest)
+	case "branch":
+		return cmdHubBranch(rest)
 	case "key":
 		return cmdHubKey(rest)
 	case "status":
@@ -54,7 +56,7 @@ func cmdHub(args []string) error {
 		return cmdHubMirror(rest)
 	default:
 		printCommandHelpTo(os.Stderr, "hub")
-		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, key, status, diff, ci, or mirror)", sub)
+		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, branch, key, status, diff, ci, or mirror)", sub)
 	}
 }
 
@@ -150,9 +152,13 @@ func cmdHubRepo(args []string) error {
 		return cmdHubRepoCreate(rest)
 	case "view", "show", "get":
 		return cmdHubRepoView(rest)
+	case "rename":
+		return cmdHubRepoRename(rest)
+	case "rm", "remove", "delete":
+		return cmdHubRepoRM(rest)
 	default:
 		printCommandHelpTo(os.Stderr, "hub repo")
-		return fmt.Errorf("unknown hub repo subcommand %q (expected ls, create, or view)", sub)
+		return fmt.Errorf("unknown hub repo subcommand %q (expected ls, create, view, rename, or rm)", sub)
 	}
 }
 
@@ -347,6 +353,325 @@ func cmdHubRepoView(args []string) error {
 	if strings.TrimSpace(out.Description) != "" {
 		fmt.Printf("description: %s\n", strings.TrimSpace(out.Description))
 	}
+	return nil
+}
+
+func pickHubFlag(hub, host string) string {
+	if v := strings.TrimSpace(hub); v != "" {
+		return v
+	}
+	return strings.TrimSpace(host)
+}
+
+func escapeHubPathSegments(raw string) string {
+	parts := strings.Split(raw, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
+}
+
+// resolveHubTargetClient resolves the Hub API client, owner, and repository for
+// repo/branch lifecycle commands. --repo targets an explicit owner/repo; when
+// omitted, the current repository's configured Hub remote (optionally selected
+// with --remote) provides the target. --hub overrides the Hub base URL.
+func resolveHubTargetClient(repoFlag, remoteFlag, hubHost string) (*hubAPIClient, string, string, func(), error) {
+	if raw := strings.TrimSpace(repoFlag); raw != "" {
+		owner, repoName, err := parseHubOwnerRepo(raw)
+		if err != nil {
+			return nil, "", "", nil, err
+		}
+		client, err := newHubAPIClient(hubHost)
+		if err != nil {
+			return nil, "", "", nil, err
+		}
+		return client, owner, repoName, nil, nil
+	}
+	r, err := open()
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	cleanup := func() { _ = r.Close() }
+	pc, err := resolvePRClient(r, remoteFlag)
+	if err != nil {
+		cleanup()
+		return nil, "", "", nil, err
+	}
+	client := &hubAPIClient{baseURL: pc.baseURL, token: pc.token, http: pc.http, ctx: pc.ctx}
+	if strings.TrimSpace(hubHost) != "" {
+		hc, herr := newHubAPIClient(hubHost)
+		if herr != nil {
+			cleanup()
+			return nil, "", "", nil, herr
+		}
+		client = hc
+	}
+	return client, pc.owner, pc.repo, cleanup, nil
+}
+
+func cmdHubRepoRename(args []string) error {
+	fs := newFlagSet("hub repo rename")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	hostFlag := fs.String("host", "", "alias for --hub")
+	repoFlag := fs.String("repo", "", "target repository as <owner/repo> (default: configured Hub remote)")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("hub repo rename requires <new-name>")
+	}
+	newName := strings.TrimSpace(pos[0])
+	if newName == "" {
+		return fmt.Errorf("hub repo rename requires a non-empty <new-name>")
+	}
+	client, owner, repoName, cleanup, err := resolveHubTargetClient(*repoFlag, *remote, pickHubFlag(*hubFlag, *hostFlag))
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	data, err := client.do(http.MethodPatch, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName), map[string]string{
+		"name": newName,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		Owner string `json:"owner"`
+		Name  string `json:"name"`
+	}
+	_ = json.Unmarshal(data, &out)
+	if out.Owner == "" {
+		out.Owner = owner
+	}
+	if out.Name == "" {
+		out.Name = newName
+	}
+	fmt.Printf("renamed repository %s/%s -> %s/%s\n", owner, repoName, out.Owner, out.Name)
+	return nil
+}
+
+func cmdHubRepoRM(args []string) error {
+	fs := newFlagSet("hub repo rm")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "confirm repository deletion")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	hostFlag := fs.String("host", "", "alias for --hub")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("hub repo rm requires <owner/repo>")
+	}
+	owner, repoName, err := parseHubOwnerRepo(pos[0])
+	if err != nil {
+		return fmt.Errorf("hub repo rm: %w", err)
+	}
+	if !yes {
+		return fmt.Errorf("hub repo rm requires --yes (or -y) to confirm deleting %s/%s", owner, repoName)
+	}
+	client, err := newHubAPIClient(pickHubFlag(*hubFlag, *hostFlag))
+	if err != nil {
+		return err
+	}
+	data, err := client.do(http.MethodDelete, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName), nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	fmt.Printf("deleted repository %s/%s\n", owner, repoName)
+	return nil
+}
+
+func cmdHubBranch(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 && !isHelpArg(args[1]) {
+			return cmdHubBranch([]string{args[1], "--help"})
+		}
+		printCommandHelpTo(os.Stdout, "hub branch")
+		return nil
+	}
+	if len(args) == 0 {
+		printCommandHelpTo(os.Stdout, "hub branch")
+		return nil
+	}
+	if strings.HasPrefix(args[0], "-") {
+		return cmdHubBranchLS(args)
+	}
+	sub, rest := args[0], normalizeSubcommandHelp(args[1:])
+	switch sub {
+	case "ls", "list":
+		return cmdHubBranchLS(rest)
+	case "create", "new", "add":
+		return cmdHubBranchCreate(rest)
+	case "rm", "remove", "delete":
+		return cmdHubBranchRM(rest)
+	default:
+		printCommandHelpTo(os.Stderr, "hub branch")
+		return fmt.Errorf("unknown hub branch subcommand %q (expected ls, create, or rm)", sub)
+	}
+}
+
+type hubBranchRecord struct {
+	Name      string    `json:"name"`
+	Snapshot  string    `json:"snapshot"`
+	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedBy string    `json:"updated_by"`
+	Default   bool      `json:"default"`
+	Protected bool      `json:"protected"`
+}
+
+func cmdHubBranchLS(args []string) error {
+	fs := newFlagSet("hub branch ls")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	hostFlag := fs.String("host", "", "alias for --hub")
+	repoFlag := fs.String("repo", "", "target repository as <owner/repo> (default: configured Hub remote)")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("hub branch ls takes no positional arguments (got %q)", pos[0])
+	}
+	client, owner, repoName, cleanup, err := resolveHubTargetClient(*repoFlag, *remote, pickHubFlag(*hubFlag, *hostFlag))
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	data, err := client.do(http.MethodGet, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName)+"/branches", nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out struct {
+		DefaultBranch string            `json:"default_branch"`
+		Branches      []hubBranchRecord `json:"branches"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if len(out.Branches) == 0 {
+		fmt.Println("no branches")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "BRANCH\tSNAPSHOT\tUPDATED_AT\tUPDATED_BY\tFLAGS")
+	for _, b := range out.Branches {
+		updated := ""
+		if !b.UpdatedAt.IsZero() {
+			updated = b.UpdatedAt.UTC().Format(time.RFC3339)
+		}
+		var flags []string
+		if b.Default {
+			flags = append(flags, "default")
+		}
+		if b.Protected {
+			flags = append(flags, "protected")
+		}
+		flagText := strings.Join(flags, ",")
+		if flagText == "" {
+			flagText = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", b.Name, b.Snapshot, updated, b.UpdatedBy, flagText)
+	}
+	return tw.Flush()
+}
+
+func cmdHubBranchCreate(args []string) error {
+	fs := newFlagSet("hub branch create")
+	from := fs.String("from", "", "source branch (default: repository default branch)")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	hostFlag := fs.String("host", "", "alias for --hub")
+	repoFlag := fs.String("repo", "", "target repository as <owner/repo> (default: configured Hub remote)")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("hub branch create requires <name>")
+	}
+	name := strings.TrimSpace(pos[0])
+	if name == "" {
+		return fmt.Errorf("hub branch create requires a non-empty <name>")
+	}
+	client, owner, repoName, cleanup, err := resolveHubTargetClient(*repoFlag, *remote, pickHubFlag(*hubFlag, *hostFlag))
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	data, err := client.do(http.MethodPost, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName)+"/branches", map[string]string{
+		"name": name,
+		"from": strings.TrimSpace(*from),
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	var out hubBranchRecord
+	_ = json.Unmarshal(data, &out)
+	if out.Name == "" {
+		out.Name = name
+	}
+	fmt.Printf("created branch %s\n", out.Name)
+	return nil
+}
+
+func cmdHubBranchRM(args []string) error {
+	fs := newFlagSet("hub branch rm")
+	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
+	hostFlag := fs.String("host", "", "alias for --hub")
+	repoFlag := fs.String("repo", "", "target repository as <owner/repo> (default: configured Hub remote)")
+	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("hub branch rm requires <name>")
+	}
+	name := strings.TrimSpace(pos[0])
+	if name == "" {
+		return fmt.Errorf("hub branch rm requires a non-empty <name>")
+	}
+	client, owner, repoName, cleanup, err := resolveHubTargetClient(*repoFlag, *remote, pickHubFlag(*hubFlag, *hostFlag))
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	data, err := client.do(http.MethodDelete, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName)+"/branches/"+escapeHubPathSegments(name), nil)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSONData(data)
+	}
+	fmt.Printf("deleted branch %s\n", name)
 	return nil
 }
 

@@ -1,0 +1,77 @@
+{{define "content"}}
+{{template "repo_header" .}}
+
+{{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
+{{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
+{{if .StorageErr}}<div class="alert alert-err">Storage read error: {{.StorageErr}}</div>{{end}}
+
+<div class="card" style="margin-bottom:20px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+    <h2 class="display" style="margin:0;font-size:22px;">Branches</h2>
+    <span class="pill">{{len .Branches}} branch{{if ne (len .Branches) 1}}es{{end}}</span>
+  </div>
+  <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Create, compare, and clean up branches. Protected branches follow the rules in <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings" style="text-decoration:underline;">Settings</a>.</p>
+
+  {{if .ReadOnlyBYOBS}}
+    <div class="alert alert-err" style="margin-bottom:14px;">Connected BYOBS repositories are read-only from Hub; create or delete branches in the connected store directly.</div>
+  {{else if .CanMutateBranches}}
+    {{if .Branches}}
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/branches/create" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:var(--cream);">
+        <input name="name" type="text" class="mono" placeholder="new-branch" aria-label="New branch name" required />
+        <select name="from" class="mono" style="width:180px;" aria-label="Source branch">
+          {{range .Branches}}<option value="{{.Name}}" {{if eq .Name $.Repo.DefaultBranch}}selected{{end}}>from {{.Name}}</option>{{end}}
+        </select>
+        <button type="submit" class="btn btn-accent btn-sm">Create Branch</button>
+      </form>
+    {{end}}
+  {{end}}
+
+  {{if .Branches}}
+    <table class="tbl">
+      <thead>
+        <tr>
+          <th>Branch</th>
+          <th>Snapshot</th>
+          <th>Updated</th>
+          <th>Author</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Branches}}
+          <tr>
+            <td class="mono" style="font-weight:700;">
+              <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .Name}}" style="text-decoration:underline;">{{.Name}}</a>
+              {{if eq .Name $.Repo.DefaultBranch}}<span class="pill pill-teal">default</span>{{end}}
+              {{if .Protected}}<span class="pill pill-yellow">protected</span>{{end}}
+            </td>
+            <td class="mono muted" style="font-size:12px;">{{.ShortHash}}</td>
+            <td class="muted" style="font-size:12px;white-space:nowrap;">{{if not .UpdatedAt.IsZero}}{{timeAgo .UpdatedAt}}{{else}}—{{end}}</td>
+            <td class="mono muted" style="font-size:12px;">{{if .UpdatedBy}}@{{.UpdatedBy}}{{else}}—{{end}}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <div style="display:inline-flex;gap:6px;justify-content:flex-end;align-items:center;flex-wrap:wrap;">
+                {{if ne .Name $.Repo.DefaultBranch}}
+                  <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/compare/{{pathSegments $.Repo.DefaultBranch}}...{{pathSegments .Name}}" class="btn btn-sm">Compare</a>
+                  <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pulls/new?base={{pathEscape $.Repo.DefaultBranch}}&amp;head={{pathEscape .Name}}" class="btn btn-sm">New PR</a>
+                {{end}}
+                {{if eq .Name $.Repo.DefaultBranch}}
+                  <button type="button" class="btn btn-sm" disabled title="Cannot delete the default branch">Delete</button>
+                {{else if .Protected}}
+                  <button type="button" class="btn btn-sm" disabled title="Protected by a branch rule">Delete</button>
+                {{else if $.CanMutateBranches}}
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/branches/delete" style="margin:0;">
+                    <input type="hidden" name="name" value="{{.Name}}" />
+                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                  </form>
+                {{end}}
+              </div>
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p class="muted" style="font-size:13px;margin:0;">Push your first commit to create branches.</p>
+  {{end}}
+</div>
+{{end}}

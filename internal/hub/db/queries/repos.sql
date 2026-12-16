@@ -87,6 +87,12 @@ UPDATE repos SET last_push_at = now(), updated_at = now() WHERE id = $1;
 -- name: UpdateRepoStats :exec
 UPDATE repos SET logical_bytes = $2, physical_bytes = $3, updated_at = now() WHERE id = $1;
 
+-- name: RenameRepo :execrows
+UPDATE repos
+SET name = $2,
+    updated_at = now()
+WHERE id = $1;
+
 -- name: DeleteRepo :exec
 DELETE FROM repos WHERE id = $1;
 
