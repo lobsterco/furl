@@ -262,9 +262,51 @@ input:focus, select:focus, textarea:focus { outline: none; box-shadow: 0 0 0 3px
   overscroll-behavior: contain;
 }
 .cockpit-scroll > a { flex-shrink: 0; }
+.cockpit-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
 .cockpit-tabs { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.cockpit-tab { cursor: pointer; background: var(--surface); color: var(--navy); transition: background 0.12s ease; }
-.cockpit-tab.is-active { background: var(--yellow); color: #14213D; }
+.cockpit-tab {
+  cursor: pointer;
+  background: var(--surface);
+  color: var(--ink);
+  transition: background 0.12s ease, transform 0.1s ease;
+}
+.cockpit-tab:hover { background: var(--bg-subtle); }
+.cockpit-tab.is-active,
+.cockpit-tab.pill-yellow {
+  background: var(--yellow);
+  color: #14213D;
+  box-shadow: 2px 2px 0 var(--shadow);
+}
+.cockpit-selects { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.cockpit-select {
+  width: auto !important;
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  font-weight: 600;
+  border-radius: 8px !important;
+  border-width: 1.5px !important;
+  cursor: pointer;
+  max-width: 185px;
+}
+.cockpit-clear {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  padding: 2px 6px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  text-decoration: underline;
+}
+.cockpit-clear:hover { color: var(--ink); }
 table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.tbl th, table.tbl td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border-soft); }
 table.tbl th { background: var(--surface-alt); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-family: "JetBrains Mono", monospace; }

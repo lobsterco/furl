@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -757,7 +758,22 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		myRepos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 		starredRepos, _ := s.db.ListStarredRepos(r.Context(), u.ID)
-		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 20)
+		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 50)
+		prRepoSet := make(map[string]struct{}, len(openPRs))
+		reviewCount, yoursCount := 0, 0
+		for _, pr := range openPRs {
+			prRepoSet[pr.RepoOwner+"/"+pr.RepoName] = struct{}{}
+			if pr.AuthorID == u.ID {
+				yoursCount++
+			} else {
+				reviewCount++
+			}
+		}
+		openPRRepos := make([]string, 0, len(prRepoSet))
+		for name := range prRepoSet {
+			openPRRepos = append(openPRRepos, name)
+		}
+		slices.Sort(openPRRepos)
 		s.render(w, r, "home.html", map[string]any{
 			"Title":         "furl hub",
 			"OGTitle":       "furl hub",
@@ -766,6 +782,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 			"MyRepos":       myRepos,
 			"StarredRepos":  starredRepos,
 			"OpenPRs":       openPRs,
+			"OpenPRRepos":   openPRRepos,
+			"ReviewPRCount": reviewCount,
+			"YoursPRCount":  yoursCount,
 			"InviteOnly":    s.cfg.InviteOnly,
 		})
 		return

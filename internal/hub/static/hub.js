@@ -420,12 +420,30 @@ function copyText(text, btn) {
     var target = document.getElementById(targetID);
     if (!target) return;
     var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-filter-tab-target="' + targetID + '"]'));
-    var activeGroup = target.getAttribute('data-filter-default-group') || 'all';
+    var selects = Array.prototype.slice.call(document.querySelectorAll('[data-filter-select-target="' + targetID + '"]'));
+    var clearBtn = document.querySelector('[data-filter-clear="' + targetID + '"]');
+    var countEl = document.getElementById(targetID + '-count');
+    var defaultGroup = target.getAttribute('data-filter-default-group') || 'all';
+    var activeGroup = defaultGroup;
+
+    function syncTabs() {
+      tabs.forEach(function(b) {
+        var isSel = (b.getAttribute('data-filter-tab') || 'all') === activeGroup;
+        b.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+        b.classList.toggle('is-active', isSel);
+        b.classList.toggle('pill-yellow', isSel);
+      });
+    }
 
     function applyFilter() {
       var q = input.value.trim().toLowerCase();
       var items = target.querySelectorAll('[data-filter-item]');
       var visible = 0;
+      var groupTotal = 0;
+      var anySelectActive = false;
+      for (var s = 0; s < selects.length; s++) {
+        if (selects[s].value !== '') anySelectActive = true;
+      }
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
         if (item.dataset.filterDisplay === undefined) {
@@ -433,11 +451,29 @@ function copyText(text, btn) {
         }
         var group = item.getAttribute('data-filter-group') || '';
         var groupMatch = activeGroup === 'all' || group === activeGroup;
+        if (groupMatch) groupTotal++;
+        var selectMatch = true;
+        for (var j = 0; j < selects.length; j++) {
+          var sel = selects[j];
+          var val = sel.value;
+          if (!val) continue;
+          var attr = sel.getAttribute('data-filter-select-attr') || '';
+          if ((item.getAttribute('data-filter-' + attr) || '') !== val) {
+            selectMatch = false;
+            break;
+          }
+        }
         var text = (item.getAttribute('data-filter-text') || item.textContent || '').toLowerCase();
         var textMatch = !q || text.indexOf(q) !== -1;
-        var match = groupMatch && textMatch;
+        var match = groupMatch && selectMatch && textMatch;
         item.style.display = match ? item.dataset.filterDisplay : 'none';
         if (match) visible++;
+      }
+      if (countEl) {
+        countEl.textContent = (q || anySelectActive) ? (visible + ' / ' + groupTotal) : String(groupTotal);
+      }
+      if (clearBtn) {
+        clearBtn.hidden = !(q || anySelectActive || activeGroup !== defaultGroup);
       }
       var empty = document.getElementById(targetID + '-empty');
       if (empty) empty.hidden = visible > 0 || items.length === 0;
@@ -446,16 +482,27 @@ function copyText(text, btn) {
     tabs.forEach(function(btn) {
       btn.addEventListener('click', function() {
         activeGroup = btn.getAttribute('data-filter-tab') || 'all';
-        tabs.forEach(function(b) {
-          var isSel = b === btn;
-          b.setAttribute('aria-pressed', isSel ? 'true' : 'false');
-          b.classList.toggle('is-active', isSel);
-        });
+        syncTabs();
         applyFilter();
       });
     });
 
+    selects.forEach(function(sel) {
+      sel.addEventListener('change', applyFilter);
+    });
+
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function() {
+        input.value = '';
+        activeGroup = defaultGroup;
+        selects.forEach(function(sel) { sel.value = ''; });
+        syncTabs();
+        applyFilter();
+      });
+    }
+
     input.addEventListener('input', applyFilter);
+    syncTabs();
     applyFilter();
   });
 })();
