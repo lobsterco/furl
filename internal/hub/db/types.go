@@ -238,6 +238,30 @@ type PullRequest struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
+// DashboardPullRequest is an open pull request enriched with its repository
+// coordinates for the signed-in cockpit at /.
+type DashboardPullRequest struct {
+	ID             string     `json:"id"`
+	RepoID         string     `json:"repo_id"`
+	RepoOwner      string     `json:"repo_owner"`
+	RepoName       string     `json:"repo_name"`
+	Number         int        `json:"number"`
+	Title          string     `json:"title"`
+	Body           string     `json:"body"`
+	AuthorID       string     `json:"author_id,omitempty"`
+	AuthorHandle   string     `json:"author"`
+	HeadBranch     string     `json:"head_branch"`
+	BaseBranch     string     `json:"base_branch"`
+	HeadSnapshot   string     `json:"head_snapshot"`
+	BaseSnapshot   string     `json:"base_snapshot"`
+	State          string     `json:"state"` // "open" | "merged" | "closed"
+	MergedSnapshot string     `json:"merged_snapshot,omitempty"`
+	MergedBy       string     `json:"merged_by,omitempty"`
+	MergedAt       *time.Time `json:"merged_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
 type PRComment struct {
 	ID           string    `json:"id"`
 	PRID         string    `json:"pr_id"`

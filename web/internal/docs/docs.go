@@ -44,11 +44,14 @@ func All() []Page {
 			Sections: []Section{
 				{
 					Heading: "1. Install the static binary",
-					Body:    "furl ships as one zero-CGo Go binary with no runtime dependencies. Learn more at https://furl.sh and https://hub.furl.sh.",
+					Body:    "furl ships as one zero-CGo Go binary with no runtime dependencies. Install with the script or Go, and self-update later with furl update. Learn more at https://furl.sh and https://hub.furl.sh.",
 					Lang:    "sh",
 					Code: `curl -fsSL https://furl.sh/install.sh | sh
 # or with Go 1.27+:
-GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest`,
+GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/furl@latest
+
+# keep the installed binary up to date:
+furl update`,
 				},
 				{
 					Heading: "2. 10-second local quickstart (no cloud credentials)",
@@ -107,14 +110,17 @@ furl commit -S "signed snapshot"`,
 				},
 				{
 					Heading: "5. furl Hub (hub.furl.sh) & furl diff --share",
-					Body:    "hub.furl.sh is an optional collaboration control plane: host repos on Hub-managed zero-egress R2 with direct-to-blob presigned transfers, or connect an existing S3 / R2 / GCS bucket as BYOBS. Pull requests render the same 14 built-in semantic diff adapters as furl diff, and furl diff --share uploads a zero-signup visual diff link to hub.furl.sh/d/<id> with no account required (--ttl accepts 1h-30d). Use furl login to authenticate, furl hub for login/logout/whoami/pr, and furl pr as the PR shortcut.",
+					Body:    "hub.furl.sh is an optional collaboration control plane: host repos on Hub-managed zero-egress R2 with direct-to-blob presigned transfers, or connect an existing S3 / R2 / GCS bucket as BYOBS. Pull requests render the same 14 built-in semantic diff adapters as furl diff, and furl diff --share uploads a zero-signup visual diff link to hub.furl.sh/d/<id> with no account required (--ttl accepts 1h-30d). Authenticate with furl hub login, manage PRs with furl hub pr, and configure CI or GitHub mirroring with furl hub ci setup and furl hub mirror setup. Top-level furl login and furl pr remain compatibility aliases.",
 					Lang:    "sh",
-					Code: `furl login                                   # device-code flow (or --token / --username)
+					Code: `furl hub login                               # device-code flow (or --token / --username)
 furl hub whoami
-furl pr ls
-furl pr create --title "Tune LR" --head exp-lr --base main
-furl pr view 1
-furl pr merge 1 --delete-branch -y
+furl hub pr ls
+furl hub pr create --title "Tune LR" --head exp-lr --base main
+furl hub pr view 1
+furl hub pr merge 1 --delete-branch -y
+
+furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404
+furl hub mirror setup --github owner/repo
 
 furl diff main exp-lr --share                # zero-signup link: https://hub.furl.sh/d/<id>
 furl diff main exp-lr --share --ttl 7d --json`,
@@ -216,7 +222,7 @@ furl init s3://my-bucket/project --endpoint http://127.0.0.1:9000 --path-style`,
 			Sections: []Section{
 				{
 					Heading: "Define versioned views in .furl/views/",
-					Body:    "If .furl/views/default.view exists, clone, branch fork, and furl cd apply it automatically unless --full or --view is passed.",
+					Body:    "If .furl/views/default.view exists, clone, furl branch new (alias fork), and furl cd apply it automatically unless --full or --view is passed.",
 					Lang:    "text",
 					Code: `# .furl/views/default.view
 src/**

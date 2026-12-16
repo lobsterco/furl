@@ -765,6 +765,104 @@ func (q *Queries) RenameRepo(ctx context.Context, arg RenameRepoParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const searchPublicRepos = `-- name: SearchPublicRepos :many
+SELECT r.id, r.owner_id, u.handle AS owner_handle, r.name, r.description, r.visibility,
+       r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
+       r.default_branch, r.webhook_url, r.webhook_secret, r.star_count, r.logical_bytes, r.physical_bytes,
+       r.last_push_at, r.created_at, r.updated_at
+FROM repos r
+JOIN users u ON u.id = r.owner_id
+WHERE r.visibility = 'public'
+  AND (
+    (u.handle || '/' || r.name) ILIKE $1::text ESCAPE '\'
+    OR r.description ILIKE $1::text ESCAPE '\'
+  )
+  AND ($2::text <> 'active' OR r.last_push_at IS NOT NULL)
+ORDER BY
+  CASE WHEN $2::text = 'active' THEN r.last_push_at END DESC NULLS LAST,
+  r.star_count DESC,
+  CASE WHEN $2::text = 'active' THEN r.name END ASC NULLS LAST,
+  CASE WHEN $2::text <> 'active' THEN r.last_push_at END DESC NULLS LAST,
+  CASE WHEN $2::text <> 'active' THEN r.updated_at END DESC NULLS LAST
+LIMIT $4 OFFSET $3
+`
+
+type SearchPublicReposParams struct {
+	Q      string `json:"q"`
+	SortBy string `json:"sort_by"`
+	Off    int32  `json:"off"`
+	Lim    int32  `json:"lim"`
+}
+
+type SearchPublicReposRow struct {
+	ID               string             `json:"id"`
+	OwnerID          string             `json:"owner_id"`
+	OwnerHandle      string             `json:"owner_handle"`
+	Name             string             `json:"name"`
+	Description      string             `json:"description"`
+	Visibility       string             `json:"visibility"`
+	StorageMode      string             `json:"storage_mode"`
+	StoragePrefix    string             `json:"storage_prefix"`
+	StorageUri       string             `json:"storage_uri"`
+	StorageEndpoint  string             `json:"storage_endpoint"`
+	StoragePathStyle bool               `json:"storage_path_style"`
+	DefaultBranch    string             `json:"default_branch"`
+	WebhookUrl       string             `json:"webhook_url"`
+	WebhookSecret    string             `json:"webhook_secret"`
+	StarCount        int32              `json:"star_count"`
+	LogicalBytes     int64              `json:"logical_bytes"`
+	PhysicalBytes    int64              `json:"physical_bytes"`
+	LastPushAt       pgtype.Timestamptz `json:"last_push_at"`
+	CreatedAt        time.Time          `json:"created_at"`
+	UpdatedAt        time.Time          `json:"updated_at"`
+}
+
+func (q *Queries) SearchPublicRepos(ctx context.Context, arg SearchPublicReposParams) ([]SearchPublicReposRow, error) {
+	rows, err := q.db.Query(ctx, searchPublicRepos,
+		arg.Q,
+		arg.SortBy,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SearchPublicReposRow{}
+	for rows.Next() {
+		var i SearchPublicReposRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OwnerID,
+			&i.OwnerHandle,
+			&i.Name,
+			&i.Description,
+			&i.Visibility,
+			&i.StorageMode,
+			&i.StoragePrefix,
+			&i.StorageUri,
+			&i.StorageEndpoint,
+			&i.StoragePathStyle,
+			&i.DefaultBranch,
+			&i.WebhookUrl,
+			&i.WebhookSecret,
+			&i.StarCount,
+			&i.LogicalBytes,
+			&i.PhysicalBytes,
+			&i.LastPushAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const touchRepoPush = `-- name: TouchRepoPush :exec
 UPDATE repos SET last_push_at = now(), updated_at = now() WHERE id = $1
 `

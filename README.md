@@ -34,6 +34,8 @@ GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install github.com/lobsterco/furl/cmd/
 GOBIN="$HOME/.local/bin" CGO_ENABLED=0 mise exec -- go install ./cmd/furl
 ```
 
+Keep an installed binary up to date with `furl update` (or `furl update --check`).
+
 Optional shell integration for `furl cd <branch>` (add to `~/.zshrc`, `~/.bashrc`, or Fish config):
 
 ```sh
@@ -105,19 +107,23 @@ furl watch --json                              # poll watermarked push events
 - **BYOBS:** Connect an existing S3, R2, or GCS bucket (read-only on Hub) and browse commits, manifests, and semantic diffs without moving data.
 - **Semantic PRs:** Pull requests render all 14 built-in semantic diff adapters, with inline comments and manifest-only 3-way merges that copy zero pack bytes.
 - **Zero-signup diff shares:** `furl diff --share` uploads a standalone visual diff and prints an expiring `https://hub.furl.sh/d/<id>` link — no account required (`--ttl` accepts 1h–30d, default 30d).
-- **CLI auth & PR workflow:** `furl login` (or `furl hub login`), `furl hub` for `login|logout|whoami|pr`, and `furl pr` as the top-level PR shortcut.
+- **CLI auth & PR workflow:** `furl hub login|logout|whoami|pr|repo|key|ci|mirror`; top-level `furl login` and `furl pr` remain compatibility aliases.
 
 ```sh
-furl login                                      # device-code flow (or --token / --username)
+furl hub login                                  # device-code flow (or --token / --username)
 furl clone https://hub.furl.sh/org/project && cd project   # Hub remote; data plane goes direct to blob storage
 furl branch new exp-1 --here
 # edit files...
 furl commit "tune lr" && furl push
-furl pr create --title "Tune LR" --head exp-1 --base main
-furl pr view 1
-furl pr merge 1 -y
+furl hub pr create --title "Tune LR" --head exp-1 --base main
+furl hub pr view 1
+furl hub pr merge 1 -y
 
-furl hub whoami                                 # or: furl hub pr ls, furl pr ls
+furl hub whoami                                 # or: furl hub pr ls
+furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404
+furl hub mirror setup --github owner/repo
+furl tag create v1.0                            # tag releases (tags push/pull automatically)
+furl cat README.md --ref v1.0                   # print a file from any snapshot
 furl diff main exp-1 --share --ttl 7d           # prints https://hub.furl.sh/d/<id>
 ```
 

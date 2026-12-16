@@ -393,6 +393,49 @@ function copyText(text, btn) {
   });
 }
 (function() {
+  document.addEventListener('click', function(e) {
+    var closeBtn = e.target && e.target.closest ? e.target.closest('[data-modal-close]') : null;
+    if (closeBtn) {
+      var dlg = document.getElementById(closeBtn.getAttribute('data-modal-close') || '');
+      if (dlg && dlg.close) dlg.close('cancel');
+      return;
+    }
+    if (e.target && e.target.getAttribute) {
+      var backdropID = e.target.getAttribute('data-modal-backdrop-close');
+      if (backdropID && e.target.id === backdropID) {
+        var backdropDlg = document.getElementById(backdropID);
+        if (backdropDlg && backdropDlg.close) backdropDlg.close('cancel');
+        return;
+      }
+    }
+    var btn = e.target && e.target.closest ? e.target.closest('[data-copy]') : null;
+    if (!btn) return;
+    var text = btn.getAttribute('data-copy') || '';
+    if (text) copyText(text, btn);
+  });
+})();
+(function() {
+  document.querySelectorAll('[data-filter-list]').forEach(function(input) {
+    var targetID = input.getAttribute('data-filter-list') || '';
+    var target = document.getElementById(targetID);
+    if (!target) return;
+    input.addEventListener('input', function() {
+      var q = input.value.trim().toLowerCase();
+      var items = target.querySelectorAll('[data-filter-item]');
+      var visible = 0;
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        var text = (item.getAttribute('data-filter-text') || item.textContent || '').toLowerCase();
+        var match = !q || text.indexOf(q) !== -1;
+        item.style.display = match ? '' : 'none';
+        if (match) visible++;
+      }
+      var empty = document.getElementById(targetID + '-empty');
+      if (empty) empty.hidden = visible > 0 || items.length === 0;
+    });
+  });
+})();
+(function() {
   if (!window.history || !window.history.replaceState) return;
   var u = new URL(window.location.href);
   if (u.searchParams.has('msg') || u.searchParams.has('err')) {

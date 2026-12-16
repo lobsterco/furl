@@ -232,6 +232,7 @@ func New(cfg Config) (*Server, error) {
 
 	pageFiles := []string{
 		"home.html",
+		"explore.html",
 		"login.html",
 		"register.html",
 		"verify_email.html",
@@ -257,7 +258,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	pages := make(map[string]*template.Template, len(pageFiles))
 	for _, pf := range pageFiles {
-		files := []string{"templates/layout.html", "templates/repo_header.html", "templates/" + pf}
+		files := []string{"templates/layout.html", "templates/repo_header.html", "templates/explore_directory.html", "templates/" + pf}
 		if pf == "pull_detail.html" || pf == "pull_file.html" {
 			files = append(files, "templates/diff_text_table.html")
 		}
@@ -533,6 +534,7 @@ func (s *Server) routes() {
 	// Web UI — Dashboard, Tokens, Invites, Repo creation
 	s.mux.HandleFunc("POST /markdown/preview", s.handleMarkdownPreview)
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
+	s.mux.HandleFunc("GET /explore", s.handleExplore)
 	s.mux.HandleFunc("GET /new", s.handleNewRepoPage)
 	s.mux.HandleFunc("POST /new", s.handleNewRepoSubmit)
 	s.mux.HandleFunc("GET /settings/tokens", s.handleTokensPage)
@@ -659,6 +661,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 		}
 	}
 	data["BaseURL"] = s.baseURL(r)
+	if _, ok := data["PrivateAlpha"]; !ok {
+		data["PrivateAlpha"] = s.cfg.PrivateAlpha
+	}
 	t, ok := s.templates[page]
 	if !ok {
 		http.Error(w, "template missing", http.StatusInternalServerError)
@@ -674,29 +679,116 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 	_, _ = buf.WriteTo(w)
 }
 
+const explorePageSize = 25
+
+// parseExploreParams reads ?q=, ?sort= and ?page= from the request, defaulting
+// to Most Starred and page 1.
+func parseExploreParams(r *http.Request) (q, sortBy string, page int) {
+	q = strings.TrimSpace(r.URL.Query().Get("q"))
+	sortBy = "stars"
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("sort")), "active") {
+		sortBy = "active"
+	}
+	page = 1
+	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 1 {
+			page = n
+		}
+	}
+	return q, sortBy, page
+}
+
+func exploreURL(action, q, sortBy string, page int) string {
+	v := url.Values{}
+	if q != "" {
+		v.Set("q", q)
+	}
+	if sortBy == "active" {
+		v.Set("sort", "active")
+	}
+	if page > 1 {
+		v.Set("page", strconv.Itoa(page))
+	}
+	if enc := v.Encode(); enc != "" {
+		return action + "?" + enc
+	}
+	return action
+}
+
+func (s *Server) exploreDirectoryData(action, q, sortBy string, page int, repos []db.Repo, hasNext bool) map[string]any {
+	return map[string]any{
+		"SearchAction":  action,
+		"Query":         q,
+		"SortBy":        sortBy,
+		"Page":          page,
+		"HasPrev":       page > 1,
+		"HasNext":       hasNext,
+		"PrevURL":       exploreURL(action, q, sortBy, page-1),
+		"NextURL":       exploreURL(action, q, sortBy, page+1),
+		"SortStarsURL":  exploreURL(action, q, "stars", 1),
+		"SortActiveURL": exploreURL(action, q, "active", 1),
+		"PublicRepos":   repos,
+	}
+}
+
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	u := userFromContext(r.Context())
 	if s.cfg.PrivateAlpha && u == nil {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	var myRepos, starredRepos, publicRepos []db.Repo
-	if u != nil {
-		myRepos, _ = s.db.ListReposForUser(r.Context(), u.ID)
-		starredRepos, _ = s.db.ListStarredRepos(r.Context(), u.ID)
-	}
-	publicRepos, _ = s.db.ListPublicRepos(r.Context(), 30)
 	base := s.baseURL(r)
-	s.render(w, r, "home.html", map[string]any{
+	if u != nil {
+		myRepos, _ := s.db.ListReposForUser(r.Context(), u.ID)
+		starredRepos, _ := s.db.ListStarredRepos(r.Context(), u.ID)
+		openPRs, _ := s.db.ListOpenPullRequestsForUser(r.Context(), u.ID, 20)
+		s.render(w, r, "home.html", map[string]any{
+			"Title":         "furl hub",
+			"OGTitle":       "furl hub",
+			"OGDescription": "Blob-native version control for code, datasets, and ML workspaces.",
+			"OGImage":       base + "/og/home.png",
+			"MyRepos":       myRepos,
+			"StarredRepos":  starredRepos,
+			"OpenPRs":       openPRs,
+			"InviteOnly":    s.cfg.InviteOnly,
+		})
+		return
+	}
+	q, sortBy, page := parseExploreParams(r)
+	publicRepos, hasNext, _ := s.db.SearchPublicRepos(r.Context(), q, sortBy, explorePageSize, (page-1)*explorePageSize)
+	data := map[string]any{
 		"Title":         "furl hub",
 		"OGTitle":       "furl hub",
 		"OGDescription": "Blob-native version control for code, datasets, and ML workspaces.",
 		"OGImage":       base + "/og/home.png",
-		"MyRepos":       myRepos,
-		"StarredRepos":  starredRepos,
-		"PublicRepos":   publicRepos,
 		"InviteOnly":    s.cfg.InviteOnly,
-	})
+	}
+	for k, v := range s.exploreDirectoryData("/", q, sortBy, page, publicRepos, hasNext) {
+		data[k] = v
+	}
+	s.render(w, r, "home.html", data)
+}
+
+func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
+	u := userFromContext(r.Context())
+	if s.cfg.PrivateAlpha && u == nil {
+		http.Redirect(w, r, "/login?next=/explore", http.StatusSeeOther)
+		return
+	}
+	q, sortBy, page := parseExploreParams(r)
+	publicRepos, hasNext, _ := s.db.SearchPublicRepos(r.Context(), q, sortBy, explorePageSize, (page-1)*explorePageSize)
+	base := s.baseURL(r)
+	data := map[string]any{
+		"Title":         "Explore · furl hub",
+		"OGTitle":       "Explore · furl hub",
+		"OGDescription": "Browse public furl repositories — code, datasets, and ML workspaces.",
+		"OGImage":       base + "/og/home.png",
+		"InviteOnly":    s.cfg.InviteOnly,
+	}
+	for k, v := range s.exploreDirectoryData("/explore", q, sortBy, page, publicRepos, hasNext) {
+		data[k] = v
+	}
+	s.render(w, r, "explore.html", data)
 }
 
 func (s *Server) handleNewRepoPage(w http.ResponseWriter, r *http.Request) {

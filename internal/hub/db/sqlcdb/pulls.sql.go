@@ -455,6 +455,93 @@ func (q *Queries) ListOpenPullRequestsByHeadSnapshot(ctx context.Context, arg Li
 	return items, nil
 }
 
+const listOpenPullRequestsForUser = `-- name: ListOpenPullRequestsForUser :many
+SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
+       coalesce(u.handle, 'deleted') AS author_handle,
+       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
+       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at,
+       ro.handle AS repo_owner, r.name AS repo_name
+FROM pull_requests p
+JOIN repos r ON r.id = p.repo_id
+JOIN users ro ON ro.id = r.owner_id
+LEFT JOIN users u ON u.id = p.author_id
+WHERE p.state = 'open'
+  AND (
+    r.owner_id = $1::text
+    OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1::text)
+    OR p.author_id = $1::text
+  )
+ORDER BY p.updated_at DESC
+LIMIT $2
+`
+
+type ListOpenPullRequestsForUserParams struct {
+	UserID string `json:"user_id"`
+	Lim    int32  `json:"lim"`
+}
+
+type ListOpenPullRequestsForUserRow struct {
+	ID             string             `json:"id"`
+	RepoID         string             `json:"repo_id"`
+	Number         int32              `json:"number"`
+	Title          string             `json:"title"`
+	Body           string             `json:"body"`
+	AuthorID       *string            `json:"author_id"`
+	AuthorHandle   string             `json:"author_handle"`
+	HeadBranch     string             `json:"head_branch"`
+	BaseBranch     string             `json:"base_branch"`
+	HeadSnapshot   string             `json:"head_snapshot"`
+	BaseSnapshot   string             `json:"base_snapshot"`
+	State          string             `json:"state"`
+	MergedSnapshot string             `json:"merged_snapshot"`
+	MergedBy       *string            `json:"merged_by"`
+	MergedAt       pgtype.Timestamptz `json:"merged_at"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+	RepoOwner      string             `json:"repo_owner"`
+	RepoName       string             `json:"repo_name"`
+}
+
+func (q *Queries) ListOpenPullRequestsForUser(ctx context.Context, arg ListOpenPullRequestsForUserParams) ([]ListOpenPullRequestsForUserRow, error) {
+	rows, err := q.db.Query(ctx, listOpenPullRequestsForUser, arg.UserID, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOpenPullRequestsForUserRow{}
+	for rows.Next() {
+		var i ListOpenPullRequestsForUserRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.Number,
+			&i.Title,
+			&i.Body,
+			&i.AuthorID,
+			&i.AuthorHandle,
+			&i.HeadBranch,
+			&i.BaseBranch,
+			&i.HeadSnapshot,
+			&i.BaseSnapshot,
+			&i.State,
+			&i.MergedSnapshot,
+			&i.MergedBy,
+			&i.MergedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RepoOwner,
+			&i.RepoName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPRComments = `-- name: ListPRComments :many
 SELECT c.id, c.pr_id, c.author_id, coalesce(u.handle, 'deleted') AS author_handle, c.body,
        c.snapshot_hash, c.file_path, c.anchor_kind, c.side, c.line_start, c.line_end, c.quote,

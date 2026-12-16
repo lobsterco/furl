@@ -205,6 +205,8 @@ func TestHomeAndQuickstartGTMContent(t *testing.T) {
 		"https://hub.furl.sh",
 		"Managed R2 or BYOBS",
 		"furl diff main exp-lr --share",
+		"furl hub login",
+		"furl hub pr create",
 	} {
 		if !strings.Contains(homeBody, want) {
 			t.Fatalf("GET / missing %q", want)
@@ -232,9 +234,15 @@ func TestHomeAndQuickstartGTMContent(t *testing.T) {
 		"furl init r2://my-bucket/my-project --encrypt",
 		"furl diff --web",
 		`furl shell-init zsh`,
-		"furl login",
+		"furl update",
+		"furl hub login",
 		"furl hub whoami",
-		"furl pr create",
+		"furl hub pr ls",
+		"furl hub pr create",
+		"furl hub pr view",
+		"furl hub pr merge",
+		"furl hub ci setup",
+		"furl hub mirror setup",
 		"furl diff main exp-lr --share",
 	} {
 		if !strings.Contains(qsBody, want) {

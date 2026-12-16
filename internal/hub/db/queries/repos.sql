@@ -50,6 +50,27 @@ WHERE r.visibility = 'public'
 ORDER BY r.star_count DESC, coalesce(r.last_push_at, r.updated_at) DESC
 LIMIT $1;
 
+-- name: SearchPublicRepos :many
+SELECT r.id, r.owner_id, u.handle AS owner_handle, r.name, r.description, r.visibility,
+       r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
+       r.default_branch, r.webhook_url, r.webhook_secret, r.star_count, r.logical_bytes, r.physical_bytes,
+       r.last_push_at, r.created_at, r.updated_at
+FROM repos r
+JOIN users u ON u.id = r.owner_id
+WHERE r.visibility = 'public'
+  AND (
+    (u.handle || '/' || r.name) ILIKE sqlc.arg(q)::text ESCAPE '\'
+    OR r.description ILIKE sqlc.arg(q)::text ESCAPE '\'
+  )
+  AND (sqlc.arg(sort_by)::text <> 'active' OR r.last_push_at IS NOT NULL)
+ORDER BY
+  CASE WHEN sqlc.arg(sort_by)::text = 'active' THEN r.last_push_at END DESC NULLS LAST,
+  r.star_count DESC,
+  CASE WHEN sqlc.arg(sort_by)::text = 'active' THEN r.name END ASC NULLS LAST,
+  CASE WHEN sqlc.arg(sort_by)::text <> 'active' THEN r.last_push_at END DESC NULLS LAST,
+  CASE WHEN sqlc.arg(sort_by)::text <> 'active' THEN r.updated_at END DESC NULLS LAST
+LIMIT sqlc.arg(lim) OFFSET sqlc.arg(off);
+
 -- name: ListStarredRepos :many
 SELECT r.id, r.owner_id, u.handle AS owner_handle, r.name, r.description, r.visibility,
        r.storage_mode, r.storage_prefix, r.storage_uri, r.storage_endpoint, r.storage_path_style,
