@@ -52,6 +52,8 @@
   --diff-col-add-ink: #0B6E64;
   --diff-col-del-bg: #FFE4E6;
   --diff-col-del-ink: #B92C12;
+  --diff-word-add-bg: #86EFAC;
+  --diff-word-del-bg: #FDA4AF;
   --quote-mod-bg: #FEF3C7;
   --quote-mod-ink: #78350F;
   --quote-mod-ln-bg: #FDE68A;
@@ -116,6 +118,8 @@
   --diff-col-add-ink: #6EE7D8;
   --diff-col-del-bg: #3B1720;
   --diff-col-del-ink: #FCA5A5;
+  --diff-word-add-bg: #1F6F4A;
+  --diff-word-del-bg: #7A2338;
   --quote-mod-bg: #3A2E12;
   --quote-mod-ink: #FDE68A;
   --quote-mod-ln-bg: #4A3A13;
@@ -461,6 +465,30 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
 .diff-code-tbl tr.diff-del td.diff-code-cell { background: var(--diff-del-bg); color: var(--diff-del-ink); }
 .diff-code-tbl tr.diff-del td.diff-ln { background: var(--diff-del-ln-bg); color: var(--diff-del-ln-ink); }
 .diff-code-tbl tr.diff-ctx td.diff-ln { background: var(--bg); color: var(--ink-faint); }
+mark.diff-word-add {
+  background: var(--diff-word-add-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+mark.diff-word-del {
+  background: var(--diff-word-del-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.diff-pre mark.diff-word-add {
+  background: var(--diff-word-add-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.diff-pre mark.diff-word-del {
+  background: var(--diff-word-del-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
 .diff-code-tbl tr.diff-line-selected td.diff-code-cell,
 .diff-code-tbl tr.diff-line-selected td.diff-ln,
 tr.diff-row-selected td {
