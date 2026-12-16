@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -1058,6 +1059,64 @@ func (s *Store) ListPublicRepos(ctx context.Context, limit int) ([]Repo, error) 
 	return out, nil
 }
 
+// escapeLikePattern escapes LIKE wildcards in s and wraps the result in %...%
+// so callers can use it with ILIKE ... ESCAPE '\'.
+func escapeLikePattern(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('%')
+	for _, r := range s {
+		if r == '\\' || r == '%' || r == '_' {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// SearchPublicRepos lists public repositories matching q (owner/name or
+// description), sorted by "stars" (default) or "active" (last push). It returns
+// at most limit repositories plus whether another page exists.
+func (s *Store) SearchPublicRepos(ctx context.Context, q, sortBy string, limit, offset int) ([]Repo, bool, error) {
+	if sortBy != "active" {
+		sortBy = "stars"
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > math.MaxInt32 {
+		return []Repo{}, false, nil
+	}
+	rows, err := s.q().SearchPublicRepos(ctx, sqlcdb.SearchPublicReposParams{
+		Q:      escapeLikePattern(strings.TrimSpace(q)),
+		SortBy: sortBy,
+		Lim:    int32(limit + 1),
+		Off:    int32(offset),
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]Repo, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, repoFromFields(
+			row.ID, row.OwnerID, row.OwnerHandle, row.Name, row.Description, row.Visibility,
+			row.StorageMode, row.StoragePrefix, row.StorageUri, row.StorageEndpoint, row.StoragePathStyle,
+			row.DefaultBranch, row.WebhookUrl, row.WebhookSecret, row.StarCount, row.LogicalBytes, row.PhysicalBytes,
+			row.LastPushAt, row.CreatedAt, row.UpdatedAt,
+		))
+	}
+	hasNext := false
+	if len(out) > limit {
+		out = out[:limit]
+		hasNext = true
+	}
+	return out, hasNext, nil
+}
+
 func (s *Store) ListStarredRepos(ctx context.Context, userID string) ([]Repo, error) {
 	rows, err := s.q().ListStarredRepos(ctx, userID)
 	if err != nil {
@@ -1680,6 +1739,49 @@ func (s *Store) ListPullRequests(ctx context.Context, repoID, state string) ([]P
 			row.AuthorID, row.AuthorHandle, row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
 			row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
 		))
+	}
+	return out, nil
+}
+
+// ListOpenPullRequestsForUser returns open pull requests across repositories
+// the user owns or collaborates on, plus any PRs they authored, newest first.
+func (s *Store) ListOpenPullRequestsForUser(ctx context.Context, userID string, limit int) ([]DashboardPullRequest, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.q().ListOpenPullRequestsForUser(ctx, sqlcdb.ListOpenPullRequestsForUserParams{
+		UserID: userID,
+		Lim:    int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DashboardPullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, DashboardPullRequest{
+			ID:             row.ID,
+			RepoID:         row.RepoID,
+			RepoOwner:      row.RepoOwner,
+			RepoName:       row.RepoName,
+			Number:         int(row.Number),
+			Title:          row.Title,
+			Body:           row.Body,
+			AuthorID:       derefString(row.AuthorID),
+			AuthorHandle:   row.AuthorHandle,
+			HeadBranch:     row.HeadBranch,
+			BaseBranch:     row.BaseBranch,
+			HeadSnapshot:   row.HeadSnapshot,
+			BaseSnapshot:   row.BaseSnapshot,
+			State:          row.State,
+			MergedSnapshot: row.MergedSnapshot,
+			MergedBy:       derefString(row.MergedBy),
+			MergedAt:       timePtr(row.MergedAt),
+			CreatedAt:      row.CreatedAt,
+			UpdatedAt:      row.UpdatedAt,
+		})
 	}
 	return out, nil
 }

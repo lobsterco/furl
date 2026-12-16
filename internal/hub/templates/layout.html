@@ -57,6 +57,7 @@
       </a>
       <nav class="nav" id="hub-nav">
         {{if .User}}
+          <a href="/explore" class="btn btn-ghost btn-sm">Explore</a>
           <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
           <a href="/settings/tokens" class="btn btn-ghost btn-sm">Tokens</a>
           {{if .User.IsAdmin}}
@@ -67,6 +68,7 @@
             <button type="submit" class="btn btn-ghost btn-sm">Sign out</button>
           </form>
         {{else}}
+          {{if not .PrivateAlpha}}<a href="/explore" class="btn btn-ghost btn-sm">Explore</a>{{end}}
           <a href="/login" class="btn btn-sm">Sign in</a>
           <a href="/register" class="btn btn-accent btn-sm">Join with invite</a>
         {{end}}
@@ -119,16 +121,16 @@
   </div>
   {{end}}
 
-  <dialog id="furl-confirm-modal" class="fmodal" style="width:min(430px, calc(100vw - 32px));" onclick="if(event.target===this)this.close('cancel')">
+  <dialog id="furl-confirm-modal" class="fmodal" style="width:min(430px, calc(100vw - 32px));" data-modal-backdrop-close="furl-confirm-modal">
     <div class="fmodal-head">
       <h3 id="furl-confirm-title" class="display" style="margin:0;font-size:18px;line-height:1.25;">Confirm</h3>
-      <button type="button" class="btn btn-sm" onclick="document.getElementById('furl-confirm-modal').close('cancel')" aria-label="Close">×</button>
+      <button type="button" class="btn btn-sm" data-modal-close="furl-confirm-modal" aria-label="Close">×</button>
     </div>
     <div class="fmodal-body" style="padding:16px 18px;">
       <p id="furl-confirm-msg" style="margin:0;font-size:14px;line-height:1.55;"></p>
     </div>
     <div class="fmodal-foot" style="justify-content:flex-end;">
-      <button type="button" id="furl-confirm-cancel" class="btn btn-sm" onclick="document.getElementById('furl-confirm-modal').close('cancel')">Cancel</button>
+      <button type="button" id="furl-confirm-cancel" class="btn btn-sm" data-modal-close="furl-confirm-modal">Cancel</button>
       <button type="button" id="furl-confirm-ok" class="btn btn-danger btn-sm">Confirm</button>
     </div>
   </dialog>

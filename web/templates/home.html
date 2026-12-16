@@ -490,13 +490,13 @@ furl push</code></pre>
           </div>
         </div>
         <div class="lg:col-span-6">
-          <pre class="rounded-xl bg-[#0F1A30] border-2 border-white/10 p-4 font-mono text-[11px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl login</span>
+          <pre class="rounded-xl bg-[#0F1A30] border-2 border-white/10 p-4 font-mono text-[11px] leading-relaxed overflow-x-auto text-slate-200"><code><span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl hub login</span>
 logged in to hub.furl.sh as you
 
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl clone https://hub.furl.sh/org/project &amp;&amp; cd project</span>
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl branch new exp-lr --here</span>
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl commit "tune lr" &amp;&amp; furl push</span>
-<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl pr create --title "Tune LR" --head exp-lr</span>
+<span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl hub pr create --title "Tune LR" --head exp-lr</span>
 opened pull request #42
 
 <span class="text-[#2EC4B6]">➜</span> <span class="text-white">furl diff main exp-lr --share --ttl 7d</span>

@@ -15,16 +15,17 @@
 </div>
 
 {{if .User}}
-<div class="grid-2" style="margin-bottom:28px;">
+<div class="grid-2" style="margin-bottom:18px;">
   <section class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <h2 class="display" style="margin:0;font-size:20px;">Your Repositories</h2>
       <span class="pill">{{len .MyRepos}}</span>
     </div>
     {{if .MyRepos}}
-      <div style="display:flex;flex-direction:column;gap:10px;">
+      <input type="text" data-filter-list="my-repos-list" placeholder="Filter repositories…" aria-label="Filter repositories" style="margin-bottom:10px;font-size:13px;" />
+      <div id="my-repos-list" style="display:flex;flex-direction:column;gap:10px;">
         {{range .MyRepos}}
-          <a href="/{{.OwnerHandle}}/{{.Name}}" style="display:flex;justify-content:space-between;align-items:center;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+          <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}}" style="display:flex;justify-content:space-between;align-items:center;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
             <div>
               <div class="mono" style="font-weight:700;font-size:14px;">{{.OwnerHandle}}/{{.Name}}</div>
               {{if .Description}}<div class="muted" style="font-size:12.5px;margin-top:2px;">{{.Description}}</div>{{end}}
@@ -41,24 +42,8 @@
       <p class="muted" style="font-size:13.5px;">No repositories yet. Create a managed R2 repo or connect an existing S3/R2/GCS bucket.</p>
       <a href="/new" class="btn btn-accent btn-sm">Create your first repo →</a>
     {{end}}
-  </section>
-
-  <section class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
-      <h2 class="display" style="margin:0;font-size:20px;">Quick CLI Setup</h2>
-      <span class="pill pill-teal">direct-to-blob</span>
-    </div>
-    <p class="muted" style="font-size:13px;margin-top:0;">Authenticate the <code>furl</code> CLI once, then push straight to your Hub repositories:</p>
-    <div class="cmd-box" style="margin-bottom:10px;">
-      <span>$ furl login {{.BaseURL}}</span>
-      <button type="button" class="btn btn-sm btn-accent" onclick="copyText('furl login {{.BaseURL}}', this)">Copy</button>
-    </div>
-    <div class="cmd-box" style="margin-bottom:16px;">
-      <span>$ furl init {{.BaseURL}}/{{.User.Handle}}/my-project</span>
-      <button type="button" class="btn btn-sm btn-accent" onclick="copyText('furl init {{.BaseURL}}/{{.User.Handle}}/my-project', this)">Copy</button>
-    </div>
     {{if .StarredRepos}}
-      <h3 class="display" style="margin:14px 0 8px;font-size:16px;">Starred</h3>
+      <h3 class="display" style="margin:16px 0 8px;font-size:16px;">Starred</h3>
       <div style="display:flex;flex-wrap:wrap;gap:8px;">
         {{range .StarredRepos}}
           <a href="/{{.OwnerHandle}}/{{.Name}}" class="pill pill-yellow">★ {{.OwnerHandle}}/{{.Name}}</a>
@@ -66,42 +51,59 @@
       </div>
     {{end}}
   </section>
-</div>
-{{end}}
 
-<section class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
-    <h2 class="display" style="margin:0;font-size:20px;">Public Repositories</h2>
-    <span class="pill">{{len .PublicRepos}}</span>
-  </div>
-  {{if .PublicRepos}}
-    <table class="tbl">
-      <thead>
-        <tr>
-          <th>Repository</th>
-          <th>Storage</th>
-          <th>Default Branch</th>
-          <th>Stars</th>
-          <th>Last Push</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{range .PublicRepos}}
-          <tr>
-            <td>
-              <a href="/{{.OwnerHandle}}/{{.Name}}" class="mono" style="font-weight:700;text-decoration:underline;">{{.OwnerHandle}}/{{.Name}}</a>
-              {{if .Description}}<div class="muted" style="font-size:12px;">{{.Description}}</div>{{end}}
-            </td>
-            <td><span class="pill">{{.StorageMode}}</span></td>
-            <td class="mono">{{.DefaultBranch}}</td>
-            <td class="mono">★ {{.StarCount}}</td>
-            <td class="muted">{{if .LastPushAt}}{{timeAgo .LastPushAt}}{{else}}empty{{end}}</td>
-          </tr>
+  <section class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <h2 class="display" style="margin:0;font-size:20px;">Open Pull Requests</h2>
+      <span class="pill">{{len .OpenPRs}}</span>
+    </div>
+    {{if .OpenPRs}}
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        {{range .OpenPRs}}
+          <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
+            <div style="min-width:0;">
+              <div class="mono" style="font-weight:700;font-size:13px;">{{.RepoOwner}}/{{.RepoName}} #{{.Number}}</div>
+              <div style="font-weight:600;font-size:13.5px;margin-top:2px;">{{.Title}}</div>
+              <div class="mono muted" style="font-size:12px;margin-top:4px;">{{.HeadBranch}} → {{.BaseBranch}} · @{{.AuthorHandle}} · {{timeAgo .UpdatedAt}}</div>
+            </div>
+            <div style="flex-shrink:0;">
+              {{if eq .AuthorID $.User.ID}}
+                <span class="pill pill-teal">yours</span>
+              {{else}}
+                <span class="pill pill-yellow">review</span>
+              {{end}}
+            </div>
+          </a>
         {{end}}
-      </tbody>
-    </table>
-  {{else}}
-    <p class="muted" style="font-size:13.5px;margin:0;">No public repositories yet.</p>
-  {{end}}
+      </div>
+    {{else}}
+      <p class="muted" style="font-size:13.5px;margin:0;">No open pull requests right now.</p>
+    {{end}}
+  </section>
+</div>
+
+<section class="card" style="margin-bottom:16px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <h2 class="display" style="margin:0;font-size:20px;">Quick CLI Setup</h2>
+    <span class="pill pill-teal">direct-to-blob</span>
+  </div>
+  <p class="muted" style="font-size:13px;margin-top:0;">Authenticate the <code>furl</code> CLI once, then push straight to your Hub repositories:</p>
+  <div class="cmd-box" style="margin-bottom:10px;">
+    <span>$ furl hub login {{.BaseURL}}</span>
+    <button type="button" class="btn btn-sm btn-accent" data-copy="furl hub login {{.BaseURL}}">Copy</button>
+  </div>
+  <div class="cmd-box" style="margin-bottom:16px;">
+    <span>$ furl init {{.BaseURL}}/{{.User.Handle}}/my-project</span>
+    <button type="button" class="btn btn-sm btn-accent" data-copy="furl init {{.BaseURL}}/{{.User.Handle}}/my-project">Copy</button>
+  </div>
+  <p class="muted" style="font-size:13px;margin:0;">
+    Looking for public repositories? <a href="/explore" style="text-decoration:underline;font-weight:600;">Browse Explore →</a>
+  </p>
 </section>
+{{else}}
+{{template "public_repo_directory" .}}
+<p class="muted" style="font-size:13px;margin-top:14px;">
+  <a href="/explore" style="text-decoration:underline;font-weight:600;">Explore all public repositories →</a>
+</p>
+{{end}}
 {{end}}

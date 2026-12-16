@@ -54,6 +54,25 @@ WHERE p.repo_id = $1 AND p.state = 'open' AND p.head_snapshot = $2
 ORDER BY p.number DESC
 LIMIT 50;
 
+-- name: ListOpenPullRequestsForUser :many
+SELECT p.id, p.repo_id, p.number, p.title, p.body, p.author_id,
+       coalesce(u.handle, 'deleted') AS author_handle,
+       p.head_branch, p.base_branch, p.head_snapshot, p.base_snapshot,
+       p.state, p.merged_snapshot, p.merged_by, p.merged_at, p.created_at, p.updated_at,
+       ro.handle AS repo_owner, r.name AS repo_name
+FROM pull_requests p
+JOIN repos r ON r.id = p.repo_id
+JOIN users ro ON ro.id = r.owner_id
+LEFT JOIN users u ON u.id = p.author_id
+WHERE p.state = 'open'
+  AND (
+    r.owner_id = sqlc.arg(user_id)::text
+    OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = sqlc.arg(user_id)::text)
+    OR (p.author_id = sqlc.arg(user_id)::text AND r.visibility = 'public')
+  )
+ORDER BY p.updated_at DESC
+LIMIT sqlc.arg(lim);
+
 -- name: CountPullRequestsByState :many
 SELECT state, count(*) AS count
 FROM pull_requests
