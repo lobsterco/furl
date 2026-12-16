@@ -26,15 +26,15 @@
   {{end}}
   {{if .OEmbedURL}}<link rel="alternate" type="application/json+oembed" href="{{.OEmbedURL}}" title="{{.OGTitle}}" />{{end}}
   <link rel="icon" href="/favicon.ico" sizes="32x32" />
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png" />
-  <link rel="icon" type="image/png" sizes="16x16" href="/static/favicon-16x16.png" />
+  <link rel="icon" type="image/svg+xml" href="{{staticURL "favicon.svg"}}" />
+  <link rel="icon" type="image/png" sizes="32x32" href="{{staticURL "favicon-32x32.png"}}" />
+  <link rel="icon" type="image/png" sizes="16x16" href="{{staticURL "favicon-16x16.png"}}" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <script src="/static/theme.js"></script>
-  <link rel="stylesheet" href="/static/hub.css" />
+  <script src="{{staticURL "theme.js"}}"></script>
+  <link rel="stylesheet" href="{{staticURL "hub.css"}}" />
 </head>
 <body>
   <header class="topbar">
@@ -135,6 +135,6 @@
     </div>
   </dialog>
 
-  <script src="/static/hub.js"></script>
+  <script src="{{staticURL "hub.js"}}"></script>
 </body>
 </html>

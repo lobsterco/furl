@@ -193,7 +193,7 @@ func TestStackedPRFullMergeDominoAutoRetargetAndMiddleBanner(t *testing.T) {
 	// Stack bar renders on all 3 PRs.
 	for _, pr := range []*db.PullRequest{pr1, pr2, pr3} {
 		html := env.getHTML(t, fmt.Sprintf("/taylor/stacked-domino/pull/%d", pr.Number))
-		if !strings.Contains(html, "stack-card") || !strings.Contains(html, "viewing") {
+		if !strings.Contains(html, "stack-strip") || !strings.Contains(html, "viewing") {
 			t.Fatalf("PR #%d missing stack bar/viewing indicator", pr.Number)
 		}
 		if !strings.Contains(html, "feat/schema") || !strings.Contains(html, "feat/ingest") || !strings.Contains(html, "feat/eval") {
@@ -207,18 +207,19 @@ func TestStackedPRFullMergeDominoAutoRetargetAndMiddleBanner(t *testing.T) {
 		t.Fatalf("pulls page missing stacked on badges:\n%s", pullsHTML)
 	}
 
-	// Middle PR #2 shows the concise amber stack banner (in the Stack card) and Merge into <base>.
+	// Middle PR #2 clearly targets feat/schema via its Merge button (no noisy yellow warning banner).
 	pr2HTML := env.getHTML(t, fmt.Sprintf("/taylor/stacked-domino/pull/%d", pr2.Number))
 	for _, want := range []string{
-		"stack-merge-banner",
-		"Targets <strong><code>feat/schema</code></strong>",
-		"PR #" + fmt.Sprint(pr1.Number),
-		"merge PR #" + fmt.Sprint(pr1.Number) + " first",
+		"Stacked PRs",
+		"feat/schema",
 		"Merge into feat/schema",
 	} {
 		if !strings.Contains(pr2HTML, want) {
 			t.Fatalf("middle PR #%d HTML missing %q", pr2.Number, want)
 		}
+	}
+	if strings.Contains(pr2HTML, "stack-merge-banner") {
+		t.Fatalf("middle PR #%d should not render legacy yellow stack-merge-banner", pr2.Number)
 	}
 
 	// Merge PR #1 -> main via API.
@@ -742,4 +743,76 @@ func TestStackedPREditBaseWebAndAPIAndCycleProtection(t *testing.T) {
 		t.Fatalf("PATCH cyclic = %d: %s", resp.StatusCode, body)
 	}
 	_ = pr1
+}
+
+func TestStackedPRFanOutTreeWebRenderAndAutoRetarget(t *testing.T) {
+	ctx := context.Background()
+	env := newStackedTestEnv(t)
+	rb, err := env.env.RecreateRepo(ctx, env.team.Owner, "stacked-tree", "stacked tree", "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := env.team.Alice
+	bob := env.team.Bob
+
+	base := seed.FileTree{}.SetString("README.md", "# tree\n")
+	m1, err := rb.Commit(ctx, "main", alice, "M1", nil, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aTree := base.Clone().SetString("schema.sql", "CREATE TABLE t(id INT);\n")
+	a1, err := rb.Commit(ctx, "feat/schema", alice, "A1", []string{m1}, aTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTree := aTree.Clone().SetString("ingest.py", "def load(): pass\n")
+	if _, err := rb.Commit(ctx, "feat/ingest", bob, "B1", []string{a1}, bTree); err != nil {
+		t.Fatal(err)
+	}
+	cTree := aTree.Clone().SetString("eval.py", "def score(): return 1\n")
+	if _, err := rb.Commit(ctx, "feat/eval", alice, "C1", []string{a1}, cTree); err != nil {
+		t.Fatal(err)
+	}
+
+	pr1, err := rb.OpenPR(ctx, alice, "PR1 schema", "", "feat/schema", "main", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr2, err := rb.OpenPR(ctx, bob, "PR2 ingest", "", "feat/ingest", "feat/schema", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr3, err := rb.OpenPR(ctx, alice, "PR3 eval", "", "feat/eval", "feat/schema", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Viewing #1, #2, and #3 must ALL show the tree view with all 3 PRs visible
+	// and never render horizontal stack-arrow chains between siblings.
+	for _, num := range []int{pr1.Number, pr2.Number, pr3.Number} {
+		html := env.getHTML(t, fmt.Sprintf("/taylor/stacked-tree/pull/%d", num))
+		for _, want := range []string{`class="stack-tree"`, "feat/schema", "feat/ingest", "feat/eval", "├─ ", "└─ "} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("PR #%d tree HTML missing %q", num, want)
+			}
+		}
+		if strings.Contains(html, `class="stack-arrow"`) {
+			t.Fatalf("PR #%d fan-out tree should render tree view, not linear stack-arrow", num)
+		}
+	}
+
+	// Merging #1 into main auto-retargets BOTH siblings (#2 and #3) to main.
+	resp, body := env.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/taylor/stacked-tree/pulls/%d/merge", pr1.Number), map[string]any{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge PR #1 = %d: %s", resp.StatusCode, body)
+	}
+	for _, num := range []int{pr2.Number, pr3.Number} {
+		got, err := env.pg.GetPullRequestByNumber(ctx, rb.Repo.ID, num)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.BaseBranch != "main" {
+			t.Fatalf("sibling PR #%d BaseBranch after #1 merge = %q, want main", num, got.BaseBranch)
+		}
+	}
 }

@@ -158,8 +158,19 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 		if ct := resp.Header.Get("Content-Type"); ct != "text/javascript; charset=utf-8" {
 			t.Fatalf("GET %s Content-Type = %q, want text/javascript; charset=utf-8", tc.path, ct)
 		}
-		if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=86400" {
-			t.Fatalf("GET %s Cache-Control = %q, want public, max-age=86400", tc.path, cc)
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("GET %s (unversioned) Cache-Control = %q, want no-cache", tc.path, cc)
+		}
+		etag := strings.Trim(resp.Header.Get("ETag"), `"`)
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag header", tc.path)
+		}
+		vResp, _ := getCSPTestBody(t, client, ts.URL+tc.path+"?v="+etag)
+		if vResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s?v=%s = %d, want 200", tc.path, etag, vResp.StatusCode)
+		}
+		if cc := vResp.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+			t.Fatalf("GET %s?v=%s Cache-Control = %q, want immutable", tc.path, etag, cc)
 		}
 		for _, want := range tc.contains {
 			if !strings.Contains(body, want) {
@@ -170,8 +181,8 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 
 	_, html := getCSPTestBody(t, client, ts.URL+"/login")
 	for _, want := range []string{
-		`<script src="/static/theme.js"></script>`,
-		`<script src="/static/hub.js"></script>`,
+		`<script src="/static/theme.js?v=`,
+		`<script src="/static/hub.js?v=`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /login missing %q", want)
@@ -191,10 +202,10 @@ func TestStaticJSAssetsServedAndLayoutHasNoInlineScripts(t *testing.T) {
 func TestDarkModeThemeInitScriptInHead(t *testing.T) {
 	_, _, ts := newTestHub(t)
 	_, html := getCSPTestBody(t, ts.Client(), ts.URL+"/login")
-	themeTag := `<script src="/static/theme.js"></script>`
+	themeTag := `<script src="/static/theme.js?v=`
 	themeIdx := strings.Index(html, themeTag)
 	headEnd := strings.Index(html, "</head>")
-	cssIdx := strings.Index(html, `<link rel="stylesheet" href="/static/hub.css" />`)
+	cssIdx := strings.Index(html, `<link rel="stylesheet" href="/static/hub.css?v=`)
 	if themeIdx < 0 || headEnd < 0 || cssIdx < 0 {
 		t.Fatalf("layout missing theme script (%d), </head> (%d), or hub.css (%d)", themeIdx, headEnd, cssIdx)
 	}

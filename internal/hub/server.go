@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,21 +70,22 @@ type Config struct {
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
 type Server struct {
-	cfg           Config
-	logger        *slog.Logger
-	db            *db.Store
-	managedStore  store.Store
-	mailer        Mailer
-	secretKey     []byte
-	secureCookies bool
-	adminEmails   map[string]struct{}
-	staticFS      fs.FS
-	templates     map[string]*template.Template
-	mux           *http.ServeMux
-	shareLimiter  *shareRateLimiter
-	objCache      *byteLRU
-	compareCache  *compareLRU
-	metaCache     *repoMetaLRU
+	cfg            Config
+	logger         *slog.Logger
+	db             *db.Store
+	managedStore   store.Store
+	mailer         Mailer
+	secretKey      []byte
+	secureCookies  bool
+	adminEmails    map[string]struct{}
+	staticFS       fs.FS
+	staticVersions map[string]string
+	templates      map[string]*template.Template
+	mux            *http.ServeMux
+	shareLimiter   *shareRateLimiter
+	objCache       *byteLRU
+	compareCache   *compareLRU
+	metaCache      *repoMetaLRU
 
 	loginIPLimiter      *rateLimiter
 	loginIDLimiter      *rateLimiter
@@ -118,6 +121,21 @@ func New(cfg Config) (*Server, error) {
 	if marketingURL == "" {
 		marketingURL = "https://furl.sh"
 	}
+	staticVersions := map[string]string{}
+	if subFS, serr := fs.Sub(staticEmbedFS, "static"); serr == nil {
+		if entries, rerr := fs.ReadDir(subFS, "."); rerr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				if data, ferr := fs.ReadFile(subFS, ent.Name()); ferr == nil {
+					sum := sha256.Sum256(data)
+					staticVersions[ent.Name()] = hex.EncodeToString(sum[:6])
+				}
+			}
+		}
+	}
+
 	funcs := template.FuncMap{
 		"year":         func() int { return time.Now().UTC().Year() },
 		"marketingURL": func() string { return marketingURL },
@@ -228,6 +246,13 @@ func New(cfg Config) (*Server, error) {
 			}
 			return m[k]
 		},
+		"staticURL": func(name string) string {
+			clean := path.Base(strings.TrimSpace(name))
+			if v, ok := staticVersions[clean]; ok && v != "" {
+				return "/static/" + clean + "?v=" + v
+			}
+			return "/static/" + clean
+		},
 	}
 
 	pageFiles := []string{
@@ -296,6 +321,7 @@ func New(cfg Config) (*Server, error) {
 		secureCookies:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		adminEmails:         adminEmails,
 		staticFS:            staticSub,
+		staticVersions:      staticVersions,
 		templates:           pages,
 		mux:                 http.NewServeMux(),
 		shareLimiter:        newShareRateLimiter(20, time.Hour),
@@ -631,7 +657,15 @@ func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		ver := s.staticVersions[name]
+		if ver != "" {
+			w.Header().Set("ETag", `"`+ver+`"`)
+		}
+		if ver != "" && r.URL.Query().Get("v") == ver {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	}
 }

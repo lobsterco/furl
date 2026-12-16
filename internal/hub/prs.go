@@ -2086,6 +2086,31 @@ func snapshotInPR(ctx context.Context, st store.Store, pr *db.PullRequest, cmp *
 	return false
 }
 
+// PRTimelineItem interleaves PR comments and PR reviews chronologically in the
+// Conversation timeline.
+type PRTimelineItem struct {
+	Kind      string // "comment" | "review"
+	CreatedAt time.Time
+	Comment   *db.PRComment
+	Review    *db.PRReview
+}
+
+func buildPRTimeline(comments []db.PRComment, reviews []db.PRReview) []PRTimelineItem {
+	out := make([]PRTimelineItem, 0, len(comments)+len(reviews))
+	for i := range comments {
+		c := comments[i]
+		out = append(out, PRTimelineItem{Kind: "comment", CreatedAt: c.CreatedAt, Comment: &c})
+	}
+	for i := range reviews {
+		rv := reviews[i]
+		out = append(out, PRTimelineItem{Kind: "review", CreatedAt: rv.CreatedAt, Review: &rv})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
 func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
@@ -2242,6 +2267,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"PR":                pr,
 		"Comments":          comments,
 		"Reviews":           reviews,
+		"Timeline":          buildPRTimeline(comments, reviews),
 		"ReviewSummary":     reviewSummary,
 		"RequiredApprovals": requiredApprovals,
 		"ReviewBlocked":     reviewBlocked,

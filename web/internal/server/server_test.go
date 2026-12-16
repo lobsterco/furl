@@ -164,10 +164,24 @@ func TestPagesAssetsAndSecurityHeaders(t *testing.T) {
 	}
 	homeRec := httptest.NewRecorder()
 	srv.ServeHTTP(homeRec, httptest.NewRequest("GET", "/", nil))
-	for _, want := range []string{`href="/favicon.ico"`, `href="/static/favicon.svg"`, `href="/apple-touch-icon.png"`} {
+	for _, want := range []string{`href="/favicon.ico"`, `href="/static/favicon.svg?v=`, `href="/static/app.css?v=`, `href="/apple-touch-icon.png"`} {
 		if !strings.Contains(homeRec.Body.String(), want) {
-			t.Fatalf("GET / missing favicon tag %s", want)
+			t.Fatalf("GET / missing expected asset tag %s", want)
 		}
+	}
+	cssRec := httptest.NewRecorder()
+	srv.ServeHTTP(cssRec, httptest.NewRequest("GET", "/static/app.css", nil))
+	if cssRec.Code != http.StatusOK || cssRec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("unversioned /static/app.css = %d cc=%q, want 200 no-cache", cssRec.Code, cssRec.Header().Get("Cache-Control"))
+	}
+	cssETag := strings.Trim(cssRec.Header().Get("ETag"), `"`)
+	if cssETag == "" {
+		t.Fatal("unversioned /static/app.css missing ETag")
+	}
+	cssVRec := httptest.NewRecorder()
+	srv.ServeHTTP(cssVRec, httptest.NewRequest("GET", "/static/app.css?v="+cssETag, nil))
+	if cssVRec.Code != http.StatusOK || cssVRec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("versioned /static/app.css?v=%s = %d cc=%q, want 200 immutable", cssETag, cssVRec.Code, cssVRec.Header().Get("Cache-Control"))
 	}
 }
 
