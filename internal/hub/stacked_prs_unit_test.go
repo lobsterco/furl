@@ -22,7 +22,7 @@ func TestHubTemplatesAlwaysUseCacheBustedStaticURL(t *testing.T) {
 			t.Fatalf("ReadFile %s: %v", ent.Name(), err)
 		}
 		src := string(raw)
-		for _, bad := range []string{`href="/static/hub.css"`, `src="/static/hub.js"`, `src="/static/theme.js"`} {
+		for _, bad := range []string{`href="/static/hub.css"`, `src="/static/hub.js"`, `src="/static/theme.js"`, `src="/static/htmx.min.js"`} {
 			if strings.Contains(src, bad) {
 				t.Fatalf("template %s contains unversioned static asset reference %q; include ?v=", ent.Name(), bad)
 			}

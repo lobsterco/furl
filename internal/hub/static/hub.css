@@ -1379,7 +1379,53 @@ a.pr-file-link:hover { background: var(--bg); }
   flex-wrap: nowrap;
   gap: 6px;
   overflow-x: auto;
-  padding-bottom: 2px;
+  padding-bottom: 4px;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(20, 33, 61, 0.28) transparent;
+}
+.stack-graph::-webkit-scrollbar {
+  height: 6px;
+}
+.stack-graph::-webkit-scrollbar-track {
+  background: transparent;
+}
+.stack-graph::-webkit-scrollbar-thumb {
+  background: rgba(20, 33, 61, 0.24);
+  border-radius: 999px;
+}
+.stack-graph::-webkit-scrollbar-thumb:hover {
+  background: rgba(20, 33, 61, 0.4);
+}
+[data-theme="dark"] .stack-graph {
+  scrollbar-color: rgba(203, 213, 225, 0.32) transparent;
+}
+[data-theme="dark"] .stack-graph::-webkit-scrollbar-thumb {
+  background: rgba(203, 213, 225, 0.3);
+}
+
+/* --- HTMX zero-reload navigation progress bar --- */
+.hub-nav-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 2.5px;
+  width: 0;
+  background: var(--coral);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 9999;
+  transition: opacity 0.16s ease, width 0.2s ease;
+}
+.hub-nav-progress.is-active {
+  opacity: 1;
+  width: 72%;
+  transition: width 0.7s cubic-bezier(0.2, 0.7, 0.2, 1), opacity 0.12s ease;
+}
+.hub-nav-progress.is-done {
+  opacity: 0;
+  width: 100%;
+  transition: width 0.18s ease, opacity 0.24s ease 0.08s;
 }
 .stack-graph > .stack-root,
 .stack-graph > .stack-arrow {

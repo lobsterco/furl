@@ -23,14 +23,14 @@
     {{end}}
 
     {{if .GitHubEnabled}}
-      <a id="gh-signup-btn" href="/auth/github{{if .Invite}}?invite={{.Invite}}{{end}}" class="btn btn-dark" style="width:100%;margin-bottom:16px;"
+      <a id="gh-signup-btn" href="/auth/github{{if .Invite}}?invite={{.Invite}}{{end}}" hx-boost="false" class="btn btn-dark" style="width:100%;margin-bottom:16px;"
          onclick="var inv=document.getElementById('invite'); if(inv && inv.value.trim()){ this.href='/auth/github?invite='+encodeURIComponent(inv.value.trim()); }">
         Sign up with GitHub{{if .Invite}} (using invite){{end}}
       </a>
       <div style="text-align:center;font-size:12px;margin-bottom:16px;" class="muted mono">— or register with username &amp; password —</div>
     {{end}}
 
-    <form method="POST" action="/register">
+    <form hx-boost="false" method="POST" action="/register">
       {{if .InviteValid}}
         <input id="invite" type="hidden" name="invite" value="{{.Invite}}" />
       {{else if .InviteOnly}}
@@ -69,7 +69,7 @@
       <p class="muted" style="margin:0 0 14px;font-size:13px;">
         Join the waitlist and we'll email you an invite when a spot opens up.
       </p>
-      <form method="POST" action="/waitlist">
+      <form hx-boost="false" method="POST" action="/waitlist">
         <div class="form-row">
           <label class="field-label" for="waitlist-email">Email</label>
           <input id="waitlist-email" name="email" type="email" placeholder="you@example.com" autocomplete="email" required />

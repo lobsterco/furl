@@ -62,6 +62,8 @@ func TestHubStylesheetThemeAndMobileControls(t *testing.T) {
 	for _, want := range []string{
 		`<link rel="stylesheet" href="/static/hub.css?v=`,
 		`<script src="/static/theme.js?v=`,
+		`<script src="/static/htmx.min.js?v=`,
+		`id="hub-nav-progress"`,
 		`id="theme-toggle"`,
 		`id="nav-toggle"`,
 		`aria-controls="hub-nav"`,

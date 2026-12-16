@@ -2565,6 +2565,8 @@ func (s *Server) handleRepoPullFilePage(w http.ResponseWriter, r *http.Request) 
 		"PR":             pr,
 		"File":           wf,
 		"ActiveDiffSnap": toSnap,
+		"PinnedSnapshot": pinnedSnap,
+		"PinnedScopeAll": scopeAll,
 		"PRBackURL":      prBackURL,
 		"PermalinkPath":  permalinkPath,
 		"CurrentPath":    r.URL.RequestURI(),

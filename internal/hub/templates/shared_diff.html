@@ -151,6 +151,16 @@
 {{end}}
 
 <script>
+  var pageSig = window.furlPageSignal
+    ? window.furlPageSignal()
+    : (function() {
+        if (window.__furlPageAC && typeof window.__furlPageAC.abort === 'function') {
+          try { window.__furlPageAC.abort(); } catch (e) {}
+        }
+        var ac = typeof AbortController === 'function' ? new AbortController() : null;
+        window.__furlPageAC = ac;
+        return ac ? ac.signal : undefined;
+      })();
   var MAX_URL_NOTE_CHARS = 500;
   var sharedSel = null;
   var isDraggingShared = false;
@@ -668,13 +678,13 @@
     } else if (sharedSel.kind === 'row') {
       applySharedRowSelection(sharedSel.slug, sharedSel.path, sharedSel.anchor, sharedSel.start, sharedSel.end, true, true, '');
     }
-  });
+  }, { signal: pageSig });
 
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape' && sharedSel) {
       clearSharedSelection(true);
     }
-  });
+  }, { signal: pageSig });
 
   (function() {
     function applySharedHash(rawHash) {
@@ -741,7 +751,7 @@
     }
 
     applySharedHash(window.location.hash);
-    window.addEventListener('hashchange', function() { applySharedHash(window.location.hash); });
+    window.addEventListener('hashchange', function() { applySharedHash(window.location.hash); }, { signal: pageSig });
   })();
 </script>
 {{end}}
