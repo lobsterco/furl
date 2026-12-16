@@ -639,6 +639,201 @@ func TestBlackBoxHubPRCloseReopenCLI(t *testing.T) {
 	}
 }
 
+func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+
+	var mu sync.Mutex
+	var reqs []hubRecordedRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+		mu.Lock()
+		reqs = append(reqs, hubRecordedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/taylor/reef":
+			name, _ := body["name"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "rp_1", "owner": "taylor", "name": name,
+				"description": "", "visibility": "private", "storage_mode": "managed",
+				"default_branch": "main", "remote_uri": "http://" + r.Host + "/taylor/" + name,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/repos/taylor/reef":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "repo": "taylor/reef"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/taylor/reef/branches":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"default_branch": "main",
+				"branches": []map[string]any{
+					{
+						"name": "main", "snapshot": "1111111111111111111111111111111111111111",
+						"updated_at": "2026-01-02T03:04:05Z", "updated_by": "taylor",
+						"default": true, "protected": false,
+					},
+					{
+						"name": "release/v1", "snapshot": "2222222222222222222222222222222222222222",
+						"updated_at": "2026-01-03T03:04:05Z", "updated_by": "taylor",
+						"default": false, "protected": true,
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/taylor/reef/branches":
+			name, _ := body["name"].(string)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": name, "snapshot": "3333333333333333333333333333333333333333",
+				"updated_at": "2026-01-04T03:04:05Z", "updated_by": "taylor",
+				"default": false, "protected": false,
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/taylor/reef/branches/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/taylor/reef/branches/")
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "branch": name})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+		}
+	}))
+	defer ts.Close()
+
+	env := []string{"FURL_HUB_TOKEN=lifecycle-token"}
+	lastReq := func() hubRecordedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return reqs[len(reqs)-1]
+	}
+	reqCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs)
+	}
+
+	// repo rename via --repo, --hub, --json.
+	renameOut := mustFurl(t, bin, tmp, env, "hub", "repo", "rename", "reef-v2", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
+	var renamed map[string]any
+	if err := json.Unmarshal([]byte(renameOut), &renamed); err != nil || renamed["name"] != "reef-v2" || renamed["owner"] != "taylor" {
+		t.Fatalf("repo rename --json invalid: err=%v out=%s", err, renameOut)
+	}
+	req := lastReq()
+	if req.Method != http.MethodPatch || req.Path != "/api/v1/repos/taylor/reef" || req.Auth != "Bearer lifecycle-token" || req.Body["name"] != "reef-v2" {
+		t.Fatalf("unexpected repo rename request: %+v", req)
+	}
+
+	// repo rm must refuse without explicit -y/--yes and must not send a request.
+	before := reqCount()
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "repo", "rm", "taylor/reef", "--hub", ts.URL); err == nil || !strings.Contains(stderr, "--yes") {
+		t.Fatalf("expected repo rm to require --yes, err=%v stderr=%s", err, stderr)
+	}
+	if reqCount() != before {
+		t.Fatalf("repo rm without --yes still sent a request")
+	}
+
+	// repo rm with -y succeeds.
+	rmOut := mustFurl(t, bin, tmp, env, "hub", "repo", "rm", "taylor/reef", "-y", "--hub", ts.URL, "--json")
+	var removed map[string]any
+	if err := json.Unmarshal([]byte(rmOut), &removed); err != nil || removed["deleted"] != true || removed["repo"] != "taylor/reef" {
+		t.Fatalf("repo rm --json invalid: err=%v out=%s", err, rmOut)
+	}
+	req = lastReq()
+	if req.Method != http.MethodDelete || req.Path != "/api/v1/repos/taylor/reef" || req.Auth != "Bearer lifecycle-token" {
+		t.Fatalf("unexpected repo rm request: %+v", req)
+	}
+
+	// branch ls human output.
+	lsOut := mustFurl(t, bin, tmp, env, "hub", "branch", "ls", "--repo", "taylor/reef", "--hub", ts.URL)
+	for _, want := range []string{"BRANCH", "main", "release/v1", "2026-01-02T03:04:05Z", "taylor", "default", "protected"} {
+		if !strings.Contains(lsOut, want) {
+			t.Fatalf("branch ls human missing %q:\n%s", want, lsOut)
+		}
+	}
+	req = lastReq()
+	if req.Method != http.MethodGet || req.Path != "/api/v1/repos/taylor/reef/branches" || req.Auth != "Bearer lifecycle-token" {
+		t.Fatalf("unexpected branch ls request: %+v", req)
+	}
+
+	// branch ls resolves target from a configured Hub remote (--remote).
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, env, "init")
+	mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
+	lsJSON := mustFurl(t, bin, dir, env, "hub", "branch", "ls", "--remote", "hub", "--json")
+	var branchList struct {
+		DefaultBranch string `json:"default_branch"`
+		Branches      []struct {
+			Name      string `json:"name"`
+			Snapshot  string `json:"snapshot"`
+			Default   bool   `json:"default"`
+			Protected bool   `json:"protected"`
+		} `json:"branches"`
+	}
+	if err := json.Unmarshal([]byte(lsJSON), &branchList); err != nil || branchList.DefaultBranch != "main" || len(branchList.Branches) != 2 ||
+		branchList.Branches[0].Name != "main" || !branchList.Branches[0].Default || !branchList.Branches[1].Protected {
+		t.Fatalf("branch ls --remote --json invalid: err=%v out=%s", err, lsJSON)
+	}
+
+	// branch create with --from.
+	createOut := mustFurl(t, bin, tmp, env, "hub", "branch", "create", "exp", "--from", "main", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
+	var created struct {
+		Name     string `json:"name"`
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil || created.Name != "exp" || created.Snapshot == "" {
+		t.Fatalf("branch create --json invalid: err=%v out=%s", err, createOut)
+	}
+	req = lastReq()
+	if req.Method != http.MethodPost || req.Path != "/api/v1/repos/taylor/reef/branches" || req.Body["name"] != "exp" || req.Body["from"] != "main" {
+		t.Fatalf("unexpected branch create request: %+v", req)
+	}
+
+	// branch rm (simple and slash-containing branch names).
+	rmBranchOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "exp", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
+	var deletedBranch map[string]any
+	if err := json.Unmarshal([]byte(rmBranchOut), &deletedBranch); err != nil || deletedBranch["deleted"] != true || deletedBranch["branch"] != "exp" {
+		t.Fatalf("branch rm --json invalid: err=%v out=%s", err, rmBranchOut)
+	}
+	req = lastReq()
+	if req.Method != http.MethodDelete || req.Path != "/api/v1/repos/taylor/reef/branches/exp" {
+		t.Fatalf("unexpected branch rm request: %+v", req)
+	}
+	slashOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "release/v1", "--repo", "taylor/reef", "--hub", ts.URL)
+	if !strings.Contains(slashOut, "deleted branch release/v1") {
+		t.Fatalf("unexpected slash branch rm output: %q", slashOut)
+	}
+	req = lastReq()
+	if req.Method != http.MethodDelete || req.Path != "/api/v1/repos/taylor/reef/branches/release/v1" {
+		t.Fatalf("unexpected slash branch rm request: %+v", req)
+	}
+
+	// Help surfaces the new subcommands.
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"hub", "--help"}, []string{"branch", "repo"}},
+		{[]string{"hub", "repo", "--help"}, []string{"rename", "rm"}},
+		{[]string{"hub", "branch", "--help"}, []string{"ls", "create", "rm"}},
+		{[]string{"hub", "branch", "ls", "--help"}, []string{"furl hub branch ls", "--json"}},
+		{[]string{"hub", "branch", "create", "--help"}, []string{"furl hub branch create", "--from", "--repo", "--remote", "--hub"}},
+		{[]string{"hub", "branch", "rm", "--help"}, []string{"furl hub branch rm"}},
+		{[]string{"hub", "repo", "rename", "--help"}, []string{"furl hub repo rename", "--repo"}},
+		{[]string{"hub", "repo", "rm", "--help"}, []string{"furl hub repo rm", "--yes"}},
+	} {
+		helpOut := mustFurl(t, bin, tmp, nil, tc.args...)
+		for _, want := range tc.want {
+			if !strings.Contains(helpOut, want) {
+				t.Fatalf("furl %v missing %q:\n%s", tc.args, want, helpOut)
+			}
+		}
+	}
+}
+
 func TestBlackBoxHubHelpListsSubcommands(t *testing.T) {
 	bin := furlBinary(t)
 	dir := t.TempDir()
