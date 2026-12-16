@@ -292,6 +292,11 @@ func FindLCA(ctx context.Context, st store.Store, a, b string) (string, error) {
 }
 
 // FindLCASealed finds the LCA, decrypting snapshots with cipher when non-nil.
+//
+// On criss-cross merges there can be multiple maximal common ancestors with the
+// same distance score; we deterministically break ties by snapshot hash so
+// FindLCA(a, b) == FindLCA(b, a) is always symmetric regardless of parent
+// ordering.
 func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *furlcrypto.Cipher) (string, error) {
 	if a == "" || b == "" {
 		return "", nil
@@ -300,50 +305,81 @@ func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *fur
 		return a, nil
 	}
 
-	distA := map[string]int{a: 0}
-	queue := []string{a}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
-		if err != nil {
-			return "", err
+	parents := map[string][]string{}
+	loadParents := func(hash string) ([]string, error) {
+		if ps, ok := parents[hash]; ok {
+			return ps, nil
 		}
-		d := distA[cur] + 1
-		for _, p := range snap.Parents {
-			if _, ok := distA[p]; !ok {
-				distA[p] = d
-				queue = append(queue, p)
+		snap, err := ReadSnapshotSealed(ctx, st, hash, cipher)
+		if err != nil {
+			return nil, err
+		}
+		ps := append([]string(nil), snap.Parents...)
+		parents[hash] = ps
+		return ps, nil
+	}
+
+	bfsDist := func(start string) (map[string]int, error) {
+		dist := map[string]int{start: 0}
+		queue := []string{start}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			ps, err := loadParents(cur)
+			if err != nil {
+				return nil, err
+			}
+			d := dist[cur] + 1
+			for _, p := range ps {
+				if _, ok := dist[p]; !ok {
+					dist[p] = d
+					queue = append(queue, p)
+				}
+			}
+		}
+		return dist, nil
+	}
+
+	distA, err := bfsDist(a)
+	if err != nil {
+		return "", err
+	}
+	distB, err := bfsDist(b)
+	if err != nil {
+		return "", err
+	}
+
+	// The set of common ancestors is downward-closed: every parent of a
+	// common ancestor is also a common ancestor. A common ancestor v is
+	// therefore non-maximal if and only if v is a direct parent of some common
+	// ancestor u. Score only maximal common ancestors so a shallow branch
+	// merge (e.g. main merged forward from a stack tip) never lets an older
+	// ancestor win on raw distance.
+	common := make(map[string]struct{}, len(distA))
+	for cur := range distA {
+		if _, ok := distB[cur]; ok {
+			common[cur] = struct{}{}
+		}
+	}
+	nonMaximal := map[string]struct{}{}
+	for cur := range common {
+		for _, p := range parents[cur] {
+			if _, ok := common[p]; ok {
+				nonMaximal[p] = struct{}{}
 			}
 		}
 	}
 
-	distB := map[string]int{b: 0}
-	queue = []string{b}
 	best := ""
 	bestScore := -1
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		db := distB[cur]
-		if da, ok := distA[cur]; ok {
-			score := da + db
-			if best == "" || score < bestScore {
-				best = cur
-				bestScore = score
-			}
-			// Ancestors of a common ancestor are strictly farther away.
+	for cur := range common {
+		if _, skip := nonMaximal[cur]; skip {
 			continue
 		}
-		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
-		if err != nil {
-			return "", err
-		}
-		for _, p := range snap.Parents {
-			if _, ok := distB[p]; !ok {
-				distB[p] = db + 1
-				queue = append(queue, p)
-			}
+		score := distA[cur] + distB[cur]
+		if best == "" || score < bestScore || (score == bestScore && cur < best) {
+			best = cur
+			bestScore = score
 		}
 	}
 	return best, nil
