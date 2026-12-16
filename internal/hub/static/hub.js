@@ -341,12 +341,14 @@
     var key = e.key || '';
     var isOpen = !overlay.hidden;
     if ((e.metaKey || e.ctrlKey) && (key === 'k' || key === 'K')) {
+      if (!isOpen && (!owner || !repo)) return;
       e.preventDefault();
       if (isOpen) closeFinder(); else openFinder();
       return;
     }
     if (!isOpen) {
       if (key === 't' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !isEditable(e.target)) {
+        if (!owner || !repo) return;
         e.preventDefault();
         openFinder();
       }
@@ -510,6 +512,7 @@ function copyText(text, btn) {
     var active = {}; // key -> { value, label }
 
     if (toggleBtn && popover) {
+      openPopovers = openPopovers.filter(function(p) { return document.contains(p.menu); });
       openPopovers.push({ btn: toggleBtn, menu: popover });
       toggleBtn.addEventListener('click', function(ev) {
         ev.stopPropagation();
@@ -1043,24 +1046,35 @@ function copyText(text, btn) {
     var detail = evt.detail || {};
     var target = detail.target;
     if (!target || target.id !== 'hub-main') return;
-    if (window.__furlAbortPage) window.__furlAbortPage();
-    if (window.__furlCloseSelects) window.__furlCloseSelects();
     var xhr = detail.xhr;
-    if (!xhr) return;
-    var status = xhr.status || 0;
-    var respURL = xhr.responseURL || '';
-    var pathname = '';
-    try {
-      pathname = new URL(respURL || window.location.href, window.location.origin).pathname;
-    } catch (e) {}
-    if (pathname === '/login' || pathname === '/register' || status >= 500) {
-      detail.shouldSwap = false;
-      detail.isError = false;
-      if (status >= 500) {
-        window.location.reload();
-      } else if (respURL) {
-        window.location.assign(respURL);
+    if (xhr) {
+      var status = xhr.status || 0;
+      var respURL = xhr.responseURL || '';
+      var pathname = '';
+      try {
+        pathname = new URL(respURL || window.location.href, window.location.origin).pathname;
+      } catch (e) {}
+      if (pathname === '/login' || pathname === '/register' || status >= 500) {
+        detail.shouldSwap = false;
+        detail.isError = false;
+        if (status >= 500) {
+          window.location.reload();
+        } else if (respURL) {
+          window.location.assign(respURL);
+        }
+        return;
       }
+      if (status >= 400 && status < 500) {
+        var respText = typeof detail.serverResponse === 'string' ? detail.serverResponse : '';
+        if (respText.indexOf('id="hub-main"') !== -1) {
+          detail.shouldSwap = true;
+          detail.isError = false;
+        }
+      }
+    }
+    if (detail.shouldSwap) {
+      if (window.__furlAbortPage) window.__furlAbortPage();
+      if (window.__furlCloseSelects) window.__furlCloseSelects();
     }
   });
 

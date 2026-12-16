@@ -927,7 +927,7 @@
   function setCommitFilterLink(url) {
     var old = document.getElementById('cm-filter-link');
     if (!old) return;
-    var link = old.cloneNode(false);
+    var link = old.cloneNode(true);
     link.setAttribute('href', url || '#');
     link.setAttribute('hx-get', url || '#');
     old.parentNode.replaceChild(link, old);
