@@ -219,8 +219,9 @@ type WebDiffLine struct {
 	LineNum   int
 	Class     string // "diff-add" | "diff-del" | "diff-ctx"
 	Text      string
-	AnchorKey string // e.g. "line:new:12" or "line:new:s1:2"
-	AnchorID  string // e.g. "diff-a1b2c3d4-R12" or "diff-a1b2c3d4-s1-R2"
+	HTML      template.HTML `json:",omitempty"`
+	AnchorKey string        // e.g. "line:new:12" or "line:new:s1:2"
+	AnchorID  string        // e.g. "diff-a1b2c3d4-R12" or "diff-a1b2c3d4-s1-R2"
 }
 
 type WebDiffRow struct {
@@ -945,6 +946,7 @@ func buildWebTextHunks(slug, secKey string, hunks []diff.TextHunk) []WebDiffHunk
 		}
 		out = append(out, wh)
 	}
+	annotateWebDiffHunksInline(out)
 	return out
 }
 
