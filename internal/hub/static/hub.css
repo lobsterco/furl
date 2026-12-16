@@ -1042,4 +1042,6 @@ a.pr-file-link:hover { background: var(--bg); }
 .stack-parent-pill {
   vertical-align: middle;
 }
-.base-edit-form select { max-width: 220px; }
+.base-edit-form select,
+.base-edit-form .fselect-wrap { width: auto; min-width: 160px; max-width: 240px; }
+.base-edit-form .fselect-btn { padding: 4px 10px; font-size: 12.5px; }

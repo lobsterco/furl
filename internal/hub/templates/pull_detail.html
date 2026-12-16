@@ -7,7 +7,7 @@
 {{if .Stack}}
 <div class="stack-card">
   <div class="stack-card-head">
-    <span class="mono" style="font-weight:700;">Stack</span>
+    <span class="mono" style="font-weight:700;">Stacked PRs</span>
     <span class="muted" style="font-size:12px;">root: <code>{{.Stack.RootBranch}}</code></span>
   </div>
   <div class="stack-nodes">
@@ -22,6 +22,15 @@
       </a>
     {{end}}
   </div>
+  {{if and (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
+    <div class="stack-merge-banner" style="margin-top:10px;">
+      {{if and .Stack.ParentPR (eq .Stack.ParentPR.State "open")}}
+        Targets <strong><code>{{.PR.BaseBranch}}</code></strong> (<a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.Stack.ParentPR.Number}}" style="font-weight:700;text-decoration:underline;">PR #{{.Stack.ParentPR.Number}}</a>), not <code>{{.Repo.DefaultBranch}}</code> — merge PR #{{.Stack.ParentPR.Number}} first to land on <code>{{.Repo.DefaultBranch}}</code>.
+      {{else}}
+        Targets <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
+      {{end}}
+    </div>
+  {{end}}
 </div>
 {{end}}
 
@@ -46,17 +55,6 @@
               <span>· opened {{timeAgo .PR.CreatedAt}}</span>
               {{if .PR.MergedAt}}<span>· merged {{timeAgo .PR.MergedAt}} (<code>{{shortHash .PR.MergedSnapshot}}</code>)</span>{{end}}
             </p>
-            {{if and .CanEdit (eq .PR.State "open")}}
-              <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/base" class="base-edit-form" style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <label for="pr-base-branch" class="muted" style="font-size:12px;">Base branch</label>
-                <select id="pr-base-branch" name="base_branch" style="font-size:12.5px;padding:4px 8px;">
-                  {{range .StackBranches}}{{if ne .Name $.PR.HeadBranch}}
-                    <option value="{{.Name}}" {{if eq .Name $.PR.BaseBranch}}selected{{end}}>{{.Name}}</option>
-                  {{end}}{{end}}
-                </select>
-                <button type="submit" class="btn btn-sm">Update base</button>
-              </form>
-            {{end}}
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
             {{if .ActiveDiffSnap}}
@@ -80,7 +78,18 @@
 
       <!-- Inline Edit Form with Write / Preview Toggle -->
       {{if .CanEdit}}
-        <div id="pr-edit-form" style="display:none;padding:18px 20px;background:#fff;">
+        <div id="pr-edit-form" style="display:none;padding:18px 20px;background:var(--surface);">
+          {{if eq .PR.State "open"}}
+            <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/base" class="base-edit-form" style="margin:0 0 16px;padding-bottom:14px;border-bottom:1.5px dashed var(--border-soft);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label for="pr-base-branch" class="field-label" style="margin:0;">Base branch</label>
+              <select id="pr-base-branch" name="base_branch">
+                {{range .StackBranches}}{{if ne .Name $.PR.HeadBranch}}
+                  <option value="{{.Name}}" {{if eq .Name $.PR.BaseBranch}}selected{{end}}>{{.Name}}</option>
+                {{end}}{{end}}
+              </select>
+              <button type="submit" class="btn btn-sm">Update base</button>
+            </form>
+          {{end}}
           <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/edit">
             <div class="form-row">
               <label class="field-label" for="pr-edit-title">Title</label>
@@ -120,13 +129,9 @@
 
       <!-- Compact Integrated Merge & Checks Footer -->
       <div class="pr-hero-foot">
-        {{if and (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
+        {{if and (not .Stack) (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
           <div class="stack-merge-banner" style="flex-basis:100%;">
-            {{if and .Stack .Stack.ParentPR (eq .Stack.ParentPR.State "open")}}
-              Stacked PR — merging combines <code>{{.PR.HeadBranch}}</code> into <strong><code>{{.PR.BaseBranch}}</code></strong> (PR #{{.Stack.ParentPR.Number}}), not <code>{{.Repo.DefaultBranch}}</code>. Merge PR #{{.Stack.ParentPR.Number}} first if you want this to land on <code>{{.Repo.DefaultBranch}}</code>.
-            {{else}}
-              Non-default target — merging combines <code>{{.PR.HeadBranch}}</code> into <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
-            {{end}}
+            Targets <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
           </div>
         {{end}}
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -138,9 +143,9 @@
             <span class="muted" style="font-size:13px;">Closed without merging.</span>
           {{else if .Compare}}
             {{if eq .Compare.MergeStatus "fast-forward"}}
-              <span class="pill pill-teal">Ready to merge (fast-forward)</span>
+              <span class="pill pill-teal" title="Fast-forward merge — no conflicts">Ready to merge</span>
             {{else if eq .Compare.MergeStatus "clean-3way"}}
-              <span class="pill pill-teal">Ready to merge (clean 3-way)</span>
+              <span class="pill pill-teal" title="Clean 3-way merge — no conflicts">Ready to merge</span>
             {{else if eq .Compare.MergeStatus "up-to-date"}}
               <span class="pill">Up to date</span>
               <span class="muted" style="font-size:13px;">No new commits to merge into <code>{{.PR.BaseBranch}}</code>.</span>
@@ -161,6 +166,13 @@
           {{if gt .ReviewSummary.ChangesRequestedCount 0}}
             <span class="pill pill-coral">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>
           {{end}}
+          {{if gt .RequiredApprovals 0}}
+            {{if .ReviewBlocked}}
+              <span class="pill pill-coral">{{if gt .ReviewSummary.ChangesRequestedCount 0}}Changes requested{{else}}Approval required ({{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}}){{end}}</span>
+            {{else}}
+              <span class="pill pill-teal">✓ {{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}} approvals</span>
+            {{end}}
+          {{end}}
 
           {{range .HeadStatuses}}
             <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
@@ -180,15 +192,16 @@
             {{if eq .PR.State "open"}}
               {{if and .Compare (or (eq .Compare.MergeStatus "fast-forward") (eq .Compare.MergeStatus "clean-3way") (eq .Compare.MergeStatus "up-to-date"))}}
                 <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/merge" style="display:flex;align-items:center;gap:10px;margin:0;flex-wrap:wrap;">
-                  <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-                    <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete <code>{{.PR.HeadBranch}}</code>
+                  <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Delete {{.PR.HeadBranch}} after merge">
+                    <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete branch
                   </label>
-                  <button type="submit" class="btn btn-primary btn-sm"{{if and .CIRequired (not .CIPassing)}} disabled title="{{.CIBlockReason}}"{{end}}>Merge into {{.PR.BaseBranch}}</button>
+                  <button type="submit" class="btn btn-primary btn-sm"{{if .MergeBlocked}} disabled title="{{.MergeBlockReason}}"{{end}}>Merge into {{.PR.BaseBranch}}</button>
                 </form>
-                {{if and .CIRequired (not .CIPassing)}}
-                  <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
+                {{if .MergeBlocked}}
+                  <span class="muted" style="font-size:12px;">{{.MergeBlockReason}}</span>
                 {{end}}
               {{end}}
+              <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
               <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/close" style="margin:0;">
                 <button type="submit" class="btn btn-sm">Close PR</button>
               </form>
@@ -198,7 +211,9 @@
               </form>
             {{end}}
           </div>
-        {{else if not .User}}
+        {{else if .User}}
+          <button type="button" class="btn btn-sm" onclick="openReviewModal()">Submit review</button>
+        {{else}}
           <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm">Sign in to edit or merge</a>
         {{end}}
       </div>
@@ -209,15 +224,20 @@
   <aside class="pr-rail">
     <div class="card-flat">
       <div class="pr-rail-head">
-        <span>Reviews</span>
-        <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Reviews}}</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          <span>Reviews</span>
+          <span class="pill" style="font-size:10px;padding:1px 7px;">{{len .Reviews}}</span>
+        </span>
+        {{if .User}}
+          <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;text-transform:none;letter-spacing:0;" onclick="openReviewModal()">Review</button>
+        {{end}}
       </div>
       <div class="pr-rail-body">
         {{if or (gt .ReviewSummary.ApprovedCount 0) (gt .ReviewSummary.ChangesRequestedCount 0) (gt .RequiredApprovals 0)}}
-          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+          <div class="pr-rail-row" style="display:flex;flex-wrap:wrap;gap:5px;">
             {{if gt .ReviewSummary.ApprovedCount 0}}<span class="pill pill-teal" style="font-size:10.5px;padding:1px 7px;">✓ {{.ReviewSummary.ApprovedCount}} approved</span>{{end}}
             {{if gt .ReviewSummary.ChangesRequestedCount 0}}<span class="pill pill-coral" style="font-size:10.5px;padding:1px 7px;">✕ {{.ReviewSummary.ChangesRequestedCount}} changes requested</span>{{end}}
-            {{if gt .RequiredApprovals 0}}<span class="pill pill-yellow" style="font-size:10.5px;padding:1px 7px;">{{.RequiredApprovals}} required</span>{{end}}
+            {{if gt .RequiredApprovals 0}}<span class="pill {{if .ReviewBlocked}}pill-yellow{{else}}pill-teal{{end}}" style="font-size:10.5px;padding:1px 7px;">{{.ReviewSummary.ApprovedCount}}/{{.RequiredApprovals}} required</span>{{end}}
           </div>
         {{end}}
         {{range .Reviews}}
@@ -235,26 +255,13 @@
             {{if .Body}}<div class="md-body" style="font-size:12.5px;line-height:1.5;margin-top:4px;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>{{end}}
             <div class="muted" style="font-size:10.5px;margin-top:2px;">{{timeAgo .CreatedAt}}</div>
           </div>
-        {{end}}
-        {{if .User}}
-          {{$isAuthor := and .PR.AuthorID (eq .PR.AuthorID .User.ID)}}
-          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/reviews" style="margin-top:10px;padding-top:10px;border-top:1px dashed rgba(20,33,61,0.18);">
-            <div class="form-row" style="margin-bottom:8px;">
-              <label class="field-label" for="review-state" style="font-size:11px;">Review verdict</label>
-              <select id="review-state" name="state" style="font-size:12.5px;padding:6px 8px;">
-                {{if and (not $isAuthor) .CanWrite}}<option value="approved">Approve</option>{{end}}
-                {{if and (not $isAuthor) .CanWrite}}<option value="changes_requested">Request changes</option>{{end}}
-                <option value="commented">Comment</option>
-              </select>
-            </div>
-            <div class="form-row" style="margin-bottom:8px;">
-              <label class="field-label" for="review-body" style="font-size:11px;">Comment (optional, Markdown)</label>
-              <textarea id="review-body" name="body" rows="2" style="font-size:12.5px;padding:6px 8px;" placeholder="Leave a review comment..."></textarea>
-            </div>
-            <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">Submit review</button>
-          </form>
         {{else}}
-          <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm" style="width:100%;margin-top:8px;text-align:center;">Sign in to review</a>
+          <div class="pr-rail-row muted" style="font-size:12px;">No reviews yet.</div>
+        {{end}}
+        {{if not .User}}
+          <div class="pr-rail-row">
+            <a href="/login?next=/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}" class="btn btn-sm" style="width:100%;text-align:center;">Sign in to review</a>
+          </div>
         {{end}}
       </div>
     </div>
@@ -714,6 +721,50 @@
   </div>
 </dialog>
 
+{{if .User}}
+<!-- Submit Review Modal (opened from the wide PR action bar or Reviews rail) -->
+{{$isAuthor := and .PR.AuthorID (eq .PR.AuthorID .User.ID)}}
+<dialog id="submit-review-modal" class="fmodal" onclick="if(event.target===this)this.close()">
+  <div class="fmodal-head">
+    <div style="min-width:0;flex:1;">
+      <h3 class="display" style="margin:0;font-size:19px;line-height:1.25;">Submit review</h3>
+      <div class="muted" style="font-size:12.5px;margin-top:3px;">PR #{{.PR.Number}} · <code>{{.PR.HeadBranch}}</code> → <code>{{.PR.BaseBranch}}</code></div>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="document.getElementById('submit-review-modal').close()" aria-label="Close">×</button>
+  </div>
+  <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/reviews" style="margin:0;" data-md-editor="pr-review">
+    <div class="fmodal-body">
+      <div class="form-row" style="margin-bottom:14px;">
+        <label class="field-label" for="review-state">Review verdict</label>
+        <select id="review-state" name="state">
+          {{if and (not $isAuthor) .CanWrite}}<option value="approved">Approve</option>{{end}}
+          {{if and (not $isAuthor) .CanWrite}}<option value="changes_requested">Request changes</option>{{end}}
+          <option value="commented">Comment</option>
+        </select>
+        {{if $isAuthor}}
+          <div class="muted" style="font-size:12px;margin-top:5px;">PR authors can post review comments; approvals and change requests must come from a collaborator with write access.</div>
+        {{end}}
+      </div>
+      <div class="card-flat pr-composer" style="margin:0;">
+        <div class="pr-composer-head">
+          <div class="md-tab-group">
+            <button type="button" class="md-tab-btn active" data-md-tab="write" onclick="setMarkdownTab('pr-review', false)">Write</button>
+            <button type="button" class="md-tab-btn" data-md-tab="preview" onclick="setMarkdownTab('pr-review', true)">Preview</button>
+          </div>
+          <span class="muted" style="font-size:11.5px;">Optional · Markdown &amp; <code>@mentions</code></span>
+        </div>
+        <textarea id="review-body" name="body" rows="5" class="mono" style="font-size:13px;" placeholder="Leave a review comment..."></textarea>
+        <div class="md-preview-pane md-body"></div>
+      </div>
+    </div>
+    <div class="fmodal-foot">
+      <button type="button" class="btn btn-sm" onclick="document.getElementById('submit-review-modal').close()">Cancel</button>
+      <button type="submit" class="btn btn-primary btn-sm">Submit review</button>
+    </div>
+  </form>
+</dialog>
+{{end}}
+
 <!-- Hidden Inline Comment Composer Template (cloned beneath any selected line or row) -->
 {{if .User}}
   <template id="inline-cmt-template">
@@ -812,6 +863,14 @@
     el.addEventListener('toggle', syncDiffToggleButtons);
   });
   syncDiffToggleButtons();
+
+  function openReviewModal() {
+    var dlg = document.getElementById('submit-review-modal');
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', 'open'); }
+    var ta = document.getElementById('review-body');
+    if (ta) ta.focus();
+  }
 
   function openCommitInfoModal(btn) {
     var dlg = document.getElementById('commit-info-modal');

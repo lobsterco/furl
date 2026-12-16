@@ -2197,6 +2197,24 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 			ciBlockReason = (&ciGateError{Branch: pr.BaseBranch, State: state}).Error()
 		}
 	}
+	reviewBlocked := false
+	reviewBlockReason := ""
+	if requiredApprovals > 0 {
+		if reviewSummary.ChangesRequestedCount > 0 {
+			reviewBlocked = true
+			reviewBlockReason = "cannot merge while changes are requested"
+		} else if reviewSummary.ApprovedCount < requiredApprovals {
+			reviewBlocked = true
+			reviewBlockReason = fmt.Sprintf("base branch %q requires %d approval(s) (have %d)", pr.BaseBranch, requiredApprovals, reviewSummary.ApprovedCount)
+		}
+	}
+	mergeBlocked := (ciRequired && !ciPassing) || reviewBlocked
+	mergeBlockReason := ""
+	if ciRequired && !ciPassing {
+		mergeBlockReason = ciBlockReason
+	} else if reviewBlocked {
+		mergeBlockReason = reviewBlockReason
+	}
 
 	starred := false
 	if u != nil {
@@ -2226,6 +2244,10 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Reviews":           reviews,
 		"ReviewSummary":     reviewSummary,
 		"RequiredApprovals": requiredApprovals,
+		"ReviewBlocked":     reviewBlocked,
+		"ReviewBlockReason": reviewBlockReason,
+		"MergeBlocked":      mergeBlocked,
+		"MergeBlockReason":  mergeBlockReason,
 		"CIRequired":        ciRequired,
 		"CIPassing":         ciPassing,
 		"CIBlockReason":     ciBlockReason,

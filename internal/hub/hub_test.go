@@ -1092,7 +1092,7 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	prHTMLBytes, _ := io.ReadAll(prResp.Body)
 	_ = prResp.Body.Close()
 	prHTML := string(prHTMLBytes)
-	for _, want := range []string{"Add training script", "train.py", "metrics.csv", "0.35", `<span class="mention">@alice</span>`, "Ready to merge (fast-forward)"} {
+	for _, want := range []string{"Add training script", "train.py", "metrics.csv", "0.35", `<span class="mention">@alice</span>`, "Ready to merge", "Fast-forward merge"} {
 		if !strings.Contains(prHTML, want) {
 			t.Fatalf("GET /pull/1 missing %q", want)
 		}

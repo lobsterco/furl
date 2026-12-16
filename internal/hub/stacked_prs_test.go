@@ -207,13 +207,13 @@ func TestStackedPRFullMergeDominoAutoRetargetAndMiddleBanner(t *testing.T) {
 		t.Fatalf("pulls page missing stacked on badges:\n%s", pullsHTML)
 	}
 
-	// Middle PR #2 shows the amber middle-PR banner and Merge into <base>.
+	// Middle PR #2 shows the concise amber stack banner (in the Stack card) and Merge into <base>.
 	pr2HTML := env.getHTML(t, fmt.Sprintf("/taylor/stacked-domino/pull/%d", pr2.Number))
 	for _, want := range []string{
 		"stack-merge-banner",
-		"Stacked PR — merging combines",
-		"into <strong><code>feat/schema</code></strong>",
-		"Merge PR #" + fmt.Sprint(pr1.Number) + " first",
+		"Targets <strong><code>feat/schema</code></strong>",
+		"PR #" + fmt.Sprint(pr1.Number),
+		"merge PR #" + fmt.Sprint(pr1.Number) + " first",
 		"Merge into feat/schema",
 	} {
 		if !strings.Contains(pr2HTML, want) {
