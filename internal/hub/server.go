@@ -679,10 +679,14 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 	_, _ = buf.WriteTo(w)
 }
 
-const explorePageSize = 25
+const (
+	explorePageSize = 25
+	maxExplorePage  = 1000
+)
 
 // parseExploreParams reads ?q=, ?sort= and ?page= from the request, defaulting
-// to Most Starred and page 1.
+// to Most Starred and page 1 (clamping page to [1, maxExplorePage] so offset
+// arithmetic never overflows int32).
 func parseExploreParams(r *http.Request) (q, sortBy string, page int) {
 	q = strings.TrimSpace(r.URL.Query().Get("q"))
 	sortBy = "stars"
@@ -692,6 +696,9 @@ func parseExploreParams(r *http.Request) (q, sortBy string, page int) {
 	page = 1
 	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 1 {
+			if n > maxExplorePage {
+				n = maxExplorePage
+			}
 			page = n
 		}
 	}

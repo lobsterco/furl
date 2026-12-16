@@ -425,9 +425,12 @@ function copyText(text, btn) {
       var visible = 0;
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
+        if (item.dataset.filterDisplay === undefined) {
+          item.dataset.filterDisplay = item.style.display || '';
+        }
         var text = (item.getAttribute('data-filter-text') || item.textContent || '').toLowerCase();
         var match = !q || text.indexOf(q) !== -1;
-        item.style.display = match ? '' : 'none';
+        item.style.display = match ? item.dataset.filterDisplay : 'none';
         if (match) visible++;
       }
       var empty = document.getElementById(targetID + '-empty');

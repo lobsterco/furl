@@ -229,6 +229,26 @@ func TestListOpenPullRequestsForUser(t *testing.T) {
 		t.Fatalf("Authored open repo fields = %+v, want carol/publicrepo", pr)
 	}
 
+	// Regression: removing alice as collaborator on a private repo where she
+	// authored an open PR, or flipping a public repo to private, must hide
+	// those private PRs immediately.
+	mustCreateTestPR(t, pg, shared.ID, alice.ID, "Alice authored on shared private")
+	if err := pg.RemoveCollaborator(ctx, shared.ID, alice.ID); err != nil {
+		t.Fatalf("RemoveCollaborator: %v", err)
+	}
+	if err := pg.UpdateRepoSettings(ctx, publicByCarol.ID, publicByCarol.Description, "private", publicByCarol.DefaultBranch, ""); err != nil {
+		t.Fatalf("UpdateRepoSettings private: %v", err)
+	}
+	prsAfter, err := pg.ListOpenPullRequestsForUser(ctx, alice.ID, 20)
+	if err != nil {
+		t.Fatalf("ListOpenPullRequestsForUser after revoke: %v", err)
+	}
+	for _, pr := range prsAfter {
+		if pr.Title == "Alice authored on shared private" || pr.Title == "Shared open" || pr.Title == "Authored open" {
+			t.Fatalf("private PR leaked after access revocation/visibility flip: %+v", pr)
+		}
+	}
+
 	capped, err := pg.ListOpenPullRequestsForUser(ctx, alice.ID, 1)
 	if err != nil {
 		t.Fatalf("ListOpenPullRequestsForUser(limit=1): %v", err)
@@ -406,6 +426,20 @@ func TestSignedInHomeCockpitAndPublicExplore(t *testing.T) {
 	}
 	if !strings.Contains(body, "← Previous") {
 		t.Fatal("GET /explore?page=2 missing Previous button")
+	}
+
+	// Huge ?page= values must clamp safely without int32 wraparound or SQL errors.
+	for _, rawPage := range []string{"100000000", "171798693", "9223372036854775807"} {
+		resp, body = getBody(t, ts.Client(), ts.URL+"/explore?page="+rawPage, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /explore?page=%s = %d, want 200", rawPage, resp.StatusCode)
+		}
+		if strings.Contains(body, "public-visible") || strings.Contains(body, "Next →") {
+			t.Fatalf("GET /explore?page=%s wrapped around to page-1 results", rawPage)
+		}
+	}
+	if hugeRows, hugeNext, err := pg.SearchPublicRepos(ctx, "", "stars", 25, 1<<32); err != nil || len(hugeRows) != 0 || hugeNext {
+		t.Fatalf("SearchPublicRepos(offset=1<<32) = (%d, %v, %v), want 0, false, nil", len(hugeRows), hugeNext, err)
 	}
 	if strings.Contains(body, "Next →") {
 		t.Fatal("GET /explore?page=2 should not render Next when no rows remain")

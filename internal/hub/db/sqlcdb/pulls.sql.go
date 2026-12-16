@@ -469,7 +469,7 @@ WHERE p.state = 'open'
   AND (
     r.owner_id = $1::text
     OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = $1::text)
-    OR p.author_id = $1::text
+    OR (p.author_id = $1::text AND r.visibility = 'public')
   )
 ORDER BY p.updated_at DESC
 LIMIT $2

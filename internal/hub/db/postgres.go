@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -1086,6 +1087,9 @@ func (s *Store) SearchPublicRepos(ctx context.Context, q, sortBy string, limit, 
 	}
 	if offset < 0 {
 		offset = 0
+	}
+	if offset > math.MaxInt32 {
+		return []Repo{}, false, nil
 	}
 	rows, err := s.q().SearchPublicRepos(ctx, sqlcdb.SearchPublicReposParams{
 		Q:      escapeLikePattern(strings.TrimSpace(q)),

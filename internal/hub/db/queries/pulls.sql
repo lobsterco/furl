@@ -68,7 +68,7 @@ WHERE p.state = 'open'
   AND (
     r.owner_id = sqlc.arg(user_id)::text
     OR EXISTS (SELECT 1 FROM repo_collaborators c WHERE c.repo_id = r.id AND c.user_id = sqlc.arg(user_id)::text)
-    OR p.author_id = sqlc.arg(user_id)::text
+    OR (p.author_id = sqlc.arg(user_id)::text AND r.visibility = 'public')
   )
 ORDER BY p.updated_at DESC
 LIMIT sqlc.arg(lim);
