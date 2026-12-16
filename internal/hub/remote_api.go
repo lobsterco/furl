@@ -834,6 +834,14 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(refPath, "branches/") {
 		fields["branch"] = strings.TrimPrefix(refPath, "branches/")
 	}
+	if json.Valid(body) {
+		var ref manifest.Ref
+		if err := json.Unmarshal(body, &ref); err == nil {
+			if snap := strings.TrimSpace(ref.Snapshot); snap != "" {
+				fields["snapshot"] = snap
+			}
+		}
+	}
 	s.emitWebhook(rp, "push", "push", fields)
 	if newETag != "" {
 		w.Header().Set("ETag", `"`+newETag+`"`)

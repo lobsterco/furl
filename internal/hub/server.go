@@ -1305,14 +1305,15 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 	if requiredApprovals > 10 {
 		requiredApprovals = 10
 	}
-	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0
+	requireCI := r.FormValue("require_ci") != ""
+	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0 || requireCI
 	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
 		RepoID:            rp.ID,
 		Pattern:           pattern,
 		RequirePR:         requirePR,
 		AllowForcePush:    r.FormValue("allow_force_push") == "on",
 		RequireSigned:     r.FormValue("require_signed") == "on",
-		RequireCI:         r.FormValue("require_ci") != "",
+		RequireCI:         requireCI,
 		RequiredApprovals: requiredApprovals,
 	})
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Saved branch rule "+pattern)), http.StatusSeeOther)

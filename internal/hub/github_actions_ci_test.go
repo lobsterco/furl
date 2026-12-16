@@ -266,8 +266,8 @@ func TestGitHubActionsIntegrationAPIRESTAndDispatch(t *testing.T) {
 	if created.ID == "" || created.Kind != "github_actions" || created.TargetURL != wantTarget || !created.HasSecret || !created.Enabled {
 		t.Fatalf("unexpected created integration: %+v", created)
 	}
-	if created.BranchFilter != "main" || len(created.Events) != len(integrationEventNames) {
-		t.Fatalf("unexpected events/filter: %+v", created)
+	if created.BranchFilter != "main" || len(created.Events) != 2 || created.Events[0] != "push" || created.Events[1] != "pull_request" {
+		t.Fatalf("unexpected events/filter: %+v (want push,pull_request)", created)
 	}
 
 	integs, err := pg.ListRepoIntegrations(ctx, rp.ID)
@@ -450,6 +450,110 @@ func decodePayloadMap(t *testing.T, body []byte) map[string]any {
 		t.Fatalf("decode payload: %v (%s)", err, body)
 	}
 	return m
+}
+
+func TestRequireCIAloneBlocksDirectPush(t *testing.T) {
+	ctx := context.Background()
+	pg := db.OpenTestDB(t)
+	blobRoot, err := store.NewLocalFS(filepath.Join(t.TempDir(), "ci-push-blobs"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	srv, err := New(Config{
+		DB:           pg,
+		ManagedStore: blobRoot,
+		SecretKey:    []byte("ci-push-test-secret-key-32-bytes!!"),
+		InviteOnly:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	pwHash, _ := HashPassword("password1234")
+	owner, err := pg.CreateUser(ctx, db.CreateUserParams{Handle: "taylor", Email: "taylor@example.com", EmailVerified: true, PasswordHash: pwHash, IsAdmin: true})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rp, err := pg.CreateRepo(ctx, db.Repo{OwnerID: owner.ID, Name: "cipush", Visibility: "private", StorageMode: "managed"})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	tok, prefix, hash := NewAPIToken()
+	if _, err := pg.CreateAPIToken(ctx, db.APIToken{UserID: owner.ID, Name: "cli", TokenPrefix: prefix, TokenHash: hash}); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	sess, sessHash := NewSessionToken()
+	if err := pg.CreateSession(ctx, sessHash, owner.ID, "test", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cookie := &http.Cookie{Name: "furl_hub_session", Value: sess}
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	t.Setenv("FURL_HUB_TOKEN", tok)
+	dir := filepath.Join(t.TempDir(), "cipush")
+	r, err := repo.Init(dir, ts.URL+"/taylor/cipush", "", false)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# CI Push\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if _, err := r.Commit(ctx, "initial", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit main: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push main: %v", err)
+	}
+
+	// A rule with require_ci=true but require_pr=false must still block direct pushes.
+	if _, err := pg.UpsertBranchRule(ctx, db.BranchRule{
+		RepoID:    rp.ID,
+		Pattern:   "main",
+		RequirePR: false,
+		RequireCI: true,
+	}); err != nil {
+		t.Fatalf("UpsertBranchRule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "more.txt"), []byte("more\n"), 0o644); err != nil {
+		t.Fatalf("write more.txt: %v", err)
+	}
+	if _, err := r.Commit(ctx, "direct change", map[string]string{}, false); err != nil {
+		t.Fatalf("Commit direct change: %v", err)
+	}
+	if err := r.Push(ctx); err == nil {
+		t.Fatalf("direct push to RequireCI branch succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "direct pushes are disabled") {
+		t.Fatalf("direct push error = %v, want direct pushes are disabled", err)
+	}
+
+	// Saving a rule via the web form with only require_ci=on also sets require_pr.
+	resp := postFormNoRedirect(t, noRedir, ts.URL+"/taylor/cipush/settings/branches", cookie, url.Values{
+		"pattern":    {"release/*"},
+		"require_ci": {"on"},
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST settings/branches = %d, want 303", resp.StatusCode)
+	}
+	rules, err := pg.ListBranchRules(ctx, rp.ID)
+	if err != nil {
+		t.Fatalf("ListBranchRules: %v", err)
+	}
+	found := false
+	for _, rule := range rules {
+		if rule.Pattern == "release/*" {
+			found = true
+			if !rule.RequireCI || !rule.RequirePR {
+				t.Fatalf("saved rule = %+v, want RequireCI=true RequirePR=true", rule)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("release/* rule not saved; rules = %+v", rules)
+	}
 }
 
 func TestRequireCIBranchProtectionBlocksWebAndAPIMerge(t *testing.T) {

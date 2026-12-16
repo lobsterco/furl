@@ -60,6 +60,15 @@ func argValue(args []string, prefix string) (string, bool) {
 	return "", false
 }
 
+func argsContain(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
 func argsContainSequence(args []string, seq ...string) bool {
 	if len(seq) == 0 {
 		return true
@@ -118,22 +127,53 @@ func TestHubCISetupDryRunAndValidation(t *testing.T) {
 	for _, want := range []string{
 		"--- .github/workflows/furl-ci.yml ---",
 		"repository_dispatch:",
-		"runs-on: blacksmith-4vcpu-ubuntu-2404",
+		`runs-on: "blacksmith-4vcpu-ubuntu-2404"`,
 		`furl clone https://hub.example.test/taylor/reef repo --branch "$BRANCH" --view dev`,
 		"go test ./...",
-		"furl hub status set github-actions success",
+		`curl -fsS -X POST "$FURL_STATUS_URL"`,
+		"Authorization: Bearer $FURL_HUB_TOKEN",
+		"GitHub Actions CI passed",
 		"gh auth status",
 		"gh api repos/taylor/furl-ci/contents/.github/workflows/furl-ci.yml",
-		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci --body -",
+		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("dry-run output missing %q:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "--body") {
+		t.Fatalf("dry-run output must not pass --body to gh secret set:\n%s", got)
+	}
+	// Client payload values are only referenced via job env, never interpolated in run scripts.
+	for _, want := range []string{
+		"FURL_BRANCH: ${{ github.event.client_payload.branch }}",
+		"FURL_BASE_BRANCH: ${{ github.event.client_payload.base_branch }}",
+		"FURL_SNAPSHOT: ${{ github.event.client_payload.snapshot }}",
+		"FURL_STATUS_URL: ${{ github.event.client_payload.status_url }}",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("dry-run output missing env binding %q:\n%s", want, got)
+		}
+	}
+	stepsPart := got
+	if idx := strings.Index(got, "    steps:"); idx >= 0 {
+		stepsPart = got[idx:]
+	}
+	if strings.Contains(stepsPart, "${{") {
+		t.Fatalf("workflow run steps must not interpolate ${{ }} expressions:\n%s", stepsPart)
+	}
+	if strings.Contains(got, "furl.commit_status") || strings.Contains(got, "furl.pull_request_comment") {
+		t.Fatalf("workflow must not trigger on commit_status/pull_request_comment:\n%s", got)
+	}
+	for _, want := range []string{"- furl.pull_request", "- furl.push", "- furl.test"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("workflow missing dispatch trigger %q:\n%s", want, got)
+		}
+	}
 
 	// Default generated workflow falls back from ./scripts/ci.sh to go test ./...
 	defaultWorkflow := buildFurlCIWorkflow("https://hub.example.test/taylor/reef", "ubuntu-latest", defaultCICommand, "")
-	for _, want := range []string{"runs-on: ubuntu-latest", "./scripts/ci.sh", "go test ./...", "furl hub status set github-actions failure"} {
+	for _, want := range []string{`runs-on: "ubuntu-latest"`, "./scripts/ci.sh", "go test ./...", "GitHub Actions CI failed"} {
 		if !strings.Contains(defaultWorkflow, want) {
 			t.Fatalf("default workflow missing %q:\n%s", want, defaultWorkflow)
 		}
@@ -268,7 +308,7 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 			return `{"sha":"deadbeef1234"}`, "", nil
 		case argsContainSequence(args, "api", "--method", "PUT", "repos/taylor/furl-ci/contents/.github/workflows/furl-ci.yml"):
 			return `{}`, "", nil
-		case argsContainSequence(args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-ci", "--body", "-"):
+		case argsContainSequence(args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-ci"):
 			return "", "", nil
 		default:
 			return "", "", fmt.Errorf("unexpected gh args: %v", args)
@@ -319,8 +359,11 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 			sawGetWorkflow = true
 		case argsContainSequence(c.Args, "api", "--method", "PUT", "repos/taylor/furl-ci/contents/.github/workflows/furl-ci.yml"):
 			putCall = c
-		case argsContainSequence(c.Args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-ci", "--body", "-"):
+		case argsContainSequence(c.Args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-ci"):
 			secretCall = c
+		}
+		if argsContain(c.Args, "--body") {
+			t.Fatalf("gh secret set must not pass --body: %v", c.Args)
 		}
 	}
 	if !sawAuthToken || !sawCreateRepo || !sawGetWorkflow {
@@ -335,7 +378,7 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 	workflow := decodeWorkflowFromPutArgs(t, putCall.Args)
 	for _, want := range []string{
 		"repository_dispatch:",
-		"runs-on: blacksmith-4vcpu-2404",
+		`runs-on: "blacksmith-4vcpu-2404"`,
 		"furl clone " + hubTS.URL + "/taylor/reef repo --branch \"$BRANCH\"",
 		"go test ./...",
 	} {
@@ -363,6 +406,10 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 	if createReq.Body["kind"] != "github_actions" || createReq.Body["github_repo"] != "taylor/furl-ci" ||
 		createReq.Body["secret"] != ghToken || createReq.Body["branch_filter"] != "main" {
 		t.Fatalf("unexpected create body: %+v", createReq.Body)
+	}
+	events, ok := createReq.Body["events"].([]any)
+	if !ok || len(events) != 2 || events[0] != "push" || events[1] != "pull_request" {
+		t.Fatalf("create body events = %#v, want [push pull_request]", createReq.Body["events"])
 	}
 	if testReq.Method != http.MethodPost || testReq.Path != "/api/v1/repos/taylor/reef/integrations/int_gha/test" || testReq.Auth != "Bearer "+hubToken {
 		t.Fatalf("unexpected test request: %+v", testReq)
@@ -402,19 +449,22 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	for _, want := range []string{
 		"--- .github/workflows/furl-mirror.yml ---",
 		"push:",
-		"branches: [main]",
-		"runs-on: ubuntu-latest",
+		`branches: ["main"]`,
+		`runs-on: "ubuntu-latest"`,
 		"uses: actions/checkout@v4",
 		"fetch-depth: 0",
 		"furl init https://hub.example.test/taylor/reef",
 		"furl import git --incremental -b main --resolve-lfs .",
 		"furl push",
-		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-mirror --body -",
+		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-mirror",
 		"gh api repos/taylor/furl-mirror/contents/.github/workflows/furl-mirror.yml",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("mirror dry-run output missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "--body") {
+		t.Fatalf("mirror dry-run output must not pass --body to gh secret set:\n%s", got)
 	}
 
 	const hubToken = "mirror_hub_secret_token"
@@ -426,7 +476,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		switch {
 		case argsContainSequence(args, "auth", "status"):
 			return "Logged in", "", nil
-		case argsContainSequence(args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-mirror", "--body", "-"):
+		case argsContainSequence(args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-mirror"):
 			return "", "", nil
 		case argsContainSequence(args, "api", "repos/taylor/furl-mirror/contents/.github/workflows/furl-mirror.yml"):
 			return "", "HTTP 404: Not Found", fmt.Errorf("not found")
@@ -455,10 +505,13 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 			t.Fatalf("mirror secret leaked into gh argv: %v", c.Args)
 		}
 		switch {
-		case argsContainSequence(c.Args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-mirror", "--body", "-"):
+		case argsContainSequence(c.Args, "secret", "set", "FURL_HUB_TOKEN", "--repo", "taylor/furl-mirror"):
 			secretCall = c
 		case argsContainSequence(c.Args, "api", "--method", "PUT", "repos/taylor/furl-mirror/contents/.github/workflows/furl-mirror.yml"):
 			putCall = c
+		}
+		if argsContain(c.Args, "--body") {
+			t.Fatalf("mirror gh secret set must not pass --body: %v", c.Args)
 		}
 	}
 	if secretCall == nil || secretCall.Stdin != hubToken {
@@ -472,8 +525,8 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	}
 	workflow := decodeWorkflowFromPutArgs(t, putCall.Args)
 	for _, want := range []string{
-		"runs-on: ubuntu-24.04",
-		"branches: [main]",
+		`runs-on: "ubuntu-24.04"`,
+		`branches: ["main"]`,
 		"furl init https://hub.example.test/taylor/reef",
 		"furl import git --incremental -b main --resolve-lfs .",
 		"furl push",
@@ -489,6 +542,79 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	// Invalid branch names are rejected locally.
 	if err := runHubMirrorSetup([]string{"--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--branch", "bad name", "--dry-run"}, runner, &bytes.Buffer{}); err == nil {
 		t.Fatalf("mirror accepted invalid branch name")
+	}
+}
+
+func TestHubCISetupRejectsInjectionInputs(t *testing.T) {
+	runner := &fakeExecRunner{handler: func(name string, args []string, stdin string) (string, string, error) {
+		t.Errorf("unexpected runner call during validation/dry-run: %s %v", name, args)
+		return "", "", fmt.Errorf("unexpected runner call")
+	}}
+	base := func(extra ...string) []string {
+		args := []string{"--github", "taylor/furl-ci", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run"}
+		return append(args, extra...)
+	}
+	rejects := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"repo newline", base("--repo", "taylor/reef\nevil"), "--repo"},
+		{"repo expression", base("--repo", "taylor/${{x}}"), "--repo"},
+		{"repo dotdot", base("--repo", "taylor/../evil"), "--repo"},
+		{"repo colon", base("--repo", "taylor/reef:bad"), "--repo"},
+		{"view shell metachar", base("--view", "dev;rm -rf /"), "--view"},
+		{"view newline", base("--view", "dev\nfoo"), "--view"},
+		{"view dotdot", base("--view", "dev/../etc"), "--view"},
+		{"view expression", base("--view", "dev${{x}}"), "--view"},
+		{"branch newline", base("--branch", "main\nevil"), "--branch"},
+		{"branch expression", base("--branch", "main${{x}}"), "--branch"},
+		{"runner newline", base("--runner", "ubuntu-latest\n  sneaky"), "--runner"},
+		{"runner expression", base("--runner", "ubuntu-latest${{x}}"), "--runner"},
+		{"command nul", base("--command", "echo safe\x00bad"), "--command"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runHubCISetup(tc.args, runner, &bytes.Buffer{})
+			if err == nil {
+				t.Fatalf("runHubCISetup(%v) succeeded, want rejection", tc.args)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runHubCISetup(%v) err = %v, want %q", tc.args, err, tc.want)
+			}
+		})
+	}
+	mirrorRejects := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"branch expression", []string{"--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--branch", "main${{x}}", "--dry-run"}, "--branch"},
+		{"runner expression", []string{"--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--runner", "ubuntu-latest${{x}}", "--dry-run"}, "--runner"},
+	}
+	for _, tc := range mirrorRejects {
+		t.Run("mirror/"+tc.name, func(t *testing.T) {
+			err := runHubMirrorSetup(tc.args, runner, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runHubMirrorSetup(%v) err = %v, want %q", tc.args, err, tc.want)
+			}
+		})
+	}
+	if len(runner.snapshot()) != 0 {
+		t.Fatalf("validation invoked runner: %+v", runner.snapshot())
+	}
+
+	// Standalone CR in --command is normalized to indented newlines, never left raw.
+	var out bytes.Buffer
+	if err := runHubCISetup(base("--command", "echo safe\rmalicious"), runner, &out); err != nil {
+		t.Fatalf("runHubCISetup command with CR: %v", err)
+	}
+	got := out.String()
+	if strings.ContainsRune(got, '\r') {
+		t.Fatalf("workflow output contains raw CR: %q", got)
+	}
+	if !strings.Contains(got, "          echo safe\n          malicious\n") {
+		t.Fatalf("CR command not normalized to indented lines:\n%s", got)
 	}
 }
 
@@ -517,7 +643,7 @@ func TestHubCIAndMirrorHelpAndRouter(t *testing.T) {
 
 	// Dry-run through the real CLI router works without gh or tokens.
 	ciDry := mustFurl(t, bin, dir, nil, "hub", "ci", "setup", "--github", "taylor/furl-ci", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run")
-	if !strings.Contains(ciDry, "repository_dispatch:") || !strings.Contains(ciDry, "gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci --body -") {
+	if !strings.Contains(ciDry, "repository_dispatch:") || !strings.Contains(ciDry, "gh secret set FURL_HUB_TOKEN --repo taylor/furl-ci") || strings.Contains(ciDry, "--body") {
 		t.Fatalf("router ci dry-run missing workflow/commands:\n%s", ciDry)
 	}
 	mirrorDry := mustFurl(t, bin, dir, nil, "hub", "mirror", "setup", "--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run")

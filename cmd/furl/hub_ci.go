@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +32,10 @@ const (
 	githubActionsContext = "github-actions"
 )
 
-var githubRepoSlugRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+var (
+	githubRepoSegmentRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	viewNameRE          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+)
 
 // execRunner abstracts `gh` CLI invocation so unit tests can mock GitHub
 // without touching live repositories.
@@ -57,15 +61,15 @@ func (osExecRunner) Run(name string, args []string, stdin string) (string, strin
 
 var hubCIExecRunner execRunner = osExecRunner{}
 
+func validSlugSegment(seg string) bool {
+	return githubRepoSegmentRE.MatchString(seg) && !strings.Contains(seg, "..")
+}
+
 func validateHubGitHubSlug(raw string) (string, error) {
 	slug := strings.TrimSpace(raw)
-	if !githubRepoSlugRE.MatchString(slug) {
-		return "", fmt.Errorf("invalid --github %q: expected <owner/repo>", raw)
-	}
-	for _, seg := range strings.Split(slug, "/") {
-		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
-			return "", fmt.Errorf("invalid --github %q: path segments cannot contain '..'", raw)
-		}
+	parts := strings.Split(slug, "/")
+	if len(parts) != 2 || !validSlugSegment(parts[0]) || !validSlugSegment(parts[1]) {
+		return "", fmt.Errorf("invalid --github %q: expected <owner/repo> using letters, digits, '.', '_' or '-'", raw)
 	}
 	return slug, nil
 }
@@ -109,6 +113,9 @@ func resolveHubCITarget(opts hubCITargetOptions) (hubCITarget, error) {
 	}
 	if out.Owner == "" || out.Repo == "" {
 		return out, fmt.Errorf("--repo <owner/repo> is required (could not detect a furl Hub remote in the current directory)")
+	}
+	if !validSlugSegment(out.Owner) || !validSlugSegment(out.Repo) {
+		return out, fmt.Errorf("invalid --repo %q: expected <owner/repo> using letters, digits, '.', '_' or '-'", out.Owner+"/"+out.Repo)
 	}
 
 	rawHub := strings.TrimSpace(opts.HubFlag)
@@ -257,19 +264,28 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	if runnerLabel == "" {
 		return fmt.Errorf("--runner cannot be empty")
 	}
+	if err := validateSingleLine("--runner", runnerLabel); err != nil {
+		return err
+	}
+	if err := validateNoGitHubExpression("--runner", runnerLabel); err != nil {
+		return err
+	}
 	command := strings.TrimSpace(*commandFlag)
 	if command == "" {
 		command = defaultCICommand
 	}
+	if err := validateCICommand(command); err != nil {
+		return err
+	}
 	viewName := strings.TrimSpace(*viewFlag)
+	if err := validateViewName(viewName); err != nil {
+		return err
+	}
 	branchFilter := strings.TrimSpace(*branchFlag)
-	if err := validateSingleLine("--runner", runnerLabel); err != nil {
-		return err
-	}
-	if err := validateSingleLine("--view", viewName); err != nil {
-		return err
-	}
 	if err := validateSingleLine("--branch", branchFilter); err != nil {
+		return err
+	}
+	if err := validateNoGitHubExpression("--branch", branchFilter); err != nil {
 		return err
 	}
 
@@ -348,6 +364,7 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		"name":        "GitHub Actions",
 		"github_repo": ghRepo,
 		"secret":      githubToken,
+		"events":      []string{"push", "pull_request"},
 	}
 	if branchFilter != "" {
 		createBody["branch_filter"] = branchFilter
@@ -447,11 +464,17 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 	if err := store.ValidateRefName(branch); err != nil {
 		return fmt.Errorf("invalid --branch %q: %w", branch, err)
 	}
+	if err := validateNoGitHubExpression("--branch", branch); err != nil {
+		return err
+	}
 	runnerLabel := strings.TrimSpace(*runnerFlag)
 	if runnerLabel == "" {
 		return fmt.Errorf("--runner cannot be empty")
 	}
 	if err := validateSingleLine("--runner", runnerLabel); err != nil {
+		return err
+	}
+	if err := validateNoGitHubExpression("--runner", runnerLabel); err != nil {
 		return err
 	}
 
@@ -524,6 +547,32 @@ func validateSingleLine(flagName, value string) error {
 	return nil
 }
 
+func validateNoGitHubExpression(flagName, value string) error {
+	if strings.Contains(value, "${{") {
+		return fmt.Errorf("%s cannot contain GitHub Actions expressions ('${{')", flagName)
+	}
+	return nil
+}
+
+func validateViewName(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 128 || raw == "." || strings.Contains(raw, "..") ||
+		strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") ||
+		strings.Contains(raw, "//") || !viewNameRE.MatchString(raw) {
+		return fmt.Errorf("invalid --view %q: only letters, digits, '-', '_', '.', and '/' are allowed (no '..' or path metacharacters)", raw)
+	}
+	return nil
+}
+
+func validateCICommand(command string) error {
+	if strings.ContainsRune(command, '\x00') {
+		return fmt.Errorf("--command cannot contain NUL bytes")
+	}
+	return nil
+}
+
 func writeHubCIResult(w io.Writer, asJSON bool, payload any, human func(io.Writer)) error {
 	if asJSON {
 		enc := json.NewEncoder(w)
@@ -587,7 +636,7 @@ func setGitHubSecret(runner execRunner, ghRepo, name, secretValue string) error 
 	if strings.TrimSpace(secretValue) == "" {
 		return fmt.Errorf("refusing to set empty GitHub secret %s", name)
 	}
-	_, errOut, err := runner.Run("gh", []string{"secret", "set", name, "--repo", ghRepo, "--body", "-"}, secretValue)
+	_, errOut, err := runner.Run("gh", []string{"secret", "set", name, "--repo", ghRepo}, secretValue)
 	if err != nil {
 		return fmt.Errorf("gh secret set %s failed: %w: %s", name, err, strings.TrimSpace(errOut))
 	}
@@ -636,7 +685,7 @@ func dryRunCICommands(target hubCITarget, ghRepo, workflow string, runnerLabel s
 		"-f", "content=" + base64.StdEncoding.EncodeToString([]byte(workflow)),
 	}
 	commands = append(commands, joinCommandArgs(putArgs))
-	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s --body -  # value %s via stdin", ghRepo, "<hub-token>"))
+	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s  # value %s via stdin", ghRepo, "<hub-token>"))
 	commands = append(commands, fmt.Sprintf("# POST %s/api/v1/repos/%s/%s/integrations  (kind=github_actions, github_repo=%s, secret=%s)", strings.TrimRight(target.BaseURL, "/"), target.Owner, target.Repo, ghRepo, githubTokenPlaceholder))
 	commands = append(commands, fmt.Sprintf("# POST %s/api/v1/repos/%s/%s/integrations/{id}/test", strings.TrimRight(target.BaseURL, "/"), target.Owner, target.Repo))
 	return commands
@@ -645,7 +694,7 @@ func dryRunCICommands(target hubCITarget, ghRepo, workflow string, runnerLabel s
 func dryRunMirrorCommands(target hubCITarget, ghRepo, workflow string, createRepo bool, branch, runnerLabel string) []string {
 	commands := []string{"gh auth status"}
 	contentPath := "repos/" + ghRepo + "/contents/" + mirrorWorkflowPath
-	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s --body -  # value <hub-token> via stdin", ghRepo))
+	commands = append(commands, fmt.Sprintf("gh secret set FURL_HUB_TOKEN --repo %s  # value <hub-token> via stdin", ghRepo))
 	commands = append(commands, "gh api "+contentPath)
 	putArgs := []string{
 		"gh", "api", "--method", "PUT", contentPath,
@@ -685,6 +734,8 @@ func shellQuoteArg(s string) string {
 
 func indentWorkflowBlock(text, prefix string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = strings.ReplaceAll(text, "\x00", "")
 	lines := strings.Split(text, "\n")
 	var b strings.Builder
 	for _, line := range lines {
@@ -697,20 +748,42 @@ func indentWorkflowBlock(text, prefix string) string {
 	return b.String()
 }
 
+func ciStatusReportStep(name, condition, state, description string) string {
+	var b strings.Builder
+	b.WriteString("      - name: " + name + "\n")
+	b.WriteString("        if: " + condition + "\n")
+	b.WriteString("        run: |\n")
+	b.WriteString("          if [ -z \"$FURL_STATUS_URL\" ]; then\n")
+	b.WriteString("            echo \"No status_url in payload; skipping CI status report\"\n")
+	b.WriteString("            exit 0\n")
+	b.WriteString("          fi\n")
+	b.WriteString("          TARGET_URL=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"\n")
+	b.WriteString("          PAYLOAD=$(printf '{\"context\":\"" + githubActionsContext + "\",\"state\":\"%s\",\"description\":\"%s\",\"target_url\":\"%s\"}' \"" + state + "\" \"" + description + "\" \"$TARGET_URL\")\n")
+	b.WriteString("          curl -fsS -X POST \"$FURL_STATUS_URL\" \\\n")
+	b.WriteString("            -H \"Authorization: Bearer $FURL_HUB_TOKEN\" \\\n")
+	b.WriteString("            -H \"Content-Type: application/json\" \\\n")
+	b.WriteString("            -d \"$PAYLOAD\"\n")
+	return b.String()
+}
+
 func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) string {
 	var b strings.Builder
 	b.WriteString("name: furl CI\n\n")
 	b.WriteString("on:\n")
 	b.WriteString("  repository_dispatch:\n")
 	b.WriteString("    types:\n")
-	for _, t := range []string{"furl.test", "furl.push", "furl.pull_request", "furl.pull_request_comment", "furl.commit_status"} {
+	for _, t := range []string{"furl.pull_request", "furl.push", "furl.test"} {
 		b.WriteString("      - " + t + "\n")
 	}
 	b.WriteString("\njobs:\n")
 	b.WriteString("  ci:\n")
-	b.WriteString("    runs-on: " + runnerLabel + "\n")
+	b.WriteString("    runs-on: " + strconv.Quote(runnerLabel) + "\n")
 	b.WriteString("    env:\n")
 	b.WriteString("      FURL_HUB_TOKEN: ${{ secrets.FURL_HUB_TOKEN }}\n")
+	b.WriteString("      FURL_BRANCH: ${{ github.event.client_payload.branch }}\n")
+	b.WriteString("      FURL_BASE_BRANCH: ${{ github.event.client_payload.base_branch }}\n")
+	b.WriteString("      FURL_SNAPSHOT: ${{ github.event.client_payload.snapshot }}\n")
+	b.WriteString("      FURL_STATUS_URL: ${{ github.event.client_payload.status_url }}\n")
 	b.WriteString("    steps:\n")
 	b.WriteString("      - name: Install furl\n")
 	b.WriteString("        run: |\n")
@@ -718,13 +791,13 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	b.WriteString("          echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"\n")
 	b.WriteString("      - name: Checkout furl snapshot\n")
 	b.WriteString("        run: |\n")
-	b.WriteString("          BRANCH=\"${{ github.event.client_payload.branch }}\"\n")
+	b.WriteString("          BRANCH=\"$FURL_BRANCH\"\n")
 	b.WriteString("          if [ -z \"$BRANCH\" ]; then\n")
-	b.WriteString("            BRANCH=\"${{ github.event.client_payload.base_branch || 'main' }}\"\n")
+	b.WriteString("            BRANCH=\"${FURL_BASE_BRANCH:-main}\"\n")
 	b.WriteString("          fi\n")
-	b.WriteString("          furl clone " + hubRepoURL + " repo --branch \"$BRANCH\"")
+	b.WriteString("          furl clone " + shellQuoteArg(hubRepoURL) + " repo --branch \"$BRANCH\"")
 	if viewName != "" {
-		b.WriteString(" --view " + viewName)
+		b.WriteString(" --view " + shellQuoteArg(viewName))
 	}
 	b.WriteString("\n")
 	b.WriteString("      - name: Run tests\n")
@@ -739,14 +812,8 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	} else {
 		b.WriteString(indentWorkflowBlock(command, "          "))
 	}
-	b.WriteString("      - name: Report CI success\n")
-	b.WriteString("        if: success()\n")
-	b.WriteString("        working-directory: repo\n")
-	b.WriteString("        run: furl hub status set " + githubActionsContext + " success --description \"GitHub Actions CI passed\"\n")
-	b.WriteString("      - name: Report CI failure\n")
-	b.WriteString("        if: failure()\n")
-	b.WriteString("        working-directory: repo\n")
-	b.WriteString("        run: furl hub status set " + githubActionsContext + " failure --description \"GitHub Actions CI failed\"\n")
+	b.WriteString(ciStatusReportStep("Report CI success", "success()", "success", "GitHub Actions CI passed"))
+	b.WriteString(ciStatusReportStep("Report CI failure", "failure()", "failure", "GitHub Actions CI failed"))
 	return b.String()
 }
 
@@ -755,10 +822,10 @@ func buildFurlMirrorWorkflow(hubRepoURL, branch, runnerLabel string) string {
 	b.WriteString("name: furl mirror\n\n")
 	b.WriteString("on:\n")
 	b.WriteString("  push:\n")
-	b.WriteString("    branches: [" + branch + "]\n")
+	b.WriteString("    branches: [" + strconv.Quote(branch) + "]\n")
 	b.WriteString("\njobs:\n")
 	b.WriteString("  mirror:\n")
-	b.WriteString("    runs-on: " + runnerLabel + "\n")
+	b.WriteString("    runs-on: " + strconv.Quote(runnerLabel) + "\n")
 	b.WriteString("    steps:\n")
 	b.WriteString("      - uses: actions/checkout@v4\n")
 	b.WriteString("        with:\n")
@@ -771,8 +838,8 @@ func buildFurlMirrorWorkflow(hubRepoURL, branch, runnerLabel string) string {
 	b.WriteString("        env:\n")
 	b.WriteString("          FURL_HUB_TOKEN: ${{ secrets.FURL_HUB_TOKEN }}\n")
 	b.WriteString("        run: |\n")
-	b.WriteString("          furl init " + hubRepoURL + "\n")
-	b.WriteString("          furl import git --incremental -b " + branch + " --resolve-lfs .\n")
+	b.WriteString("          furl init " + shellQuoteArg(hubRepoURL) + "\n")
+	b.WriteString("          furl import git --incremental -b " + shellQuoteArg(branch) + " --resolve-lfs .\n")
 	b.WriteString("          furl push\n")
 	return b.String()
 }

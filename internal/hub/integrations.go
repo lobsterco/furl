@@ -362,7 +362,11 @@ func (s *Server) prepareIntegration(repoID string, in integrationInput) (db.Repo
 		cleaned = append(cleaned, ev)
 	}
 	if len(cleaned) == 0 {
-		cleaned = append([]string(nil), integrationEventNames...)
+		if kind == "github_actions" {
+			cleaned = []string{"push", "pull_request"}
+		} else {
+			cleaned = append([]string(nil), integrationEventNames...)
+		}
 	}
 
 	targetURL := strings.TrimSpace(in.TargetURL)

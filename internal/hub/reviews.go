@@ -54,10 +54,10 @@ func summarizePRReviews(reviews []db.PRReview) PRReviewSummary {
 }
 
 // ruleRequiresPR reports whether a branch rule permits direct pushes. A rule
-// with required_approvals > 0 implicitly requires a pull request so direct
-// pushes can never bypass approval gating.
+// with required_approvals > 0 or require_ci implicitly requires a pull request
+// so direct pushes can never bypass approval or CI gating.
 func ruleRequiresPR(rule db.BranchRule) bool {
-	return rule.RequirePR || rule.RequiredApprovals > 0
+	return rule.RequirePR || rule.RequiredApprovals > 0 || rule.RequireCI
 }
 
 func requiredApprovalsForBranch(rules []db.BranchRule, branch string) int {
