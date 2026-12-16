@@ -347,13 +347,14 @@ input:focus, select:focus, textarea:focus { outline: none; box-shadow: 0 0 0 3px
   flex-wrap: wrap;
   gap: 6px;
 }
-.cockpit-pop-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 150px;
-  overflow-y: auto;
-  scrollbar-width: thin;
+.cockpit-pop-select {
+  width: 100%;
+  padding: 6px 9px !important;
+  font-size: 12px !important;
+  font-weight: 600;
+  border-radius: 8px !important;
+  border-width: 1.5px !important;
+  cursor: pointer;
 }
 .cockpit-pop-opt {
   cursor: pointer;
@@ -372,13 +373,6 @@ input:focus, select:focus, textarea:focus { outline: none; box-shadow: 0 0 0 3px
 .cockpit-pop-opt.is-selected {
   background: var(--yellow);
   color: #14213D;
-}
-.cockpit-pop-list .cockpit-pop-opt {
-  border-radius: 7px;
-  padding: 5px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .cockpit-chips {
   display: flex;

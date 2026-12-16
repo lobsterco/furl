@@ -111,12 +111,13 @@
           </div>
           {{if gt (len .OpenPRRepos) 1}}
           <div class="cockpit-pop-group">
-            <div class="cockpit-pop-label">Repository</div>
-            <div class="cockpit-pop-list">
+            <label class="cockpit-pop-label" for="open-prs-repo-select" style="display:block;">Repository</label>
+            <select id="open-prs-repo-select" class="cockpit-pop-select mono" data-filter-select data-filter-key="repo">
+              <option value="">All repositories</option>
               {{range .OpenPRRepos}}
-                <button type="button" class="cockpit-pop-opt" data-filter-opt data-filter-key="repo" data-filter-val="{{.}}" data-filter-chip="{{.}}">{{.}}</button>
+                <option value="{{.}}">{{.}}</option>
               {{end}}
-            </div>
+            </select>
           </div>
           {{end}}
         </div>

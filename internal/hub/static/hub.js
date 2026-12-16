@@ -462,6 +462,7 @@ function copyText(text, btn) {
     }
 
     var opts = popover ? Array.prototype.slice.call(popover.querySelectorAll('[data-filter-opt]')) : [];
+    var popSelects = popover ? Array.prototype.slice.call(popover.querySelectorAll('[data-filter-select]')) : [];
 
     function syncOptionButtons() {
       opts.forEach(function(btn) {
@@ -470,6 +471,10 @@ function copyText(text, btn) {
         var isSel = active[key] && active[key].value === val;
         btn.classList.toggle('is-selected', !!isSel);
         btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      });
+      popSelects.forEach(function(sel) {
+        var key = sel.getAttribute('data-filter-key') || '';
+        sel.value = active[key] ? active[key].value : '';
       });
     }
 
@@ -569,6 +574,25 @@ function copyText(text, btn) {
           delete active[key];
         } else {
           active[key] = { value: val, label: label };
+        }
+        syncOptionButtons();
+        applyFilter();
+        if (popover && toggleBtn) {
+          popover.hidden = true;
+          toggleBtn.setAttribute('aria-expanded', 'false');
+        }
+      });
+    });
+
+    popSelects.forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        var key = sel.getAttribute('data-filter-key') || '';
+        var val = sel.value;
+        if (!val) {
+          delete active[key];
+        } else {
+          var optText = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent.trim() : val;
+          active[key] = { value: val, label: optText };
         }
         syncOptionButtons();
         applyFilter();
