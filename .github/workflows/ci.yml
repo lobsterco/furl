@@ -22,10 +22,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Pull RustFS emulator image
+      - name: Pull test container images
         run: |
           docker pull mirror.gcr.io/rustfs/rustfs:1.0.3
           docker tag mirror.gcr.io/rustfs/rustfs:1.0.3 rustfs/rustfs:1.0.3
+          docker pull mirror.gcr.io/library/postgres:17-alpine
+          docker tag mirror.gcr.io/library/postgres:17-alpine postgres:17-alpine
 
       - name: Check formatting
         run: |
