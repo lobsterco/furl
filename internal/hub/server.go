@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -628,8 +630,15 @@ func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("ETag", etag)
+		if strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js") {
+			w.Header().Set("Cache-Control", "public, no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	}
 }

@@ -23,7 +23,7 @@
     </div>
     {{if .MyRepos}}
       <input type="text" data-filter-list="my-repos-list" placeholder="Filter repositories…" aria-label="Filter repositories" style="margin-bottom:10px;font-size:13px;" />
-      <div id="my-repos-list" class="cockpit-scroll">
+      <div id="my-repos-list" class="cockpit-scroll" style="display:flex;flex-direction:column;gap:10px;max-height:440px;overflow-y:auto;padding:2px 6px 2px 0;">
         {{range .MyRepos}}
           <a href="/{{.OwnerHandle}}/{{.Name}}" data-filter-item data-filter-text="{{.OwnerHandle}}/{{.Name}} {{.Description}} {{.Visibility}} {{.StorageMode}}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
             <div style="min-width:0;">
@@ -60,7 +60,7 @@
     </div>
     {{if .OpenPRs}}
       <input type="text" data-filter-list="open-prs-list" placeholder="Filter pull requests…" aria-label="Filter pull requests" style="margin-bottom:10px;font-size:13px;" />
-      <div id="open-prs-list" class="cockpit-scroll">
+      <div id="open-prs-list" class="cockpit-scroll" style="display:flex;flex-direction:column;gap:10px;max-height:440px;overflow-y:auto;padding:2px 6px 2px 0;">
         {{range .OpenPRs}}
           <a href="/{{.RepoOwner}}/{{.RepoName}}/pull/{{.Number}}" data-filter-item data-filter-text="{{.RepoOwner}}/{{.RepoName}} #{{.Number}} {{.Title}} {{.HeadBranch}} {{.BaseBranch}} @{{.AuthorHandle}} {{if eq .AuthorID $.User.ID}}yours{{else}}review{{end}}" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:12px;border:2px solid var(--navy);border-radius:10px;background:var(--cream);">
             <div style="min-width:0;">
