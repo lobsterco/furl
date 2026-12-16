@@ -3,13 +3,18 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/store"
 )
@@ -28,16 +33,46 @@ const (
 // compareStoreCacheEnvelope binds a cached CompareResult to the repository
 // identity and snapshot pair it was computed for. OwnerHandle/RepoName let a
 // repository rename invalidate cached results whose repo-relative URLs may be
-// stale.
+// stale. SignersDigest pins the allowed-signer set used to compute signature
+// badges so key/collaborator membership changes invalidate the entry.
 type compareStoreCacheEnvelope struct {
-	Version      string         `json:"version"`
-	RepoID       string         `json:"repo_id"`
-	OwnerHandle  string         `json:"owner_handle"`
-	RepoName     string         `json:"repo_name"`
-	BaseSnapshot string         `json:"base_snapshot"`
-	HeadSnapshot string         `json:"head_snapshot"`
-	Result       *CompareResult `json:"result"`
+	Version       string         `json:"version"`
+	RepoID        string         `json:"repo_id"`
+	OwnerHandle   string         `json:"owner_handle"`
+	RepoName      string         `json:"repo_name"`
+	BaseSnapshot  string         `json:"base_snapshot"`
+	HeadSnapshot  string         `json:"head_snapshot"`
+	SignersDigest string         `json:"signers_digest"`
+	Result        *CompareResult `json:"result"`
 }
+
+// compareAllowedSignersDigest returns a deterministic SHA-256 hex digest of an
+// allowed-signer set, canonically sorted by principals and key line.
+func compareAllowedSignersDigest(signers []furlcrypto.AllowedSigner) string {
+	lines := make([]string, 0, len(signers))
+	for _, signer := range signers {
+		principals := append([]string(nil), signer.Principals...)
+		sort.Strings(principals)
+		keyLine := signer.KeyLine
+		if keyLine == "" && signer.PublicKey != nil {
+			keyLine = string(signer.PublicKey.Marshal())
+		}
+		lines = append(lines, strings.Join(principals, ",")+"\x00"+keyLine)
+	}
+	sort.Strings(lines)
+	h := sha256.New()
+	for _, line := range lines {
+		h.Write([]byte(line))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func compareStoreSignersDigest(ctx context.Context, hubDB *db.Store, rp *db.Repo) string {
+	return compareAllowedSignersDigest(allowedSignersForRepo(ctx, hubDB, rp))
+}
+
+var errCompareCacheTooLarge = errors.New("compare cache: payload exceeds size limit")
 
 // isCleanCompareCacheToken reports whether s is a safe path token (repo ID or
 // snapshot hash) containing only ASCII letters, digits, '_' or '-'. No '.', '/'
@@ -72,6 +107,9 @@ func encodeCompareStoreCacheEnvelope(env compareStoreCacheEnvelope) ([]byte, err
 	plain, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
+	}
+	if len(plain) > maxCompareStoreDecompressedBytes {
+		return nil, errCompareCacheTooLarge
 	}
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
@@ -182,6 +220,10 @@ func (s *Server) getCompareStoreCache(ctx context.Context, rp *db.Repo, baseSnap
 		s.invalidateCompareStoreCacheEntry(ctx, key, "metadata-mismatch", nil)
 		return nil, false
 	}
+	if env.SignersDigest != compareStoreSignersDigest(ctx, s.db, rp) {
+		s.invalidateCompareStoreCacheEntry(ctx, key, "signers-mismatch", nil)
+		return nil, false
+	}
 	hit := cloneCompareForRequest(env.Result, baseRef, headRef)
 	hydrateCompareMutableState(ctx, tagsBySnap, s.db, rp.ID, hit)
 	if s.compareCache != nil {
@@ -206,16 +248,23 @@ func (s *Server) putCompareStoreCache(ctx context.Context, rp *db.Repo, baseSnap
 	}
 	stored := cloneCompareForRequest(res, res.BaseRef, res.HeadRef)
 	env := compareStoreCacheEnvelope{
-		Version:      compareStoreCacheVersion,
-		RepoID:       rp.ID,
-		OwnerHandle:  rp.OwnerHandle,
-		RepoName:     rp.Name,
-		BaseSnapshot: baseSnap,
-		HeadSnapshot: headSnap,
-		Result:       stored,
+		Version:       compareStoreCacheVersion,
+		RepoID:        rp.ID,
+		OwnerHandle:   rp.OwnerHandle,
+		RepoName:      rp.Name,
+		BaseSnapshot:  baseSnap,
+		HeadSnapshot:  headSnap,
+		SignersDigest: compareStoreSignersDigest(ctx, s.db, rp),
+		Result:        stored,
 	}
 	payload, err := encodeCompareStoreCacheEnvelope(env)
 	if err != nil {
+		if errors.Is(err, errCompareCacheTooLarge) {
+			if s.logger != nil {
+				s.logger.Debug("hub: compare cache payload too large; skipping", "key", key, "err", err)
+			}
+			return
+		}
 		if s.logger != nil {
 			s.logger.Warn("hub: compare cache encode failed", "key", key, "err", err)
 		}
@@ -229,9 +278,33 @@ func (s *Server) putCompareStoreCache(ctx context.Context, rp *db.Repo, baseSnap
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compareStoreCacheWriteTimeout)
 	defer cancel()
-	if _, err := s.managedStore.PutIfAbsent(writeCtx, key, bytes.NewReader(payload)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+	if _, err := s.managedStore.PutIfAbsent(writeCtx, key, bytes.NewReader(payload)); err == nil {
+		return
+	} else if !errors.Is(err, store.ErrAlreadyExists) {
 		if s.logger != nil {
 			s.logger.Warn("hub: compare cache write failed", "key", key, "err", err)
+		}
+		return
+	}
+	// The key holds a stale entry (e.g. old signer digest or repo metadata).
+	// Overwrite it deterministically so cold reads stop serving the stale one.
+	rc, etag, gerr := s.managedStore.Get(writeCtx, key)
+	if gerr != nil {
+		if s.logger != nil {
+			s.logger.Warn("hub: compare cache overwrite read failed", "key", key, "err", gerr)
+		}
+		return
+	}
+	_ = rc.Close()
+	if _, err := s.managedStore.CompareAndSwap(writeCtx, key, etag, bytes.NewReader(payload)); err != nil {
+		if errors.Is(err, store.ErrPreconditionFailed) {
+			if s.logger != nil {
+				s.logger.Debug("hub: compare cache overwrite raced; ignoring", "key", key)
+			}
+			return
+		}
+		if s.logger != nil {
+			s.logger.Warn("hub: compare cache overwrite failed", "key", key, "err", err)
 		}
 	}
 }

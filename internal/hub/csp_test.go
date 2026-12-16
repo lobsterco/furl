@@ -52,6 +52,7 @@ func TestCSPBaselineHeadersOnHTMLPagesAndAPI(t *testing.T) {
 		"frame-ancestors 'none'",
 		"object-src 'none'",
 		"img-src 'self' data: blob:",
+		"media-src 'self' data: blob:",
 		"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
 		"font-src 'self' https://fonts.gstatic.com",
 		"script-src 'self' 'unsafe-inline'",

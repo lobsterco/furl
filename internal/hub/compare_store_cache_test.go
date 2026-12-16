@@ -3,6 +3,8 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -18,10 +20,12 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lobsterco/furl/internal/chunk"
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
+	"golang.org/x/crypto/ssh"
 )
 
 type compareCacheSpyStore struct {
@@ -381,13 +385,14 @@ func TestCompareStoreCacheRoundTripFidelity(t *testing.T) {
 		}},
 	}
 	env := compareStoreCacheEnvelope{
-		Version:      compareStoreCacheVersion,
-		RepoID:       "rep_abc123",
-		OwnerHandle:  "alice",
-		RepoName:     "demo",
-		BaseSnapshot: res.BaseSnapshot,
-		HeadSnapshot: res.HeadSnapshot,
-		Result:       res,
+		Version:       compareStoreCacheVersion,
+		RepoID:        "rep_abc123",
+		OwnerHandle:   "alice",
+		RepoName:      "demo",
+		BaseSnapshot:  res.BaseSnapshot,
+		HeadSnapshot:  res.HeadSnapshot,
+		SignersDigest: "deadbeef",
+		Result:        res,
 	}
 	encoded, err := encodeCompareStoreCacheEnvelope(env)
 	if err != nil {
@@ -400,7 +405,7 @@ func TestCompareStoreCacheRoundTripFidelity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decodeCompareStoreCacheEnvelope: %v", err)
 	}
-	if decoded.Version != env.Version || decoded.RepoID != env.RepoID || decoded.OwnerHandle != env.OwnerHandle || decoded.RepoName != env.RepoName {
+	if decoded.Version != env.Version || decoded.RepoID != env.RepoID || decoded.OwnerHandle != env.OwnerHandle || decoded.RepoName != env.RepoName || decoded.SignersDigest != env.SignersDigest {
 		t.Fatalf("envelope metadata mismatch: got %+v", decoded)
 	}
 	got := decoded.Result
@@ -693,5 +698,232 @@ func TestCompareStoreCacheCorruptAndOversizedEntriesFailGracefully(t *testing.T)
 	_ = json.Unmarshal([]byte(`{"version":"v1","result":null}`), &env)
 	if env.Result != nil {
 		t.Fatal("expected nil result from empty JSON result")
+	}
+}
+
+func findCompareCommit(commits []BrowseCommit, hash string) *BrowseCommit {
+	for i := range commits {
+		if commits[i].Hash == hash {
+			return &commits[i]
+		}
+	}
+	return nil
+}
+
+func TestCompareStoreCacheSignersDigestInvalidatesCachedEntry(t *testing.T) {
+	f := newCompareCacheFixture(t, "managed")
+	ctx := context.Background()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey: %v", err)
+	}
+
+	headSnap, err := manifest.ReadSnapshot(ctx, f.repo, f.headSnap)
+	if err != nil {
+		t.Fatalf("ReadSnapshot(head): %v", err)
+	}
+	payload, err := headSnap.SigningPayload()
+	if err != nil {
+		t.Fatalf("SigningPayload: %v", err)
+	}
+	sig, err := furlcrypto.SignPayloadWithSigner(payload, signer)
+	if err != nil {
+		t.Fatalf("SignPayloadWithSigner: %v", err)
+	}
+	signedSnap := *headSnap
+	signedSnap.Signature = sig
+	signedHead, err := manifest.WriteSnapshot(ctx, f.repo, signedSnap)
+	if err != nil {
+		t.Fatalf("WriteSnapshot(signed): %v", err)
+	}
+	_, featETag, err := manifest.ReadRef(ctx, f.repo, "feat")
+	if err != nil {
+		t.Fatalf("ReadRef(feat): %v", err)
+	}
+	if _, err := manifest.WriteRef(ctx, f.repo, "feat", manifest.Ref{Snapshot: signedHead, UpdatedAt: time.Now().UTC()}, featETag); err != nil {
+		t.Fatalf("WriteRef(feat): %v", err)
+	}
+
+	// 1. Before any signing key is registered the commit is valid-but-untrusted.
+	first, err := f.srv.computeCompareCached(ctx, f.repo, f.rp, "main", "feat", "", "")
+	if err != nil {
+		t.Fatalf("computeCompareCached(first): %v", err)
+	}
+	firstHead := findCompareCommit(first.Commits, signedHead)
+	if firstHead == nil {
+		t.Fatalf("signed head %s missing from first compare commits: %+v", signedHead, first.Commits)
+	}
+	if firstHead.Signed || !firstHead.SignedUnverified {
+		t.Fatalf("first head badge Signed=%v SignedUnverified=%v, want false/true", firstHead.Signed, firstHead.SignedUnverified)
+	}
+	key, ok := compareStoreCacheKey(f.rp.ID, f.baseSnap, signedHead)
+	if !ok {
+		t.Fatal("compareStoreCacheKey failed")
+	}
+
+	// 2. Register the owner's SSH key (changing the allowed signer set).
+	_, canonical, fp, err := parseSSHPublicKey(pubLine)
+	if err != nil {
+		t.Fatalf("parseSSHPublicKey: %v", err)
+	}
+	if _, err := f.pg.CreateUserSSHKey(ctx, db.UserSSHKey{
+		UserID:      f.rp.OwnerID,
+		Title:       "owner signing key",
+		PublicKey:   canonical,
+		Fingerprint: fp,
+	}); err != nil {
+		t.Fatalf("CreateUserSSHKey: %v", err)
+	}
+
+	// Simulate a cold process: the persistent cache entry has a stale signer
+	// digest and must be discarded and refreshed with the trusted badge.
+	f.srv.compareCache.Clear()
+	f.srv.metaCache.Delete(f.rp.ID)
+	f.repo.resetCounts()
+	f.managed.resetCounts()
+
+	second, err := f.srv.computeCompareCached(ctx, f.repo, f.rp, "main", "feat", "", "")
+	if err != nil {
+		t.Fatalf("computeCompareCached(second): %v", err)
+	}
+	secondHead := findCompareCommit(second.Commits, signedHead)
+	if secondHead == nil {
+		t.Fatalf("signed head %s missing from second compare commits: %+v", signedHead, second.Commits)
+	}
+	if !secondHead.Signed || secondHead.SignedUnverified {
+		t.Fatalf("second head badge Signed=%v SignedUnverified=%v, want true/false", secondHead.Signed, secondHead.SignedUnverified)
+	}
+	if f.managed.getCount(key) == 0 {
+		t.Fatalf("expected a persistent cache read at %q", key)
+	}
+	recomputed := false
+	for _, k := range f.repo.getKeys() {
+		if strings.HasPrefix(k, "snapshots/") {
+			recomputed = true
+			break
+		}
+	}
+	if !recomputed {
+		t.Fatal("stale signer-digest cache entry was served instead of recomputing")
+	}
+
+	// 3. The refreshed entry is served on the next cold start with the new digest.
+	rc, _, err := f.managed.base.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get refreshed cache: %v", err)
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll refreshed cache: %v", err)
+	}
+	newEnv, err := decodeCompareStoreCacheEnvelope(raw)
+	if err != nil {
+		t.Fatalf("decode refreshed cache: %v", err)
+	}
+	if want := compareStoreSignersDigest(ctx, f.pg, f.rp); newEnv.SignersDigest != want {
+		t.Fatalf("refreshed SignersDigest = %q, want %q", newEnv.SignersDigest, want)
+	}
+
+	f.srv.compareCache.Clear()
+	f.srv.metaCache.Delete(f.rp.ID)
+	f.repo.resetCounts()
+	f.managed.resetCounts()
+	third, err := f.srv.computeCompareCached(ctx, f.repo, f.rp, "main", "feat", "", "")
+	if err != nil {
+		t.Fatalf("computeCompareCached(third): %v", err)
+	}
+	if f.managed.getCount(key) != 1 {
+		t.Fatalf("refreshed persistent cache reads = %d, want 1", f.managed.getCount(key))
+	}
+	for _, k := range f.repo.getKeys() {
+		if strings.HasPrefix(k, "snapshots/") || strings.HasPrefix(k, "manifests/") {
+			t.Fatalf("refreshed persistent hit unexpectedly read repository object %q", k)
+		}
+	}
+	thirdHead := findCompareCommit(third.Commits, signedHead)
+	if thirdHead == nil || !thirdHead.Signed || thirdHead.SignedUnverified {
+		t.Fatalf("third head badge wrong: %+v", thirdHead)
+	}
+}
+
+func TestCompareStoreCacheOversizedEnvelopeSkippedBeforeCompression(t *testing.T) {
+	f := newCompareCacheFixture(t, "managed")
+	ctx := context.Background()
+
+	res := &CompareResult{
+		BaseRef:      "main",
+		HeadRef:      "feat",
+		BaseSnapshot: f.baseSnap,
+		HeadSnapshot: f.headSnap,
+		MergeStatus:  "clean-3way",
+		TotalChanged: 1,
+		Files: []WebDiffFile{{
+			Path:     "big.txt",
+			Sections: []WebDiffSection{{Kind: "text", Title: "big.txt", Body: strings.Repeat("A", maxCompareStoreDecompressedBytes+1)}},
+		}},
+	}
+	env := compareStoreCacheEnvelope{
+		Version:       compareStoreCacheVersion,
+		RepoID:        f.rp.ID,
+		OwnerHandle:   f.rp.OwnerHandle,
+		RepoName:      f.rp.Name,
+		BaseSnapshot:  f.baseSnap,
+		HeadSnapshot:  f.headSnap,
+		SignersDigest: compareStoreSignersDigest(ctx, f.pg, f.rp),
+		Result:        res,
+	}
+	if _, err := encodeCompareStoreCacheEnvelope(env); !errors.Is(err, errCompareCacheTooLarge) {
+		t.Fatalf("encodeCompareStoreCacheEnvelope oversized err = %v, want errCompareCacheTooLarge", err)
+	}
+
+	key, ok := compareStoreCacheKey(f.rp.ID, f.baseSnap, f.headSnap)
+	if !ok {
+		t.Fatal("compareStoreCacheKey failed")
+	}
+	f.srv.compareCache.Clear()
+	f.srv.metaCache.Delete(f.rp.ID)
+	f.managed.resetCounts()
+
+	f.srv.putCompareStoreCache(ctx, f.rp, f.baseSnap, f.headSnap, res)
+
+	if puts := f.managed.putKeysMatching(compareStoreCacheKeyPrefix); len(puts) != 0 {
+		t.Fatalf("oversized compare cache envelope was written to store: %v", puts)
+	}
+	if rc, _, err := f.managed.base.Get(ctx, key); err == nil {
+		_ = rc.Close()
+		t.Fatalf("oversized compare cache envelope unexpectedly exists at %q", key)
+	}
+}
+
+func TestCompareStoreCacheKeyRejectsUnsafeTokens(t *testing.T) {
+	bad := []string{"", ".", "..", "../escape", "a/b", "a\\b", "a.b", "a b", strings.Repeat("a", compareStoreCacheMaxTokenLength+1)}
+	for _, tok := range bad {
+		if key, ok := compareStoreCacheKey(tok, "base", "head"); ok {
+			t.Fatalf("compareStoreCacheKey(%q) = %q, want rejected", tok, key)
+		}
+		if key, ok := compareStoreCacheKey("repo", tok, "head"); ok {
+			t.Fatalf("compareStoreCacheKey(base=%q) = %q, want rejected", tok, key)
+		}
+		if key, ok := compareStoreCacheKey("repo", "base", tok); ok {
+			t.Fatalf("compareStoreCacheKey(head=%q) = %q, want rejected", tok, key)
+		}
+	}
+	key, ok := compareStoreCacheKey("rep_ABC-123", "aabbCCdd0011", "eeffGGhh2233")
+	if !ok {
+		t.Fatal("compareStoreCacheKey rejected valid tokens")
+	}
+	if !strings.HasPrefix(key, compareStoreCacheKeyPrefix) || !strings.HasSuffix(key, ".json.zst") {
+		t.Fatalf("compareStoreCacheKey returned unexpected key %q", key)
 	}
 }
