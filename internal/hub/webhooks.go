@@ -89,14 +89,18 @@ func (s *Server) emitWebhook(rp *db.Repo, eventType, action string, fields map[s
 				continue
 			}
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if integ.Kind == "slack" {
+			switch integ.Kind {
+			case "slack":
 				if slackBody, serr := buildSlackPayload(baseURL, rp, eventType, action, fieldsCopy); serr == nil {
 					_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), slackBody)
 				}
-				cancel()
-				continue
+			case "github_actions":
+				if ghBody, gerr := buildGitHubDispatchPayload(baseURL, rp, eventType, action, fieldsCopy); gerr == nil {
+					_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), ghBody)
+				}
+			default:
+				_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), body)
 			}
-			_ = s.sendIntegrationPayload(dctx, rp, &integ, eventType, strings.TrimSpace(integ.TargetURL), body)
 			cancel()
 		}
 	}()
@@ -145,7 +149,9 @@ func (s *Server) sendWebhook(ctx context.Context, rp *db.Repo, eventType, target
 
 func (s *Server) sendIntegrationPayload(ctx context.Context, rp *db.Repo, integ *db.RepoIntegration, eventType, targetURL string, payload []byte) *db.WebhookDelivery {
 	kind := integ.Kind
-	if kind != "slack" {
+	switch kind {
+	case "slack", "github_actions":
+	default:
 		kind = "webhook"
 	}
 	del := &db.WebhookDelivery{
@@ -156,6 +162,31 @@ func (s *Server) sendIntegrationPayload(ctx context.Context, rp *db.Repo, integ 
 		EventType:     eventType,
 		TargetURL:     targetURL,
 		PayloadJSON:   string(payload),
+	}
+	if kind == "github_actions" {
+		if strings.TrimSpace(integ.SecretEnc) == "" {
+			del.ErrorText = "missing GitHub token"
+			if rec, rerr := s.db.RecordWebhookDelivery(ctx, *del); rerr == nil {
+				return rec
+			}
+			return del
+		}
+		plain, err := OpenSecret(s.integrationSealKey(), integ.SecretEnc)
+		if err != nil {
+			del.ErrorText = truncateUTF8("secret decrypt failed: "+err.Error(), 512)
+			if rec, rerr := s.db.RecordWebhookDelivery(ctx, *del); rerr == nil {
+				return rec
+			}
+			return del
+		}
+		if strings.TrimSpace(plain) == "" {
+			del.ErrorText = "missing GitHub token"
+			if rec, rerr := s.db.RecordWebhookDelivery(ctx, *del); rerr == nil {
+				return rec
+			}
+			return del
+		}
+		return s.sendDelivery(ctx, rp, del, payload, plain, false)
 	}
 	sign := kind != "slack"
 	secret := ""
@@ -203,11 +234,18 @@ func (s *Server) sendDelivery(ctx context.Context, rp *db.Repo, del *db.WebhookD
 		return record()
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", webhookUserAgent)
-	req.Header.Set("X-Furl-Event", del.EventType)
-	req.Header.Set("X-Furl-Delivery", del.ID)
-	if sign && secret != "" {
-		req.Header.Set("X-Furl-Signature-256", signWebhookBody(secret, payload))
+	if del.Kind == "github_actions" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", webhookUserAgent)
+	} else {
+		req.Header.Set("User-Agent", webhookUserAgent)
+		req.Header.Set("X-Furl-Event", del.EventType)
+		req.Header.Set("X-Furl-Delivery", del.ID)
+		if sign && secret != "" {
+			req.Header.Set("X-Furl-Signature-256", signWebhookBody(secret, payload))
+		}
 	}
 
 	client := webhookHTTPClient(webhookTimeout)
@@ -236,12 +274,29 @@ func (s *Server) replayWebhook(ctx context.Context, rp *db.Repo, del *db.Webhook
 	if strings.TrimSpace(del.PayloadJSON) == "" {
 		return nil, errors.New("delivery has no stored payload")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// GitHub Actions deliveries carry an encrypted PAT and must only ever replay
+	// through their live integration record; never fall back to legacy HMAC
+	// signing or an unauthenticated POST.
+	if del.Kind == "github_actions" {
+		if strings.TrimSpace(del.IntegrationID) == "" {
+			return nil, errors.New("integration for this delivery no longer exists")
+		}
+		integ, err := s.db.GetRepoIntegration(ctx, rp.ID, del.IntegrationID)
+		if err != nil || integ == nil || integ.Kind != "github_actions" {
+			return nil, errors.New("integration for this delivery no longer exists")
+		}
+		target := strings.TrimSpace(integ.TargetURL)
+		if target == "" {
+			return nil, errors.New("integration has no target URL")
+		}
+		return s.sendIntegrationPayload(ctx, rp, integ, del.EventType, target, []byte(del.PayloadJSON)), nil
+	}
 	target := strings.TrimSpace(del.TargetURL)
 	if target == "" {
 		return nil, errors.New("delivery has no target URL")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	if strings.TrimSpace(del.IntegrationID) != "" {
 		integ, err := s.db.GetRepoIntegration(ctx, rp.ID, del.IntegrationID)
 		if err != nil || integ == nil {

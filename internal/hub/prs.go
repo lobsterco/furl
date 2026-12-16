@@ -1409,6 +1409,13 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		}
 	}
 
+	if requireCIForBranch(rules, pr.BaseBranch) {
+		statuses, serr := s.db.ListCommitStatuses(ctx, rp.ID, headSnap)
+		if state, passing := ciGateState(statuses, serr); !passing {
+			return "", "", "", &ciGateError{Branch: pr.BaseBranch, State: state}
+		}
+	}
+
 	// Case 1: Already merged or up-to-date.
 	if baseSnap == headSnap {
 		return headSnap, baseSnap, baseSnap, nil
@@ -2019,10 +2026,9 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	reviews, _ := s.db.ListPRReviews(r.Context(), pr.ID)
 	bindingReviews, _ := s.db.ListBindingPRReviews(r.Context(), rp.ID, pr.ID)
 	reviewSummary := summarizePRReviews(bindingReviews)
-	requiredApprovals := 0
-	if rules, rerr := s.db.ListBranchRules(r.Context(), rp.ID); rerr == nil {
-		requiredApprovals = requiredApprovalsForBranch(rules, pr.BaseBranch)
-	}
+	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	requiredApprovals := requiredApprovalsForBranch(rules, pr.BaseBranch)
+	ciRequired := requireCIForBranch(rules, pr.BaseBranch)
 	openCnt, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 
 	pinnedSnap := strings.TrimSpace(r.PathValue("snapshot"))
@@ -2089,6 +2095,20 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ciPassing := true
+	ciBlockReason := ""
+	if ciRequired {
+		headSnap := pr.HeadSnapshot
+		if pr.State == "open" && cmp != nil && cmp.HeadSnapshot != "" {
+			headSnap = cmp.HeadSnapshot
+		}
+		ciStatuses, ciErr := s.db.ListCommitStatuses(r.Context(), rp.ID, headSnap)
+		if state, passing := ciGateState(ciStatuses, ciErr); !passing {
+			ciPassing = false
+			ciBlockReason = (&ciGateError{Branch: pr.BaseBranch, State: state}).Error()
+		}
+	}
+
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
@@ -2107,6 +2127,9 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Reviews":           reviews,
 		"ReviewSummary":     reviewSummary,
 		"RequiredApprovals": requiredApprovals,
+		"CIRequired":        ciRequired,
+		"CIPassing":         ciPassing,
+		"CIBlockReason":     ciBlockReason,
 		"Compare":           cmp,
 		"HeadStatuses":      headStatuses,
 		"OpenCount":         openCnt,
@@ -3099,7 +3122,10 @@ func (s *Server) handleAPIMergePull(w http.ResponseWriter, r *http.Request) {
 	headSnap, baseSnap, mergedSnap, err := s.executePRMerge(r.Context(), rp, pr, u, body.DeleteBranch)
 	if err != nil {
 		var conflict *mergeConflictError
+		var ciGate *ciGateError
 		switch {
+		case errors.As(err, &ciGate):
+			writeJSONError(w, http.StatusConflict, err.Error())
 		case errors.As(err, &conflict):
 			writeJSONError(w, http.StatusConflict, err.Error())
 		case strings.Contains(err.Error(), "read-only"):

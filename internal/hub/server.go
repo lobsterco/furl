@@ -58,6 +58,10 @@ type Config struct {
 	// and newSafeHTTPClient(8*time.Second).
 	LinearAPIEndpoint string
 	LinearHTTPClient  *http.Client
+	// GitHubAPIBaseURL is an optional test hook for GitHub Actions
+	// repository_dispatch integrations. Production defaults to
+	// https://api.github.com.
+	GitHubAPIBaseURL string
 }
 
 // Server serves both the hub.furl.sh web UI and the /api/v1 remote protocol.
@@ -486,6 +490,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/refs/{ref...}", s.handleAPIPutRef)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIPostStatus)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations", s.handleAPIListIntegrations)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations", s.handleAPICreateIntegration)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations/{id}/test", s.handleAPITestIntegration)
+	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/integrations/{id}", s.handleAPIDeleteIntegration)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls", s.handleAPIListPulls)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/pulls/{number}", s.handleAPIGetPull)
@@ -1297,13 +1305,15 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 	if requiredApprovals > 10 {
 		requiredApprovals = 10
 	}
-	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0
+	requireCI := r.FormValue("require_ci") != ""
+	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0 || requireCI
 	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
 		RepoID:            rp.ID,
 		Pattern:           pattern,
 		RequirePR:         requirePR,
 		AllowForcePush:    r.FormValue("allow_force_push") == "on",
 		RequireSigned:     r.FormValue("require_signed") == "on",
+		RequireCI:         requireCI,
 		RequiredApprovals: requiredApprovals,
 	})
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Saved branch rule "+pattern)), http.StatusSeeOther)
