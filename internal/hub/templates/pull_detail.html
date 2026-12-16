@@ -4,6 +4,27 @@
 {{if .Flash}}<div class="alert alert-ok">{{.Flash}}</div>{{end}}
 {{if .Error}}<div class="alert alert-err">{{.Error}}</div>{{end}}
 
+{{if .Stack}}
+<div class="stack-card">
+  <div class="stack-card-head">
+    <span class="mono" style="font-weight:700;">Stack</span>
+    <span class="muted" style="font-size:12px;">root: <code>{{.Stack.RootBranch}}</code></span>
+  </div>
+  <div class="stack-nodes">
+    <span class="stack-root mono">{{.Stack.RootBranch}}</span>
+    {{range .Stack.Nodes}}
+      <span class="stack-arrow">→</span>
+      <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{.Number}}" class="stack-node{{if .IsCurrent}} stack-current{{end}}" title="{{.Title}}">
+        <span class="mono" style="font-weight:700;">#{{.Number}}</span>
+        <span class="mono stack-branch">{{.HeadBranch}}</span>
+        <span class="pill {{if eq .State "open"}}pill-teal{{else if eq .State "merged"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10px;padding:1px 6px;">{{.State}}</span>
+        {{if .IsCurrent}}<span class="pill pill-sky" style="font-size:10px;padding:1px 6px;">viewing</span>{{end}}
+      </a>
+    {{end}}
+  </div>
+</div>
+{{end}}
+
 <!-- Top 2-Column Overview: PR Hero on Left, Compact Scrollable Metadata Rail on Right -->
 <div class="pr-grid">
   <div class="pr-main">
@@ -25,6 +46,17 @@
               <span>· opened {{timeAgo .PR.CreatedAt}}</span>
               {{if .PR.MergedAt}}<span>· merged {{timeAgo .PR.MergedAt}} (<code>{{shortHash .PR.MergedSnapshot}}</code>)</span>{{end}}
             </p>
+            {{if and .CanEdit (eq .PR.State "open")}}
+              <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/base" class="base-edit-form" style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <label for="pr-base-branch" class="muted" style="font-size:12px;">Base branch</label>
+                <select id="pr-base-branch" name="base_branch" style="font-size:12.5px;padding:4px 8px;">
+                  {{range .StackBranches}}{{if ne .Name $.PR.HeadBranch}}
+                    <option value="{{.Name}}" {{if eq .Name $.PR.BaseBranch}}selected{{end}}>{{.Name}}</option>
+                  {{end}}{{end}}
+                </select>
+                <button type="submit" class="btn btn-sm">Update base</button>
+              </form>
+            {{end}}
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
             {{if .ActiveDiffSnap}}
@@ -88,6 +120,15 @@
 
       <!-- Compact Integrated Merge & Checks Footer -->
       <div class="pr-hero-foot">
+        {{if and (eq .PR.State "open") (ne .PR.BaseBranch .Repo.DefaultBranch)}}
+          <div class="stack-merge-banner" style="flex-basis:100%;">
+            {{if and .Stack .Stack.ParentPR (eq .Stack.ParentPR.State "open")}}
+              Stacked PR — merging combines <code>{{.PR.HeadBranch}}</code> into <strong><code>{{.PR.BaseBranch}}</code></strong> (PR #{{.Stack.ParentPR.Number}}), not <code>{{.Repo.DefaultBranch}}</code>. Merge PR #{{.Stack.ParentPR.Number}} first if you want this to land on <code>{{.Repo.DefaultBranch}}</code>.
+            {{else}}
+              Non-default target — merging combines <code>{{.PR.HeadBranch}}</code> into <strong><code>{{.PR.BaseBranch}}</code></strong>, not <code>{{.Repo.DefaultBranch}}</code>.
+            {{end}}
+          </div>
+        {{end}}
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           {{if eq .PR.State "merged"}}
             <span class="pill pill-yellow">Merged</span>
@@ -142,7 +183,7 @@
                   <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                     <input type="checkbox" name="delete_branch" style="width:auto;" /> Delete <code>{{.PR.HeadBranch}}</code>
                   </label>
-                  <button type="submit" class="btn btn-primary btn-sm"{{if and .CIRequired (not .CIPassing)}} disabled title="{{.CIBlockReason}}"{{end}}>Merge Pull Request</button>
+                  <button type="submit" class="btn btn-primary btn-sm"{{if and .CIRequired (not .CIPassing)}} disabled title="{{.CIBlockReason}}"{{end}}>Merge into {{.PR.BaseBranch}}</button>
                 </form>
                 {{if and .CIRequired (not .CIPassing)}}
                   <span class="muted" style="font-size:12px;">{{.CIBlockReason}}</span>
@@ -262,6 +303,7 @@
                 <span class="mono" style="font-weight:700;font-size:12px;">
                   <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/commits/{{.Hash}}" style="text-decoration:underline;" title="Filter diff to this commit">{{.ShortHash}}</a>
                   {{if .Signed}}<span class="pill pill-teal" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
+                  {{if .IsSyncMerge}}<span class="pill pill-sync commit-sync-badge" style="font-size:9.5px;padding:0 5px;margin-left:3px;" title="Sync merge from parent branch">sync</span>{{end}}
                 </span>
                 <span style="display:inline-flex;align-items:center;gap:6px;">
                   <span class="muted" style="font-size:11px;white-space:nowrap;">{{timeAgo .CreatedAt}}</span>

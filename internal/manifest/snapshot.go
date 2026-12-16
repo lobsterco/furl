@@ -292,6 +292,11 @@ func FindLCA(ctx context.Context, st store.Store, a, b string) (string, error) {
 }
 
 // FindLCASealed finds the LCA, decrypting snapshots with cipher when non-nil.
+//
+// On criss-cross merges there can be multiple maximal common ancestors with the
+// same distance score; we deterministically break ties by snapshot hash so
+// FindLCA(a, b) == FindLCA(b, a) is always symmetric regardless of parent
+// ordering.
 func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *furlcrypto.Cipher) (string, error) {
 	if a == "" || b == "" {
 		return "", nil
@@ -300,50 +305,47 @@ func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *fur
 		return a, nil
 	}
 
-	distA := map[string]int{a: 0}
-	queue := []string{a}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
-		if err != nil {
-			return "", err
-		}
-		d := distA[cur] + 1
-		for _, p := range snap.Parents {
-			if _, ok := distA[p]; !ok {
-				distA[p] = d
-				queue = append(queue, p)
+	bfsDist := func(start string) (map[string]int, error) {
+		dist := map[string]int{start: 0}
+		queue := []string{start}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
+			if err != nil {
+				return nil, err
+			}
+			d := dist[cur] + 1
+			for _, p := range snap.Parents {
+				if _, ok := dist[p]; !ok {
+					dist[p] = d
+					queue = append(queue, p)
+				}
 			}
 		}
+		return dist, nil
 	}
 
-	distB := map[string]int{b: 0}
-	queue = []string{b}
+	distA, err := bfsDist(a)
+	if err != nil {
+		return "", err
+	}
+	distB, err := bfsDist(b)
+	if err != nil {
+		return "", err
+	}
+
 	best := ""
 	bestScore := -1
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		db := distB[cur]
-		if da, ok := distA[cur]; ok {
-			score := da + db
-			if best == "" || score < bestScore {
-				best = cur
-				bestScore = score
-			}
-			// Ancestors of a common ancestor are strictly farther away.
+	for cur, db := range distB {
+		da, ok := distA[cur]
+		if !ok {
 			continue
 		}
-		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
-		if err != nil {
-			return "", err
-		}
-		for _, p := range snap.Parents {
-			if _, ok := distB[p]; !ok {
-				distB[p] = db + 1
-				queue = append(queue, p)
-			}
+		score := da + db
+		if best == "" || score < bestScore || (score == bestScore && cur < best) {
+			best = cur
+			bestScore = score
 		}
 	}
 	return best, nil

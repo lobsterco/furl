@@ -188,6 +188,7 @@ type CheckoutInfo struct {
 	RepoRoot         string             `json:"repo_root"`
 	Branch           string             `json:"branch"`
 	Head             string             `json:"head"`
+	ParentBranch     string             `json:"parent_branch,omitempty"`
 	View             view.ViewSpec      `json:"view"`
 	Merging          []MergeRef         `json:"merging,omitempty"`
 	PendingOverrides []ManifestOverride `json:"pending_overrides,omitempty"`
@@ -211,6 +212,10 @@ func CheckoutPath(dir string) string { return filepath.Join(dir, ".furl", "check
 
 // StatePath is the shared SQLite database.
 func StatePath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "state.db") }
+
+// StackPath is .furl/stack.json: strictly local branch parent metadata, never
+// tracked in snapshots or uploaded to a remote store.
+func StackPath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "stack.json") }
 
 // CacheDir is the shared chunk cache.
 func CacheDir(repoRoot string) string { return filepath.Join(Dir(repoRoot), "cache") }

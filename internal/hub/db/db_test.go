@@ -185,3 +185,108 @@ func TestRenameRepo(t *testing.T) {
 		t.Fatalf("RenameRepo(missing) = %v, want ErrNotFound", err)
 	}
 }
+
+func TestUpdatePullRequestBaseBranchAndRetarget(t *testing.T) {
+	st := db.OpenTestDB(t)
+	ctx := context.Background()
+
+	owner, err := st.CreateUser(ctx, db.CreateUserParams{
+		Handle:       "stacker",
+		Email:        "stacker@example.com",
+		PasswordHash: "argon2id$dummy",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	repo, err := st.CreateRepo(ctx, db.Repo{
+		OwnerID:     owner.ID,
+		Name:        "stack-repo",
+		Visibility:  "private",
+		StorageMode: "managed",
+	})
+	if err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	mk := func(title, head, base string) *db.PullRequest {
+		t.Helper()
+		pr, err := st.CreatePullRequest(ctx, db.PullRequest{
+			RepoID:       repo.ID,
+			Title:        title,
+			AuthorID:     owner.ID,
+			HeadBranch:   head,
+			BaseBranch:   base,
+			HeadSnapshot: "head-" + head,
+			BaseSnapshot: "base-" + base,
+		})
+		if err != nil {
+			t.Fatalf("CreatePullRequest(%s): %v", title, err)
+		}
+		return pr
+	}
+
+	openChild := mk("open child", "feat/ingest", "feat/schema")
+	retargetChild := mk("retarget child", "feat/retarget", "feat/schema")
+	selfChild := mk("self branch child", "main", "feat/schema")
+	closedChild := mk("closed child", "feat/old", "feat/schema")
+	mergedChild := mk("merged child", "feat/merged", "feat/schema")
+	if err := st.SetPullRequestState(ctx, closedChild.ID, "open", "closed"); err != nil {
+		t.Fatalf("close PR: %v", err)
+	}
+	if err := st.MarkPullRequestMerged(ctx, mergedChild.ID, "head-m", "base", "merged-m", owner.ID); err != nil {
+		t.Fatalf("merge PR: %v", err)
+	}
+
+	// UpdatePullRequestBaseBranch updates open PR, rejects closed PR.
+	if err := st.UpdatePullRequestBaseBranch(ctx, openChild.ID, "main", "snap-main-1"); err != nil {
+		t.Fatalf("UpdatePullRequestBaseBranch(open): %v", err)
+	}
+	got, err := st.GetPullRequestByNumber(ctx, repo.ID, openChild.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequestByNumber: %v", err)
+	}
+	if got.BaseBranch != "main" || got.BaseSnapshot != "snap-main-1" {
+		t.Fatalf("updated PR base = %q snap=%q, want main/snap-main-1", got.BaseBranch, got.BaseSnapshot)
+	}
+	if err := st.UpdatePullRequestBaseBranch(ctx, closedChild.ID, "main", "snap-main-1"); !errors.Is(err, db.ErrConflict) {
+		t.Fatalf("UpdatePullRequestBaseBranch(closed) = %v, want ErrConflict", err)
+	}
+
+	// Re-target open children from feat/schema -> main.
+	retargeted, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main")
+	if err != nil {
+		t.Fatalf("RetargetOpenChildPullRequests: %v", err)
+	}
+	if len(retargeted) != 1 || retargeted[0].ID != retargetChild.ID {
+		t.Fatalf("retargeted = %+v, want only retargetChild %s", retargeted, retargetChild.ID)
+	}
+	if retargeted[0].BaseBranch != "main" {
+		t.Fatalf("retargeted BaseBranch = %q, want main", retargeted[0].BaseBranch)
+	}
+
+	// selfChild (head_branch == new base), closedChild, and mergedChild untouched.
+	for _, tc := range []struct {
+		name string
+		num  int
+	}{
+		{"selfChild", selfChild.Number},
+		{"closedChild", closedChild.Number},
+		{"mergedChild", mergedChild.Number},
+	} {
+		pr, err := st.GetPullRequestByNumber(ctx, repo.ID, tc.num)
+		if err != nil {
+			t.Fatalf("GetPullRequestByNumber(%s): %v", tc.name, err)
+		}
+		if pr.BaseBranch != "feat/schema" {
+			t.Fatalf("%s BaseBranch = %q, want unchanged feat/schema", tc.name, pr.BaseBranch)
+		}
+	}
+
+	// Retargeting again is a no-op.
+	again, err := st.RetargetOpenChildPullRequests(ctx, repo.ID, "feat/schema", "main")
+	if err != nil {
+		t.Fatalf("second RetargetOpenChildPullRequests: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second retarget = %+v, want none", again)
+	}
+}

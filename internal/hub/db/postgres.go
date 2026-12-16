@@ -1753,6 +1753,55 @@ func (s *Store) UpdatePullRequest(ctx context.Context, prID, title, body string)
 	return nil
 }
 
+// UpdatePullRequestBaseBranch retargets an open pull request to a new base
+// branch and records the branch's current snapshot as base_snapshot.
+func (s *Store) UpdatePullRequestBaseBranch(ctx context.Context, prID, baseBranch, baseSnapshot string) error {
+	baseBranch = strings.TrimSpace(baseBranch)
+	if baseBranch == "" || baseSnapshot == "" {
+		return ErrInvalidInput
+	}
+	n, err := s.q().UpdatePullRequestBaseBranch(ctx, sqlcdb.UpdatePullRequestBaseBranchParams{
+		ID:           prID,
+		BaseBranch:   baseBranch,
+		BaseSnapshot: baseSnapshot,
+	})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// RetargetOpenChildPullRequests moves every open PR in repoID whose base_branch
+// is oldBase onto newBase (skipping any PR whose head_branch already equals
+// newBase). Returns the retargeted PRs.
+func (s *Store) RetargetOpenChildPullRequests(ctx context.Context, repoID, oldBase, newBase string) ([]PullRequest, error) {
+	oldBase = strings.TrimSpace(oldBase)
+	newBase = strings.TrimSpace(newBase)
+	if repoID == "" || oldBase == "" || newBase == "" || oldBase == newBase {
+		return nil, nil
+	}
+	rows, err := s.q().RetargetOpenChildPullRequests(ctx, sqlcdb.RetargetOpenChildPullRequestsParams{
+		RepoID:       repoID,
+		BaseBranch:   oldBase,
+		BaseBranch_2: newBase,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prFromFields(
+			row.ID, row.RepoID, row.Number, row.Title, row.Body,
+			row.AuthorID, "", row.HeadBranch, row.BaseBranch, row.HeadSnapshot, row.BaseSnapshot,
+			row.State, row.MergedSnapshot, row.MergedBy, row.MergedAt, row.CreatedAt, row.UpdatedAt,
+		))
+	}
+	return out, nil
+}
+
 func (s *Store) CreatePRComment(ctx context.Context, prID, authorID, body string) (*PRComment, error) {
 	return s.CreatePRCommentAnchored(ctx, PRComment{
 		PRID:     prID,

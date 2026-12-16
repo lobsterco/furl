@@ -59,6 +59,7 @@ type BrowseCommit struct {
 	CreatedAt        time.Time
 	Signed           bool
 	SignedUnverified bool
+	IsSyncMerge      bool `json:",omitempty"`
 	Tags             []string
 	Meta             map[string]string
 	Statuses         []db.CommitStatus
