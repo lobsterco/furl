@@ -408,8 +408,8 @@ function copyText(text, btn) {
   function closeAllSelects() {
     if (activeMenu) {
       activeMenu.classList.remove('open');
-      if (activeMenu.parentNode === document.body) {
-        document.body.removeChild(activeMenu);
+      if (activeMenu.parentNode) {
+        activeMenu.parentNode.removeChild(activeMenu);
       }
       activeMenu = null;
     }
@@ -530,7 +530,8 @@ function copyText(text, btn) {
       }
       closeAllSelects();
       buildOptions();
-      document.body.appendChild(menu);
+      var host = (btn.closest && btn.closest('dialog[open]')) || document.body;
+      host.appendChild(menu);
       menu.classList.add('open');
       positionMenu(btn, menu);
       btn.setAttribute('aria-expanded', 'true');
@@ -561,6 +562,7 @@ function copyText(text, btn) {
       var curIdx = opts.indexOf(document.activeElement);
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         closeAllSelects();
         btn.focus();
       } else if (e.key === 'ArrowDown') {
@@ -578,6 +580,7 @@ function copyText(text, btn) {
       document.querySelectorAll('label[for="' + sel.id + '"]').forEach(function(lbl) {
         lbl.addEventListener('click', function(e) {
           e.preventDefault();
+          e.stopPropagation();
           btn.focus();
           openMenu();
         });

@@ -867,6 +867,7 @@
   function openReviewModal() {
     var dlg = document.getElementById('submit-review-modal');
     if (!dlg) return;
+    setMarkdownTab('pr-review', false);
     if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', 'open'); }
     var ta = document.getElementById('review-body');
     if (ta) ta.focus();
