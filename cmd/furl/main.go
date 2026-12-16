@@ -658,6 +658,21 @@ func cmdCommit(args []string) error {
 }
 
 func cmdLog(args []string) error {
+	// Split optional `--` path separator before parsing flags/refs so
+	// `furl log -- <path>` works even when the path names a deleted file or
+	// shares a name with a branch.
+	var flagArgs, explicitPaths []string
+	for i, a := range args {
+		if a == "--" {
+			flagArgs = args[:i]
+			explicitPaths = args[i+1:]
+			break
+		}
+	}
+	if explicitPaths == nil {
+		flagArgs = args
+	}
+
 	fs := newFlagSet("log")
 	var limit int
 	intFlag(fs, &limit, "n", "limit", 20, "number of entries")
@@ -665,7 +680,7 @@ func cmdLog(args []string) error {
 	showMeta := fs.Bool("meta", true, "show commit metadata")
 	pathFlag := fs.String("path", "", "only show commits touching this path")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	pos, err := parseArgs(fs, args)
+	pos, err := parseArgs(fs, flagArgs)
 	if err != nil {
 		return err
 	}
@@ -678,29 +693,54 @@ func cmdLog(args []string) error {
 
 	var ref, pathFilter string
 	pathResolved := false
-	switch len(pos) {
-	case 0:
-		pathFilter = *pathFlag
-	case 1:
+	if len(explicitPaths) > 0 {
 		if *pathFlag != "" {
+			return fmt.Errorf("log cannot combine --path with -- <path>")
+		}
+		if len(explicitPaths) > 1 {
+			return fmt.Errorf("log accepts only one path after -- (got %d: %q)", len(explicitPaths), explicitPaths)
+		}
+		if len(pos) > 1 {
+			return fmt.Errorf("log accepts at most one ref before -- when a path follows (got %q)", pos[1])
+		}
+		if len(pos) == 1 {
 			ref = pos[0]
+		}
+		// An explicit `-- <path>` is always a path: never probe refs or HEAD
+		// membership, so deleted paths and names colliding with branches work.
+		pathFilter = explicitPaths[0]
+	} else {
+		switch len(pos) {
+		case 0:
 			pathFilter = *pathFlag
-		} else if _, rerr := r.ResolveRef(ctx, pos[0]); rerr == nil {
+		case 1:
+			if *pathFlag != "" {
+				ref = pos[0]
+				pathFilter = *pathFlag
+			} else if pos[0] == "." || pos[0] == "./" {
+				p, perr := resolveRepoPath(r, pos[0])
+				if perr != nil {
+					return perr
+				}
+				pathFilter = p
+				pathResolved = true
+			} else if _, rerr := r.ResolveRef(ctx, pos[0]); rerr == nil {
+				ref = pos[0]
+			} else if p, perr := resolveRepoPath(r, pos[0]); perr == nil && p != "" && repoPathExistsInHead(r, p) {
+				pathFilter = p
+				pathResolved = true
+			} else {
+				return rerr
+			}
+		case 2:
+			if *pathFlag != "" {
+				return fmt.Errorf("log accepts at most one positional argument when --path is set (got %q)", pos[1])
+			}
 			ref = pos[0]
-		} else if p, perr := resolveRepoPath(r, pos[0]); perr == nil && p != "" && repoPathExistsInHead(r, p) {
-			pathFilter = p
-			pathResolved = true
-		} else {
-			return rerr
+			pathFilter = pos[1]
+		default:
+			return fmt.Errorf("log accepts at most two positional arguments ([ref] [path]); got %q", pos[2])
 		}
-	case 2:
-		if *pathFlag != "" {
-			return fmt.Errorf("log accepts at most one positional argument when --path is set (got %q)", pos[1])
-		}
-		ref = pos[0]
-		pathFilter = pos[1]
-	default:
-		return fmt.Errorf("log accepts at most two positional arguments ([ref] [path]); got %q", pos[2])
 	}
 	if pathFilter != "" && !pathResolved {
 		rel, err := resolveRepoPath(r, pathFilter)

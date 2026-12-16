@@ -915,14 +915,20 @@ func TestBlackBoxLogRefAndPathCLI(t *testing.T) {
 
 	writeDemoFile(t, dir, "a.txt", "a1\n")
 	writeDemoFile(t, dir, "src/b.go", "b1\n")
+	writeDemoFile(t, dir, "deleted.txt", "d1\n")
+	writeDemoFile(t, dir, "main", "m1\n")
 	mustFurl(t, bin, dir, nil, "commit", "first")
 	firstHash := headHash()
 
+	if err := os.Remove(filepath.Join(dir, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
 	writeDemoFile(t, dir, "other.txt", "o1\n")
 	mustFurl(t, bin, dir, nil, "commit", "second")
 	secondHash := headHash()
 
 	writeDemoFile(t, dir, "a.txt", "a2\n")
+	writeDemoFile(t, dir, "main", "m2\n")
 	mustFurl(t, bin, dir, nil, "commit", "third")
 
 	logMessages := func(args ...string) []string {
@@ -949,6 +955,24 @@ func TestBlackBoxLogRefAndPathCLI(t *testing.T) {
 	}
 	if got := strings.Join(logMessages("--", "src/b.go"), ","); got != "first" {
 		t.Fatalf("log -- src/b.go = %q, want %q", got, "first")
+	}
+	// Explicit `-- <path>` must handle a file deleted before HEAD.
+	if got := strings.Join(logMessages("--", "deleted.txt"), ","); got != "second,first" {
+		t.Fatalf("log -- deleted.txt = %q, want %q", got, "second,first")
+	}
+	// Explicit `-- <path>` must treat a name colliding with branch `main` as a path.
+	if got := strings.Join(logMessages("--", "main"), ","); got != "third,first" {
+		t.Fatalf("log -- main = %q, want %q", got, "third,first")
+	}
+	// `.` at repo root means the whole repository, not an unknown ref.
+	if got := strings.Join(logMessages("."), ","); got != "third,second,first,initial commit" {
+		t.Fatalf("log . = %q, want %q", got, "third,second,first,initial commit")
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "log", "--", "a.txt", "src/b.go"); err == nil || !strings.Contains(stderr, "only one path") {
+		t.Fatalf("expected multiple -- path error, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "log", "--path", "a.txt", "--", "src/b.go"); err == nil || !strings.Contains(stderr, "--path") {
+		t.Fatalf("expected --path + -- path error, err=%v stderr=%s", err, stderr)
 	}
 	if got := strings.Join(logMessages(secondHash[:12]), ","); got != "second,first,initial commit" {
 		t.Fatalf("log <hash> = %q, want %q", got, "second,first,initial commit")
