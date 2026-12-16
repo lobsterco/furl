@@ -304,6 +304,39 @@ func (s *RetryStore) ListAfter(ctx context.Context, prefix, startAfter string) (
 	return out, err
 }
 
+// ListPage forwards bounded pagination to the underlying PageLister, falling
+// back to ListAfter for wrapped stores without native pagination support.
+func (s *RetryStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectInfo, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	if pl := AsPageLister(s.base); pl != nil {
+		var (
+			out       []ObjectInfo
+			truncated bool
+		)
+		err := s.do(ctx, func(int) error {
+			var e error
+			out, truncated, e = pl.ListPage(ctx, prefix, startAfter, limit)
+			return e
+		})
+		return out, truncated, err
+	}
+	var out []ObjectInfo
+	err := s.do(ctx, func(int) error {
+		var e error
+		out, e = s.base.ListAfter(ctx, prefix, startAfter)
+		return e
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}
+
 func (s *RetryStore) Delete(ctx context.Context, key string) error {
 	return s.do(ctx, func(int) error {
 		return s.base.Delete(ctx, key)

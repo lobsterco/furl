@@ -137,15 +137,17 @@ func TestHubAPIListObjectsPagination(t *testing.T) {
 	}
 
 	// Invalid limit is rejected.
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/repos/owner/batch/objects?prefix=packs/&limit=abc", nil)
-	req.Header.Set("Authorization", "Bearer "+ownerTok)
-	resp, err := ts.Client().Do(req)
-	if err != nil {
-		t.Fatalf("invalid limit request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid limit status = %d, want 400", resp.StatusCode)
+	for _, rawLimit := range []string{"abc", "-1"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/repos/owner/batch/objects?prefix=packs/&limit="+rawLimit, nil)
+		req.Header.Set("Authorization", "Bearer "+ownerTok)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("invalid limit=%s request: %v", rawLimit, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid limit=%s status = %d, want 400", rawLimit, resp.StatusCode)
+		}
 	}
 
 	// End-to-end: store.NewHub loops across pages when the server caps pages

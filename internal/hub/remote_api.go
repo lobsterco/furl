@@ -602,7 +602,7 @@ func (s *Server) handleAPIListObjects(w http.ResponseWriter, r *http.Request) {
 	limit := 0
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil {
+		if err != nil || n < 0 {
 			writeJSONError(w, http.StatusBadRequest, "invalid limit")
 			return
 		}
@@ -623,11 +623,18 @@ func (s *Server) handleAPIListObjects(w http.ResponseWriter, r *http.Request) {
 	nextStartAfter := ""
 	switch {
 	case limit > 0:
-		infos, err = st.ListAfter(r.Context(), prefix, after)
-		if len(infos) > limit {
-			infos = infos[:limit]
-			truncated = true
-			nextStartAfter = infos[limit-1].Key
+		if pl := store.AsPageLister(st); pl != nil {
+			infos, truncated, err = pl.ListPage(r.Context(), prefix, after, limit)
+			if truncated && len(infos) > 0 {
+				nextStartAfter = infos[len(infos)-1].Key
+			}
+		} else {
+			infos, err = st.ListAfter(r.Context(), prefix, after)
+			if len(infos) > limit {
+				infos = infos[:limit]
+				truncated = true
+				nextStartAfter = infos[limit-1].Key
+			}
 		}
 	case after != "":
 		infos, err = st.ListAfter(r.Context(), prefix, after)

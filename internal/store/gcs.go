@@ -293,6 +293,58 @@ func (g *GCS) ListAfter(ctx context.Context, prefix, startAfter string) ([]Objec
 	return out, nil
 }
 
+// ListPage returns one bounded lexicographical page starting strictly after
+// startAfter, reading only until limit+1 objects have been observed.
+func (g *GCS) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectInfo, bool, error) {
+	if err := ValidateKeyPrefix(prefix); err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	if err := g.ensureBucket(ctx); err != nil {
+		return nil, false, err
+	}
+	q := &storage.Query{Prefix: g.key(prefix)}
+	if startAfter != "" {
+		// GCS StartOffset is inclusive; we filter out <= startAfter below so
+		// semantics match S3's exclusive StartAfter identically.
+		q.StartOffset = g.key(startAfter)
+	}
+	it := g.client.Bucket(g.bucket).Objects(ctx, q)
+	pageSize := limit + 1
+	if pageSize > 1000 {
+		pageSize = 1000
+	}
+	it.PageInfo().MaxSize = pageSize
+	out := make([]ObjectInfo, 0, limit)
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return out, false, nil
+		}
+		if err != nil {
+			return nil, false, mapGCSError(err)
+		}
+		key := g.trim(attrs.Name)
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if startAfter != "" && key <= startAfter {
+			continue
+		}
+		out = append(out, ObjectInfo{
+			Key:          key,
+			Size:         attrs.Size,
+			ETag:         generationETag(attrs.Generation),
+			LastModified: attrs.Updated,
+		})
+		if len(out) > limit {
+			return out[:limit], true, nil
+		}
+	}
+}
+
 func (g *GCS) Delete(ctx context.Context, key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
