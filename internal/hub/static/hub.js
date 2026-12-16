@@ -415,35 +415,119 @@ function copyText(text, btn) {
   });
 })();
 (function() {
+  var openPopovers = [];
+  function closeAllPopovers(except) {
+    openPopovers.forEach(function(p) {
+      if (p.menu !== except) {
+        p.menu.hidden = true;
+        p.btn.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+  document.addEventListener('click', function(ev) {
+    for (var i = 0; i < openPopovers.length; i++) {
+      var p = openPopovers[i];
+      if (!p.menu.hidden && !p.menu.contains(ev.target) && !p.btn.contains(ev.target)) {
+        p.menu.hidden = true;
+        p.btn.setAttribute('aria-expanded', 'false');
+      }
+    }
+  });
+  document.addEventListener('keydown', function(ev) {
+    if (ev.key === 'Escape') closeAllPopovers(null);
+  });
+
   document.querySelectorAll('[data-filter-list]').forEach(function(input) {
     var targetID = input.getAttribute('data-filter-list') || '';
     var target = document.getElementById(targetID);
     if (!target) return;
-    var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-filter-tab-target="' + targetID + '"]'));
-    var selects = Array.prototype.slice.call(document.querySelectorAll('[data-filter-select-target="' + targetID + '"]'));
-    var clearBtn = document.querySelector('[data-filter-clear="' + targetID + '"]');
-    var countEl = document.getElementById(targetID + '-count');
-    var defaultGroup = target.getAttribute('data-filter-default-group') || 'all';
-    var activeGroup = defaultGroup;
 
-    function syncTabs() {
-      tabs.forEach(function(b) {
-        var isSel = (b.getAttribute('data-filter-tab') || 'all') === activeGroup;
-        b.setAttribute('aria-pressed', isSel ? 'true' : 'false');
-        b.classList.toggle('is-active', isSel);
-        b.classList.toggle('pill-yellow', isSel);
+    var toggleBtn = document.querySelector('[data-filter-popover-toggle="' + targetID + '"]');
+    var popover = document.getElementById(targetID + '-popover');
+    var chipsBox = document.getElementById(targetID + '-chips');
+    var countEl = document.getElementById(targetID + '-count');
+    var badgeEl = toggleBtn ? toggleBtn.querySelector('.cockpit-filter-badge') : null;
+    var defaultGroup = target.getAttribute('data-filter-default-group') || 'all';
+    var active = {}; // key -> { value, label }
+
+    if (toggleBtn && popover) {
+      openPopovers.push({ btn: toggleBtn, menu: popover });
+      toggleBtn.addEventListener('click', function(ev) {
+        ev.stopPropagation();
+        var willOpen = popover.hidden;
+        closeAllPopovers(willOpen ? popover : null);
+        popover.hidden = !willOpen;
+        toggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
       });
+    }
+
+    var opts = popover ? Array.prototype.slice.call(popover.querySelectorAll('[data-filter-opt]')) : [];
+
+    function syncOptionButtons() {
+      opts.forEach(function(btn) {
+        var key = btn.getAttribute('data-filter-key') || '';
+        var val = btn.getAttribute('data-filter-val') || '';
+        var isSel = active[key] && active[key].value === val;
+        btn.classList.toggle('is-selected', !!isSel);
+        btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      });
+    }
+
+    function renderChips() {
+      if (!chipsBox) return;
+      var keys = Object.keys(active);
+      chipsBox.textContent = '';
+      if (toggleBtn) toggleBtn.classList.toggle('has-filters', keys.length > 0);
+      if (badgeEl) {
+        badgeEl.textContent = String(keys.length);
+        badgeEl.hidden = keys.length === 0;
+      }
+      if (keys.length === 0) {
+        chipsBox.hidden = true;
+        return;
+      }
+      chipsBox.hidden = false;
+      keys.forEach(function(key) {
+        var entry = active[key];
+        var chip = document.createElement('span');
+        chip.className = 'cockpit-chip';
+        var txt = document.createElement('span');
+        txt.textContent = entry.label;
+        var xBtn = document.createElement('button');
+        xBtn.type = 'button';
+        xBtn.className = 'cockpit-chip-x';
+        xBtn.setAttribute('aria-label', 'Remove filter ' + entry.label);
+        xBtn.textContent = '×';
+        xBtn.addEventListener('click', function() {
+          delete active[key];
+          syncOptionButtons();
+          applyFilter();
+        });
+        chip.appendChild(txt);
+        chip.appendChild(xBtn);
+        chipsBox.appendChild(chip);
+      });
+      if (keys.length > 1) {
+        var clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'cockpit-clear';
+        clearBtn.textContent = 'Clear all';
+        clearBtn.addEventListener('click', function() {
+          active = {};
+          syncOptionButtons();
+          applyFilter();
+        });
+        chipsBox.appendChild(clearBtn);
+      }
     }
 
     function applyFilter() {
       var q = input.value.trim().toLowerCase();
       var items = target.querySelectorAll('[data-filter-item]');
+      var activeGroup = (active.group && active.group.value) ? active.group.value : defaultGroup;
+      var keys = Object.keys(active);
       var visible = 0;
       var groupTotal = 0;
-      var anySelectActive = false;
-      for (var s = 0; s < selects.length; s++) {
-        if (selects[s].value !== '') anySelectActive = true;
-      }
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
         if (item.dataset.filterDisplay === undefined) {
@@ -452,57 +536,51 @@ function copyText(text, btn) {
         var group = item.getAttribute('data-filter-group') || '';
         var groupMatch = activeGroup === 'all' || group === activeGroup;
         if (groupMatch) groupTotal++;
-        var selectMatch = true;
-        for (var j = 0; j < selects.length; j++) {
-          var sel = selects[j];
-          var val = sel.value;
-          if (!val) continue;
-          var attr = sel.getAttribute('data-filter-select-attr') || '';
-          if ((item.getAttribute('data-filter-' + attr) || '') !== val) {
-            selectMatch = false;
+        var facetMatch = true;
+        for (var j = 0; j < keys.length; j++) {
+          var k = keys[j];
+          if (k === 'group') continue;
+          if ((item.getAttribute('data-filter-' + k) || '') !== active[k].value) {
+            facetMatch = false;
             break;
           }
         }
         var text = (item.getAttribute('data-filter-text') || item.textContent || '').toLowerCase();
         var textMatch = !q || text.indexOf(q) !== -1;
-        var match = groupMatch && selectMatch && textMatch;
+        var match = groupMatch && facetMatch && textMatch;
         item.style.display = match ? item.dataset.filterDisplay : 'none';
         if (match) visible++;
       }
+      renderChips();
       if (countEl) {
-        countEl.textContent = (q || anySelectActive) ? (visible + ' / ' + groupTotal) : String(groupTotal);
-      }
-      if (clearBtn) {
-        clearBtn.hidden = !(q || anySelectActive || activeGroup !== defaultGroup);
+        var narrowed = q !== '' || keys.some(function(k) { return k !== 'group'; });
+        countEl.textContent = narrowed ? (visible + ' / ' + groupTotal) : String(groupTotal);
       }
       var empty = document.getElementById(targetID + '-empty');
       if (empty) empty.hidden = visible > 0 || items.length === 0;
     }
 
-    tabs.forEach(function(btn) {
+    opts.forEach(function(btn) {
       btn.addEventListener('click', function() {
-        activeGroup = btn.getAttribute('data-filter-tab') || 'all';
-        syncTabs();
+        var key = btn.getAttribute('data-filter-key') || '';
+        var val = btn.getAttribute('data-filter-val') || '';
+        var label = btn.getAttribute('data-filter-chip') || btn.textContent.trim();
+        if (active[key] && active[key].value === val) {
+          delete active[key];
+        } else {
+          active[key] = { value: val, label: label };
+        }
+        syncOptionButtons();
         applyFilter();
+        if (popover && toggleBtn) {
+          popover.hidden = true;
+          toggleBtn.setAttribute('aria-expanded', 'false');
+        }
       });
     });
-
-    selects.forEach(function(sel) {
-      sel.addEventListener('change', applyFilter);
-    });
-
-    if (clearBtn) {
-      clearBtn.addEventListener('click', function() {
-        input.value = '';
-        activeGroup = defaultGroup;
-        selects.forEach(function(sel) { sel.value = ''; });
-        syncTabs();
-        applyFilter();
-      });
-    }
 
     input.addEventListener('input', applyFilter);
-    syncTabs();
+    syncOptionButtons();
     applyFilter();
   });
 })();
