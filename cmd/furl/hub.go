@@ -16,7 +16,7 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/repo"
 	"golang.org/x/crypto/ssh"
 )
 

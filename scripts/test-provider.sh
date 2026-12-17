@@ -85,19 +85,19 @@ run_go() {
 echo "==> Running provider battery against: ${FURL_TEST_STORE_URI} (matrix count=${COUNT})"
 
 if [ "$MATRIX_ONLY" -eq 0 ]; then
-  echo "==> 1/4: Store contract, conditional CAS, pagination & range reads (./internal/store)"
-  CGO_ENABLED=1 run_go test -race -count=1 -timeout 15m -v ./internal/store/
+  echo "==> 1/4: Store contract, conditional CAS, pagination & range reads (./pkg/store)"
+  CGO_ENABLED=1 run_go test -race -count=1 -timeout 15m -v ./pkg/store/
 
-  echo "==> 2/4: Remote integration, encryption, conflicts, diffs, chaos & 5-client simulators (./internal/repo)"
+  echo "==> 2/4: Remote integration, encryption, conflicts, diffs, chaos & 5-client simulators (./pkg/repo)"
   CGO_ENABLED=1 run_go test -race -count=1 -timeout 25m -v \
     -run 'TestRemote|TestEncrypted|TestWatch|TestChaos|TestMultiClientRandomizedSimulator|TestTwoUserRemote|TestClean|TestCheck' \
-    ./internal/repo/
+    ./pkg/repo/
 fi
 
 echo "==> 3/4: 6-cell Orthogonal Reliability Matrix (none|age|ssh) x (unsigned|signed) x (full+sparse) x ${COUNT}"
 CGO_ENABLED=1 run_go test -race -count="${COUNT}" -timeout 30m -v \
   -run '^TestCoreEngineReliabilityMatrix$' \
-  ./internal/repo/
+  ./pkg/repo/
 
 if [ "$PERF" -eq 1 ]; then
   echo "==> 4/4: ML checkpoint partial-mutation perf test (FURL_PERF=1)"

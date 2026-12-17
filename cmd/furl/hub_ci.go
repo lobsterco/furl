@@ -20,7 +20,7 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const (

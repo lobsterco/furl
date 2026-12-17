@@ -16,9 +16,9 @@ import (
 	"strings"
 	"testing"
 
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/view"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/view"
 	"golang.org/x/crypto/ssh"
 )
 

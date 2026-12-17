@@ -1,6 +1,6 @@
-# 06 — Pluggable Diff Engine & Wire Protocol (`internal/diff`)
+# 06 — Pluggable Diff Engine & Wire Protocol (`pkg/diff`)
 
-`internal/diff` implements `furl diff` using one structured JSON protocol (`v1`) shared by all built-in Go adapters, external plugins, and all three renderers (terminal, `--json`, and `--web`).
+`pkg/diff` implements `furl diff` using one structured JSON protocol (`v1`) shared by all built-in Go adapters, external plugins, and all three renderers (terminal, `--json`, and `--web`).
 
 ---
 

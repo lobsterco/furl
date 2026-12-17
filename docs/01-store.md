@@ -1,6 +1,6 @@
-# 01 — Remote Store Interface (`internal/store`)
+# 01 — Remote Store Interface (`pkg/store`)
 
-`internal/store` is the only package that touches remote storage (`file://` or `s3://`). Every higher layer—packs, indexes, manifests, snapshots, and refs—talks exclusively to `store.Store`.
+`pkg/store` is the only package that touches remote storage (`file://` or `s3://`). Every higher layer—packs, indexes, manifests, snapshots, and refs—talks exclusively to `store.Store`.
 
 ---
 
@@ -89,14 +89,14 @@ S3 returns ETags wrapped in literal double quotes (e.g. `"d41d8cd98f00b204e98009
 
 ---
 
-## 3. LocalFS Backend (`internal/store/localfs.go`)
+## 3. LocalFS Backend (`pkg/store/localfs.go`)
 
 URI forms: `file:///abs/path/to/remote` or a plain directory path.
 
 - **Key validation:** Reject any key failing `fs.ValidPath(key)` (handles empty, leading `/`, `..`, `.`).
 - **ETag calculation:** Compute lowercase hex BLAKE3-256 of the stored bytes. Return this as the ETag on `Get`, `PutIfAbsent`, `CompareAndSwap`, and `List`.
 - **Atomic writes (`PutIfAbsent` & `CompareAndSwap`):**
-  1. Acquire a file lock (`flock` / `LockFileEx` via `internal/store/flock_*.go`, or per-key `.lock` file using `O_CREATE|O_EXCL` with retry/backoff) on `<root>/.locks/<blake3(key)>.lock` **for mutating operations**.
+  1. Acquire a file lock (`flock` / `LockFileEx` via `pkg/store/flock_*.go`, or per-key `.lock` file using `O_CREATE|O_EXCL` with retry/backoff) on `<root>/.locks/<blake3(key)>.lock` **for mutating operations**.
   2. For `PutIfAbsent`: `os.Stat` target; if exists, release lock and return `ErrAlreadyExists`.
   3. For `CompareAndSwap`: read current file and compute its ETag; if missing or ETag != `expectedETag`, release lock and return `ErrPreconditionFailed`.
   4. Write payload to a temp file in the same parent directory (`<dir>/.tmp-<rand>`), `Sync()`, `Close()`, and `os.Rename(tmp, target)`.
@@ -106,7 +106,7 @@ URI forms: `file:///abs/path/to/remote` or a plain directory path.
 
 ---
 
-## 4. S3 Backend (`internal/store/s3.go`)
+## 4. S3 Backend (`pkg/store/s3.go`)
 
 URI form: `s3://<bucket>/<optional-prefix>`.
 
@@ -126,7 +126,7 @@ URI form: `s3://<bucket>/<optional-prefix>`.
 
 ## 5. Conformance Test Suite
 
-Write a shared `RunStoreContractTests(t *testing.T, s store.Store)` helper in `internal/store/store_test.go` that tests:
+Write a shared `RunStoreContractTests(t *testing.T, s store.Store)` helper in `pkg/store/store_test.go` that tests:
 1. `Get` / `GetRange` on missing key returns `ErrNotFound`.
 2. `PutIfAbsent` creates key, returns non-empty unquoted ETag; second `PutIfAbsent` returns `ErrAlreadyExists` without overwriting bytes.
 3. `GetRange` reads exact byte slices from start, middle, and end of an object.
@@ -139,7 +139,7 @@ Run this suite against **both** backends. The local one uses `localfs`; the remo
 
 ---
 
-## 6. GCS Backend (`internal/store/gcs.go`)
+## 6. GCS Backend (`pkg/store/gcs.go`)
 
 URI form: `gs://<bucket>/<optional-prefix>`. Credentials come from Application
 Default Credentials; `FURL_GCS_ENDPOINT` targets a local emulator and disables
