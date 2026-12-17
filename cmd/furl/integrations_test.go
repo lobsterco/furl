@@ -319,3 +319,111 @@ func TestHubLinearSlackWebhookAndCIIntegrationCLIs(t *testing.T) {
 		t.Fatalf("unexpected tested=%v deleted=%v", testedPaths, deletedPaths)
 	}
 }
+
+func TestHubSlackOAuthCLIFlow(t *testing.T) {
+	const hubTok = "hub_admin_tok_slack"
+	pollCount := 0
+	var tsURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+hubTok {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations/slack/oauth/start":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"oauth_enabled": true,
+				"flow_id":       "sof_123",
+				"authorize_url": tsURL + "/auth/slack/start?flow=sof_123",
+				"expires_in":    60,
+				"interval":      1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations/slack/oauth/poll/sof_123":
+			pollCount++
+			if pollCount == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "completed",
+				"integration_id": "int_slack_oauth_1",
+				"channel":        "#eng-alerts",
+				"team":           "Lobster Computer",
+				"events":         []string{"push", "pull_request"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	tsURL = srv.URL
+	t.Cleanup(srv.Close)
+
+	var opened string
+	var out, errOut bytes.Buffer
+	target := hubCITarget{Owner: "taylor", Repo: "ocean", BaseURL: srv.URL, Token: hubTok}
+	if err := runHubSlackOAuthSetup(
+		context.Background(),
+		target,
+		"",
+		[]string{"push", "pull_request"},
+		"",
+		true,
+		false,
+		false,
+		strings.NewReader("\n"),
+		&out,
+		&errOut,
+		true,
+		func(rawURL, expectedBaseURL string) error {
+			opened = rawURL
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("runHubSlackOAuthSetup: %v", err)
+	}
+	if opened != srv.URL+"/auth/slack/start?flow=sof_123" {
+		t.Fatalf("opened = %q", opened)
+	}
+	for _, want := range []string{"configured slack integration for taylor/ocean", "int_slack_oauth_1", "#eng-alerts (Lobster Computer)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Unconfigured Hub returns clear error pointing to --url.
+	unconfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"oauth_enabled":false}`)
+	}))
+	t.Cleanup(unconfSrv.Close)
+	if err := runHubSlackOAuthSetup(
+		context.Background(),
+		hubCITarget{Owner: "taylor", Repo: "ocean", BaseURL: unconfSrv.URL, Token: hubTok},
+		"", []string{"push"}, "", true, true, false,
+		strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}, false, nil,
+	); err == nil || !strings.Contains(err.Error(), "--url") {
+		t.Fatalf("expected --url hint when oauth disabled, got %v", err)
+	}
+
+	// Cross-origin authorize_url from a misconfigured/hostile Hub is rejected BEFORE printing or opening.
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"oauth_enabled":true,"flow_id":"sof_evil","authorize_url":"https://evil.example/phish","expires_in":60,"interval":1}`)
+	}))
+	t.Cleanup(evilSrv.Close)
+	var evilErrOut bytes.Buffer
+	if err := runHubSlackOAuthSetup(
+		context.Background(),
+		hubCITarget{Owner: "taylor", Repo: "ocean", BaseURL: evilSrv.URL, Token: hubTok},
+		"", []string{"push"}, "", true, true, false,
+		strings.NewReader(""), &bytes.Buffer{}, &evilErrOut, false, nil,
+	); err == nil {
+		t.Fatal("expected error for cross-origin authorize_url")
+	}
+	if strings.Contains(evilErrOut.String(), "evil.example") {
+		t.Fatalf("printed rejected cross-origin authorize_url:\n%s", evilErrOut.String())
+	}
+}
