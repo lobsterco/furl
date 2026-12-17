@@ -202,6 +202,25 @@ type SharedDiff struct {
 	CreatedAt time.Time          `json:"created_at"`
 }
 
+type SlackOauthFlow struct {
+	ID            string    `json:"id"`
+	RepoID        string    `json:"repo_id"`
+	UserID        string    `json:"user_id"`
+	Mode          string    `json:"mode"`
+	Name          string    `json:"name"`
+	Events        []string  `json:"events"`
+	BranchFilter  string    `json:"branch_filter"`
+	SendTest      bool      `json:"send_test"`
+	StateHash     string    `json:"state_hash"`
+	Status        string    `json:"status"`
+	IntegrationID string    `json:"integration_id"`
+	ChannelName   string    `json:"channel_name"`
+	TeamName      string    `json:"team_name"`
+	ErrorText     string    `json:"error_text"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 type Star struct {
 	UserID    string    `json:"user_id"`
 	RepoID    string    `json:"repo_id"`

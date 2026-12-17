@@ -108,6 +108,18 @@ variable "hub_github_client_id" {
   default     = "Ov23liLqzJT7ALm22lGA"
 }
 
+variable "enable_hub_slack_oauth" {
+  description = "Bind Slack OAuth credentials into Cloud Run furl-hub (enable after adding a version to furl-hub-slack-client-secret)."
+  type        = bool
+  default     = false
+}
+
+variable "hub_slack_client_id" {
+  description = "Slack OAuth App Client ID for 1-click Add to Slack on hub.furl.sh."
+  type        = string
+  default     = "11240094211271.12934616375397"
+}
+
 locals {
   hub_cf_account_id = var.hub_r2_account_id != "" ? var.hub_r2_account_id : (
     var.manage_cloudflare_dns && var.cloudflare_zone_id == "" ? data.cloudflare_zone.furl[0].account.id : ""
@@ -125,6 +137,7 @@ locals {
     "furl-hub-r2-secret-access-key",
     "furl-hub-resend-api-key",
     "furl-hub-github-client-secret",
+    "furl-hub-slack-client-secret",
   ]) : toset([])
 }
 
@@ -353,6 +366,25 @@ resource "google_cloud_run_v2_service" "hub" {
           value_source {
             secret_key_ref {
               secret  = google_secret_manager_secret.hub["furl-hub-github-client-secret"].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_hub_slack_oauth ? [1] : []
+        content {
+          name  = "HUB_SLACK_CLIENT_ID"
+          value = var.hub_slack_client_id
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_hub_slack_oauth ? [1] : []
+        content {
+          name = "HUB_SLACK_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.hub["furl-hub-slack-client-secret"].secret_id
               version = "latest"
             }
           }
