@@ -2,12 +2,145 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
+	var openedURL, openedBase string
+	openFn := func(rawURL, expectedBaseURL string) error {
+		openedURL = rawURL
+		openedBase = expectedBaseURL
+		return nil
+	}
+
+	// 1. Interactive Enter -> opens linear.app/settings/api -> reads secret without echoing it.
+	var errOut bytes.Buffer
+	key, err := promptLinearAPIKey(
+		context.Background(),
+		strings.NewReader("\n"),
+		&errOut,
+		false,
+		openFn,
+		func(context.Context) (string, error) { return "  lin_api_secret_999 \n", nil },
+	)
+	if err != nil {
+		t.Fatalf("promptLinearAPIKey: %v", err)
+	}
+	if key != "lin_api_secret_999" {
+		t.Fatalf("key = %q, want lin_api_secret_999", key)
+	}
+	if openedURL != linearAPIKeysURL || openedBase != linearAPIBaseURL {
+		t.Fatalf("opened (%q, %q), want (%q, %q)", openedURL, openedBase, linearAPIKeysURL, linearAPIBaseURL)
+	}
+	if strings.Contains(errOut.String(), "lin_api_secret_999") {
+		t.Fatalf("prompt echoed secret to stderr:\n%s", errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "Press Enter to open https://linear.app/settings/api in your browser") {
+		t.Fatalf("prompt missing Enter-to-open line:\n%s", errOut.String())
+	}
+
+	// 2. --no-browser skips opening browser and still reads secret.
+	openedURL = ""
+	errOut.Reset()
+	key, err = promptLinearAPIKey(
+		context.Background(),
+		strings.NewReader(""),
+		&errOut,
+		true,
+		openFn,
+		func(context.Context) (string, error) { return "lin_api_nobrowser", nil },
+	)
+	if err != nil || key != "lin_api_nobrowser" || openedURL != "" {
+		t.Fatalf("noBrowser = (%q, %v, opened=%q)", key, err, openedURL)
+	}
+
+	// 3. Ctrl-D (EOF) cancels cleanly without launching browser or calling readSecretFn.
+	openedURL = ""
+	secretCalled := false
+	errOut.Reset()
+	if _, err := promptLinearAPIKey(
+		context.Background(),
+		strings.NewReader(""),
+		&errOut,
+		false,
+		openFn,
+		func(context.Context) (string, error) { secretCalled = true; return "", nil },
+	); err == nil {
+		t.Fatal("expected error on EOF")
+	}
+	if openedURL != "" || secretCalled {
+		t.Fatalf("EOF unexpectedly opened=%q secretCalled=%v", openedURL, secretCalled)
+	}
+
+	// 4. Ctrl-C (ctx cancellation) unblocks immediately at the Enter prompt without launching browser.
+	openedURL = ""
+	errOut.Reset()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := promptLinearAPIKey(
+		ctx,
+		pr,
+		&errOut,
+		false,
+		openFn,
+		func(context.Context) (string, error) { secretCalled = true; return "", nil },
+	); err == nil {
+		t.Fatal("expected error on cancelled ctx")
+	}
+	if openedURL != "" || secretCalled {
+		t.Fatalf("cancelled ctx unexpectedly opened=%q secretCalled=%v", openedURL, secretCalled)
+	}
+
+	// 5. Ctrl-C (ctx cancellation) during the API key secret read waits for cleanup/restore before returning.
+	errOut.Reset()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	restored := false
+	if _, err := promptLinearAPIKey(
+		ctx2,
+		strings.NewReader(""),
+		&errOut,
+		true,
+		openFn,
+		func(rctx context.Context) (string, error) {
+			cancel2()
+			<-rctx.Done()
+			restored = true
+			return "", rctx.Err()
+		},
+	); err == nil {
+		t.Fatal("expected error when ctx cancelled during secret read")
+	}
+	if !restored {
+		t.Fatal("promptLinearAPIKey returned before readSecretFn finished cleanup/ECHO restore")
+	}
+
+	// 6. Unbuffered Enter read does not consume type-ahead bytes intended for readSecretFn.
+	errOut.Reset()
+	shared := strings.NewReader("\nlin_api_typeahead\n")
+	key, err = promptLinearAPIKey(
+		context.Background(),
+		shared,
+		&errOut,
+		false,
+		openFn,
+		func(context.Context) (string, error) {
+			rest, rerr := io.ReadAll(shared)
+			return string(rest), rerr
+		},
+	)
+	if err != nil || key != "lin_api_typeahead" {
+		t.Fatalf("typeahead = (%q, %v), want lin_api_typeahead", key, err)
+	}
+}
 
 func TestHubLinearSlackWebhookAndCIIntegrationCLIs(t *testing.T) {
 	const hubTok = "hub_admin_tok_xyz"
