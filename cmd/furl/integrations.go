@@ -8,9 +8,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
+)
+
+const (
+	linearAPIKeysURL = "https://linear.app/settings/api"
+	linearAPIBaseURL = "https://linear.app"
 )
 
 // --- Linear CLI (`furl hub linear <setup|status|rm>`) ---
@@ -50,6 +57,7 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 	noOpen := fs.Bool("no-open", false, "do not move issues to In Review when a PR opens")
 	noMerge := fs.Bool("no-merge", false, "do not move issues to Done when a PR merges")
 	onlyClosing := fs.Bool("only-closing", false, "only transition to Done on closing keywords (closes/fixes/resolves)")
+	noBrowser := fs.Bool("no-browser", false, "do not open the Linear API keys page in your browser when prompting")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -80,18 +88,20 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 		}
 	}
 	// If neither an API key nor a workspace slug was supplied and stdin is an
-	// interactive terminal, prompt for a Linear API key with local echo disabled.
+	// interactive terminal, offer a 1-keypress browser jump to Linear's API keys
+	// page and read the pasted key with local echo disabled.
+	reqCtx := context.Background()
 	if apiKey == "" && workspace == "" && !*clearKey && in == os.Stdin && isTerminal(os.Stdin) {
-		fmt.Fprintln(errOut, "Create a Linear API key at https://linear.app/settings/api (or press Enter to cancel and pass --workspace/--teams for autolinks-only):")
-		fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
-		secret, rerr := readTerminalPassword(os.Stdin)
-		fmt.Fprintln(errOut)
-		if rerr == nil {
-			apiKey = strings.TrimSpace(secret)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		key, perr := promptLinearAPIKey(ctx, in, errOut, *noBrowser, openBrowserForBase, func(rctx context.Context) (string, error) {
+			return readTerminalPasswordContext(rctx, os.Stdin)
+		})
+		if perr != nil {
+			return perr
 		}
-		if apiKey == "" {
-			return fmt.Errorf("Linear API key or --workspace/--teams is required")
-		}
+		apiKey = key
+		reqCtx = ctx
 	}
 	if apiKey == "" && workspace == "" && !*clearKey {
 		return fmt.Errorf("provide --api-key (or LINEAR_API_KEY) for auto-discovery, or --workspace <slug> --teams <ENG,OPS> for autolinks-only")
@@ -115,7 +125,7 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     reqCtx,
 	}
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/linear", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	raw, err := client.do(http.MethodPut, endpoint, payload)
@@ -149,6 +159,94 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 	fmt.Fprintf(out, "  sync: attach_pr=%v open_in_review=%v merge_done=%v only_closing=%v\n",
 		resp.AutoAttachPR, resp.TransitionOnOpen, resp.TransitionOnMerge, resp.OnlyClosingWords)
 	return nil
+}
+
+// readSingleLineUnbuffered reads one byte at a time until '\n' or EOF so
+// type-ahead bytes after the Enter keypress are never consumed and discarded
+// by an intermediate bufio.Reader.
+func readSingleLineUnbuffered(in io.Reader) (string, error) {
+	var buf [1]byte
+	var b strings.Builder
+	for {
+		n, err := in.Read(buf[:])
+		if n > 0 {
+			b.WriteByte(buf[0])
+			if buf[0] == '\n' {
+				return b.String(), nil
+			}
+		}
+		if err != nil {
+			return b.String(), err
+		}
+	}
+}
+
+// promptLinearAPIKey guides an interactive TTY user to create/paste a Linear
+// Personal API key. Unless noBrowser is set, it shows a `gh`-style prompt
+// ("Press Enter to open https://linear.app/settings/api in your browser..."),
+// opens the page on Enter, and then reads the pasted key via readSecretFn
+// (echo-free). Ctrl-C (ctx cancellation) or Ctrl-D (EOF) aborts cleanly at
+// either prompt without launching the browser or leaving echo disabled.
+func promptLinearAPIKey(
+	ctx context.Context,
+	in io.Reader,
+	errOut io.Writer,
+	noBrowser bool,
+	openFn func(rawURL, expectedBaseURL string) error,
+	readSecretFn func(context.Context) (string, error),
+) (string, error) {
+	if !noBrowser {
+		fmt.Fprintln(errOut, "No LINEAR_API_KEY found.")
+		fmt.Fprintf(errOut, "Press Enter to open %s in your browser (or Ctrl-C to cancel)... ", linearAPIKeysURL)
+		type readRes struct {
+			line string
+			err  error
+		}
+		ch := make(chan readRes, 1)
+		go func() {
+			line, err := readSingleLineUnbuffered(in)
+			ch <- readRes{line: line, err: err}
+		}()
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(errOut)
+			return "", ctx.Err()
+		case res := <-ch:
+			if res.err != nil && res.line == "" {
+				fmt.Fprintln(errOut)
+				return "", fmt.Errorf("linear setup cancelled")
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if openFn != nil {
+			if err := openFn(linearAPIKeysURL, linearAPIBaseURL); err != nil {
+				fmt.Fprintf(errOut, "Could not open browser automatically. Open %s in your browser.\n", linearAPIKeysURL)
+			}
+		}
+	} else {
+		fmt.Fprintf(errOut, "Create a Linear API key at %s\n", linearAPIKeysURL)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
+	// Call readSecretFn synchronously so terminal ECHO restoration inside
+	// readTerminalPasswordContext completes before promptLinearAPIKey returns.
+	secret, err := readSecretFn(ctx)
+	fmt.Fprintln(errOut)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("linear setup cancelled: %w", err)
+	}
+	key := strings.TrimSpace(secret)
+	if key == "" {
+		return "", fmt.Errorf("Linear API key or --workspace/--teams is required")
+	}
+	return key, nil
 }
 
 func runHubLinearStatus(args []string, out io.Writer) error {
