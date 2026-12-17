@@ -2254,7 +2254,37 @@ type PRCheckSummary struct {
 	OverallState string // "failure", "pending", "success", or ""
 	Title        string
 	Detail       string
-	DefaultOpen  bool
+}
+
+func prCheckStateRank(state string) int {
+	switch state {
+	case "success":
+		return 2
+	case "pending":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// sortPRCheckStatuses returns a copy of statuses ordered with failures first,
+// then pending/in-progress checks, then passing checks (alphabetical within
+// each bucket) so high-volume CI suites surface actionable items at the top of
+// the scrollable checks list.
+func sortPRCheckStatuses(statuses []db.CommitStatus) []db.CommitStatus {
+	if len(statuses) <= 1 {
+		return statuses
+	}
+	out := make([]db.CommitStatus, len(statuses))
+	copy(out, statuses)
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := prCheckStateRank(out[i].State), prCheckStateRank(out[j].State)
+		if ri != rj {
+			return ri < rj
+		}
+		return out[i].Context < out[j].Context
+	})
+	return out
 }
 
 func summarizePRChecks(statuses []db.CommitStatus) PRCheckSummary {
@@ -2299,7 +2329,6 @@ func summarizePRChecks(statuses []db.CommitStatus) PRCheckSummary {
 		out.OverallState = "success"
 		out.Title = "All checks passed"
 	}
-	out.DefaultOpen = out.FailureCount > 0 || out.PendingCount > 0 || out.Total <= 4
 	return out
 }
 
@@ -2472,7 +2501,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Compare":           cmp,
 		"Stack":             stack,
 		"StackBranches":     stackBranches,
-		"HeadStatuses":      headStatuses,
+		"HeadStatuses":      sortPRCheckStatuses(headStatuses),
 		"CheckSummary":      summarizePRChecks(headStatuses),
 		"OpenCount":         openCnt,
 		"PinnedSnapshot":    pinnedSnap,

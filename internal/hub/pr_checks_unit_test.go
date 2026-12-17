@@ -44,26 +44,15 @@ func TestSummarizePRChecks(t *testing.T) {
 		{Context: "github-actions", State: "success"},
 		{Context: "buildkite/deploy", State: "success"},
 	})
-	if allPass.OverallState != "success" || allPass.Title != "All checks passed" || allPass.Detail != "2/2 passing" || !allPass.DefaultOpen {
+	if allPass.OverallState != "success" || allPass.Title != "All checks passed" || allPass.Detail != "2/2 passing" {
 		t.Fatalf("allPass = %+v", allPass)
-	}
-
-	manyPass := summarizePRChecks([]db.CommitStatus{
-		{Context: "c1", State: "success"},
-		{Context: "c2", State: "success"},
-		{Context: "c3", State: "success"},
-		{Context: "c4", State: "success"},
-		{Context: "c5", State: "success"},
-	})
-	if manyPass.DefaultOpen {
-		t.Fatalf("expected 5 passing checks to start collapsed, got %+v", manyPass)
 	}
 
 	pending := summarizePRChecks([]db.CommitStatus{
 		{Context: "github-actions", State: "success"},
 		{Context: "buildkite/e2e", State: "pending"},
 	})
-	if pending.OverallState != "pending" || pending.Title != "Checks in progress" || pending.Detail != "1 in progress · 1 passing" || !pending.DefaultOpen {
+	if pending.OverallState != "pending" || pending.Title != "Checks in progress" || pending.Detail != "1 in progress · 1 passing" {
 		t.Fatalf("pending = %+v", pending)
 	}
 
@@ -72,7 +61,32 @@ func TestSummarizePRChecks(t *testing.T) {
 		{Context: "buildkite/e2e", State: "pending"},
 		{Context: "ci/lint", State: "failure"},
 	})
-	if failed.OverallState != "failure" || failed.Title != "Some checks failed" || failed.Detail != "1 failing · 1 in progress · 1 passing" || !failed.DefaultOpen {
+	if failed.OverallState != "failure" || failed.Title != "Some checks failed" || failed.Detail != "1 failing · 1 in progress · 1 passing" {
 		t.Fatalf("failed = %+v", failed)
+	}
+}
+
+func TestSortPRCheckStatusesOrdersFailuresThenPendingThenSuccess(t *testing.T) {
+	in := []db.CommitStatus{
+		{Context: "ci/unit", State: "success"},
+		{Context: "ci/build", State: "pending"},
+		{Context: "ci/lint", State: "failure"},
+		{Context: "ci/api", State: "success"},
+		{Context: "ci/e2e", State: "error"},
+		{Context: "ci/alpha-pending", State: "pending"},
+	}
+	got := sortPRCheckStatuses(in)
+	want := []string{"ci/e2e", "ci/lint", "ci/alpha-pending", "ci/build", "ci/api", "ci/unit"}
+	if len(got) != len(want) {
+		t.Fatalf("len = %d, want %d", len(got), len(want))
+	}
+	for i, ctx := range want {
+		if got[i].Context != ctx {
+			t.Fatalf("got[%d] = %q (%s), want %q (full=%+v)", i, got[i].Context, got[i].State, ctx, got)
+		}
+	}
+	// Must not mutate caller's slice.
+	if in[0].Context != "ci/unit" {
+		t.Fatalf("input slice was mutated: in[0] = %q", in[0].Context)
 	}
 }

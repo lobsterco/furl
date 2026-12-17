@@ -623,6 +623,30 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
 }
 .pr-checks-list {
   border-top: 1.5px solid var(--border-soft);
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(20, 33, 61, 0.28) transparent;
+}
+.pr-checks-list::-webkit-scrollbar {
+  width: 6px;
+}
+.pr-checks-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.pr-checks-list::-webkit-scrollbar-thumb {
+  background: rgba(20, 33, 61, 0.24);
+  border-radius: 999px;
+}
+.pr-checks-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(20, 33, 61, 0.4);
+}
+[data-theme="dark"] .pr-checks-list {
+  scrollbar-color: rgba(203, 213, 225, 0.32) transparent;
+}
+[data-theme="dark"] .pr-checks-list::-webkit-scrollbar-thumb {
+  background: rgba(203, 213, 225, 0.3);
 }
 .pr-check-row {
   display: flex;
