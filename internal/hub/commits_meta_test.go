@@ -2,13 +2,35 @@ package hub
 
 import (
 	"io/fs"
-	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestSplitCommitTableMetaKeysCapsColumnsAndFiltersGitKeys(t *testing.T) {
+func TestSortedCommitMetaDeterministicOrder(t *testing.T) {
+	if got := sortedCommitMeta(nil); got != nil {
+		t.Fatalf("sortedCommitMeta(nil) = %v, want nil", got)
+	}
+	if got := sortedCommitMeta(map[string]string{}); got != nil {
+		t.Fatalf("sortedCommitMeta(empty) = %v, want nil", got)
+	}
 	keys := []string{
+		"val_loss",
+		"git_sha",
+		"accuracy",
+		"git_author_tz",
+		"dataset",
+		"git_committer",
+		"git_committer_time",
+		"git_committer_tz",
+		"learning_rate",
+		"optimizer",
+	}
+	meta := make(map[string]string, len(keys))
+	for _, k := range keys {
+		meta[k] = "v-" + k
+	}
+	got := sortedCommitMeta(meta)
+	wantKeys := []string{
 		"accuracy",
 		"dataset",
 		"git_author_tz",
@@ -20,54 +42,13 @@ func TestSplitCommitTableMetaKeysCapsColumnsAndFiltersGitKeys(t *testing.T) {
 		"optimizer",
 		"val_loss",
 	}
-	colKeys, hasOverflow := splitCommitTableMetaKeys(keys, 3)
-	if !hasOverflow {
-		t.Fatalf("splitCommitTableMetaKeys hasOverflow = false, want true")
+	if len(got) != len(wantKeys) {
+		t.Fatalf("sortedCommitMeta len = %d (%+v), want %d", len(got), got, len(wantKeys))
 	}
-	wantCols := []string{"accuracy", "dataset", "learning_rate"}
-	if !reflect.DeepEqual(colKeys, wantCols) {
-		t.Fatalf("splitCommitTableMetaKeys colKeys = %v, want %v", colKeys, wantCols)
-	}
-	for _, k := range colKeys {
-		if strings.HasPrefix(strings.ToLower(k), "git_") {
-			t.Fatalf("splitCommitTableMetaKeys leaked git key %q into table columns", k)
+	for i, want := range wantKeys {
+		if got[i].Key != want || got[i].Value != "v-"+want {
+			t.Fatalf("sortedCommitMeta[%d] = %+v, want {%s v-%s}", i, got[i], want, want)
 		}
-	}
-
-	meta := make(map[string]string, len(keys))
-	for _, k := range keys {
-		meta[k] = "v-" + k
-	}
-	extras := extraCommitMeta(meta, colKeys)
-	wantExtraKeys := []string{
-		"git_author_tz",
-		"git_committer",
-		"git_committer_time",
-		"git_committer_tz",
-		"git_sha",
-		"optimizer",
-		"val_loss",
-	}
-	if len(extras) != len(wantExtraKeys) {
-		t.Fatalf("extraCommitMeta len = %d (%+v), want %d", len(extras), extras, len(wantExtraKeys))
-	}
-	for i, want := range wantExtraKeys {
-		if extras[i].Key != want || extras[i].Value != "v-"+want {
-			t.Fatalf("extraCommitMeta[%d] = %+v, want {%s v-%s}", i, extras[i], want, want)
-		}
-	}
-
-	// Case-insensitive git_ prefix filtering and small maxCols bounds.
-	colKeys2, overflow2 := splitCommitTableMetaKeys([]string{"Git_Note", "loss", "lr", "acc", "extra"}, 3)
-	if !overflow2 {
-		t.Fatalf("expected overflow for >3 user keys")
-	}
-	if !reflect.DeepEqual(colKeys2, []string{"loss", "lr", "acc"}) {
-		t.Fatalf("colKeys2 = %v, want [loss lr acc]", colKeys2)
-	}
-	colKeys0, overflow0 := splitCommitTableMetaKeys([]string{"val_loss"}, 0)
-	if len(colKeys0) != 0 || !overflow0 {
-		t.Fatalf("maxCols=0 got colKeys=%v overflow=%v, want empty + overflow", colKeys0, overflow0)
 	}
 }
 

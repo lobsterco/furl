@@ -226,15 +226,9 @@ func New(cfg Config) (*Server, error) {
 			}
 			return ""
 		},
-		"metaValue": func(m map[string]string, k string) string {
-			if m == nil {
-				return ""
-			}
-			return m[k]
-		},
-		"extraCommitMeta": extraCommitMeta,
+		"commitMeta": sortedCommitMeta,
 		"commitMetaJSON": func(m map[string]string) string {
-			kvs := extraCommitMeta(m, nil)
+			kvs := sortedCommitMeta(m)
 			if len(kvs) == 0 {
 				return "[]"
 			}
@@ -244,7 +238,6 @@ func New(cfg Config) (*Server, error) {
 			}
 			return string(b)
 		},
-		"shortGitSHA": shortGitSHA,
 		"dict": func(kv ...any) map[string]any {
 			m := make(map[string]any, len(kv)/2)
 			for i := 0; i+1 < len(kv); i += 2 {
@@ -1263,7 +1256,6 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	var commits []BrowseCommit
-	var metaKeys []string
 	var branches []BrowseBranch
 	var tags []BrowseTag
 	if err == nil {
@@ -1284,9 +1276,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 				snapHash = tg.Snapshot
 			}
 			if snapHash != "" && !meta.Encrypted {
-				var rawMetaKeys []string
-				commits, rawMetaKeys, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
-				metaKeys, _ = splitCommitTableMetaKeys(rawMetaKeys, 3)
+				commits, _, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
 			}
 		}
 	}
@@ -1305,7 +1295,6 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		"Branches":  branches,
 		"Tags":      tags,
 		"Commits":   commits,
-		"MetaKeys":  metaKeys,
 		"OpenCount": openPRs,
 		"Linear":    s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab": "commits",

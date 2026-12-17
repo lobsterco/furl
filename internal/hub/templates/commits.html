@@ -28,7 +28,7 @@
     <tbody>
       {{range .Commits}}
         {{$c := .}}
-        {{$allMeta := extraCommitMeta $c.Meta nil}}
+        {{$allMeta := commitMeta $c.Meta}}
         <tr>
           <td class="mono" style="font-weight:700;white-space:nowrap;">
             <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}" style="text-decoration:underline;">{{.ShortHash}}</a>
@@ -40,8 +40,8 @@
               <span>{{autolinkText .Subject $.Linear}}</span>
               {{if $allMeta}}
                 <button type="button" class="commit-meta-icon-btn"
-                  title="View commit metadata ({{len $allMeta}} keys)"
-                  aria-label="View commit metadata ({{len $allMeta}} keys)"
+                  title="View commit metadata ({{len $allMeta}} {{if eq (len $allMeta) 1}}key{{else}}keys{{end}})"
+                  aria-label="View commit metadata ({{len $allMeta}} {{if eq (len $allMeta) 1}}key{{else}}keys{{end}})"
                   data-short="{{.ShortHash}}"
                   data-subject="{{.Subject}}"
                   data-meta="{{commitMetaJSON $c.Meta}}"
