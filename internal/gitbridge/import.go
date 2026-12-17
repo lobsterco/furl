@@ -28,15 +28,27 @@ import (
 	"github.com/lobsterco/furl/internal/store"
 )
 
+// ImportProgress describes live progress during `Import`.
+type ImportProgress struct {
+	Phase        string        // "commits" | "packs" | "snapshots"
+	Done         int           // items processed in current phase
+	Total        int           // total items in current phase
+	Skipped      int           // commits skipped via --incremental
+	BlobsChunked int           // unique blobs chunked so far
+	BlobsReused  int           // blob hits from cache so far
+	Elapsed      time.Duration // wall time since Import started
+}
+
 // ImportOptions configures `Import` (Git -> furl).
 type ImportOptions struct {
-	GitDir         string   // path to source Git repo (working tree or bare .git dir)
-	Branches       []string // optional branch filter; empty imports all refs/heads/*
-	IncludeTags    bool     // import refs/tags/* (true by default when using DefaultImportOptions)
-	Incremental    bool     // skip Git commits already imported (matched via Meta["git_sha"])
-	ResolveLFS     bool     // dereference Git LFS pointer files into native FastCDC chunks
-	SkipSubmodules bool     // skip gitlink (160000) submodule entries with warning instead of failing
-	Materialize    bool     // materialize default branch into r.Dir after import
+	GitDir         string               // path to source Git repo (working tree or bare .git dir)
+	Branches       []string             // optional branch filter; empty imports all refs/heads/*
+	IncludeTags    bool                 // import refs/tags/* (true by default when using DefaultImportOptions)
+	Incremental    bool                 // skip Git commits already imported (matched via Meta["git_sha"])
+	ResolveLFS     bool                 // dereference Git LFS pointer files into native FastCDC chunks
+	SkipSubmodules bool                 // skip gitlink (160000) submodule entries with warning instead of failing
+	Materialize    bool                 // materialize default branch into r.Dir after import
+	Progress       func(ImportProgress) // optional live progress callback
 }
 
 // ImportReport summarizes a completed Git -> furl import.
@@ -194,11 +206,30 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		return nil, err
 	}
 
+	// Avoid per-object fsync stalls across tens of thousands of immutable
+	// manifests and snapshots; packs, pack indexes, and refs remain fsynced.
+	bulkLocal := r.Local
+	if lfs, ok := r.Local.(*store.LocalFS); ok {
+		bulkLocal = lfs.WithoutSync()
+	}
+
 	blobCache := map[string]cachedBlob{}
 	linkCache := map[string]string{}
 	treeCache := map[string]string{}                 // gitTreeOID -> furl manifestHash
 	treeSubmodules := map[string]map[string]string{} // gitTreeOID -> submodule path -> commit OID
 	rawTreeCache := map[string][]rawTreeEntry{}      // gitTreeOID -> direct (unflattened) child entries only
+	writtenManifests := map[string]struct{}{}        // manifest hashes already persisted in r.Local
+
+	// Incremental tree & Prolly manifest state carried across commits in
+	// topological order: diffing prevTreeOID -> gc.Tree skips unchanged Git
+	// subtrees in O(1), and BuildIncrementalWithCipher reuses unchanged Prolly
+	// leaf pages without re-encoding, re-hashing, re-compressing, or rewriting.
+	var (
+		prevTreeOID string
+		prevEntries []manifest.Entry
+		prevSubs    map[string]string
+		prevBuilt   *manifest.Built
+	)
 
 	rep := &ImportReport{
 		DefaultBranch: defaultBranch,
@@ -206,6 +237,104 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		Tags:          map[string]string{},
 	}
 	warnedSubmodules := map[string]bool{}
+	lastProgress := time.Time{}
+	emitProgress := func(phase string, done, total int, force bool) {
+		if opts.Progress == nil {
+			return
+		}
+		now := time.Now()
+		if !force && done < total && !lastProgress.IsZero() && now.Sub(lastProgress) < 100*time.Millisecond {
+			return
+		}
+		lastProgress = now
+		opts.Progress(ImportProgress{
+			Phase:        phase,
+			Done:         done,
+			Total:        total,
+			Skipped:      rep.CommitsSkipped,
+			BlobsChunked: rep.BlobsChunked,
+			BlobsReused:  rep.BlobsReused,
+			Elapsed:      now.Sub(started),
+		})
+	}
+
+	// stageGitItem converts one Git leaf entry (file, symlink, or submodule)
+	// into a manifest.Entry (or records it in subs). Returns ok=false for
+	// skipped reserved paths and submodules.
+	stageGitItem := func(sha string, it gitTreeItem, subs map[string]string) (manifest.Entry, bool, error) {
+		if isReservedImportPath(it.Path) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped reserved metadata path %q", it.Path))
+			return manifest.Entry{}, false, nil
+		}
+		if it.Mode == "160000" {
+			if !opts.SkipSubmodules {
+				return manifest.Entry{}, false, fmt.Errorf("gitbridge: submodule %q at commit %s (re-run with submodule skipping enabled)", it.Path, sha)
+			}
+			subs[it.Path] = it.OID
+			rep.SkippedSubmodules++
+			if !warnedSubmodules[it.Path] {
+				warnedSubmodules[it.Path] = true
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("recorded git submodule %q as metadata (not materialized)", it.Path))
+			}
+			return manifest.Entry{}, false, nil
+		}
+		if it.Mode == "120000" {
+			target, ok := linkCache[it.OID]
+			if !ok {
+				_, data, err := cat.Read(it.OID)
+				if err != nil {
+					return manifest.Entry{}, false, fmt.Errorf("gitbridge: read symlink %s (%s): %w", it.Path, it.OID, err)
+				}
+				target = string(data)
+				linkCache[it.OID] = target
+			}
+			return manifest.Entry{
+				Path:       it.Path,
+				Kind:       "symlink",
+				Mode:       0,
+				Size:       0,
+				FileHash:   chunk.Hex(chunk.HashBytes([]byte(target))),
+				LinkTarget: target,
+			}, true, nil
+		}
+		mode := uint32(0o644)
+		if it.Mode == "100755" {
+			mode = 0o755
+		}
+		cb, ok := blobCache[it.OID]
+		if ok {
+			rep.BlobsReused++
+		} else {
+			_, data, err := cat.Read(it.OID)
+			if err != nil {
+				return manifest.Entry{}, false, fmt.Errorf("gitbridge: read blob %s (%s): %w", it.Path, it.OID, err)
+			}
+			if opts.ResolveLFS {
+				if lfsOID, lfsSize, isPtr := parseLFSPointer(data); isPtr {
+					resolved, lerr := resolveLFSObject(ctx, gitDir, gitCommonDir, lfsOID, lfsSize, data)
+					if lerr != nil {
+						return manifest.Entry{}, false, fmt.Errorf("gitbridge: resolve LFS object for %s (%s): %w", it.Path, lfsOID, lerr)
+					}
+					data = resolved
+					rep.LFSResolved++
+				}
+			}
+			cb, err = stageBlobBytes(ctx, pw, knownChunks, r.Cipher, data)
+			if err != nil {
+				return manifest.Entry{}, false, fmt.Errorf("gitbridge: stage %s: %w", it.Path, err)
+			}
+			blobCache[it.OID] = cb
+			rep.BlobsChunked++
+		}
+		return manifest.Entry{
+			Path:     it.Path,
+			Kind:     "file",
+			Mode:     mode,
+			Size:     cb.Size,
+			FileHash: cb.FileHash,
+			Chunks:   cb.Chunks,
+		}, true, nil
+	}
 
 	// Buffer snapshot metadata in memory until ALL packs & pack indexes are
 	// flushed (strict bottom-up persistence: packs -> indexes -> manifests ->
@@ -217,13 +346,16 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		snap         manifest.Snapshot
 	}
 	var pending []pendingSnapshot
+	totalCommits := len(commitSHAs)
+	emitProgress("commits", 0, totalCommits, true)
 
-	for _, sha := range commitSHAs {
+	for idx, sha := range commitSHAs {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if _, already := gitToFurl[sha]; already {
 			rep.CommitsSkipped++
+			emitProgress("commits", idx+1, totalCommits, false)
 			continue
 		}
 
@@ -241,95 +373,64 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 
 		manifestHash, cachedTree := treeCache[gc.Tree]
 		if !cachedTree {
-			items, err := readGitTreeRecursive(cat, gc.Tree, rawTreeCache)
-			if err != nil {
-				return nil, fmt.Errorf("gitbridge: read tree %s (commit %s): %w", gc.Tree, sha, err)
-			}
-			entries := make([]manifest.Entry, 0, len(items))
-			var subs map[string]string
-			for _, it := range items {
-				if isReservedImportPath(it.Path) {
-					rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped reserved metadata path %q", it.Path))
-					continue
+			var (
+				entries []manifest.Entry
+				subs    map[string]string
+			)
+			if prevTreeOID == "" {
+				items, err := readGitTreeRecursive(cat, gc.Tree, rawTreeCache)
+				if err != nil {
+					return nil, fmt.Errorf("gitbridge: read tree %s (commit %s): %w", gc.Tree, sha, err)
 				}
-				if it.Mode == "160000" {
-					if !opts.SkipSubmodules {
-						return nil, fmt.Errorf("gitbridge: submodule %q at commit %s (re-run with submodule skipping enabled)", it.Path, sha)
+				entries = make([]manifest.Entry, 0, len(items))
+				subs = map[string]string{}
+				for _, it := range items {
+					ent, ok, serr := stageGitItem(sha, it, subs)
+					if serr != nil {
+						return nil, serr
 					}
-					if subs == nil {
-						subs = map[string]string{}
+					if ok {
+						entries = append(entries, ent)
 					}
-					subs[it.Path] = it.OID
-					rep.SkippedSubmodules++
-					if !warnedSubmodules[it.Path] {
-						warnedSubmodules[it.Path] = true
-						rep.Warnings = append(rep.Warnings, fmt.Sprintf("recorded git submodule %q as metadata (not materialized)", it.Path))
-					}
-					continue
 				}
-				if it.Mode == "120000" {
-					target, ok := linkCache[it.OID]
-					if !ok {
-						_, data, err := cat.Read(it.OID)
-						if err != nil {
-							return nil, fmt.Errorf("gitbridge: read symlink %s (%s): %w", it.Path, it.OID, err)
+				sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+			} else {
+				removedPaths := make(map[string]struct{})
+				var upserted []manifest.Entry
+				subs = make(map[string]string, len(prevSubs))
+				for k, v := range prevSubs {
+					subs[k] = v
+				}
+				derr := diffGitTrees(cat, prevTreeOID, gc.Tree, "", rawTreeCache,
+					func(removedPath string) {
+						removedPaths[removedPath] = struct{}{}
+						delete(subs, removedPath)
+					},
+					func(it gitTreeItem) error {
+						delete(subs, it.Path)
+						ent, ok, serr := stageGitItem(sha, it, subs)
+						if serr != nil {
+							return serr
 						}
-						target = string(data)
-						linkCache[it.OID] = target
-					}
-					entries = append(entries, manifest.Entry{
-						Path:       it.Path,
-						Kind:       "symlink",
-						Mode:       0,
-						Size:       0,
-						FileHash:   chunk.Hex(chunk.HashBytes([]byte(target))),
-						LinkTarget: target,
-					})
-					continue
-				}
-				mode := uint32(0o644)
-				if it.Mode == "100755" {
-					mode = 0o755
-				}
-				cb, ok := blobCache[it.OID]
-				if ok {
-					rep.BlobsReused++
-				} else {
-					_, data, err := cat.Read(it.OID)
-					if err != nil {
-						return nil, fmt.Errorf("gitbridge: read blob %s (%s): %w", it.Path, it.OID, err)
-					}
-					if opts.ResolveLFS {
-						if lfsOID, lfsSize, isPtr := parseLFSPointer(data); isPtr {
-							resolved, lerr := resolveLFSObject(ctx, gitDir, gitCommonDir, lfsOID, lfsSize, data)
-							if lerr != nil {
-								return nil, fmt.Errorf("gitbridge: resolve LFS object for %s (%s): %w", it.Path, lfsOID, lerr)
-							}
-							data = resolved
-							rep.LFSResolved++
+						if ok {
+							upserted = append(upserted, ent)
+						} else {
+							removedPaths[it.Path] = struct{}{}
 						}
-					}
-					cb, err = stageBlobBytes(ctx, pw, knownChunks, r.Cipher, data)
-					if err != nil {
-						return nil, fmt.Errorf("gitbridge: stage %s: %w", it.Path, err)
-					}
-					blobCache[it.OID] = cb
-					rep.BlobsChunked++
+						return nil
+					},
+				)
+				if derr != nil {
+					return nil, fmt.Errorf("gitbridge: diff tree %s..%s (commit %s): %w", prevTreeOID, gc.Tree, sha, derr)
 				}
-				entries = append(entries, manifest.Entry{
-					Path:     it.Path,
-					Kind:     "file",
-					Mode:     mode,
-					Size:     cb.Size,
-					FileHash: cb.FileHash,
-					Chunks:   cb.Chunks,
-				})
+				entries = mergeSortedManifestEntries(prevEntries, removedPaths, upserted)
 			}
-			built, err := manifest.BuildWithCipher(entries, r.Cipher)
+
+			built, err := manifest.BuildIncrementalWithCipher(entries, prevBuilt, r.Cipher)
 			if err != nil {
 				return nil, fmt.Errorf("gitbridge: build manifest for %s: %w", sha, err)
 			}
-			manifestHash, err = manifest.PersistAllSealed(ctx, r.Local, built, r.Cipher)
+			manifestHash, err = manifest.PersistAllSealedKnown(ctx, bulkLocal, built, r.Cipher, writtenManifests)
 			if err != nil {
 				return nil, fmt.Errorf("gitbridge: persist manifest for %s: %w", sha, err)
 			}
@@ -337,6 +438,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			if len(subs) > 0 {
 				treeSubmodules[gc.Tree] = subs
 			}
+			prevTreeOID = gc.Tree
+			prevEntries = entries
+			prevSubs = subs
+			prevBuilt = built
 		}
 
 		meta := map[string]string{
@@ -373,10 +478,13 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 				Meta:        meta,
 			},
 		})
+		emitProgress("commits", idx+1, totalCommits, false)
 	}
+	emitProgress("commits", totalCommits, totalCommits, true)
 
 	// 5. Flush ALL packs & pack indexes into local-store and SQLite BEFORE
 	// writing any snapshot objects (bottom-up persistence invariant).
+	emitProgress("packs", 0, 1, true)
 	if err := pw.Flush(ctx); err != nil {
 		return nil, fmt.Errorf("gitbridge: flush packs: %w", err)
 	}
@@ -388,9 +496,14 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	if err := r.SyncLocalIndexes(ctx); err != nil {
 		return nil, fmt.Errorf("gitbridge: sync local indexes: %w", err)
 	}
+	emitProgress("packs", 1, 1, true)
 
 	// 5b. Persist snapshots in topological order now that every chunk & manifest is durable.
-	for _, ps := range pending {
+	totalPending := len(pending)
+	if totalPending > 0 {
+		emitProgress("snapshots", 0, totalPending, true)
+	}
+	for i, ps := range pending {
 		var parents []string
 		for _, pSHA := range ps.parentGitSHA {
 			pFurl, ok := gitToFurl[pSHA]
@@ -400,12 +513,16 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			parents = append(parents, pFurl)
 		}
 		ps.snap.Parents = parents
-		furlHash, err := manifest.WriteSnapshotSealed(ctx, r.Local, ps.snap, r.Cipher)
+		furlHash, err := manifest.WriteSnapshotSealed(ctx, bulkLocal, ps.snap, r.Cipher)
 		if err != nil {
 			return nil, fmt.Errorf("gitbridge: write snapshot for %s: %w", ps.gitSHA, err)
 		}
 		gitToFurl[ps.gitSHA] = furlHash
 		rep.CommitsImported++
+		emitProgress("snapshots", i+1, totalPending, false)
+	}
+	if totalPending > 0 {
+		emitProgress("snapshots", totalPending, totalPending, true)
 	}
 
 	// Check whether r is a freshly initialized empty repo with only the default
@@ -765,6 +882,204 @@ func readGitTreeRecursive(cat *gitCatFileBatch, rootTreeOID string, cache map[st
 		return nil, err
 	}
 	return out, nil
+}
+
+func loadRawGitTree(cat *gitCatFileBatch, treeOID, prefix string, cache map[string][]rawTreeEntry) ([]rawTreeEntry, error) {
+	if entries, ok := cache[treeOID]; ok {
+		return entries, nil
+	}
+	entries, err := parseGitTreeObject(cat, treeOID)
+	if err != nil {
+		return nil, err
+	}
+	if prefix != "" {
+		if len(cache) >= maxCachedRawTrees {
+			clear(cache)
+		}
+		cache[treeOID] = entries
+	}
+	return entries, nil
+}
+
+func emitTreeSubtreeRemovals(cat *gitCatFileBatch, treeOID, prefix string, cache map[string][]rawTreeEntry, onRemove func(string)) error {
+	entries, err := loadRawGitTree(cat, treeOID, prefix, cache)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := e.Name
+		if prefix != "" {
+			p = prefix + "/" + e.Name
+		}
+		if e.IsDir {
+			if err := emitTreeSubtreeRemovals(cat, e.OID, p, cache, onRemove); err != nil {
+				return err
+			}
+			continue
+		}
+		onRemove(p)
+	}
+	return nil
+}
+
+func emitTreeSubtreeAdds(cat *gitCatFileBatch, treeOID, prefix string, cache map[string][]rawTreeEntry, onUpsert func(gitTreeItem) error) error {
+	entries, err := loadRawGitTree(cat, treeOID, prefix, cache)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := e.Name
+		if prefix != "" {
+			p = prefix + "/" + e.Name
+		}
+		if e.IsDir {
+			if err := emitTreeSubtreeAdds(cat, e.OID, p, cache, onUpsert); err != nil {
+				return err
+			}
+			continue
+		}
+		kind := "blob"
+		if e.Mode == "160000" {
+			kind = "commit"
+		}
+		if err := onUpsert(gitTreeItem{Mode: e.Mode, Kind: kind, OID: e.OID, Path: p}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// diffGitTrees computes the exact leaf-level delta between oldTreeOID and
+// newTreeOID, skipping any identical subtree OIDs in O(1). Works for any pair
+// of Git trees (linear parents, merge commits, branch hops, file<->dir swaps).
+func diffGitTrees(
+	cat *gitCatFileBatch,
+	oldTreeOID, newTreeOID, prefix string,
+	cache map[string][]rawTreeEntry,
+	onRemove func(path string),
+	onUpsert func(item gitTreeItem) error,
+) error {
+	if oldTreeOID == newTreeOID {
+		return nil
+	}
+	oldEntries, err := loadRawGitTree(cat, oldTreeOID, prefix, cache)
+	if err != nil {
+		return err
+	}
+	newEntries, err := loadRawGitTree(cat, newTreeOID, prefix, cache)
+	if err != nil {
+		return err
+	}
+	oldByName := make(map[string]rawTreeEntry, len(oldEntries))
+	for _, oe := range oldEntries {
+		oldByName[oe.Name] = oe
+	}
+	newByName := make(map[string]struct{}, len(newEntries))
+	for _, ne := range newEntries {
+		newByName[ne.Name] = struct{}{}
+	}
+
+	// Removals for names present only in old.
+	for _, oe := range oldEntries {
+		if _, exists := newByName[oe.Name]; exists {
+			continue
+		}
+		p := oe.Name
+		if prefix != "" {
+			p = prefix + "/" + oe.Name
+		}
+		if oe.IsDir {
+			if err := emitTreeSubtreeRemovals(cat, oe.OID, p, cache, onRemove); err != nil {
+				return err
+			}
+		} else {
+			onRemove(p)
+		}
+	}
+
+	// Additions, modifications, and directory recursions for names in new.
+	for _, ne := range newEntries {
+		p := ne.Name
+		if prefix != "" {
+			p = prefix + "/" + ne.Name
+		}
+		oe, existed := oldByName[ne.Name]
+		if existed && oe.IsDir == ne.IsDir && oe.Mode == ne.Mode && oe.OID == ne.OID {
+			continue
+		}
+		if existed && oe.IsDir && ne.IsDir {
+			if err := diffGitTrees(cat, oe.OID, ne.OID, p, cache, onRemove, onUpsert); err != nil {
+				return err
+			}
+			continue
+		}
+		// Kind changed (file<->dir) or new/modified entry.
+		if existed && oe.IsDir {
+			if err := emitTreeSubtreeRemovals(cat, oe.OID, p, cache, onRemove); err != nil {
+				return err
+			}
+		} else if existed && ne.IsDir {
+			onRemove(p)
+		}
+		if ne.IsDir {
+			if err := emitTreeSubtreeAdds(cat, ne.OID, p, cache, onUpsert); err != nil {
+				return err
+			}
+			continue
+		}
+		kind := "blob"
+		if ne.Mode == "160000" {
+			kind = "commit"
+		}
+		if err := onUpsert(gitTreeItem{Mode: ne.Mode, Kind: kind, OID: ne.OID, Path: p}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mergeSortedManifestEntries applies removedPaths and upserted onto a sorted
+// prevEntries slice in a single linear merge pass, returning a strictly sorted
+// slice without re-sorting all unchanged entries.
+func mergeSortedManifestEntries(prevEntries []manifest.Entry, removedPaths map[string]struct{}, upserted []manifest.Entry) []manifest.Entry {
+	if len(removedPaths) == 0 && len(upserted) == 0 {
+		return prevEntries
+	}
+	if len(upserted) > 1 {
+		sort.Slice(upserted, func(i, j int) bool { return upserted[i].Path < upserted[j].Path })
+	}
+	out := make([]manifest.Entry, 0, len(prevEntries)+len(upserted))
+	i, j := 0, 0
+	for i < len(prevEntries) && j < len(upserted) {
+		pe := prevEntries[i]
+		if _, rem := removedPaths[pe.Path]; rem {
+			i++
+			continue
+		}
+		ue := upserted[j]
+		switch {
+		case pe.Path < ue.Path:
+			out = append(out, pe)
+			i++
+		case pe.Path > ue.Path:
+			out = append(out, ue)
+			j++
+		default:
+			// Replacement at identical path.
+			out = append(out, ue)
+			i++
+			j++
+		}
+	}
+	for ; i < len(prevEntries); i++ {
+		if _, rem := removedPaths[prevEntries[i].Path]; !rem {
+			out = append(out, prevEntries[i])
+		}
+	}
+	for ; j < len(upserted); j++ {
+		out = append(out, upserted[j])
+	}
+	return out
 }
 
 func parseGitTreeObject(cat *gitCatFileBatch, treeOID string) ([]rawTreeEntry, error) {

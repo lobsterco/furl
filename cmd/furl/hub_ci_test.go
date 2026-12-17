@@ -465,14 +465,23 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		"--- .github/workflows/furl-mirror.yml ---",
 		"push:",
 		`branches: ["main"]`,
+		"permissions:",
+		"contents: read",
 		"concurrency:",
 		`group: "furl-mirror-main"`,
 		"cancel-in-progress: false",
 		`runs-on: "ubuntu-latest"`,
-		"uses: actions/checkout@v5",
-		"fetch-depth: 0",
+		"GITHUB_TOKEN: ${{ github.token }}",
+		`GIT_CONFIG_COUNT: "2"`,
+		"GIT_CONFIG_KEY_0: credential.helper",
+		`GIT_CONFIG_VALUE_0: ""`,
+		"GIT_CONFIG_KEY_1: credential.helper",
+		`MIRROR_WORK="${RUNNER_TEMP:-/tmp}/furl-mirror-work"`,
+		`rm -rf "$MIRROR_GIT" "$MIRROR_WORK"`,
+		`cd "$MIRROR_WORK"`,
+		`git clone --bare --single-branch --branch main "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$MIRROR_GIT"`,
 		"furl init https://hub.example.test/taylor/reef",
-		"furl import git --incremental --no-checkout -b main --resolve-lfs .",
+		`furl import git --incremental --no-checkout -b main --resolve-lfs "$MIRROR_GIT"`,
 		"furl push",
 		"gh secret set FURL_HUB_TOKEN --repo taylor/furl-mirror",
 		"gh api repos/taylor/furl-mirror/contents/.github/workflows/furl-mirror.yml",
@@ -480,6 +489,9 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("mirror dry-run output missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "actions/checkout") {
+		t.Fatalf("mirror workflow should use single-branch bare clone instead of actions/checkout:\n%s", got)
 	}
 	if strings.Contains(got, "--body") {
 		t.Fatalf("mirror dry-run output must not pass --body to gh secret set:\n%s", got)
@@ -568,7 +580,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		`runs-on: "ubuntu-24.04"`,
 		`branches: ["main"]`,
 		"furl init " + mirrorHubSrv.URL + "/taylor/reef",
-		"furl import git --incremental --no-checkout -b main --resolve-lfs .",
+		`furl import git --incremental --no-checkout -b main --resolve-lfs "$MIRROR_GIT"`,
 		"furl push",
 	} {
 		if !strings.Contains(workflow, want) {
@@ -687,7 +699,7 @@ func TestHubCIAndMirrorHelpAndRouter(t *testing.T) {
 		t.Fatalf("router ci dry-run missing workflow/commands:\n%s", ciDry)
 	}
 	mirrorDry := mustFurl(t, bin, dir, nil, "hub", "mirror", "setup", "--github", "taylor/furl-mirror", "--repo", "taylor/reef", "--hub", "https://hub.example.test", "--dry-run")
-	if !strings.Contains(mirrorDry, "furl import git --incremental --no-checkout -b main --resolve-lfs .") || !strings.Contains(mirrorDry, "gh secret set FURL_HUB_TOKEN") {
+	if !strings.Contains(mirrorDry, `furl import git --incremental --no-checkout -b main --resolve-lfs "$MIRROR_GIT"`) || !strings.Contains(mirrorDry, "gh secret set FURL_HUB_TOKEN") {
 		t.Fatalf("router mirror dry-run missing workflow/commands:\n%s", mirrorDry)
 	}
 }
@@ -745,7 +757,7 @@ func TestHubSetupWorkflowScopePreflightProtectedBranchPRAndWriteLocal(t *testing
 		t.Fatal("expected --write-local to still configure FURL_HUB_TOKEN secret")
 	}
 	rawLocal, err := os.ReadFile(".github/workflows/furl-mirror.yml")
-	if err != nil || !strings.Contains(string(rawLocal), "furl import git --incremental --no-checkout -b main --resolve-lfs .") {
+	if err != nil || !strings.Contains(string(rawLocal), `furl import git --incremental --no-checkout -b main --resolve-lfs "$MIRROR_GIT"`) {
 		t.Fatalf("local workflow read = (%q, %v)", string(rawLocal), err)
 	}
 
