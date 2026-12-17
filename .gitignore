@@ -1,9 +1,6 @@
 # build & test output
 /furl
-/furl-hub
 /tmp/
-/web/furl-web
-/web/node_modules/
 /dist/
 *.test
 *.prof
@@ -21,12 +18,6 @@
 
 # os noise
 .DS_Store
-
-# terraform local state & provider cache
-.terraform/
-*.tfstate
-*.tfstate.*
-crash.log
 
 # local AI agent worktrees & settings
 .claude/
