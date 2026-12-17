@@ -122,7 +122,35 @@ func TestLinearAndIntegrationsAPIAndSettingsUIParity(t *testing.T) {
 		}
 	}
 
-	// 5. DELETE Linear removes it cleanly.
+	// 5. PUT Linear with clear_api_key=true preserves existing workspace and teams cleanly.
+	code, body = tokenAPIRequest(t, st.client, http.MethodPut, st.ts.URL+"/api/v1/repos/taylor/integ-ui/integrations/linear", st.token, map[string]any{
+		"clear_api_key": true,
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"workspace_slug":"lobsterco"`) || !strings.Contains(string(body), `"has_api_key":false`) {
+		t.Fatalf("PUT linear clear_api_key = %d: %s", code, string(body))
+	}
+
+	// 6. Repo-scoped tokens (even repo:write owned by repo admin) are rejected with 403 on all Linear & PATCH integration routes.
+	scopedPlain, scopedPre, scopedHash := hub.NewAPIToken()
+	if _, err := st.pg.CreateAPIToken(ctx, db.APIToken{UserID: st.team.Owner.ID, Name: "scoped-write", TokenPrefix: scopedPre, TokenHash: scopedHash, Scopes: "repo:write", RepoID: rp.Repo.ID}); err != nil {
+		t.Fatalf("CreateAPIToken scoped: %v", err)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/repos/taylor/integ-ui/integrations/linear", nil},
+		{http.MethodPut, "/api/v1/repos/taylor/integ-ui/integrations/linear", map[string]any{"workspace_slug": "evil", "team_keys": []string{"ENG"}}},
+		{http.MethodDelete, "/api/v1/repos/taylor/integ-ui/integrations/linear", nil},
+		{http.MethodPatch, "/api/v1/repos/taylor/integ-ui/integrations/" + slack.ID, map[string]any{"enabled": true}},
+	} {
+		if got, respBody := tokenAPIRequest(t, st.client, tc.method, st.ts.URL+tc.path, scopedPlain, tc.body); got != http.StatusForbidden {
+			t.Fatalf("repo-scoped token %s %s = %d (want 403): %s", tc.method, tc.path, got, string(respBody))
+		}
+	}
+
+	// 7. DELETE Linear removes it cleanly.
 	if code, body := tokenAPIRequest(t, st.client, http.MethodDelete, st.ts.URL+"/api/v1/repos/taylor/integ-ui/integrations/linear", st.token, nil); code != http.StatusNoContent {
 		t.Fatalf("DELETE linear = %d: %s", code, string(body))
 	}

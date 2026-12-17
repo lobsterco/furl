@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -81,13 +80,14 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 		}
 	}
 	// If neither an API key nor a workspace slug was supplied and stdin is an
-	// interactive terminal, prompt for a Linear API key (the fastest 1-step setup).
+	// interactive terminal, prompt for a Linear API key with local echo disabled.
 	if apiKey == "" && workspace == "" && !*clearKey && in == os.Stdin && isTerminal(os.Stdin) {
 		fmt.Fprintln(errOut, "Create a Linear API key at https://linear.app/settings/api (or press Enter to cancel and pass --workspace/--teams for autolinks-only):")
 		fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
-		line, rerr := bufio.NewReader(in).ReadString('\n')
-		if rerr == nil || line != "" {
-			apiKey = strings.TrimSpace(line)
+		secret, rerr := readTerminalPassword(os.Stdin)
+		fmt.Fprintln(errOut)
+		if rerr == nil {
+			apiKey = strings.TrimSpace(secret)
 		}
 		if apiKey == "" {
 			return fmt.Errorf("Linear API key or --workspace/--teams is required")
@@ -293,7 +293,10 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 	fs := newFlagSet(cmdName)
 	targetURLFlag := fs.String("url", "", "destination HTTPS webhook URL (required)")
 	nameFlag := fs.String("name", "", "optional friendly name (e.g. #eng-alerts)")
-	secretFlag := fs.String("secret", "", "optional HMAC-SHA256 signing secret (custom webhook only; or FURL_WEBHOOK_SECRET)")
+	var secretFlag *string
+	if kind == "webhook" {
+		secretFlag = fs.String("secret", "", "optional HMAC-SHA256 signing secret (or FURL_WEBHOOK_SECRET)")
+	}
 	eventsFlag := fs.String("events", "push,pull_request,pull_request_comment,commit_status", "comma-separated event types")
 	branchFlag := fs.String("branch", "", "optional branch filter glob (e.g. main or release/*)")
 	repoFlag := fs.String("repo", "", "furl Hub repo (<owner/repo>; auto-detected from current repo remote)")
@@ -327,7 +330,10 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 			events = append(events, trimmed)
 		}
 	}
-	secret := strings.TrimSpace(*secretFlag)
+	secret := ""
+	if secretFlag != nil {
+		secret = strings.TrimSpace(*secretFlag)
+	}
 	if kind == "webhook" && secret == "" {
 		secret = strings.TrimSpace(os.Getenv("FURL_WEBHOOK_SECRET"))
 	}

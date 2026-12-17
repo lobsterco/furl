@@ -394,6 +394,15 @@ func (s *Server) saveLinearIntegration(ctx context.Context, repoID string, in li
 		}
 	}
 
+	if in.ClearAPIKey && existing != nil {
+		if workspace == "" {
+			workspace = strings.TrimSpace(existing.WorkspaceSlug)
+		}
+		if teamRaw == "" && len(teamKeys) == 0 {
+			teamKeys = append([]string(nil), existing.TeamKeys...)
+		}
+	}
+
 	if workspace != "" && !linearWorkspaceRE.MatchString(workspace) {
 		return nil, fmt.Errorf("Invalid Linear workspace slug")
 	}
@@ -438,7 +447,7 @@ func (s *Server) saveLinearIntegration(ctx context.Context, repoID string, in li
 	}
 	saved, uerr := s.db.UpsertRepoLinearIntegration(ctx, cfg)
 	if uerr != nil {
-		return nil, fmt.Errorf("Could not save Linear integration: %w", uerr)
+		return nil, fmt.Errorf("Could not save Linear integration")
 	}
 	return saved, nil
 }

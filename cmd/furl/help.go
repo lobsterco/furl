@@ -506,8 +506,8 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr|repo|branch|key|status|diff|ci|mirror> [args...]",
-		Summary:  "Interact with a furl Hub server: authentication, repositories, branches, SSH signing keys, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI setup, and GitHub-to-Hub mirroring. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|branch|key|token|status|diff|ci|mirror|linear|slack|webhook> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, branches, SSH signing keys, repo-scoped API tokens, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI, GitHub-to-Hub mirroring, and Linear/Slack/webhook integrations. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",

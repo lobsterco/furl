@@ -672,6 +672,10 @@ func (s *Server) handleAPIToggleIntegration(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := s.db.ToggleRepoIntegration(r.Context(), rp.ID, integ.ID, *body.Enabled); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "integration not found")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "could not update integration")
 		return
 	}
