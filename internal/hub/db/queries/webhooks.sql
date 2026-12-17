@@ -43,6 +43,39 @@ DELETE FROM repo_integrations WHERE repo_id = $1 AND id = $2;
 UPDATE repo_integrations SET enabled = $3, updated_at = now()
 WHERE repo_id = $1 AND id = $2;
 
+-- name: InsertSlackOAuthFlow :one
+INSERT INTO slack_oauth_flows (
+    id, repo_id, user_id, mode, name, events, branch_filter, send_test, state_hash, expires_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING created_at;
+
+-- name: GetSlackOAuthFlow :one
+SELECT id, repo_id, user_id, mode, name, events, branch_filter, send_test, state_hash,
+       status, integration_id, channel_name, team_name, error_text, expires_at, created_at
+FROM slack_oauth_flows
+WHERE id = $1;
+
+-- name: SetSlackOAuthFlowState :execrows
+UPDATE slack_oauth_flows
+SET state_hash = $2
+WHERE id = $1 AND status = 'pending' AND expires_at > now();
+
+-- name: ClaimSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'completing', state_hash = ''
+WHERE id = $1 AND status = 'pending' AND state_hash = $2 AND expires_at > now();
+
+-- name: CompleteSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'completed', integration_id = $2, channel_name = $3, team_name = $4, error_text = ''
+WHERE id = $1 AND status = 'completing';
+
+-- name: FailSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'failed', error_text = $2, state_hash = ''
+WHERE id = $1 AND status IN ('pending', 'completing');
+
 -- name: GetRepoLinearIntegration :one
 SELECT repo_id, workspace_slug, team_keys, api_key_enc,
        auto_attach_pr, transition_on_open, transition_on_merge, only_closing_words,

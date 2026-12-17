@@ -80,6 +80,8 @@ environment:
   HUB_REQUIRE_VERIFIED_EMAIL require email verification before login (defaults to true when HUB_RESEND_API_KEY is set)
   HUB_GITHUB_CLIENT_ID      optional GitHub OAuth app client ID
   HUB_GITHUB_CLIENT_SECRET  optional GitHub OAuth app client secret
+  HUB_SLACK_CLIENT_ID       optional Slack OAuth app client ID (1-click Add to Slack)
+  HUB_SLACK_CLIENT_SECRET   optional Slack OAuth app client secret
   HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
   HUB_ADMIN_EMAIL           optional initial admin email
   HUB_ADMIN_PASSWORD        optional initial admin password (min 8 chars)
@@ -479,6 +481,8 @@ func runServe() error {
 		Mailer:               mailer,
 		GitHubClientID:       strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_ID")),
 		GitHubClientSecret:   strings.TrimSpace(os.Getenv("HUB_GITHUB_CLIENT_SECRET")),
+		SlackClientID:        strings.TrimSpace(os.Getenv("HUB_SLACK_CLIENT_ID")),
+		SlackClientSecret:    strings.TrimSpace(os.Getenv("HUB_SLACK_CLIENT_SECRET")),
 		DevAuth:              envBool("HUB_DEV_AUTH", false),
 		EnableDuckDB:         envBool("HUB_ENABLE_DUCKDB", false),
 	})

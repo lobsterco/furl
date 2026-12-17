@@ -51,8 +51,11 @@ type Config struct {
 	Mailer               Mailer
 	GitHubClientID       string
 	GitHubClientSecret   string
-	DevAuth              bool // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
-	EnableDuckDB         bool // experimental opt-in: show in-browser DuckDB-WASM SQL panel on tabular blobs (default false)
+	SlackClientID        string
+	SlackClientSecret    string
+	SlackOAuthEndpoint   string // optional test override; defaults to https://slack.com
+	DevAuth              bool   // LOCAL DEV ONLY: one-click login & on-the-fly user creation (blocked in prod)
+	EnableDuckDB         bool   // experimental opt-in: show in-browser DuckDB-WASM SQL panel on tabular blobs (default false)
 	// WebhookURLValidator and WebhookHTTPClient are optional test hooks for
 	// exercising outbound webhooks against local httptest servers. When nil,
 	// production uses validateExternalHTTPSURL and newSafeHTTPClient (strict
@@ -529,6 +532,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /logout", s.handleLogout)
 	s.mux.HandleFunc("GET /auth/github", s.handleGitHubStart)
 	s.mux.HandleFunc("GET /auth/github/callback", s.handleGitHubCallback)
+	s.mux.HandleFunc("GET /auth/slack/start", s.handleSlackOAuthStart)
+	s.mux.HandleFunc("GET /auth/slack/callback", s.handleSlackOAuthCallback)
 	if s.cfg.DevAuth {
 		s.mux.HandleFunc("POST /auth/dev-login", s.handleDevLogin)
 	}
@@ -576,6 +581,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations", s.handleAPIListIntegrations)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations", s.handleAPICreateIntegration)
+	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations/slack/oauth/start", s.handleAPISlackOAuthStart)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations/slack/oauth/poll/{flowID}", s.handleAPISlackOAuthPoll)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIGetLinear)
 	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIUpsertLinear)
 	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIDeleteLinear)
@@ -654,6 +661,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/webhooks/{deliveryID}/replay", s.handleRepoWebhookReplay)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations", s.handleRepoIntegrationCreate)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/slack/connect", s.handleRepoSlackConnect)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/test", s.handleRepoIntegrationTest)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/toggle", s.handleRepoIntegrationToggle)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/delete", s.handleRepoIntegrationDelete)
@@ -1430,6 +1438,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		"Integrations":       integrations,
 		"CIIntegrations":     ciIntegrations,
 		"NotifyIntegrations": notifyIntegrations,
+		"SlackOAuthEnabled":  s.slackEnabled(),
 		"Linear":             linearCfg,
 		"LinearHasKey":       linearCfg != nil && strings.TrimSpace(linearCfg.APIKeyEnc) != "",
 		"OpenCount":          openPRs,

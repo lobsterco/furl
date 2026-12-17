@@ -389,11 +389,19 @@ func cmdHubNotifyIntegration(kind, helpKey string, args []string) error {
 
 func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error {
 	fs := newFlagSet(cmdName)
-	targetURLFlag := fs.String("url", "", "destination HTTPS webhook URL (required)")
+	urlHelp := "destination HTTPS webhook URL (required)"
+	if kind == "slack" {
+		urlHelp = "optional Slack Incoming Webhook URL (omit to use 1-click Slack OAuth channel picker)"
+	}
+	targetURLFlag := fs.String("url", "", urlHelp)
 	nameFlag := fs.String("name", "", "optional friendly name (e.g. #eng-alerts)")
 	var secretFlag *string
+	var noBrowserFlag *bool
 	if kind == "webhook" {
 		secretFlag = fs.String("secret", "", "optional HMAC-SHA256 signing secret (or FURL_WEBHOOK_SECRET)")
+	}
+	if kind == "slack" {
+		noBrowserFlag = fs.Bool("no-browser", false, "do not open the Slack channel picker automatically in your browser")
 	}
 	eventsFlag := fs.String("events", "push,pull_request,pull_request_comment,commit_status", "comma-separated event types")
 	branchFlag := fs.String("branch", "", "optional branch filter glob (e.g. main or release/*)")
@@ -410,7 +418,7 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 		return fmt.Errorf("%s takes no positional arguments (got %q)", cmdName, pos[0])
 	}
 	destURL := strings.TrimSpace(*targetURLFlag)
-	if destURL == "" {
+	if destURL == "" && kind != "slack" {
 		return fmt.Errorf("--url <https://...> is required")
 	}
 	target, err := resolveHubCITarget(hubCITargetOptions{
@@ -427,6 +435,17 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 		if trimmed := strings.TrimSpace(ev); trimmed != "" {
 			events = append(events, trimmed)
 		}
+	}
+	if destURL == "" && kind == "slack" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		noBrowser := noBrowserFlag != nil && *noBrowserFlag
+		return runHubSlackOAuthSetup(
+			ctx, target,
+			strings.TrimSpace(*nameFlag), events, strings.TrimSpace(*branchFlag),
+			!*noTest, noBrowser, *asJSON,
+			os.Stdin, out, os.Stderr, isTerminal(os.Stdin), openBrowserForBase,
+		)
 	}
 	secret := ""
 	if secretFlag != nil {
@@ -525,6 +544,165 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 			fmt.Fprintln(w, "test delivery skipped (--no-test)")
 		}
 	})
+}
+
+func runHubSlackOAuthSetup(
+	ctx context.Context,
+	target hubCITarget,
+	name string,
+	events []string,
+	branchFilter string,
+	sendTest, noBrowser, asJSON bool,
+	in io.Reader,
+	out, errOut io.Writer,
+	interactive bool,
+	openFn func(rawURL, expectedBaseURL string) error,
+) error {
+	client := &hubAPIClient{
+		baseURL: target.BaseURL,
+		token:   target.Token,
+		http:    &http.Client{Timeout: 30 * time.Second},
+		ctx:     ctx,
+	}
+	startPath := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/slack/oauth/start", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
+	raw, err := client.do(http.MethodPost, startPath, map[string]any{
+		"name":          name,
+		"events":        events,
+		"branch_filter": branchFilter,
+		"send_test":     sendTest,
+	})
+	if err != nil {
+		return err
+	}
+	var started struct {
+		OAuthEnabled bool   `json:"oauth_enabled"`
+		FlowID       string `json:"flow_id"`
+		AuthorizeURL string `json:"authorize_url"`
+		ExpiresIn    int    `json:"expires_in"`
+		Interval     int    `json:"interval"`
+	}
+	if err := json.Unmarshal(raw, &started); err != nil {
+		return fmt.Errorf("decode Slack OAuth start response: %w", err)
+	}
+	if !started.OAuthEnabled {
+		return fmt.Errorf("Slack OAuth is not configured on %s; pass --url <https://hooks.slack.com/services/...> instead", target.BaseURL)
+	}
+	if strings.TrimSpace(started.FlowID) == "" || strings.TrimSpace(started.AuthorizeURL) == "" {
+		return fmt.Errorf("Hub Slack OAuth start response missing flow_id or authorize_url")
+	}
+	safeAuthURL, err := validateBrowserURL(started.AuthorizeURL, target.BaseURL)
+	if err != nil {
+		return fmt.Errorf("Hub returned invalid Slack authorize_url: %w", err)
+	}
+
+	if !noBrowser && interactive {
+		fmt.Fprintf(errOut, "Press Enter to open Slack channel picker (%s) in your browser (or Ctrl-C to cancel)... ", safeAuthURL)
+		type readRes struct {
+			line string
+			err  error
+		}
+		ch := make(chan readRes, 1)
+		go func() {
+			line, rerr := readSingleLineUnbuffered(in)
+			ch <- readRes{line: line, err: rerr}
+		}()
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(errOut)
+			return ctx.Err()
+		case res := <-ch:
+			if res.err != nil && res.line == "" {
+				fmt.Fprintln(errOut)
+				return fmt.Errorf("Slack setup cancelled")
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if openFn == nil || openFn(safeAuthURL, target.BaseURL) != nil {
+			fmt.Fprintf(errOut, "Could not open browser automatically. Open %s in your browser.\n", safeAuthURL)
+		}
+		fmt.Fprintln(errOut, "Waiting for Slack channel selection...")
+	} else {
+		fmt.Fprintf(errOut, "Open %s in your browser to pick a Slack channel.\nWaiting for Slack channel selection...\n", safeAuthURL)
+	}
+
+	interval := time.Duration(started.Interval) * time.Second
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	deadline := time.Now().Add(time.Duration(started.ExpiresIn) * time.Second)
+	if started.ExpiresIn <= 0 {
+		deadline = time.Now().Add(10 * time.Minute)
+	}
+	pollPath := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/slack/oauth/poll/%s",
+		url.PathEscape(target.Owner), url.PathEscape(target.Repo), url.PathEscape(started.FlowID))
+
+	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Slack OAuth timed out; run `furl hub slack setup` again")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+		pollRaw, perr := client.do(http.MethodGet, pollPath, nil)
+		if perr != nil {
+			return perr
+		}
+		var polled struct {
+			Status        string   `json:"status"`
+			IntegrationID string   `json:"integration_id"`
+			Channel       string   `json:"channel"`
+			Team          string   `json:"team"`
+			Events        []string `json:"events"`
+			BranchFilter  string   `json:"branch_filter"`
+			Error         string   `json:"error"`
+		}
+		if err := json.Unmarshal(pollRaw, &polled); err != nil {
+			return fmt.Errorf("decode Slack OAuth poll response: %w", err)
+		}
+		switch polled.Status {
+		case "pending":
+			continue
+		case "completed":
+			summary := map[string]any{
+				"repo":          target.repoLabel(),
+				"id":            polled.IntegrationID,
+				"kind":          "slack",
+				"channel":       polled.Channel,
+				"team":          polled.Team,
+				"events":        polled.Events,
+				"branch_filter": polled.BranchFilter,
+			}
+			return writeHubCIResult(out, asJSON, summary, func(w io.Writer) {
+				fmt.Fprintf(w, "configured slack integration for %s\n", target.repoLabel())
+				fmt.Fprintf(w, "  id: %s\n", polled.IntegrationID)
+				if polled.Channel != "" {
+					if polled.Team != "" {
+						fmt.Fprintf(w, "  channel: %s (%s)\n", polled.Channel, polled.Team)
+					} else {
+						fmt.Fprintf(w, "  channel: %s\n", polled.Channel)
+					}
+				}
+				fmt.Fprintf(w, "  events: %s\n", strings.Join(polled.Events, ", "))
+				if polled.BranchFilter != "" {
+					fmt.Fprintf(w, "  branch: %s\n", polled.BranchFilter)
+				}
+			})
+		case "expired":
+			return fmt.Errorf("Slack OAuth link expired; run `furl hub slack setup` again")
+		case "failed":
+			msg := strings.TrimSpace(polled.Error)
+			if msg == "" {
+				msg = "authorization failed"
+			}
+			return fmt.Errorf("Slack OAuth failed: %s", msg)
+		default:
+			return fmt.Errorf("unexpected Slack OAuth status %q", polled.Status)
+		}
+	}
 }
 
 func runHubIntegrationList(kindFilter, cmdName string, args []string, out io.Writer) error {
