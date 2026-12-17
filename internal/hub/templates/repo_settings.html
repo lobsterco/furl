@@ -267,7 +267,9 @@
       <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
         {{if .SlackOAuthEnabled}}
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/slack/connect" class="btn btn-primary btn-sm" hx-boost="false">Add to Slack →</a>
+            <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/slack/connect" hx-boost="false" style="margin:0;">
+              <button type="submit" class="btn btn-primary btn-sm">Add to Slack →</button>
+            </form>
             <span class="muted" style="font-size:11.5px;">Pick a channel in Slack (<code>incoming-webhook</code> scope only).</span>
           </div>
         {{end}}

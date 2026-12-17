@@ -406,4 +406,24 @@ func TestHubSlackOAuthCLIFlow(t *testing.T) {
 	); err == nil || !strings.Contains(err.Error(), "--url") {
 		t.Fatalf("expected --url hint when oauth disabled, got %v", err)
 	}
+
+	// Cross-origin authorize_url from a misconfigured/hostile Hub is rejected BEFORE printing or opening.
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"oauth_enabled":true,"flow_id":"sof_evil","authorize_url":"https://evil.example/phish","expires_in":60,"interval":1}`)
+	}))
+	t.Cleanup(evilSrv.Close)
+	var evilErrOut bytes.Buffer
+	if err := runHubSlackOAuthSetup(
+		context.Background(),
+		hubCITarget{Owner: "taylor", Repo: "ocean", BaseURL: evilSrv.URL, Token: hubTok},
+		"", []string{"push"}, "", true, true, false,
+		strings.NewReader(""), &bytes.Buffer{}, &evilErrOut, false, nil,
+	); err == nil {
+		t.Fatal("expected error for cross-origin authorize_url")
+	}
+	if strings.Contains(evilErrOut.String(), "evil.example") {
+		t.Fatalf("printed rejected cross-origin authorize_url:\n%s", evilErrOut.String())
+	}
 }

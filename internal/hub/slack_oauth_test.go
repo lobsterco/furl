@@ -123,8 +123,38 @@ func TestSlackOAuthWebAndCLIEndToEndWithCSRFAndReplayProtection(t *testing.T) {
 		t.Fatalf("unexpected start response: %s", string(startBody))
 	}
 
-	// Browser visits authorize_url -> sets HttpOnly state cookie and redirects to Slack.
-	startResp, err := noRedir.Get(started.AuthorizeURL)
+	aliceSessTok, aliceSessHash := hub.NewSessionToken()
+	if err := pg.CreateSession(ctx, aliceSessHash, team.Alice.ID, "test", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateSession alice: %v", err)
+	}
+	aliceCookie := &http.Cookie{Name: "furl_hub_session", Value: aliceSessTok}
+
+	// Unauthenticated /auth/slack/start redirects to /login?next=... without setting state cookie.
+	unauthStart, err := noRedir.Get(started.AuthorizeURL)
+	if err != nil {
+		t.Fatalf("unauth GET authorize_url: %v", err)
+	}
+	_ = unauthStart.Body.Close()
+	if unauthStart.StatusCode != http.StatusSeeOther || !strings.HasPrefix(unauthStart.Header.Get("Location"), "/login?next=") {
+		t.Fatalf("unauth GET authorize_url = (%d, %q), want 303 /login?next=...", unauthStart.StatusCode, unauthStart.Header.Get("Location"))
+	}
+
+	// Wrong-user /auth/slack/start is rejected with 403 (prevents flow hijacking).
+	wrongStartReq, _ := http.NewRequest(http.MethodGet, started.AuthorizeURL, nil)
+	wrongStartReq.AddCookie(aliceCookie)
+	wrongStartResp, err := noRedir.Do(wrongStartReq)
+	if err != nil {
+		t.Fatalf("wrong-user GET authorize_url: %v", err)
+	}
+	_ = wrongStartResp.Body.Close()
+	if wrongStartResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong-user GET authorize_url = %d, want 403", wrongStartResp.StatusCode)
+	}
+
+	// Authenticated owner visits authorize_url -> sets HttpOnly state cookie and redirects to Slack.
+	startReq, _ := http.NewRequest(http.MethodGet, started.AuthorizeURL, nil)
+	startReq.AddCookie(ownerCookie)
+	startResp, err := noRedir.Do(startReq)
 	if err != nil {
 		t.Fatalf("GET authorize_url: %v", err)
 	}
@@ -147,8 +177,10 @@ func TestSlackOAuthWebAndCLIEndToEndWithCSRFAndReplayProtection(t *testing.T) {
 		t.Fatalf("missing or invalid state cookie: %+v", stateCookie)
 	}
 
-	// CSRF guard: callback without cookie MUST fail with 400 and not consume the flow.
-	csrfResp, err := noRedir.Get(ts.URL + "/auth/slack/callback?code=abc&state=" + url.QueryEscape(stateParam))
+	// CSRF guard: callback without state cookie MUST fail with 400 and not consume the flow.
+	csrfReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/slack/callback?code=abc&state="+url.QueryEscape(stateParam), nil)
+	csrfReq.AddCookie(ownerCookie)
+	csrfResp, err := noRedir.Do(csrfReq)
 	if err != nil {
 		t.Fatalf("CSRF callback: %v", err)
 	}
@@ -157,8 +189,21 @@ func TestSlackOAuthWebAndCLIEndToEndWithCSRFAndReplayProtection(t *testing.T) {
 		t.Fatalf("CSRF callback without cookie = %d, want 400", csrfResp.StatusCode)
 	}
 
-	// Valid callback with state cookie completes flow and creates Slack integration.
+	// Session binding guard: callback without matching Hub session cookie MUST fail with 403.
+	noSessReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/slack/callback?code=validcode&state="+url.QueryEscape(stateParam), nil)
+	noSessReq.AddCookie(stateCookie)
+	noSessResp, err := noRedir.Do(noSessReq)
+	if err != nil {
+		t.Fatalf("no-session callback: %v", err)
+	}
+	_ = noSessResp.Body.Close()
+	if noSessResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("no-session callback = %d, want 403", noSessResp.StatusCode)
+	}
+
+	// Valid callback with both owner session cookie AND state cookie completes flow and creates Slack integration.
 	cbReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/slack/callback?code=validcode&state="+url.QueryEscape(stateParam), nil)
+	cbReq.AddCookie(ownerCookie)
 	cbReq.AddCookie(stateCookie)
 	cbResp, err := noRedir.Do(cbReq)
 	if err != nil {
@@ -169,8 +214,9 @@ func TestSlackOAuthWebAndCLIEndToEndWithCSRFAndReplayProtection(t *testing.T) {
 		t.Fatalf("valid CLI callback = %d, want 200", cbResp.StatusCode)
 	}
 
-	// Replay guard: second callback with same state cookie MUST fail with 400 and not duplicate integration.
+	// Replay guard: second callback with same cookies MUST fail with 400 and not duplicate integration.
 	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/slack/callback?code=validcode&state="+url.QueryEscape(stateParam), nil)
+	replayReq.AddCookie(ownerCookie)
 	replayReq.AddCookie(stateCookie)
 	replayResp, err := noRedir.Do(replayReq)
 	if err != nil {
@@ -182,6 +228,50 @@ func TestSlackOAuthWebAndCLIEndToEndWithCSRFAndReplayProtection(t *testing.T) {
 	}
 	if exchangeCount != 1 {
 		t.Fatalf("Slack token exchange called %d times, want 1", exchangeCount)
+	}
+
+	// Web connect requires POST + same-origin (GET rejected with 405; POST returns 200 meta-refresh interstitial).
+	getConnReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/taylor/ocean/settings/integrations/slack/connect", nil)
+	getConnReq.AddCookie(ownerCookie)
+	getConnResp, err := noRedir.Do(getConnReq)
+	if err != nil {
+		t.Fatalf("GET web connect: %v", err)
+	}
+	_ = getConnResp.Body.Close()
+	if getConnResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET web connect = %d, want 405", getConnResp.StatusCode)
+	}
+	postConnReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/taylor/ocean/settings/integrations/slack/connect", nil)
+	postConnReq.Header.Set("Origin", ts.URL)
+	postConnReq.AddCookie(ownerCookie)
+	postConnResp, err := noRedir.Do(postConnReq)
+	if err != nil {
+		t.Fatalf("POST web connect: %v", err)
+	}
+	_ = postConnResp.Body.Close()
+	if postConnResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST web connect = %d, want 200 meta-refresh interstitial", postConnResp.StatusCode)
+	}
+	var webStateCookie *http.Cookie
+	for _, c := range postConnResp.Cookies() {
+		if c.Name == "furl_hub_slack_oauth_state" {
+			webStateCookie = c
+		}
+	}
+	if webStateCookie == nil {
+		t.Fatal("POST web connect missing state cookie")
+	}
+	// Slack access_denied on web flow redirects back to settings with error message cleanly.
+	cancelWebReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/slack/callback?error=access_denied&state="+url.QueryEscape(webStateCookie.Value), nil)
+	cancelWebReq.AddCookie(ownerCookie)
+	cancelWebReq.AddCookie(webStateCookie)
+	cancelWebResp, err := noRedir.Do(cancelWebReq)
+	if err != nil {
+		t.Fatalf("web access_denied callback: %v", err)
+	}
+	_ = cancelWebResp.Body.Close()
+	if cancelWebResp.StatusCode != http.StatusSeeOther || !strings.Contains(cancelWebResp.Header.Get("Location"), "/taylor/ocean/settings?err=") {
+		t.Fatalf("web access_denied = (%d, %q), want 303 settings?err=...", cancelWebResp.StatusCode, cancelWebResp.Header.Get("Location"))
 	}
 
 	// Poll returns completed with channel, team, and created integration_id.

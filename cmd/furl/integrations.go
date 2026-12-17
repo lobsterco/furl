@@ -590,9 +590,13 @@ func runHubSlackOAuthSetup(
 	if strings.TrimSpace(started.FlowID) == "" || strings.TrimSpace(started.AuthorizeURL) == "" {
 		return fmt.Errorf("Hub Slack OAuth start response missing flow_id or authorize_url")
 	}
+	safeAuthURL, err := validateBrowserURL(started.AuthorizeURL, target.BaseURL)
+	if err != nil {
+		return fmt.Errorf("Hub returned invalid Slack authorize_url: %w", err)
+	}
 
 	if !noBrowser && interactive {
-		fmt.Fprintf(errOut, "Press Enter to open Slack channel picker (%s) in your browser (or Ctrl-C to cancel)... ", started.AuthorizeURL)
+		fmt.Fprintf(errOut, "Press Enter to open Slack channel picker (%s) in your browser (or Ctrl-C to cancel)... ", safeAuthURL)
 		type readRes struct {
 			line string
 			err  error
@@ -615,12 +619,12 @@ func runHubSlackOAuthSetup(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if openFn == nil || openFn(started.AuthorizeURL, target.BaseURL) != nil {
-			fmt.Fprintf(errOut, "Could not open browser automatically. Open %s in your browser.\n", started.AuthorizeURL)
+		if openFn == nil || openFn(safeAuthURL, target.BaseURL) != nil {
+			fmt.Fprintf(errOut, "Could not open browser automatically. Open %s in your browser.\n", safeAuthURL)
 		}
 		fmt.Fprintln(errOut, "Waiting for Slack channel selection...")
 	} else {
-		fmt.Fprintf(errOut, "Open %s in your browser to pick a Slack channel.\nWaiting for Slack channel selection...\n", started.AuthorizeURL)
+		fmt.Fprintf(errOut, "Open %s in your browser to pick a Slack channel.\nWaiting for Slack channel selection...\n", safeAuthURL)
 	}
 
 	interval := time.Duration(started.Interval) * time.Second

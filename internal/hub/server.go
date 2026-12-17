@@ -661,7 +661,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/branches/{ruleID}/delete", s.handleRepoBranchRuleDelete)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/webhooks/{deliveryID}/replay", s.handleRepoWebhookReplay)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations", s.handleRepoIntegrationCreate)
-	s.mux.HandleFunc("GET /{owner}/{repo}/settings/integrations/slack/connect", s.handleRepoSlackConnect)
+	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/slack/connect", s.handleRepoSlackConnect)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/test", s.handleRepoIntegrationTest)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/toggle", s.handleRepoIntegrationToggle)
 	s.mux.HandleFunc("POST /{owner}/{repo}/settings/integrations/{id}/delete", s.handleRepoIntegrationDelete)
