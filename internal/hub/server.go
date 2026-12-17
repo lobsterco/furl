@@ -227,11 +227,17 @@ func New(cfg Config) (*Server, error) {
 			}
 			return ""
 		},
-		"metaValue": func(m map[string]string, k string) string {
-			if m == nil {
-				return ""
+		"commitMeta": sortedCommitMeta,
+		"commitMetaJSON": func(m map[string]string) string {
+			kvs := sortedCommitMeta(m)
+			if len(kvs) == 0 {
+				return "[]"
 			}
-			return m[k]
+			b, err := json.Marshal(kvs)
+			if err != nil {
+				return "[]"
+			}
+			return string(b)
 		},
 		"dict": func(kv ...any) map[string]any {
 			m := make(map[string]any, len(kv)/2)
@@ -1270,7 +1276,6 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.repoStoreFor(r.Context(), rp)
 	var commits []BrowseCommit
-	var metaKeys []string
 	var branches []BrowseBranch
 	var tags []BrowseTag
 	if err == nil {
@@ -1291,7 +1296,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 				snapHash = tg.Snapshot
 			}
 			if snapHash != "" && !meta.Encrypted {
-				commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
+				commits, _, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
 			}
 		}
 	}
@@ -1310,7 +1315,6 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 		"Branches":  branches,
 		"Tags":      tags,
 		"Commits":   commits,
-		"MetaKeys":  metaKeys,
 		"OpenCount": openPRs,
 		"Linear":    s.linearConfigForRepo(r.Context(), rp.ID),
 		"ActiveTab": "commits",

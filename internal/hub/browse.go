@@ -65,6 +65,27 @@ type BrowseCommit struct {
 	Statuses         []db.CommitStatus
 }
 
+// CommitMetaKV is a single key/value metadata pair rendered in the commit
+// metadata modal.
+type CommitMetaKV struct {
+	Key   string
+	Value string
+}
+
+// sortedCommitMeta returns all metadata pairs on a commit sorted by key so the
+// commit metadata modal renders deterministically.
+func sortedCommitMeta(meta map[string]string) []CommitMetaKV {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make([]CommitMetaKV, 0, len(meta))
+	for k, v := range meta {
+		out = append(out, CommitMetaKV{Key: k, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
 // Subject returns the first line of the commit message.
 func (c BrowseCommit) Subject() string {
 	msg := strings.ReplaceAll(c.Message, "\r\n", "\n")

@@ -206,7 +206,7 @@
   <template id="inline-cmt-template">
     <tr class="diff-inline-composer-row"><td colspan="99" class="diff-inline-thread">
       <div class="card-flat pr-composer" data-md-editor="inline-active">
-        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;">
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;" hx-boost="false">
           <input type="hidden" name="snapshot_hash" value="{{.ActiveDiffSnap}}" />
           <input type="hidden" name="file_path" value="" />
           <input type="hidden" name="anchor_kind" value="" />
@@ -670,7 +670,8 @@
 
     var form = document.createElement('form');
     form.className = 'inline-cmt-edit-form';
-    form.style.cssText = 'padding:10px 12px;background:#fff;';
+    form.setAttribute('hx-boost', 'false');
+    form.style.cssText = 'padding:10px 12px;background:var(--surface);';
 
     var ta = document.createElement('textarea');
     ta.name = 'body';

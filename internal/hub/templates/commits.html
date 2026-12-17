@@ -14,39 +14,54 @@
 </div>
 
 <div class="card-flat">
+  <div style="overflow-x:auto;">
   <table class="tbl">
     <thead>
       <tr>
-        <th>Snapshot</th>
-        <th>Message</th>
+        <th style="white-space:nowrap;">Snapshot</th>
+        <th style="min-width:260px;">Message</th>
         <th>Author</th>
-        {{range .MetaKeys}}<th>{{.}}</th>{{end}}
         <th>Checks</th>
-        <th>When</th>
+        <th style="white-space:nowrap;">When</th>
       </tr>
     </thead>
     <tbody>
       {{range .Commits}}
+        {{$c := .}}
+        {{$allMeta := commitMeta $c.Meta}}
         <tr>
-          <td class="mono" style="font-weight:700;">
+          <td class="mono" style="font-weight:700;white-space:nowrap;">
             <a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{.Hash}}" style="text-decoration:underline;">{{.ShortHash}}</a>
             {{if .Signed}}<span class="pill pill-teal" style="margin-left:4px;" title="Verified signed commit">sig</span>{{else if .SignedUnverified}}<span class="pill pill-yellow" style="margin-left:4px;" title="Signature valid but signer key is not registered">sig?</span>{{end}}
             {{range .Tags}}<a href="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/tree/{{pathEscape .}}" class="pill pill-sky" style="margin-left:4px;">🏷 {{.}}</a>{{end}}
           </td>
-          <td style="font-weight:600;">
-            <div>{{autolinkText .Subject $.Linear}}</div>
+          <td style="font-weight:600;min-width:260px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>{{autolinkText .Subject $.Linear}}</span>
+              {{if $allMeta}}
+                <button type="button" class="commit-meta-icon-btn"
+                  title="View commit metadata ({{len $allMeta}} {{if eq (len $allMeta) 1}}key{{else}}keys{{end}})"
+                  aria-label="View commit metadata ({{len $allMeta}} {{if eq (len $allMeta) 1}}key{{else}}keys{{end}})"
+                  data-short="{{.ShortHash}}"
+                  data-subject="{{.Subject}}"
+                  data-meta="{{commitMetaJSON $c.Meta}}"
+                  onclick="openCommitMetaModal(this)">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7a1 1 0 0 1 .7.3l4.6 4.6a1 1 0 0 1 0 1.4l-4.7 4.7a1 1 0 0 1-1.4 0L2.8 8.9a1 1 0 0 1-.3-.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                    <circle cx="5.75" cy="5.75" r="1" fill="currentColor"/>
+                  </svg>
+                  <span class="mono">{{len $allMeta}}</span>
+                </button>
+              {{end}}
+            </div>
             {{if .Body}}
               <details style="margin-top:4px;">
-                <summary class="mono muted" style="cursor:pointer;font-size:11px;display:inline-block;padding:0 6px;border-radius:5px;border:1px solid rgba(20,33,61,0.2);background:var(--cream);">…</summary>
-                <pre class="mono" style="margin:6px 0 0;padding:8px 10px;border-radius:7px;background:var(--cream);border:1px solid rgba(20,33,61,0.14);font-size:12px;line-height:1.5;white-space:pre-wrap;font-weight:400;">{{autolinkText .Body $.Linear}}</pre>
+                <summary class="mono muted" style="cursor:pointer;font-size:11px;display:inline-block;padding:0 6px;border-radius:5px;border:1px solid var(--border-soft);background:var(--bg);">…</summary>
+                <pre class="mono" style="margin:6px 0 0;padding:8px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--border-soft);font-size:12px;line-height:1.5;white-space:pre-wrap;font-weight:400;">{{autolinkText .Body $.Linear}}</pre>
               </details>
             {{end}}
           </td>
           <td class="muted" style="font-size:12.5px;">{{.Author}}</td>
-          {{$c := .}}
-          {{range $.MetaKeys}}
-            <td class="mono" style="font-size:12px;">{{metaValue $c.Meta .}}</td>
-          {{end}}
           <td>
             {{range .Statuses}}
               {{$url := safeHTTPURL .TargetURL}}
@@ -60,9 +75,57 @@
           <td class="muted" style="font-size:12px;white-space:nowrap;">{{timeAgo .CreatedAt}}</td>
         </tr>
       {{else}}
-        <tr><td colspan="6" class="muted">No commits on this branch yet.</td></tr>
+        <tr><td colspan="5" class="muted">No commits on this branch yet.</td></tr>
       {{end}}
     </tbody>
   </table>
+  </div>
 </div>
+
+<!-- Commit Metadata Modal (top-layer dialog, never clipped by table overflow) -->
+<dialog id="commit-meta-modal" class="fmodal" onclick="if(event.target===this)this.close()">
+  <div class="fmodal-head">
+    <div style="min-width:0;flex:1;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+        <span id="cmm-short" class="pill pill-yellow"></span>
+        <span id="cmm-count" class="muted mono" style="font-size:12px;"></span>
+      </div>
+      <h3 id="cmm-subject" class="display" style="margin:0;font-size:18px;line-height:1.25;overflow-wrap:anywhere;"></h3>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="document.getElementById('commit-meta-modal').close()" aria-label="Close">×</button>
+  </div>
+  <div class="fmodal-body" style="max-height:65vh;overflow-y:auto;">
+    <dl id="cmm-list" class="commit-meta-dl mono"></dl>
+  </div>
+  <div class="fmodal-foot">
+    <span></span>
+    <button type="button" class="btn btn-sm" onclick="document.getElementById('commit-meta-modal').close()">Close</button>
+  </div>
+</dialog>
+
+<script>
+  function openCommitMetaModal(btn) {
+    var dlg = document.getElementById('commit-meta-modal');
+    if (!dlg || !btn) return;
+    var list = document.getElementById('cmm-list');
+    var items = [];
+    try { items = JSON.parse(btn.dataset.meta || '[]'); } catch (e) {}
+    document.getElementById('cmm-short').textContent = btn.dataset.short || '';
+    document.getElementById('cmm-subject').textContent = btn.dataset.subject || '';
+    document.getElementById('cmm-count').textContent = items.length + ' metadata key' + (items.length === 1 ? '' : 's');
+    list.innerHTML = '';
+    items.forEach(function(it) {
+      var row = document.createElement('div');
+      row.className = 'commit-meta-kv';
+      var dt = document.createElement('dt');
+      dt.textContent = it.Key || '';
+      var dd = document.createElement('dd');
+      dd.textContent = it.Value || '';
+      row.appendChild(dt);
+      row.appendChild(dd);
+      list.appendChild(row);
+    });
+    if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', 'open'); }
+  }
+</script>
 {{end}}
