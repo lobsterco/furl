@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,8 +33,11 @@ type Store struct {
 	queries *sqlcdb.Queries
 }
 
-// Open connects to Postgres and applies embedded Goose migrations.
-func Open(ctx context.Context, databaseURL string) (*Store, error) {
+// Connect connects to Postgres and verifies connectivity WITHOUT running schema
+// migrations or executing any DDL. Production server instances use Connect +
+// CheckSchema so cold starts and horizontal scaling never race on DDL locks;
+// schema updates are applied ahead of rollout via `furl-hub migrate`.
+func Connect(ctx context.Context, databaseURL string) (*Store, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, fmt.Errorf("hub db: DATABASE_URL is required")
 	}
@@ -59,11 +63,27 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("hub db: ping: %w", err)
 	}
-	if err := Migrate(ctx, pool); err != nil {
-		pool.Close()
+	return &Store{pool: pool, queries: sqlcdb.New(pool)}, nil
+}
+
+// Open connects to Postgres and applies embedded Goose migrations. Used by
+// `furl-hub migrate`, `furl-hub seed`, `HUB_AUTO_MIGRATE=true`, and tests.
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	st, err := Connect(ctx, databaseURL)
+	if err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, queries: sqlcdb.New(pool)}, nil
+	if err := Migrate(ctx, st.pool); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+// Migrate applies embedded Goose migrations up to the latest version using an
+// isolated provider instance (safe for concurrent tests).
+func (s *Store) Migrate(ctx context.Context) error {
+	return Migrate(ctx, s.pool)
 }
 
 // Migrate runs embedded Goose migrations up to the latest version using an
@@ -82,6 +102,81 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("hub db: migrate: %w", err)
+	}
+	return nil
+}
+
+// embeddedMigrationVersions returns sorted Goose version IDs embedded in
+// migrations/*.sql without touching any database.
+func embeddedMigrationVersions() ([]int64, error) {
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("hub db: list embedded migrations: %w", err)
+	}
+	versions := make([]int64, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		prefix, _, ok := strings.Cut(e.Name(), "_")
+		if !ok {
+			return nil, fmt.Errorf("hub db: invalid migration filename %q", e.Name())
+		}
+		v, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil || v <= 0 {
+			return nil, fmt.Errorf("hub db: invalid migration version in %q", e.Name())
+		}
+		versions = append(versions, v)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	return versions, nil
+}
+
+// CheckSchema performs a strictly read-only verification that every migration
+// embedded in this binary has been applied to Postgres. It executes zero DDL
+// and tolerates newer applied versions so rolling deployments and rollbacks
+// continue serving cleanly.
+func (s *Store) CheckSchema(ctx context.Context) error {
+	expected, err := embeddedMigrationVersions()
+	if err != nil {
+		return err
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('goose_db_version') IS NOT NULL`).Scan(&exists); err != nil {
+		return fmt.Errorf("hub db: check schema table: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("hub db: database schema is not initialized; run `furl-hub migrate` before starting the server (or set HUB_AUTO_MIGRATE=true for local dev)")
+	}
+	rows, err := s.pool.Query(ctx, `SELECT version_id, is_applied FROM goose_db_version ORDER BY id ASC`)
+	if err != nil {
+		return fmt.Errorf("hub db: read applied schema versions: %w", err)
+	}
+	defer rows.Close()
+	applied := make(map[int64]bool, len(expected))
+	for rows.Next() {
+		var v int64
+		var isApplied bool
+		if err := rows.Scan(&v, &isApplied); err != nil {
+			return fmt.Errorf("hub db: scan applied schema version: %w", err)
+		}
+		if isApplied {
+			applied[v] = true
+		} else {
+			delete(applied, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("hub db: iterate applied schema versions: %w", err)
+	}
+	var missing []string
+	for _, v := range expected {
+		if !applied[v] {
+			missing = append(missing, strconv.FormatInt(v, 10))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("hub db: database has %d pending schema migration(s) (versions: %s); run `furl-hub migrate` before starting the server (or set HUB_AUTO_MIGRATE=true for local dev)", len(missing), strings.Join(missing, ", "))
 	}
 	return nil
 }

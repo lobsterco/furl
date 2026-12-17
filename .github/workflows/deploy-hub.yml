@@ -31,6 +31,7 @@ env:
   GCP_REGION: us-central1
   AR_REPO: us-central1-docker.pkg.dev/lobsterco-furl/furl
   SERVICE_NAME: furl-hub
+  MIGRATE_JOB_NAME: furl-hub-migrate
 
 jobs:
   deploy:
@@ -85,6 +86,23 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Cloud Run service furl-hub is not provisioned yet (enable_hub_service=false); image pushed to Artifact Registry."
+          fi
+
+      - name: Run pre-deploy DB migrations (Cloud Run Job)
+        if: steps.check.outputs.ready == 'true' && steps.svc.outputs.exists == 'true'
+        run: |
+          if gcloud run jobs describe "$MIGRATE_JOB_NAME" --project="$GCP_PROJECT_ID" --region="$GCP_REGION" >/dev/null 2>&1; then
+            gcloud run jobs update "$MIGRATE_JOB_NAME" \
+              --project="$GCP_PROJECT_ID" \
+              --region="$GCP_REGION" \
+              --image="${{ steps.build.outputs.image_digest }}" \
+              --quiet
+            gcloud run jobs execute "$MIGRATE_JOB_NAME" \
+              --project="$GCP_PROJECT_ID" \
+              --region="$GCP_REGION" \
+              --wait
+          else
+            echo "::notice::Cloud Run Job ${MIGRATE_JOB_NAME} is not provisioned yet; skipping pre-deploy migration step until Terraform applies infra/hub.tf."
           fi
 
       - name: Deploy revision to Cloud Run
