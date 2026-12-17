@@ -654,6 +654,35 @@ func (s *Server) handleAPITestIntegration(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) handleAPIToggleIntegration(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	integ, err := s.db.GetRepoIntegration(r.Context(), rp.ID, r.PathValue("id"))
+	if err != nil || integ == nil {
+		writeJSONError(w, http.StatusNotFound, "integration not found")
+		return
+	}
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.Enabled == nil {
+		writeJSONError(w, http.StatusBadRequest, "enabled boolean is required")
+		return
+	}
+	if err := s.db.ToggleRepoIntegration(r.Context(), rp.ID, integ.ID, *body.Enabled); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "integration not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not update integration")
+		return
+	}
+	integ.Enabled = *body.Enabled
+	writeJSON(w, http.StatusOK, maskRepoIntegration(*integ))
+}
+
 func (s *Server) handleAPIDeleteIntegration(w http.ResponseWriter, r *http.Request) {
 	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
 	if !ok {

@@ -269,36 +269,73 @@ func linearFormToggle(r *http.Request, name string) bool {
 	return v == "on" || v == "true" || v == "1" || v == "yes"
 }
 
-func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
-	if !s.verifySameOrigin(r) {
-		http.Error(w, "invalid origin", http.StatusForbidden)
-		return
-	}
-	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
-	if !ok {
-		return
-	}
-	_ = r.ParseForm()
+type linearSaveInput struct {
+	WorkspaceSlug     string
+	TeamKeysRaw       string
+	TeamKeysList      []string
+	APIKey            string
+	ClearAPIKey       bool
+	TogglesSpecified  bool
+	AutoAttachPR      bool
+	TransitionOnOpen  bool
+	TransitionOnMerge bool
+	OnlyClosingWords  bool
+}
 
-	workspace := strings.TrimSpace(r.FormValue("workspace_slug"))
-	teamRaw := strings.TrimSpace(r.FormValue("team_keys"))
-	apiKeyInput := strings.TrimSpace(r.FormValue("api_key"))
-	clearKey := linearFormToggle(r, "clear_api_key")
+type maskedLinearIntegration struct {
+	Configured        bool       `json:"configured"`
+	WorkspaceSlug     string     `json:"workspace_slug,omitempty"`
+	TeamKeys          []string   `json:"team_keys,omitempty"`
+	HasAPIKey         bool       `json:"has_api_key"`
+	AutoAttachPR      bool       `json:"auto_attach_pr"`
+	TransitionOnOpen  bool       `json:"transition_on_open"`
+	TransitionOnMerge bool       `json:"transition_on_merge"`
+	OnlyClosingWords  bool       `json:"only_closing_words"`
+	LastSyncStatus    string     `json:"last_sync_status,omitempty"`
+	LastSyncAt        *time.Time `json:"last_sync_at,omitempty"`
+}
+
+func maskLinearIntegration(cfg *db.RepoLinearIntegration) maskedLinearIntegration {
+	if cfg == nil {
+		return maskedLinearIntegration{Configured: false}
+	}
+	teams := cfg.TeamKeys
+	if teams == nil {
+		teams = []string{}
+	}
+	return maskedLinearIntegration{
+		Configured:        true,
+		WorkspaceSlug:     cfg.WorkspaceSlug,
+		TeamKeys:          teams,
+		HasAPIKey:         strings.TrimSpace(cfg.APIKeyEnc) != "",
+		AutoAttachPR:      cfg.AutoAttachPR,
+		TransitionOnOpen:  cfg.TransitionOnOpen,
+		TransitionOnMerge: cfg.TransitionOnMerge,
+		OnlyClosingWords:  cfg.OnlyClosingWords,
+		LastSyncStatus:    cfg.LastSyncStatus,
+		LastSyncAt:        cfg.LastSyncAt,
+	}
+}
+
+func (s *Server) saveLinearIntegration(ctx context.Context, repoID string, in linearSaveInput) (*db.RepoLinearIntegration, error) {
+	workspace := strings.TrimSpace(in.WorkspaceSlug)
+	teamRaw := strings.TrimSpace(in.TeamKeysRaw)
+	if teamRaw == "" && len(in.TeamKeysList) > 0 {
+		teamRaw = strings.Join(in.TeamKeysList, ",")
+	}
+	apiKeyInput := strings.TrimSpace(in.APIKey)
 
 	if workspace != "" && !linearWorkspaceRE.MatchString(workspace) {
-		s.redirectSettings(w, r, rp, "err", "Invalid Linear workspace slug")
-		return
+		return nil, fmt.Errorf("Invalid Linear workspace slug")
 	}
 	teamKeys, err := parseLinearTeamKeys(teamRaw)
 	if err != nil {
-		s.redirectSettings(w, r, rp, "err", err.Error())
-		return
+		return nil, err
 	}
 
-	existing, gerr := s.db.GetRepoLinearIntegration(r.Context(), rp.ID)
+	existing, gerr := s.db.GetRepoLinearIntegration(ctx, repoID)
 	if gerr != nil && !errors.Is(gerr, db.ErrNotFound) {
-		s.redirectSettings(w, r, rp, "err", "Could not load Linear integration")
-		return
+		return nil, fmt.Errorf("Could not load Linear integration")
 	}
 	if errors.Is(gerr, db.ErrNotFound) {
 		existing = nil
@@ -310,11 +347,10 @@ func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
 	if apiKeyInput != "" {
 		plainKey = apiKeyInput
 		hasKey = true
-	} else if !clearKey && existing != nil && strings.TrimSpace(existing.APIKeyEnc) != "" {
+	} else if !in.ClearAPIKey && existing != nil && strings.TrimSpace(existing.APIKeyEnc) != "" {
 		dec, derr := OpenSecret(s.integrationSealKey(), existing.APIKeyEnc)
 		if derr != nil {
-			s.redirectSettings(w, r, rp, "err", "Could not decrypt stored Linear API key")
-			return
+			return nil, fmt.Errorf("Could not decrypt stored Linear API key")
 		}
 		plainKey = dec
 		hasKey = true
@@ -330,12 +366,11 @@ func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if needVerify {
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		disc, derr := s.discoverLinear(ctx, plainKey)
+		disc, derr := s.discoverLinear(vctx, plainKey)
 		if derr != nil {
-			s.redirectSettings(w, r, rp, "err", "Linear API key verification failed: "+derr.Error())
-			return
+			return nil, fmt.Errorf("Linear API key verification failed: %w", derr)
 		}
 		if workspace == "" {
 			workspace = strings.TrimSpace(disc.Viewer.Organization.URLKey)
@@ -359,50 +394,49 @@ func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if in.ClearAPIKey && existing != nil {
+		if workspace == "" {
+			workspace = strings.TrimSpace(existing.WorkspaceSlug)
+		}
+		if teamRaw == "" && len(teamKeys) == 0 {
+			teamKeys = append([]string(nil), existing.TeamKeys...)
+		}
+	}
+
 	if workspace != "" && !linearWorkspaceRE.MatchString(workspace) {
-		s.redirectSettings(w, r, rp, "err", "Invalid Linear workspace slug")
-		return
+		return nil, fmt.Errorf("Invalid Linear workspace slug")
 	}
 	if workspace == "" {
-		s.redirectSettings(w, r, rp, "err", "Linear workspace slug is required")
-		return
+		return nil, fmt.Errorf("Linear workspace slug is required")
 	}
 	if len(teamKeys) == 0 {
-		s.redirectSettings(w, r, rp, "err", "At least one Linear team key is required")
-		return
+		return nil, fmt.Errorf("At least one Linear team key is required")
 	}
 
 	if apiKeyInput != "" {
 		sealed, serr := SealSecret(s.integrationSealKey(), plainKey)
 		if serr != nil {
-			s.redirectSettings(w, r, rp, "err", "Could not seal Linear API key")
-			return
+			return nil, fmt.Errorf("Could not seal Linear API key")
 		}
 		enc = sealed
 	}
-	if clearKey && apiKeyInput == "" {
+	if in.ClearAPIKey && apiKeyInput == "" {
 		enc = ""
 	}
 
-	// Preserve sensible defaults only when neither toggles_present nor any
-	// individual toggle field was submitted (e.g. minimal API/test submission).
-	// From the web UI, hidden toggles_present=1 ensures unchecking all four
-	// checkboxes persists all-false cleanly.
-	hasAnyToggle := r.PostForm.Has("toggles_present") || r.PostForm.Has("auto_attach_pr") || r.PostForm.Has("transition_on_open") ||
-		r.PostForm.Has("transition_on_merge") || r.PostForm.Has("only_closing_words")
 	autoAttach := true
 	transitionOpen := true
 	transitionMerge := true
 	onlyClosing := false
-	if hasAnyToggle {
-		autoAttach = linearFormToggle(r, "auto_attach_pr")
-		transitionOpen = linearFormToggle(r, "transition_on_open")
-		transitionMerge = linearFormToggle(r, "transition_on_merge")
-		onlyClosing = linearFormToggle(r, "only_closing_words")
+	if in.TogglesSpecified {
+		autoAttach = in.AutoAttachPR
+		transitionOpen = in.TransitionOnOpen
+		transitionMerge = in.TransitionOnMerge
+		onlyClosing = in.OnlyClosingWords
 	}
 
 	cfg := db.RepoLinearIntegration{
-		RepoID:            rp.ID,
+		RepoID:            repoID,
 		WorkspaceSlug:     workspace,
 		TeamKeys:          teamKeys,
 		APIKeyEnc:         enc,
@@ -411,8 +445,39 @@ func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
 		TransitionOnMerge: transitionMerge,
 		OnlyClosingWords:  onlyClosing,
 	}
-	if _, uerr := s.db.UpsertRepoLinearIntegration(r.Context(), cfg); uerr != nil {
-		s.redirectSettings(w, r, rp, "err", "Could not save Linear integration: "+uerr.Error())
+	saved, uerr := s.db.UpsertRepoLinearIntegration(ctx, cfg)
+	if uerr != nil {
+		return nil, fmt.Errorf("Could not save Linear integration")
+	}
+	return saved, nil
+}
+
+func (s *Server) handleRepoLinearSave(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySameOrigin(r) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
+		return
+	}
+	rp, _, _, ok := s.lookupRepoWeb(w, r, "admin")
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+
+	hasAnyToggle := r.PostForm.Has("toggles_present") || r.PostForm.Has("auto_attach_pr") || r.PostForm.Has("transition_on_open") ||
+		r.PostForm.Has("transition_on_merge") || r.PostForm.Has("only_closing_words")
+	_, err := s.saveLinearIntegration(r.Context(), rp.ID, linearSaveInput{
+		WorkspaceSlug:     r.FormValue("workspace_slug"),
+		TeamKeysRaw:       r.FormValue("team_keys"),
+		APIKey:            r.FormValue("api_key"),
+		ClearAPIKey:       linearFormToggle(r, "clear_api_key"),
+		TogglesSpecified:  hasAnyToggle,
+		AutoAttachPR:      linearFormToggle(r, "auto_attach_pr"),
+		TransitionOnOpen:  linearFormToggle(r, "transition_on_open"),
+		TransitionOnMerge: linearFormToggle(r, "transition_on_merge"),
+		OnlyClosingWords:  linearFormToggle(r, "only_closing_words"),
+	})
+	if err != nil {
+		s.redirectSettings(w, r, rp, "err", err.Error())
 		return
 	}
 	s.redirectSettings(w, r, rp, "msg", "Linear integration saved")
@@ -432,6 +497,91 @@ func (s *Server) handleRepoLinearDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.redirectSettings(w, r, rp, "msg", "Linear integration removed")
+}
+
+// --- Linear Integration JSON API (admin-only) ---
+
+func (s *Server) handleAPIGetLinear(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	cfg, err := s.db.GetRepoLinearIntegration(r.Context(), rp.ID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSON(w, http.StatusOK, maskLinearIntegration(nil))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not load Linear integration")
+		return
+	}
+	writeJSON(w, http.StatusOK, maskLinearIntegration(cfg))
+}
+
+func (s *Server) handleAPIUpsertLinear(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	var body struct {
+		WorkspaceSlug     string   `json:"workspace_slug"`
+		TeamKeys          []string `json:"team_keys"`
+		APIKey            string   `json:"api_key"`
+		ClearAPIKey       bool     `json:"clear_api_key"`
+		AutoAttachPR      *bool    `json:"auto_attach_pr"`
+		TransitionOnOpen  *bool    `json:"transition_on_open"`
+		TransitionOnMerge *bool    `json:"transition_on_merge"`
+		OnlyClosingWords  *bool    `json:"only_closing_words"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	autoAttach := true
+	transitionOpen := true
+	transitionMerge := true
+	onlyClosing := false
+	togglesSpecified := body.AutoAttachPR != nil || body.TransitionOnOpen != nil || body.TransitionOnMerge != nil || body.OnlyClosingWords != nil
+	if body.AutoAttachPR != nil {
+		autoAttach = *body.AutoAttachPR
+	}
+	if body.TransitionOnOpen != nil {
+		transitionOpen = *body.TransitionOnOpen
+	}
+	if body.TransitionOnMerge != nil {
+		transitionMerge = *body.TransitionOnMerge
+	}
+	if body.OnlyClosingWords != nil {
+		onlyClosing = *body.OnlyClosingWords
+	}
+	saved, err := s.saveLinearIntegration(r.Context(), rp.ID, linearSaveInput{
+		WorkspaceSlug:     body.WorkspaceSlug,
+		TeamKeysList:      body.TeamKeys,
+		APIKey:            body.APIKey,
+		ClearAPIKey:       body.ClearAPIKey,
+		TogglesSpecified:  togglesSpecified,
+		AutoAttachPR:      autoAttach,
+		TransitionOnOpen:  transitionOpen,
+		TransitionOnMerge: transitionMerge,
+		OnlyClosingWords:  onlyClosing,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, maskLinearIntegration(saved))
+}
+
+func (s *Server) handleAPIDeleteLinear(w http.ResponseWriter, r *http.Request) {
+	rp, _, _, ok := s.lookupRepoAuth(w, r, "admin")
+	if !ok {
+		return
+	}
+	if err := s.db.DeleteRepoLinearIntegration(r.Context(), rp.ID); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not remove Linear integration")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) linearConfigForRepo(ctx context.Context, repoID string) *db.RepoLinearIntegration {

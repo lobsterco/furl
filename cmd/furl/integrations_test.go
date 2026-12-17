@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestHubLinearSlackWebhookAndCIIntegrationCLIs(t *testing.T) {
+	const hubTok = "hub_admin_tok_xyz"
+	const linearKey = "lin_api_super_secret_123"
+	const webhookSecret = "whsec_super_secret_456"
+
+	var (
+		gotLinearPut   map[string]any
+		gotSlackCreate map[string]any
+		gotHookCreate  map[string]any
+		deletedPaths   []string
+		testedPaths    []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+hubTok {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations/linear":
+			_ = json.NewDecoder(r.Body).Decode(&gotLinearPut)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"configured":          true,
+				"workspace_slug":      "lobsterco",
+				"team_keys":           []string{"ENG", "OPS"},
+				"has_api_key":         true,
+				"auto_attach_pr":      true,
+				"transition_on_open":  true,
+				"transition_on_merge": true,
+				"only_closing_words":  true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations/linear":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"configured":          true,
+				"workspace_slug":      "lobsterco",
+				"team_keys":           []string{"ENG", "OPS"},
+				"has_api_key":         true,
+				"auto_attach_pr":      true,
+				"transition_on_open":  true,
+				"transition_on_merge": true,
+				"only_closing_words":  true,
+				"last_sync_status":    "Synced 2 issue(s)",
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations/linear":
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["kind"] == "slack" {
+				gotSlackCreate = body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         "int_slack_1",
+					"kind":       "slack",
+					"name":       body["name"],
+					"target_url": body["target_url"],
+					"events":     body["events"],
+				})
+			} else {
+				gotHookCreate = body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         "int_hook_1",
+					"kind":       "webhook",
+					"name":       body["name"],
+					"target_url": body["target_url"],
+					"events":     body["events"],
+					"has_secret": true,
+				})
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/test"):
+			testedPaths = append(testedPaths, r.URL.Path)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "whd_1",
+				"status_code": 200,
+				"duration_ms": 14,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/taylor/ocean/integrations":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"integrations": []map[string]any{
+					{"id": "int_slack_1", "kind": "slack", "name": "#eng", "enabled": true, "target_url": "https://hooks.slack.com/services/T/B/X", "events": []string{"push"}},
+					{"id": "int_ci_1", "kind": "github_actions", "name": "Blacksmith", "enabled": true, "target_url": "https://api.github.com/repos/lobsterco/furl-ci/dispatches", "events": []string{"pull_request"}},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/taylor/ocean/integrations/"):
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// 1. Linear setup + status + rm (never prints API key).
+	var out, errOut bytes.Buffer
+	if err := runHubLinearSetup([]string{
+		"--repo", "taylor/ocean",
+		"--hub", srv.URL,
+		"--hub-token", hubTok,
+		"--api-key", linearKey,
+		"--only-closing",
+	}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("runHubLinearSetup: %v", err)
+	}
+	if gotLinearPut["api_key"] != linearKey || gotLinearPut["only_closing_words"] != true {
+		t.Fatalf("unexpected linear PUT payload: %+v", gotLinearPut)
+	}
+	if strings.Contains(out.String(), linearKey) || !strings.Contains(out.String(), "workspace: lobsterco") {
+		t.Fatalf("linear setup output invalid or leaked key:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runHubLinearStatus([]string{"--repo", "taylor/ocean", "--hub", srv.URL, "--hub-token", hubTok}, &out); err != nil {
+		t.Fatalf("runHubLinearStatus: %v", err)
+	}
+	if !strings.Contains(out.String(), "Synced 2 issue(s)") {
+		t.Fatalf("linear status missing last_sync:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runHubLinearDelete([]string{"--repo", "taylor/ocean", "--hub", srv.URL, "--hub-token", hubTok}, &out); err != nil {
+		t.Fatalf("runHubLinearDelete: %v", err)
+	}
+
+	// 2. Slack setup + ls + test + rm.
+	out.Reset()
+	if err := runHubNotifySetup("slack", "hub slack setup", []string{
+		"--repo", "taylor/ocean",
+		"--hub", srv.URL,
+		"--hub-token", hubTok,
+		"--url", "https://hooks.slack.com/services/T/B/X",
+		"--name", "#eng",
+		"--events", "push,pull_request",
+	}, &out); err != nil {
+		t.Fatalf("slack setup: %v", err)
+	}
+	if gotSlackCreate["kind"] != "slack" || !strings.Contains(out.String(), "test delivery sent (HTTP 200") {
+		t.Fatalf("slack setup mismatch: req=%+v out=\n%s", gotSlackCreate, out.String())
+	}
+
+	// 3. Custom webhook setup (never prints secret).
+	out.Reset()
+	if err := runHubNotifySetup("webhook", "hub webhook setup", []string{
+		"--repo", "taylor/ocean",
+		"--hub", srv.URL,
+		"--hub-token", hubTok,
+		"--url", "https://hooks.example.com/furl",
+		"--secret", webhookSecret,
+		"--no-test",
+	}, &out); err != nil {
+		t.Fatalf("webhook setup: %v", err)
+	}
+	if gotHookCreate["secret"] != webhookSecret || strings.Contains(out.String(), webhookSecret) {
+		t.Fatalf("webhook setup secret mishandled: req=%+v out=\n%s", gotHookCreate, out.String())
+	}
+
+	// 4. `ci ls`, `ci test`, `ci rm` filter strictly to github_actions.
+	out.Reset()
+	if err := runHubIntegrationList("github_actions", "hub ci ls", []string{"--repo", "taylor/ocean", "--hub", srv.URL, "--hub-token", hubTok}, &out); err != nil {
+		t.Fatalf("ci ls: %v", err)
+	}
+	if !strings.Contains(out.String(), "int_ci_1") || strings.Contains(out.String(), "int_slack_1") {
+		t.Fatalf("ci ls failed to filter github_actions:\n%s", out.String())
+	}
+	out.Reset()
+	if err := runHubIntegrationTest("hub ci test", []string{"--repo", "taylor/ocean", "--hub", srv.URL, "--hub-token", hubTok, "int_ci_1"}, &out); err != nil {
+		t.Fatalf("ci test: %v", err)
+	}
+	out.Reset()
+	if err := runHubIntegrationDelete("hub ci rm", []string{"--repo", "taylor/ocean", "--hub", srv.URL, "--hub-token", hubTok, "int_ci_1"}, &out); err != nil {
+		t.Fatalf("ci rm: %v", err)
+	}
+	if len(testedPaths) != 2 || len(deletedPaths) != 2 {
+		t.Fatalf("unexpected tested=%v deleted=%v", testedPaths, deletedPaths)
+	}
+}

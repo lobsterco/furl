@@ -198,9 +198,15 @@ func cmdHubCI(args []string) error {
 	switch sub {
 	case "setup":
 		return cmdHubCISetup(rest)
+	case "ls", "list":
+		return runHubIntegrationList("github_actions", "hub ci ls", rest, os.Stdout)
+	case "test":
+		return runHubIntegrationTest("hub ci test", rest, os.Stdout)
+	case "rm", "remove", "delete":
+		return runHubIntegrationDelete("hub ci rm", rest, os.Stdout)
 	default:
 		printCommandHelpTo(os.Stderr, "hub ci")
-		return fmt.Errorf("unknown hub ci subcommand %q (expected setup)", sub)
+		return fmt.Errorf("unknown hub ci subcommand %q (expected setup, ls, test, or rm)", sub)
 	}
 }
 

@@ -506,8 +506,8 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub": {
-		Synopsis: "furl hub <login|logout|whoami|pr|repo|branch|key|status|diff|ci|mirror> [args...]",
-		Summary:  "Interact with a furl Hub server: authentication, repositories, branches, SSH signing keys, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI setup, and GitHub-to-Hub mirroring. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
+		Synopsis: "furl hub <login|logout|whoami|pr|repo|branch|key|token|status|diff|ci|mirror|linear|slack|webhook> [args...]",
+		Summary:  "Interact with a furl Hub server: authentication, repositories, branches, SSH signing keys, repo-scoped API tokens, commit statuses, pull requests, diff shares, GitHub Actions / Blacksmith CI, GitHub-to-Hub mirroring, and Linear/Slack/webhook integrations. Core VCS commands (init, clone, commit, push, pull, merge, diff, watch) work standalone against raw S3/R2/GCS/file buckets without Hub.",
 		Examples: []string{
 			"furl hub login https://hub.furl.sh",
 			"furl hub whoami",
@@ -733,11 +733,43 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub ci": {
-		Synopsis: "furl hub ci <setup> [args...]",
-		Summary:  "Set up GitHub Actions / Blacksmith CI for a furl Hub repository using Hub repository_dispatch events.",
+		Synopsis: "furl hub ci <setup|ls|test|rm> [args...]",
+		Summary:  "Configure, list, test, or remove GitHub Actions / Blacksmith CI repository_dispatch integrations for a furl Hub repository.",
 		Examples: []string{
-			"furl hub ci setup --github owner/furl-ci",
-			"furl hub ci setup --help",
+			"furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404",
+			"furl hub ci ls",
+			"furl hub ci test <integration-id>",
+			"furl hub ci rm <integration-id>",
+		},
+	},
+	"hub linear": {
+		Synopsis: "furl hub linear <setup|status|rm> [args...]",
+		Summary:  "Configure, inspect, or remove the Linear integration for a furl Hub repository. Auto-discovers workspace and team keys when given a Linear API key (LINEAR_API_KEY or --api-key).",
+		Examples: []string{
+			"furl hub linear setup --repo owner/repo",
+			"furl hub linear setup --repo owner/repo --workspace acme --teams ENG,OPS",
+			"furl hub linear status --repo owner/repo",
+			"furl hub linear rm --repo owner/repo",
+		},
+	},
+	"hub slack": {
+		Synopsis: "furl hub slack <setup|ls|test|rm> [args...]",
+		Summary:  "Configure, list, test, or remove Slack Block Kit incoming webhook notifications for a furl Hub repository.",
+		Examples: []string{
+			"furl hub slack setup --repo owner/repo --url https://hooks.slack.com/services/... --name \"#eng-alerts\"",
+			"furl hub slack ls --repo owner/repo",
+			"furl hub slack test <integration-id>",
+			"furl hub slack rm <integration-id>",
+		},
+	},
+	"hub webhook": {
+		Synopsis: "furl hub webhook <setup|ls|test|rm> [args...]",
+		Summary:  "Configure, list, test, or remove custom signed JSON webhooks (X-Furl-Signature-256) for a furl Hub repository.",
+		Examples: []string{
+			"furl hub webhook setup --repo owner/repo --url https://hooks.example.com/furl --name build-trigger",
+			"furl hub webhook ls --repo owner/repo",
+			"furl hub webhook test <integration-id>",
+			"furl hub webhook rm <integration-id>",
 		},
 	},
 	"hub ci setup": {
