@@ -33,7 +33,7 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
 - **SQLite concurrency:** Always open `state.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
 - **No mutable hardlinks:** Use OS CoW reflinks (`clonefile` / `FICLONE`) with buffered copy fallback—never `os.Link` for writable checkout files.
 - **Sparse-snapshot safety:** Files absent on disk outside a checkout's materialized view are carried forward untouched from the parent manifest—never treated as deletions.
-- **Hub / Store / CLI boundary:** `pkg/repo` talks only to `store.Store` (never a second Hub-only VCS protocol), `pkg/store/hub.go` owns the presigned data-plane vs. ref control-plane split, and `internal/hub` MUST reuse `pkg/manifest`, `pkg/chunk`, and `pkg/diff` instead of re-implementing VCS logic. See [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md).
+- **Hub / Store / CLI boundary:** `pkg/repo` talks only to `store.Store` (never a second Hub-only VCS protocol), `pkg/store/hub.go` owns the presigned data-plane vs. ref control-plane split, and `furl-hub` (hosted separately in `github.com/lobsterco/furl-hub`) imports `pkg/manifest`, `pkg/chunk`, `pkg/diff`, `pkg/store`, and `pkg/crypto` instead of re-implementing VCS logic. See [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md).
 - **Zero secrets committed:** Never commit AWS credentials, bucket names with private data, or API keys.
 
 ## Required Checks
