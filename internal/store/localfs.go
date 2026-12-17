@@ -25,9 +25,10 @@ import (
 // lock file, which gives the same atomic-if-absent / compare-and-swap
 // semantics S3 provides through conditional writes.
 type LocalFS struct {
-	root  string
-	lockf string
-	mu    sync.Mutex
+	root   string
+	lockf  string
+	mu     *sync.Mutex
+	noSync bool
 }
 
 // NewLocalFS opens (creating if needed) a directory-backed store.
@@ -40,7 +41,20 @@ func NewLocalFS(root string) (*LocalFS, error) {
 	if err := os.MkdirAll(locks, 0o755); err != nil {
 		return nil, err
 	}
-	return &LocalFS{root: abs, lockf: filepath.Join(locks, "global.lock")}, nil
+	return &LocalFS{root: abs, lockf: filepath.Join(locks, "global.lock"), mu: &sync.Mutex{}}, nil
+}
+
+// WithoutSync returns a view of s that skips per-object fsync on PutIfAbsent
+// while preserving atomic temp-file rename visibility and full fsync durability
+// on CompareAndSwap (mutable refs). Intended for bulk content-addressed imports
+// that write thousands of immutable objects before durably committing refs.
+func (s *LocalFS) WithoutSync() *LocalFS {
+	return &LocalFS{
+		root:   s.root,
+		lockf:  s.lockf,
+		mu:     s.mu,
+		noSync: true,
+	}
 }
 
 // Root reports the absolute directory backing the store.
@@ -151,7 +165,7 @@ func (s *LocalFS) PutIfAbsent(ctx context.Context, key string, r io.Reader) (str
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return statErr
 		}
-		return writeAtomic(dst, b)
+		return writeAtomic(dst, b, !s.noSync)
 	})
 	if err != nil {
 		return "", err
@@ -186,7 +200,7 @@ func (s *LocalFS) CompareAndSwap(ctx context.Context, key string, expectedETag s
 		default:
 			return readErr
 		}
-		return writeAtomic(dst, b)
+		return writeAtomic(dst, b, true)
 	})
 	if err != nil {
 		return "", err
@@ -194,7 +208,7 @@ func (s *LocalFS) CompareAndSwap(ctx context.Context, key string, expectedETag s
 	return newTag, nil
 }
 
-func writeAtomic(dst string, b []byte) error {
+func writeAtomic(dst string, b []byte, syncFile bool) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -209,9 +223,11 @@ func writeAtomic(dst string, b []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	if syncFile {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err

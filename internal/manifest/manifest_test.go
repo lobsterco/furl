@@ -10,6 +10,7 @@ import (
 	"sort"
 	"testing"
 
+	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/store"
 )
 
@@ -472,5 +473,125 @@ func TestNormalizedKindEquivalence(t *testing.T) {
 	}
 	if len(changes) != 0 {
 		t.Fatalf("DiffManifests(Kind:\"\" vs Kind:\"file\") reported changes: %+v", changes)
+	}
+}
+
+type putCountingStore struct {
+	store.Store
+	puts int
+}
+
+func (p *putCountingStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
+	p.puts++
+	return p.Store.PutIfAbsent(ctx, key, r)
+}
+
+func TestBuildIncrementalMatchesFullAndReusesLeaves(t *testing.T) {
+	ctx := context.Background()
+	base := mkEntries(10000)
+
+	check := func(name string, cipher *furlcrypto.Cipher) {
+		t.Run(name, func(t *testing.T) {
+			st, err := store.NewLocalFS(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs := &putCountingStore{Store: st}
+			written := map[string]struct{}{}
+
+			b1, err := BuildIncrementalWithCipher(base, nil, cipher)
+			if err != nil {
+				t.Fatalf("b1: %v", err)
+			}
+			if len(b1.Leaves) < 5 {
+				t.Fatalf("expected multi-leaf Prolly tree, got %d leaves", len(b1.Leaves))
+			}
+			h1, err := PersistAllSealedKnown(ctx, cs, b1, cipher, written)
+			if err != nil {
+				t.Fatalf("persist b1: %v", err)
+			}
+			if h1 != b1.RootHash {
+				t.Fatalf("h1=%s != RootHash=%s", h1, b1.RootHash)
+			}
+			firstPuts := cs.puts
+			if firstPuts != len(b1.Leaves)+1 {
+				t.Fatalf("first persist puts=%d, want %d", firstPuts, len(b1.Leaves)+1)
+			}
+
+			// Mutate 1 file, delete 1 file, add 1 file.
+			next := make([]Entry, 0, len(base))
+			next = append(next, base[:500]...)
+			next = append(next, base[501:]...) // delete index 500
+			next[2500].Size += 99
+			next[2500].FileHash = fmt.Sprintf("%064x", 999999)
+			next = append(next, Entry{
+				Path:     "zzz/new-file.txt",
+				Kind:     "file",
+				Mode:     0o644,
+				Size:     42,
+				FileHash: fmt.Sprintf("%064x", 888888),
+			})
+
+			bInc, err := BuildIncrementalWithCipher(next, b1, cipher)
+			if err != nil {
+				t.Fatalf("bInc: %v", err)
+			}
+			bFull, err := BuildWithCipher(next, cipher)
+			if err != nil {
+				t.Fatalf("bFull: %v", err)
+			}
+			if bInc.RootHash != bFull.RootHash {
+				t.Fatalf("incremental RootHash %s != full RootHash %s", bInc.RootHash, bFull.RootHash)
+			}
+			if len(bInc.Leaves) != len(bFull.Leaves) {
+				t.Fatalf("leaf count mismatch: inc=%d full=%d", len(bInc.Leaves), len(bFull.Leaves))
+			}
+			for i := range bInc.Leaves {
+				if bInc.Leaves[i].Hash != bFull.Leaves[i].Hash {
+					t.Fatalf("leaf %d hash mismatch: inc=%s full=%s", i, bInc.Leaves[i].Hash, bFull.Leaves[i].Hash)
+				}
+			}
+
+			cs.puts = 0
+			h2, err := PersistAllSealedKnown(ctx, cs, bInc, cipher, written)
+			if err != nil {
+				t.Fatalf("persist bInc: %v", err)
+			}
+			if h2 != bFull.RootHash {
+				t.Fatalf("h2=%s != bFull.RootHash=%s", h2, bFull.RootHash)
+			}
+			// Only the 3 touched leaves + 1 new root should be written (far fewer than all leaves).
+			if cs.puts > 6 {
+				t.Fatalf("expected PersistAllSealedKnown to skip unchanged leaves, got %d puts out of %d leaves", cs.puts, len(bInc.Leaves))
+			}
+		})
+	}
+
+	check("plain", nil)
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	cipher, err := furlcrypto.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("sealed", cipher)
+
+	// Passing a prev built with a different cipher must not reuse incompatible leaf hashes.
+	bPlain, err := BuildIncrementalWithCipher(base, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSealedFromPlain, err := BuildIncrementalWithCipher(base, bPlain, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSealedFresh, err := BuildWithCipher(base, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bSealedFromPlain.RootHash != bSealedFresh.RootHash {
+		t.Fatalf("mismatched prev cipher produced wrong RootHash: got %s want %s", bSealedFromPlain.RootHash, bSealedFresh.RootHash)
 	}
 }

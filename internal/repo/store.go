@@ -181,58 +181,69 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 		})
 	}
 
-	// Batch-presign upcoming immutable PutIfAbsent keys in as few control-plane
-	// round-trips as possible when the destination supports it (Hub).
-	if pf := store.AsPutPrefetcher(dst); pf != nil {
-		keys := make([]string, len(missing))
-		for i := range missing {
-			keys[i] = missing[i].Key
-		}
-		_ = pf.PrefetchPutURLs(ctx, keys)
-	}
+	// Upload in rolling windows so batch-presigning (PutPrefetcher) starts
+	// transferring immediately instead of blocking on thousands of upfront
+	// sign-batch calls, keeps presigned URL cache memory bounded, and avoids
+	// presigned URL TTL expiry during huge pushes (e.g. 25k+ snapshots).
+	const uploadPrefetchWindow = 400
+	pf := store.AsPutPrefetcher(dst)
 
 	var (
 		copied    atomic.Int64
 		doneItems atomic.Int64
 		doneBytes atomic.Int64
 	)
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(concurrency)
-	for _, info := range missing {
-		info := info
-		g.Go(func() error {
-			body, _, err := src.Get(gctx, info.Key)
-			if err != nil {
-				return err
+	for start := 0; start < len(missing); start += uploadPrefetchWindow {
+		end := start + uploadPrefetchWindow
+		if end > len(missing) {
+			end = len(missing)
+		}
+		window := missing[start:end]
+		if pf != nil {
+			keys := make([]string, len(window))
+			for i := range window {
+				keys[i] = window[i].Key
 			}
-			_, putErr := dst.PutIfAbsent(gctx, info.Key, body)
-			closeErr := body.Close()
-			if putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-				return putErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			if putErr == nil {
-				copied.Add(1)
-			}
-			items := doneItems.Add(1)
-			bytesDone := doneBytes.Add(info.Size)
-			if phase != "" {
-				reportProgress(ctx, ProgressEvent{
-					Phase:      phase,
-					Label:      label,
-					DoneItems:  items,
-					TotalItems: totalItems,
-					DoneBytes:  bytesDone,
-					TotalBytes: totalBytes,
-				})
-			}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return int(copied.Load()), nil, err
+			_ = pf.PrefetchPutURLs(ctx, keys)
+		}
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(concurrency)
+		for _, info := range window {
+			info := info
+			g.Go(func() error {
+				body, _, err := src.Get(gctx, info.Key)
+				if err != nil {
+					return err
+				}
+				_, putErr := dst.PutIfAbsent(gctx, info.Key, body)
+				closeErr := body.Close()
+				if putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
+					return putErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				if putErr == nil {
+					copied.Add(1)
+				}
+				items := doneItems.Add(1)
+				bytesDone := doneBytes.Add(info.Size)
+				if phase != "" {
+					reportProgress(ctx, ProgressEvent{
+						Phase:      phase,
+						Label:      label,
+						DoneItems:  items,
+						TotalItems: totalItems,
+						DoneBytes:  bytesDone,
+						TotalBytes: totalBytes,
+					})
+				}
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return int(copied.Load()), nil, err
+		}
 	}
 	// Stamp newly uploaded objects with a remote-consistent upload time (never
 	// their old local filesystem mtime from when `furl commit` ran offline, and
