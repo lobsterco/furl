@@ -29,11 +29,11 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.event_name"     = "assertion.event_name"
   }
 
-  # Hard gate at the provider level: only tokens minted for lobsterco/furl (never pull_request_target) are accepted.
-  attribute_condition = "assertion.repository == '${var.github_repository}' && assertion.event_name != 'pull_request_target'"
+  # Hard gate at the provider level: only tokens minted for authorized repos (never pull_request_target) are accepted.
+  attribute_condition = "(assertion.repository == '${var.github_repository}' || assertion.repository == '${var.hub_github_repository}') && assertion.event_name != 'pull_request_target'"
 }
 
-# 1. App deployer SA — used exclusively by deploy-web.yml on pushes to main.
+# 1. App deployer SA — used by deploy-web.yml and deploy-hub.yml on pushes to main.
 resource "google_service_account" "deployer" {
   project      = var.project_id
   account_id   = "furl-deployer"
@@ -46,6 +46,12 @@ resource "google_service_account_iam_member" "deployer_wif_main" {
   service_account_id = google_service_account.deployer.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.github_repository}:refs/heads/main"
+}
+
+resource "google_service_account_iam_member" "deployer_wif_main_hub" {
+  service_account_id = google_service_account.deployer.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.hub_github_repository}:refs/heads/main"
 }
 
 resource "google_artifact_registry_repository_iam_member" "deployer_ar_writer" {
@@ -81,6 +87,12 @@ resource "google_service_account_iam_member" "tf_plan_wif" {
   service_account_id = google_service_account.tf_plan.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/${var.github_repository}"
+}
+
+resource "google_service_account_iam_member" "tf_plan_wif_hub" {
+  service_account_id = google_service_account.tf_plan.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/${var.hub_github_repository}"
 }
 
 resource "google_project_iam_member" "tf_plan_viewer" {
@@ -120,6 +132,12 @@ resource "google_service_account_iam_member" "tf_apply_wif_main" {
   service_account_id = google_service_account.tf_apply.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.github_repository}:refs/heads/main"
+}
+
+resource "google_service_account_iam_member" "tf_apply_wif_main_hub" {
+  service_account_id = google_service_account.tf_apply.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_ref/${var.hub_github_repository}:refs/heads/main"
 }
 
 resource "google_project_iam_member" "tf_apply_roles" {
