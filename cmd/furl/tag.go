@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func cmdTag(args []string) error {

@@ -17,14 +17,14 @@ Status of the spike. All nine steps are implemented and covered by tests; the S3
 ## Step detail
 
 1. **Module** — `go.mod`, `mise.toml` (Go 1.27.3), `cmd/furl`, zero CGo.
-2. **Store** — `internal/store`: `Store`, sentinel errors, key/ref validation, atomic `localfs` writes with a global lock, `RunStoreContractTests` (including a 16-goroutine CAS race), and an S3 backend with `If-None-Match` / `If-Match` plus `ProbeConditionalWrites`.
-3. **Chunks** — `internal/chunk`: gear-hash FastCDC, BLAKE3, zstd-or-raw selection, `"FURLPACK"`/`"KCAPLRUF"` pack framing with a self-describing footer, corruption detection on read, and `.idx` encoding with range coalescing.
-4. **Manifest** — `internal/manifest`: canonical JSON, inline fast path (≤ 2048 entries), content-defined leaf splitting, leaf-skipping diff, prefix pruning, snapshot/ref/ancestry helpers, and ignore rules.
+2. **Store** — `pkg/store`: `Store`, sentinel errors, key/ref validation, atomic `localfs` writes with a global lock, `RunStoreContractTests` (including a 16-goroutine CAS race), and an S3 backend with `If-None-Match` / `If-Match` plus `ProbeConditionalWrites`.
+3. **Chunks** — `pkg/chunk`: gear-hash FastCDC, BLAKE3, zstd-or-raw selection, `"FURLPACK"`/`"KCAPLRUF"` pack framing with a self-describing footer, corruption detection on read, and `.idx` encoding with range coalescing.
+4. **Manifest** — `pkg/manifest`: canonical JSON, inline fast path (≤ 2048 entries), content-defined leaf splitting, leaf-skipping diff, prefix pruning, snapshot/ref/ancestry helpers, and ignore rules.
 5. **Workspace** — `internal/workspace`: primary vs forked `.furl/` layout, SQLite DDL with WAL and `busy_timeout`, stat cache, bounded LRU cache, and platform reflink implementations.
-6. **Views** — `internal/view` + `internal/glob`: `.view` parsing, `@include` with cycle detection, last-match-wins matching, and spec expansion/shrinking.
-7. **Local repo** — `internal/repo`: scan/status/snap, sparse carry-forward, collision guard, fork/switch/drop, unfurl/shed, log/tree.
-8. **Remote** — `internal/repo/sync.go`: clone, push (object copy + CAS ref), pull (fast-forward only).
-9. **Diff** — `internal/diff`: adapter resolution, plugin execution with binary fallback, `v1` schema, six built-in adapters, and terminal/JSON/web renderers.
+6. **Views** — `pkg/view` + `internal/glob`: `.view` parsing, `@include` with cycle detection, last-match-wins matching, and spec expansion/shrinking.
+7. **Local repo** — `pkg/repo`: scan/status/snap, sparse carry-forward, collision guard, fork/switch/drop, unfurl/shed, log/tree.
+8. **Remote** — `pkg/repo/sync.go`: clone, push (object copy + CAS ref), pull (fast-forward only).
+9. **Diff** — `pkg/diff`: adapter resolution, plugin execution with binary fallback, `v1` schema, six built-in adapters, and terminal/JSON/web renderers.
 
 ## Post-spike follow-ups
 
@@ -40,4 +40,4 @@ Status of the spike. All nine steps are implemented and covered by tests; the S3
 ## Hub & Store Follow-ups (see [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md))
 
 - **TODO — Encrypted repo UX & guards on Hub:** detect client-side encrypted repos (`config.json` `"encryption"`), clearly flag them in Hub UI/API, and explain why server-side operations (web browsing, PR diffs, 3-way web merge, encrypted snapshot inspection) are disabled on a zero-knowledge Hub while CLI `push`/`pull`/`clone` still work. Future follow-on: an **on-prem Hub trusted-key-holder mode** (org-managed recipient/KMS key) so encrypted repos can opt into full server-side PR diffs and merges.
-- **Research — Small-object presign round-trip latency:** evaluate batch presigning (`POST /objects/sign-batch`) vs. inlining small immutable metadata objects (`< 64 KiB` snapshots/manifests/indexes) inside `internal/store/hub.go` + `internal/hub/remote_api.go` (keeping large packs direct-to-blob and `internal/repo` unchanged).
+- **Research — Small-object presign round-trip latency:** evaluate batch presigning (`POST /objects/sign-batch`) vs. inlining small immutable metadata objects (`< 64 KiB` snapshots/manifests/indexes) inside `pkg/store/hub.go` + `internal/hub/remote_api.go` (keeping large packs direct-to-blob and `pkg/repo` unchanged).

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/storetest"
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/storetest"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 // TestPerfAllOperations benchmarks every everyday furl operation on a realistic

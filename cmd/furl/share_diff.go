@@ -15,7 +15,7 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/diff"
+	"github.com/lobsterco/furl/pkg/diff"
 )
 
 const (

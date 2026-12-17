@@ -1,5 +1,5 @@
 // Boundary contract (docs/07-hub-and-store-boundary.md): Hub blob viewers read
-// file bytes through internal/manifest and internal/chunk (via store.Store)
+// file bytes through pkg/manifest and pkg/chunk (via store.Store)
 // without duplicating VCS storage logic.
 
 package hub
@@ -35,9 +35,9 @@ import (
 	"github.com/parquet-go/parquet-go"
 	_ "modernc.org/sqlite"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const (

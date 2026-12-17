@@ -22,12 +22,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/store"
-	"github.com/lobsterco/furl/internal/storetest"
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/store"
+	"github.com/lobsterco/furl/pkg/storetest"
+	"github.com/lobsterco/furl/pkg/view"
 	"github.com/zeebo/blake3"
 )
 

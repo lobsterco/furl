@@ -18,13 +18,13 @@ import (
 	"syscall"
 	"time"
 
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
-	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/gitbridge"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/store"
-	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/diff"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/store"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 var version = "0.1.0-dev"

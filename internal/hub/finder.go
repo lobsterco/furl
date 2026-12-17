@@ -1,5 +1,5 @@
 // Boundary contract (docs/07-hub-and-store-boundary.md): the Hub file finder
-// MUST reuse internal/manifest for ref resolution and manifest traversal rather
+// MUST reuse pkg/manifest for ref resolution and manifest traversal rather
 // than re-implementing snapshot/manifest parsing. Encrypted repositories are
 // opaque to the zero-knowledge Hub and are reported explicitly.
 
@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const finderMaxEntries = 20000
@@ -45,7 +45,7 @@ func resolveFinderSnapshot(ctx context.Context, st store.Store, ref string) stri
 }
 
 // handleAPIRepoFiles returns the tracked file list for a repository ref using
-// internal/manifest, capped at finderMaxEntries with a truncation flag. Auth
+// pkg/manifest, capped at finderMaxEntries with a truncation flag. Auth
 // accepts both session cookies (browser) and Bearer tokens (CLI/API) and always
 // answers with JSON errors rather than HTML redirects.
 func (s *Server) handleAPIRepoFiles(w http.ResponseWriter, r *http.Request) {

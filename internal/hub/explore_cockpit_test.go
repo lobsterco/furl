@@ -13,7 +13,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 func mustCreateTestUser(t *testing.T, pg *db.Store, handle string) *db.User {

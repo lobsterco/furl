@@ -1,6 +1,6 @@
-# 03 — Manifests, Snapshots, Refs, and Ignore Rules (`internal/manifest`)
+# 03 — Manifests, Snapshots, Refs, and Ignore Rules (`pkg/manifest`)
 
-`internal/manifest` defines the immutable snapshot graph and the 2-level content-defined Prolly tree manifest.
+`pkg/manifest` defines the immutable snapshot graph and the 2-level content-defined Prolly tree manifest.
 
 ---
 

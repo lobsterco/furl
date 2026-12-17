@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/chunk"
+	"github.com/lobsterco/furl/pkg/chunk"
 )
 
 func TestCopyFileCreatesParents(t *testing.T) {

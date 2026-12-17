@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/store"
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/store"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 func TestBuildGitHubDispatchPayloadCapsClientPayloadProps(t *testing.T) {

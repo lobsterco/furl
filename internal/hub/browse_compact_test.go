@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 type listOverrideStore struct {

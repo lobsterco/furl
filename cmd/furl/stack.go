@@ -11,8 +11,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func cmdStack(args []string) error {

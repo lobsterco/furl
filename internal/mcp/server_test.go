@@ -17,8 +17,8 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func writeFile(t *testing.T, dir, rel string, data string) {

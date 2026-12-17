@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func TestRepoCommitsPageHandlesManyGitAndUserMetaKeysWithoutColumnExplosion(t *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 func TestStateDBConcurrentWrites(t *testing.T) {
