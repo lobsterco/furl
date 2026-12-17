@@ -1222,7 +1222,7 @@ func buildFurlMirrorWorkflow(hubRepoURL, branch, runnerLabel string) string {
 	b.WriteString("  mirror:\n")
 	b.WriteString("    runs-on: " + strconv.Quote(runnerLabel) + "\n")
 	b.WriteString("    steps:\n")
-	b.WriteString("      - uses: actions/checkout@v4\n")
+	b.WriteString("      - uses: actions/checkout@v5\n")
 	b.WriteString("        with:\n")
 	b.WriteString("          fetch-depth: 0\n")
 	b.WriteString("      - name: Install furl\n")

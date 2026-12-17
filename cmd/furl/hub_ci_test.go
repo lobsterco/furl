@@ -469,7 +469,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 		`group: "furl-mirror-main"`,
 		"cancel-in-progress: false",
 		`runs-on: "ubuntu-latest"`,
-		"uses: actions/checkout@v4",
+		"uses: actions/checkout@v5",
 		"fetch-depth: 0",
 		"furl init https://hub.example.test/taylor/reef",
 		"furl import git --incremental --no-checkout -b main --resolve-lfs .",

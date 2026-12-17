@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -91,16 +90,18 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 	// If neither an API key nor a workspace slug was supplied and stdin is an
 	// interactive terminal, offer a 1-keypress browser jump to Linear's API keys
 	// page and read the pasted key with local echo disabled.
+	reqCtx := context.Background()
 	if apiKey == "" && workspace == "" && !*clearKey && in == os.Stdin && isTerminal(os.Stdin) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		key, perr := promptLinearAPIKey(ctx, in, errOut, *noBrowser, openBrowserForBase, func() (string, error) {
-			return readTerminalPassword(os.Stdin)
+		key, perr := promptLinearAPIKey(ctx, in, errOut, *noBrowser, openBrowserForBase, func(rctx context.Context) (string, error) {
+			return readTerminalPasswordContext(rctx, os.Stdin)
 		})
 		if perr != nil {
 			return perr
 		}
 		apiKey = key
+		reqCtx = ctx
 	}
 	if apiKey == "" && workspace == "" && !*clearKey {
 		return fmt.Errorf("provide --api-key (or LINEAR_API_KEY) for auto-discovery, or --workspace <slug> --teams <ENG,OPS> for autolinks-only")
@@ -124,7 +125,7 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     reqCtx,
 	}
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/linear", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	raw, err := client.do(http.MethodPut, endpoint, payload)
@@ -160,19 +161,39 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 	return nil
 }
 
+// readSingleLineUnbuffered reads one byte at a time until '\n' or EOF so
+// type-ahead bytes after the Enter keypress are never consumed and discarded
+// by an intermediate bufio.Reader.
+func readSingleLineUnbuffered(in io.Reader) (string, error) {
+	var buf [1]byte
+	var b strings.Builder
+	for {
+		n, err := in.Read(buf[:])
+		if n > 0 {
+			b.WriteByte(buf[0])
+			if buf[0] == '\n' {
+				return b.String(), nil
+			}
+		}
+		if err != nil {
+			return b.String(), err
+		}
+	}
+}
+
 // promptLinearAPIKey guides an interactive TTY user to create/paste a Linear
 // Personal API key. Unless noBrowser is set, it shows a `gh`-style prompt
 // ("Press Enter to open https://linear.app/settings/api in your browser..."),
 // opens the page on Enter, and then reads the pasted key via readSecretFn
-// (echo-free). Ctrl-C (ctx cancellation) or Ctrl-D (EOF) aborts cleanly without
-// launching the browser.
+// (echo-free). Ctrl-C (ctx cancellation) or Ctrl-D (EOF) aborts cleanly at
+// either prompt without launching the browser or leaving echo disabled.
 func promptLinearAPIKey(
 	ctx context.Context,
 	in io.Reader,
 	errOut io.Writer,
 	noBrowser bool,
 	openFn func(rawURL, expectedBaseURL string) error,
-	readSecretFn func() (string, error),
+	readSecretFn func(context.Context) (string, error),
 ) (string, error) {
 	if !noBrowser {
 		fmt.Fprintln(errOut, "No LINEAR_API_KEY found.")
@@ -183,7 +204,7 @@ func promptLinearAPIKey(
 		}
 		ch := make(chan readRes, 1)
 		go func() {
-			line, err := bufio.NewReader(in).ReadString('\n')
+			line, err := readSingleLineUnbuffered(in)
 			ch <- readRes{line: line, err: err}
 		}()
 		select {
@@ -208,10 +229,26 @@ func promptLinearAPIKey(
 		fmt.Fprintf(errOut, "Create a Linear API key at %s\n", linearAPIKeysURL)
 	}
 	fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
-	secret, err := readSecretFn()
-	fmt.Fprintln(errOut)
-	if err != nil {
-		return "", fmt.Errorf("linear setup cancelled")
+	type secretRes struct {
+		secret string
+		err    error
+	}
+	sch := make(chan secretRes, 1)
+	go func() {
+		s, err := readSecretFn(ctx)
+		sch <- secretRes{secret: s, err: err}
+	}()
+	var secret string
+	select {
+	case <-ctx.Done():
+		fmt.Fprintln(errOut)
+		return "", ctx.Err()
+	case sr := <-sch:
+		fmt.Fprintln(errOut)
+		if sr.err != nil {
+			return "", fmt.Errorf("linear setup cancelled: %w", sr.err)
+		}
+		secret = sr.secret
 	}
 	key := strings.TrimSpace(secret)
 	if key == "" {

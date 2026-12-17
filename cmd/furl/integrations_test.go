@@ -27,7 +27,7 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		&errOut,
 		false,
 		openFn,
-		func() (string, error) { return "  lin_api_secret_999 \n", nil },
+		func(context.Context) (string, error) { return "  lin_api_secret_999 \n", nil },
 	)
 	if err != nil {
 		t.Fatalf("promptLinearAPIKey: %v", err)
@@ -54,7 +54,7 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		&errOut,
 		true,
 		openFn,
-		func() (string, error) { return "lin_api_nobrowser", nil },
+		func(context.Context) (string, error) { return "lin_api_nobrowser", nil },
 	)
 	if err != nil || key != "lin_api_nobrowser" || openedURL != "" {
 		t.Fatalf("noBrowser = (%q, %v, opened=%q)", key, err, openedURL)
@@ -70,7 +70,7 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		&errOut,
 		false,
 		openFn,
-		func() (string, error) { secretCalled = true; return "", nil },
+		func(context.Context) (string, error) { secretCalled = true; return "", nil },
 	); err == nil {
 		t.Fatal("expected error on EOF")
 	}
@@ -78,7 +78,7 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		t.Fatalf("EOF unexpectedly opened=%q secretCalled=%v", openedURL, secretCalled)
 	}
 
-	// 4. Ctrl-C (ctx cancellation) unblocks immediately without launching browser.
+	// 4. Ctrl-C (ctx cancellation) unblocks immediately at the Enter prompt without launching browser.
 	openedURL = ""
 	errOut.Reset()
 	pr, pw := io.Pipe()
@@ -92,12 +92,30 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		&errOut,
 		false,
 		openFn,
-		func() (string, error) { secretCalled = true; return "", nil },
+		func(context.Context) (string, error) { secretCalled = true; return "", nil },
 	); err == nil {
 		t.Fatal("expected error on cancelled ctx")
 	}
 	if openedURL != "" || secretCalled {
 		t.Fatalf("cancelled ctx unexpectedly opened=%q secretCalled=%v", openedURL, secretCalled)
+	}
+
+	// 5. Ctrl-C (ctx cancellation) during the API key secret read (including --no-browser) aborts cleanly.
+	errOut.Reset()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	if _, err := promptLinearAPIKey(
+		ctx2,
+		strings.NewReader(""),
+		&errOut,
+		true,
+		openFn,
+		func(rctx context.Context) (string, error) {
+			<-rctx.Done()
+			return "", rctx.Err()
+		},
+	); err == nil {
+		t.Fatal("expected error when ctx cancelled during secret read")
 	}
 }
 
