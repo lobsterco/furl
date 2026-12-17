@@ -16,6 +16,12 @@ variable "github_repository" {
   default     = "lobsterco/furl"
 }
 
+variable "hub_github_repository" {
+  description = "Private GitHub repository hosting furl-hub, infra, and web authorized via Workload Identity Federation (owner/repo)."
+  type        = string
+  default     = "lobsterco/furl-hub"
+}
+
 variable "domain" {
   description = "Apex domain served by furl-web."
   type        = string
