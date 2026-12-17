@@ -179,6 +179,12 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	}
 	defer cat.Close()
 
+	if opts.Incremental && r.Remote != nil {
+		// Best-effort sync of remote pack indexes so incremental imports on
+		// fresh/ephemeral runners reuse already-uploaded chunks instead of
+		// repacking unchanged files on every push.
+		_ = r.SyncIndexes(ctx)
+	}
 	knownChunks, err := r.DB.KnownChunks()
 	if err != nil {
 		return nil, err
@@ -516,10 +522,11 @@ func upsertLocalTagRef(ctx context.Context, st store.Store, tag, snap string, no
 	return err
 }
 
-// loadExistingGitMap walks snapshots reachable from existing local refs (and
-// HEAD) via r.Content (local + remote read-through), mapping Meta["git_sha"]
-// -> furlSnapshotHash so --incremental works on cloned repos AND ignores any
-// unreachable/dangling snapshots.
+// loadExistingGitMap walks snapshots reachable from existing local refs,
+// remote refs (when a remote is configured), and HEAD via r.Content (local +
+// remote read-through), mapping Meta["git_sha"] -> furlSnapshotHash so
+// --incremental works on cloned repos AND freshly-initialized ephemeral CI
+// mirror runners while ignoring any unreachable/dangling snapshots.
 func loadExistingGitMap(ctx context.Context, r *repo.Repo, out map[string]string) error {
 	var queue []string
 	if branches, err := manifest.ListBranches(ctx, r.Local); err == nil {
@@ -539,6 +546,25 @@ func loadExistingGitMap(ctx context.Context, r *repo.Repo, out map[string]string
 		}
 	} else {
 		return err
+	}
+	if r.Remote != nil {
+		// Best-effort remote ref discovery so fresh `furl init <remote>` +
+		// `furl import git --incremental` (e.g. GitHub Actions mirror runners)
+		// sees previously pushed commits without re-importing full history.
+		if branches, err := manifest.ListBranches(ctx, r.Remote); err == nil {
+			for _, ref := range branches {
+				if ref.Snapshot != "" {
+					queue = append(queue, ref.Snapshot)
+				}
+			}
+		}
+		if tags, err := manifest.ListTags(ctx, r.Remote); err == nil {
+			for _, ref := range tags {
+				if ref.Snapshot != "" {
+					queue = append(queue, ref.Snapshot)
+				}
+			}
+		}
 	}
 	if r.Info.Head != "" {
 		queue = append(queue, r.Info.Head)

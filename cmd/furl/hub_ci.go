@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -246,6 +247,8 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	useGHToken := fs.Bool("use-gh-token", false, "use `gh auth token` as the GitHub PAT for instant testing")
 	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
 	createRepo := fs.Bool("create-repo", false, "create the GitHub runner repo if it does not exist")
+	openPR := fs.Bool("pr", false, "commit the workflow to a branch and open a pull request (auto-used on protected default branches)")
+	writeLocal := fs.Bool("write-local", false, "write the workflow file locally instead of committing via the GitHub API")
 	dryRun := fs.Bool("dry-run", false, "print the generated workflow and gh commands without changing anything")
 	noTest := fs.Bool("no-test", false, "skip the initial test repository_dispatch")
 	asJSON := fs.Bool("json", false, "emit JSON")
@@ -255,6 +258,9 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	}
 	if len(pos) > 0 {
 		return fmt.Errorf("hub ci setup takes no positional arguments (got %q)", pos[0])
+	}
+	if *openPR && *writeLocal {
+		return fmt.Errorf("--pr and --write-local cannot be used together")
 	}
 	ghRepo, err := validateHubGitHubSlug(*githubFlag)
 	if err != nil {
@@ -335,7 +341,7 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		})
 	}
 
-	if err := ensureGitHubCLIAuth(runner); err != nil {
+	if err := ensureGitHubCLIAuth(runner, !*writeLocal); err != nil {
 		return err
 	}
 	githubToken, err := resolveGitHubPAT(*githubTokenFlag, *useGHToken, runner, ghRepo)
@@ -347,8 +353,23 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 			return fmt.Errorf("gh repo create %s failed: %w: %s", ghRepo, cerr, strings.TrimSpace(errOut))
 		}
 	}
-	if err := putGitHubWorkflow(runner, ghRepo, ciWorkflowPath, workflow, "chore: configure furl CI workflow"); err != nil {
-		return err
+	var prURL string
+	if *writeLocal {
+		if err := writeLocalWorkflow(ciWorkflowPath, workflow); err != nil {
+			return err
+		}
+	} else {
+		prURL, err = putGitHubWorkflowOrPR(
+			runner, ghRepo, ciWorkflowPath, workflow,
+			"chore: configure furl CI workflow",
+			"furl/setup-ci",
+			"chore: configure furl CI workflow",
+			fmt.Sprintf("Configures GitHub Actions CI (`%s`) for `%s` on `%s`.", ciWorkflowPath, target.repoLabel(), target.BaseURL),
+			*openPR,
+		)
+		if err != nil {
+			return err
+		}
 	}
 	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
 		return err
@@ -382,7 +403,15 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	}
 
 	var testDelivery map[string]any
-	if !*noTest {
+	skipTestReason := ""
+	if *noTest {
+		skipTestReason = "--no-test"
+	} else if *writeLocal {
+		skipTestReason = "workflow written locally; commit and push it to the default branch to activate repository_dispatch"
+	} else if prURL != "" {
+		skipTestReason = "workflow opened via PR; merge the PR to activate repository_dispatch"
+	}
+	if skipTestReason == "" {
 		testRaw, terr := client.do(http.MethodPost, integrationsPath+"/"+url.PathEscape(integ.ID)+"/test", nil)
 		if terr != nil {
 			return fmt.Errorf("integration created (%s) but test dispatch failed: %w", integ.ID, terr)
@@ -421,6 +450,8 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		"branch_filter":  branchFilter,
 		"integration_id": integ.ID,
 		"test_delivery":  testDelivery,
+		"written_local":  *writeLocal,
+		"pr_url":         prURL,
 	}
 	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
 		fmt.Fprintf(w, "configured GitHub Actions CI for %s\n", target.repoLabel())
@@ -428,10 +459,16 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		fmt.Fprintf(w, "  workflow: %s\n", ciWorkflowPath)
 		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
 		fmt.Fprintf(w, "  integration: %s\n", integ.ID)
+		if *writeLocal {
+			fmt.Fprintf(w, "  written locally: %s\n", ciWorkflowPath)
+		}
+		if prURL != "" {
+			fmt.Fprintf(w, "  pull request: %s\n", prURL)
+		}
 		if testDelivery != nil {
 			fmt.Fprintf(w, "test dispatch sent (HTTP %v)\n", testDelivery["status_code"])
 		} else {
-			fmt.Fprintln(w, "test dispatch skipped (--no-test)")
+			fmt.Fprintf(w, "test dispatch skipped (%s)\n", skipTestReason)
 		}
 	})
 }
@@ -444,6 +481,8 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 	branchFlag := fs.String("branch", "main", "Git branch to mirror")
 	runnerFlag := fs.String("runner", defaultMirrorRunner, "GitHub Actions runner label")
 	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
+	openPR := fs.Bool("pr", false, "commit the workflow to a branch and open a pull request (auto-used on protected default branches)")
+	writeLocal := fs.Bool("write-local", false, "write the workflow file locally instead of committing via the GitHub API")
 	dryRun := fs.Bool("dry-run", false, "print the generated workflow and gh commands without changing anything")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
@@ -452,6 +491,9 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 	}
 	if len(pos) > 0 {
 		return fmt.Errorf("hub mirror setup takes no positional arguments (got %q)", pos[0])
+	}
+	if *openPR && *writeLocal {
+		return fmt.Errorf("--pr and --write-local cannot be used together")
 	}
 	ghRepo, err := validateHubGitHubSlug(*githubFlag)
 	if err != nil {
@@ -514,14 +556,29 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 		})
 	}
 
-	if err := ensureGitHubCLIAuth(runner); err != nil {
+	if err := ensureGitHubCLIAuth(runner, !*writeLocal); err != nil {
 		return err
 	}
 	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
 		return err
 	}
-	if err := putGitHubWorkflow(runner, ghRepo, mirrorWorkflowPath, workflow, "chore: configure furl mirror workflow"); err != nil {
-		return err
+	var prURL string
+	if *writeLocal {
+		if err := writeLocalWorkflow(mirrorWorkflowPath, workflow); err != nil {
+			return err
+		}
+	} else {
+		prURL, err = putGitHubWorkflowOrPR(
+			runner, ghRepo, mirrorWorkflowPath, workflow,
+			"chore: configure furl mirror workflow",
+			"furl/setup-mirror",
+			"chore: configure furl mirror workflow",
+			fmt.Sprintf("Configures one-way GitHub → Hub mirroring (`%s`, branch `%s`) into `%s` on `%s`.", mirrorWorkflowPath, branch, target.repoLabel(), target.BaseURL),
+			*openPR,
+		)
+		if err != nil {
+			return err
+		}
 	}
 	summary := map[string]any{
 		"repo":          target.repoLabel(),
@@ -530,6 +587,8 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 		"workflow_path": mirrorWorkflowPath,
 		"branch":        branch,
 		"runner":        runnerLabel,
+		"written_local": *writeLocal,
+		"pr_url":        prURL,
 	}
 	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
 		fmt.Fprintf(w, "configured GitHub → Hub mirror for %s\n", target.repoLabel())
@@ -537,6 +596,12 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 		fmt.Fprintf(w, "  workflow: %s\n", mirrorWorkflowPath)
 		fmt.Fprintf(w, "  branch: %s\n", branch)
 		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
+		if *writeLocal {
+			fmt.Fprintf(w, "  written locally: %s\n", mirrorWorkflowPath)
+		}
+		if prURL != "" {
+			fmt.Fprintf(w, "  pull request: %s\n", prURL)
+		}
 	})
 }
 
@@ -583,8 +648,65 @@ func writeHubCIResult(w io.Writer, asJSON bool, payload any, human func(io.Write
 	return nil
 }
 
-func ensureGitHubCLIAuth(runner execRunner) error {
-	_, errOut, err := runner.Run("gh", []string{"auth", "status"}, "")
+var workflowScopeTokenRE = regexp.MustCompile(`(?i)(?:^|[\s,'"])workflow(?:$|[\s,'"])`)
+
+// ghAuthMissingWorkflowScope inspects `gh auth status` output and returns true
+// when the active github.com account's OAuth token lists classic scopes
+// (`Token scopes: ...`) that omit `workflow`. Multi-host and multi-account
+// outputs (gh v2.40+) are parsed per host and account block so inactive
+// accounts or enterprise hosts do not shadow the active github.com account.
+func ghAuthMissingWorkflowScope(statusOutput string) bool {
+	currentHost := ""
+	accountActive := true
+	for _, rawLine := range strings.Split(statusOutput, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		// Non-indented lines in `gh auth status` are host headers (e.g. "github.com").
+		if line[0] != ' ' && line[0] != '\t' && !strings.ContainsAny(trimmed, " :") {
+			currentHost = strings.ToLower(trimmed)
+			accountActive = true
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "logged in to ") {
+			accountActive = true
+			continue
+		}
+		if idx := strings.Index(lower, "active account:"); idx >= 0 {
+			val := strings.TrimSpace(lower[idx+len("active account:"):])
+			accountActive = strings.HasPrefix(val, "true")
+			continue
+		}
+		if currentHost != "" && currentHost != "github.com" {
+			continue
+		}
+		if !accountActive {
+			continue
+		}
+		if idx := strings.Index(lower, "token scopes:"); idx >= 0 {
+			scopes := strings.TrimSpace(trimmed[idx+len("token scopes:"):])
+			if scopes == "" {
+				continue
+			}
+			return !workflowScopeTokenRE.MatchString(scopes)
+		}
+	}
+	return false
+}
+
+func runInteractiveGHWorkflowRefresh() error {
+	cmd := exec.Command("gh", "auth", "refresh", "-s", "workflow")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func ensureGitHubCLIAuth(runner execRunner, requireWorkflowScope bool) error {
+	stdOut, errOut, err := runner.Run("gh", []string{"auth", "status"}, "")
 	if err != nil {
 		msg := strings.TrimSpace(errOut)
 		if msg == "" {
@@ -592,7 +714,27 @@ func ensureGitHubCLIAuth(runner execRunner) error {
 		}
 		return fmt.Errorf("GitHub CLI (`gh`) is not authenticated: run `gh auth login` first (%s)", msg)
 	}
-	return nil
+	if !requireWorkflowScope || !ghAuthMissingWorkflowScope(stdOut+"\n"+errOut) {
+		return nil
+	}
+	if _, isOS := runner.(osExecRunner); isOS && isTerminal(os.Stdin) {
+		fmt.Fprintln(os.Stderr, "GitHub CLI token is missing the 'workflow' scope required to write .github/workflows/*.yml.")
+		fmt.Fprint(os.Stderr, "Run `gh auth refresh -s workflow` now? [Y/n]: ")
+		line, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+		if readErr == nil || line != "" {
+			ans := strings.ToLower(strings.TrimSpace(line))
+			if ans == "" || ans == "y" || ans == "yes" {
+				if rerr := runInteractiveGHWorkflowRefresh(); rerr != nil {
+					return fmt.Errorf("gh auth refresh -s workflow failed: %w", rerr)
+				}
+				stdOut2, errOut2, err2 := runner.Run("gh", []string{"auth", "status"}, "")
+				if err2 == nil && !ghAuthMissingWorkflowScope(stdOut2+"\n"+errOut2) {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("GitHub CLI token is missing the 'workflow' scope required to write .github/workflows/*.yml (GitHub returns HTTP 404 without it). Run `gh auth refresh -s workflow` (or pass --write-local to write the workflow locally)")
 }
 
 func resolveGitHubPAT(flagValue string, useGH bool, runner execRunner, ghRepo string) (string, error) {
@@ -643,10 +785,46 @@ func setGitHubSecret(runner execRunner, ghRepo, name, secretValue string) error 
 	return nil
 }
 
-func putGitHubWorkflow(runner execRunner, ghRepo, workflowPath, content, message string) error {
+func writeLocalWorkflow(workflowPath, content string) error {
+	dir := filepath.Dir(workflowPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create workflow directory %s: %w", dir, err)
+	}
+	if err := os.WriteFile(workflowPath, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write workflow %s: %w", workflowPath, err)
+	}
+	return nil
+}
+
+func isBranchProtectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"protected branch",
+		"changes must be made through a pull request",
+		"repository rule violations",
+		"rule violation",
+		"cannot push directly",
+		"http 409",
+		"http 422",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func putGitHubWorkflowOnBranch(runner execRunner, ghRepo, workflowPath, content, message, branch string) error {
 	contentPath := "repos/" + ghRepo + "/contents/" + strings.TrimPrefix(workflowPath, "/")
+	getPath := contentPath
+	if branch != "" {
+		getPath += "?ref=" + url.QueryEscape(branch)
+	}
 	sha := ""
-	if out, _, err := runner.Run("gh", []string{"api", contentPath}, ""); err == nil {
+	if out, _, err := runner.Run("gh", []string{"api", getPath}, ""); err == nil {
 		var meta struct {
 			SHA string `json:"sha"`
 		}
@@ -659,6 +837,9 @@ func putGitHubWorkflow(runner execRunner, ghRepo, workflowPath, content, message
 		"-f", "message=" + message,
 		"-f", "content=" + base64.StdEncoding.EncodeToString([]byte(content)),
 	}
+	if branch != "" {
+		args = append(args, "-f", "branch="+branch)
+	}
 	if sha != "" {
 		args = append(args, "-f", "sha="+sha)
 	}
@@ -667,9 +848,82 @@ func putGitHubWorkflow(runner execRunner, ghRepo, workflowPath, content, message
 		if msg == "" {
 			msg = err.Error()
 		}
+		if strings.Contains(msg, "HTTP 404") {
+			return fmt.Errorf("gh api PUT %s failed: %s (hint: if your token lacks the 'workflow' scope, run `gh auth refresh -s workflow` or pass --write-local)", contentPath, msg)
+		}
 		return fmt.Errorf("gh api PUT %s failed: %s", contentPath, msg)
 	}
 	return nil
+}
+
+func escapeRefPath(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func putGitHubWorkflowOrPR(runner execRunner, ghRepo, workflowPath, content, commitMsg, prBranch, prTitle, prBody string, forcePR bool) (string, error) {
+	if !forcePR {
+		err := putGitHubWorkflowOnBranch(runner, ghRepo, workflowPath, content, commitMsg, "")
+		if err == nil {
+			return "", nil
+		}
+		if !isBranchProtectionError(err) {
+			return "", err
+		}
+	}
+	// Resolve default branch + head SHA, create/reuse prBranch, commit workflow, and open a PR.
+	defaultBranch := "main"
+	if out, _, err := runner.Run("gh", []string{"api", "repos/" + ghRepo}, ""); err == nil {
+		var repoMeta struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if json.Unmarshal([]byte(out), &repoMeta) == nil && strings.TrimSpace(repoMeta.DefaultBranch) != "" {
+			defaultBranch = strings.TrimSpace(repoMeta.DefaultBranch)
+		}
+	}
+	refOut, refErrOut, err := runner.Run("gh", []string{"api", "repos/" + ghRepo + "/git/ref/heads/" + escapeRefPath(defaultBranch)}, "")
+	if err != nil {
+		return "", fmt.Errorf("resolve default branch %q on %s: %s", defaultBranch, ghRepo, strings.TrimSpace(refErrOut))
+	}
+	var refMeta struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal([]byte(refOut), &refMeta); err != nil || strings.TrimSpace(refMeta.Object.SHA) == "" {
+		return "", fmt.Errorf("decode default branch %q ref on %s: missing object.sha", defaultBranch, ghRepo)
+	}
+	if _, brErrOut, brErr := runner.Run("gh", []string{
+		"api", "--method", "POST", "repos/" + ghRepo + "/git/refs",
+		"-f", "ref=refs/heads/" + prBranch,
+		"-f", "sha=" + strings.TrimSpace(refMeta.Object.SHA),
+	}, ""); brErr != nil && !strings.Contains(strings.ToLower(brErrOut), "already exists") {
+		return "", fmt.Errorf("create branch %s on %s: %s", prBranch, ghRepo, strings.TrimSpace(brErrOut))
+	}
+	if err := putGitHubWorkflowOnBranch(runner, ghRepo, workflowPath, content, commitMsg, prBranch); err != nil {
+		return "", err
+	}
+	prOut, prErrOut, prErr := runner.Run("gh", []string{
+		"pr", "create",
+		"--repo", ghRepo,
+		"--base", defaultBranch,
+		"--head", prBranch,
+		"--title", prTitle,
+		"--body", prBody,
+	}, "")
+	if prErr != nil {
+		// If an open PR already exists for prBranch, return its URL cleanly.
+		if listOut, _, listErr := runner.Run("gh", []string{
+			"pr", "list", "--repo", ghRepo, "--head", prBranch, "--json", "url", "--jq", ".[0].url",
+		}, ""); listErr == nil && strings.TrimSpace(listOut) != "" {
+			return strings.TrimSpace(listOut), nil
+		}
+		return "", fmt.Errorf("gh pr create on %s failed: %s", ghRepo, strings.TrimSpace(prErrOut))
+	}
+	return strings.TrimSpace(prOut), nil
 }
 
 func dryRunCICommands(target hubCITarget, ghRepo, workflow string, runnerLabel string, createRepo bool, githubTokenPlaceholder string) []string {
@@ -762,10 +1016,15 @@ func statusAPIBaseFromRepoURL(hubRepoURL string) string {
 	return fmt.Sprintf("%s/api/v1/repos/%s/%s/statuses", origin, url.PathEscape(owner), url.PathEscape(repo))
 }
 
-func ciStatusReportStep(statusAPIBase, name, condition, state, description string) string {
+func ciStatusReportStep(statusAPIBase, name, condition, state, description string, continueOnError bool) string {
 	var b strings.Builder
 	b.WriteString("      - name: " + name + "\n")
-	b.WriteString("        if: " + condition + "\n")
+	if condition != "" {
+		b.WriteString("        if: " + condition + "\n")
+	}
+	if continueOnError {
+		b.WriteString("        continue-on-error: true\n")
+	}
 	b.WriteString("        run: |\n")
 	b.WriteString("          case \"$FURL_SNAPSHOT\" in\n")
 	b.WriteString("            \"\"|*[!A-Za-z0-9._-]*|*..*)\n")
@@ -793,6 +1052,9 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	for _, t := range []string{"furl.pull_request", "furl.push", "furl.test"} {
 		b.WriteString("      - " + t + "\n")
 	}
+	b.WriteString("\nconcurrency:\n")
+	b.WriteString("  group: furl-ci-${{ github.event.client_payload.branch || github.event.client_payload.base_branch || 'main' }}\n")
+	b.WriteString("  cancel-in-progress: true\n")
 	b.WriteString("\njobs:\n")
 	b.WriteString("  ci:\n")
 	b.WriteString("    runs-on: " + strconv.Quote(runnerLabel) + "\n")
@@ -802,6 +1064,7 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	b.WriteString("      FURL_BASE_BRANCH: ${{ github.event.client_payload.base_branch }}\n")
 	b.WriteString("      FURL_SNAPSHOT: ${{ github.event.client_payload.snapshot }}\n")
 	b.WriteString("    steps:\n")
+	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI pending", "", "pending", "GitHub Actions CI running", true))
 	b.WriteString("      - name: Install furl\n")
 	b.WriteString("        run: |\n")
 	b.WriteString("          curl -fsSL https://furl.sh/install.sh | sh\n")
@@ -829,8 +1092,8 @@ func buildFurlCIWorkflow(hubRepoURL, runnerLabel, command, viewName string) stri
 	} else {
 		b.WriteString(indentWorkflowBlock(command, "          "))
 	}
-	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI success", "success()", "success", "GitHub Actions CI passed"))
-	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI failure", "failure()", "failure", "GitHub Actions CI failed"))
+	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI success", "success()", "success", "GitHub Actions CI passed", false))
+	b.WriteString(ciStatusReportStep(statusAPIBase, "Report CI failure", "failure()", "failure", "GitHub Actions CI failed", false))
 	return b.String()
 }
 
@@ -856,7 +1119,7 @@ func buildFurlMirrorWorkflow(hubRepoURL, branch, runnerLabel string) string {
 	b.WriteString("          FURL_HUB_TOKEN: ${{ secrets.FURL_HUB_TOKEN }}\n")
 	b.WriteString("        run: |\n")
 	b.WriteString("          furl init " + shellQuoteArg(hubRepoURL) + "\n")
-	b.WriteString("          furl import git --incremental -b " + shellQuoteArg(branch) + " --resolve-lfs .\n")
+	b.WriteString("          furl import git --incremental --no-checkout -b " + shellQuoteArg(branch) + " --resolve-lfs .\n")
 	b.WriteString("          furl push\n")
 	return b.String()
 }
