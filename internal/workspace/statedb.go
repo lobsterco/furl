@@ -320,9 +320,30 @@ func (d *DB) KnownChunks() (map[string]struct{}, error) {
 	return out, rows.Err()
 }
 
+// DeleteChunkLocation evicts one cached chunk location so a subsequent remote
+// index sync can re-index it from a newer pack index.
+func (d *DB) DeleteChunkLocation(hash string) error {
+	_, err := d.sql.Exec(`DELETE FROM pack_index WHERE chunk_hash = ?`, hash)
+	return err
+}
+
 // PutChunkLocation records a chunk location.
 func (d *DB) PutChunkLocation(hash string, l chunk.Location, source string) error {
 	_, err := d.sql.Exec(packIndexInsert, hash, l.PackHash, l.Offset, l.StoredLen, l.RawLen, l.Compression, source)
+	return err
+}
+
+const packIndexUpsert = `
+INSERT INTO pack_index (chunk_hash, pack_hash, offset, stored_len, raw_len, compression, source)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(chunk_hash) DO UPDATE SET
+  pack_hash=excluded.pack_hash, offset=excluded.offset, stored_len=excluded.stored_len,
+  raw_len=excluded.raw_len, compression=excluded.compression, source=excluded.source`
+
+// UpsertChunkLocation records or replaces a chunk location so callers can
+// repair a stale pack_index row after recovering a chunk from a live pack.
+func (d *DB) UpsertChunkLocation(hash string, l chunk.Location, source string) error {
+	_, err := d.sql.Exec(packIndexUpsert, hash, l.PackHash, l.Offset, l.StoredLen, l.RawLen, l.Compression, source)
 	return err
 }
 

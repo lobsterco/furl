@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/internal/hub/db"
@@ -91,6 +92,10 @@ type Server struct {
 	objCache      *byteLRU
 	compareCache  *compareLRU
 	metaCache     *repoMetaLRU
+
+	backfillSem      chan struct{}
+	backfillInFlight sync.Map
+	backfillWG       sync.WaitGroup
 
 	loginIPLimiter      *rateLimiter
 	loginIDLimiter      *rateLimiter
@@ -355,6 +360,7 @@ func New(cfg Config) (*Server, error) {
 		objCache:            newByteLRU(hubObjCacheMaxBytes, hubObjCacheMaxItems),
 		compareCache:        newCompareLRU(hubCompareCacheMaxItems, hubCompareCacheMaxBytes),
 		metaCache:           newRepoMetaLRU(hubMetaCacheMaxItems),
+		backfillSem:         make(chan struct{}, 8),
 		loginIPLimiter:      newRateLimiter(15, time.Minute),
 		loginIDLimiter:      newRateLimiter(10, time.Minute),
 		registerIPLimiter:   newRateLimiter(10, time.Minute),
@@ -363,6 +369,47 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.routes()
 	return s, nil
+}
+
+// enqueueBackfill schedules a bounded, best-effort self-healing sidecar write
+// on managed repositories only. BYOBS repositories are strictly read-only and
+// never receive Hub writes. Concurrent requests for the same sidecar dedupe to
+// one in-flight job; when all backfill slots are busy the job is dropped.
+func (s *Server) enqueueBackfill(rp *db.Repo, key string, fn func(context.Context, store.Store)) {
+	if s == nil || rp == nil || rp.StorageMode != "managed" || s.managedStore == nil || fn == nil {
+		return
+	}
+	dedupeKey := rp.ID + "/" + key
+	if _, loaded := s.backfillInFlight.LoadOrStore(dedupeKey, struct{}{}); loaded {
+		return
+	}
+	select {
+	case s.backfillSem <- struct{}{}:
+	default:
+		s.backfillInFlight.Delete(dedupeKey)
+		return
+	}
+	s.backfillWG.Add(1)
+	go func() {
+		defer s.backfillWG.Done()
+		defer func() { <-s.backfillSem }()
+		defer s.backfillInFlight.Delete(dedupeKey)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rawStore, err := store.SubStore(s.managedStore, rp.StoragePrefix)
+		if err != nil {
+			return
+		}
+		fn(bgCtx, rawStore)
+	}()
+}
+
+// WaitBackfills blocks until every in-flight self-healing backfill completes.
+func (s *Server) WaitBackfills() {
+	if s == nil {
+		return
+	}
+	s.backfillWG.Wait()
 }
 
 // EnsureBootstrapAdmin creates the initial admin user when the users table is
@@ -1150,7 +1197,12 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if isRepoEncrypted(r.Context(), st) {
+	meta, err := s.getRepoMeta(r.Context(), st, rp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if meta.Encrypted {
 		starred := false
 		if u != nil {
 			starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
@@ -1176,13 +1228,17 @@ func (s *Server) handleRepoBlob(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	entry, snapHash, err := findEntryAtRef(r.Context(), st, ref, filePath)
+	entry, snapHash, manifestHash, leafHash, err := s.findEntryAtRef(r.Context(), st, rp, meta, ref, filePath)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-
-	view := buildBlobView(r.Context(), st, *entry, filePath, s.cfg.EnableDuckDB)
+	locKeyHash := leafHash
+	if locKeyHash == "" {
+		locKeyHash = manifestHash
+	}
+	readSt := &repoReadStore{Store: st, s: s, rp: rp, locKeyHash: locKeyHash}
+	view := buildBlobView(r.Context(), readSt, *entry, filePath, s.cfg.EnableDuckDB)
 	starred := false
 	if u != nil {
 		starred, _ = s.db.IsStarred(r.Context(), u.ID, rp.ID)
@@ -1228,11 +1284,16 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if isRepoEncrypted(r.Context(), st) {
+	meta, err := s.getRepoMeta(r.Context(), st, rp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if meta.Encrypted {
 		http.Error(w, "repository is client-side encrypted; Hub cannot decrypt blobs — use `furl clone` or `furl fetch` locally", http.StatusForbidden)
 		return
 	}
-	entry, _, err := findEntryAtRef(r.Context(), st, ref, filePath)
+	entry, _, manifestHash, leafHash, err := s.findEntryAtRef(r.Context(), st, rp, meta, ref, filePath)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -1242,7 +1303,11 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file exceeds direct browser download limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
 		return
 	}
-	locs, err := prepareEntryChunks(r.Context(), st, *entry)
+	locKeyHash := leafHash
+	if locKeyHash == "" {
+		locKeyHash = manifestHash
+	}
+	locs, err := s.prepareEntryChunks(r.Context(), st, rp, locKeyHash, *entry)
 	if err != nil {
 		http.Error(w, "could not locate file chunks", http.StatusInternalServerError)
 		return
@@ -1269,7 +1334,7 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 
 	if actualSize <= maxRangeBuffer {
 		bw := &boundedBuffer{limit: maxRangeBuffer}
-		if err := streamEntryBytes(r.Context(), st, *entry, locs, bw); err != nil {
+		if err := s.streamEntryBytes(r.Context(), st, *entry, locs, bw); err != nil {
 			log.Printf("hub: read raw %s: %v", filePath, err)
 			if errors.Is(err, errBufferLimitExceeded) {
 				http.Error(w, "file exceeds direct browser preview limit; use `furl fetch "+filePath+"`", http.StatusRequestEntityTooLarge)
@@ -1317,7 +1382,7 @@ func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", contentType)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(actualSize, 10))
-	if err := streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
+	if err := s.streamEntryBytes(r.Context(), st, *entry, locs, w); err != nil {
 		log.Printf("hub: stream raw %s: %v", filePath, err)
 	}
 }
@@ -1367,7 +1432,7 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 				snapHash = tg.Snapshot
 			}
 			if snapHash != "" && !meta.Encrypted {
-				commits, _, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
+				commits, _, _ = readRepoLog(r.Context(), s, st, s.db, rp, snapHash, 50, tagsBySnap)
 			}
 		}
 	}

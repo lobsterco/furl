@@ -16,6 +16,7 @@ import (
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // Manifest layout constants.
@@ -539,15 +540,72 @@ func EntriesSealed(ctx context.Context, st store.Store, m *Manifest, cipher *fur
 	if len(m.Pages) == 0 {
 		return m.Entries, nil
 	}
-	var out []Entry
-	for _, p := range m.Pages {
-		leaf, err := LoadSealed(ctx, st, p.Hash, cipher)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, leaf.Entries...)
+	pageEntries := make([][]Entry, len(m.Pages))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, p := range m.Pages {
+		i, p := i, p
+		g.Go(func() error {
+			leaf, err := LoadSealed(gctx, st, p.Hash, cipher)
+			if err != nil {
+				return err
+			}
+			pageEntries[i] = leaf.Entries
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	total := 0
+	for _, pe := range pageEntries {
+		total += len(pe)
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	out := make([]Entry, 0, total)
+	for _, pe := range pageEntries {
+		out = append(out, pe...)
 	}
 	return out, nil
+}
+
+// FindEntry returns the tracked entry for filePath along with the hash of the
+// leaf page that holds it (empty when the manifest is inlined).
+func FindEntry(ctx context.Context, st store.Store, m *Manifest, filePath string) (*Entry, string, error) {
+	return FindEntrySealed(ctx, st, m, filePath, nil)
+}
+
+// FindEntrySealed locates a single path, loading at most one leaf page and
+// decrypting with cipher when non-nil.
+func FindEntrySealed(ctx context.Context, st store.Store, m *Manifest, filePath string, cipher *furlcrypto.Cipher) (*Entry, string, error) {
+	if len(m.Pages) == 0 {
+		i := sort.Search(len(m.Entries), func(i int) bool { return m.Entries[i].Path >= filePath })
+		if i < len(m.Entries) && m.Entries[i].Path == filePath {
+			e := m.Entries[i]
+			return &e, "", nil
+		}
+		return nil, "", store.ErrNotFound
+	}
+	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].FirstPath > filePath }) - 1
+	if idx < 0 || idx >= len(m.Pages) {
+		return nil, "", store.ErrNotFound
+	}
+	page := m.Pages[idx]
+	if filePath < page.FirstPath || filePath > page.LastPath {
+		return nil, "", store.ErrNotFound
+	}
+	leaf, err := LoadSealed(ctx, st, page.Hash, cipher)
+	if err != nil {
+		return nil, page.Hash, err
+	}
+	i := sort.Search(len(leaf.Entries), func(i int) bool { return leaf.Entries[i].Path >= filePath })
+	if i < len(leaf.Entries) && leaf.Entries[i].Path == filePath {
+		e := leaf.Entries[i]
+		return &e, page.Hash, nil
+	}
+	return nil, page.Hash, store.ErrNotFound
 }
 
 // WalkPrefix returns the entries whose path begins with prefix.
@@ -566,20 +624,42 @@ func WalkPrefixSealed(ctx context.Context, st store.Store, m *Manifest, prefix s
 		}
 		return out, nil
 	}
-	var out []Entry
+	var matching []PageRef
 	for _, p := range m.Pages {
 		if p.LastPath < prefix || (prefix != "" && p.FirstPath > prefix+"\xff") {
 			continue
 		}
-		leaf, err := LoadSealed(ctx, st, p.Hash, cipher)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range leaf.Entries {
-			if strings.HasPrefix(e.Path, prefix) {
-				out = append(out, e)
+		matching = append(matching, p)
+	}
+	if len(matching) == 0 {
+		return nil, nil
+	}
+	pageEntries := make([][]Entry, len(matching))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, p := range matching {
+		i, p := i, p
+		g.Go(func() error {
+			leaf, err := LoadSealed(gctx, st, p.Hash, cipher)
+			if err != nil {
+				return err
 			}
-		}
+			var filtered []Entry
+			for _, e := range leaf.Entries {
+				if strings.HasPrefix(e.Path, prefix) {
+					filtered = append(filtered, e)
+				}
+			}
+			pageEntries[i] = filtered
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	var out []Entry
+	for _, pe := range pageEntries {
+		out = append(out, pe...)
 	}
 	return out, nil
 }

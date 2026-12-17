@@ -39,7 +39,10 @@ func isRepoMetaKey(key string) bool {
 func isImmutableStoreKey(key string) bool {
 	return strings.HasPrefix(key, "snapshots/") ||
 		strings.HasPrefix(key, "manifests/") ||
-		strings.HasPrefix(key, "indexes/")
+		strings.HasPrefix(key, "indexes/") ||
+		strings.HasPrefix(key, "dirs/") ||
+		strings.HasPrefix(key, "locs/") ||
+		strings.HasPrefix(key, "ancestors/")
 }
 
 // --- Bounded Byte LRU for Immutable Store Objects ---

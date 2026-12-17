@@ -225,6 +225,9 @@ func isImmutableKey(key string) bool {
 		strings.HasPrefix(key, "indexes/") ||
 		strings.HasPrefix(key, "manifests/") ||
 		strings.HasPrefix(key, "snapshots/") ||
+		strings.HasPrefix(key, "dirs/") ||
+		strings.HasPrefix(key, "locs/") ||
+		strings.HasPrefix(key, "ancestors/") ||
 		strings.HasPrefix(key, "keys/") ||
 		strings.HasPrefix(key, "events/") ||
 		strings.HasPrefix(key, ".furl-probe-")
@@ -883,6 +886,13 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reject ref payloads whose manifest hash does not match the snapshot it
+	// points at before any CAS or branch protection check can be bypassed.
+	if verr := validateRefManifest(r.Context(), st, body); verr != nil {
+		writeJSONError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+
 	// Enforce branch protection rules on refs/branches/<branch> (fail-closed).
 	if strings.HasPrefix(refPath, "branches/") {
 		branch := strings.TrimPrefix(refPath, "branches/")
@@ -924,6 +934,27 @@ func (s *Server) handleAPIPutRef(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"etag": newETag})
 }
 
+// validateRefManifest rejects ref payloads whose declared manifest hash does
+// not match the manifest recorded by the referenced snapshot. Encrypted repos
+// are exempt because Hub cannot read encrypted snapshots.
+func validateRefManifest(ctx context.Context, st store.Store, body []byte) error {
+	var ref manifest.Ref
+	if err := json.Unmarshal(body, &ref); err != nil {
+		return nil
+	}
+	if strings.TrimSpace(ref.Manifest) == "" {
+		return nil
+	}
+	if isRepoEncrypted(ctx, st) {
+		return nil
+	}
+	snap, err := manifest.ReadSnapshot(ctx, st, ref.Snapshot)
+	if err != nil || ref.Manifest != snap.Manifest {
+		return fmt.Errorf("ref manifest does not match snapshot manifest")
+	}
+	return nil
+}
+
 // enforceBranchProtection validates branch_rules fail-closed before ref CAS.
 // Boundary contract (docs/07-hub-and-store-boundary.md): always reuse
 // pkg/manifest helpers (ReadRef, IsAncestor, ReadSnapshot) rather than
@@ -947,6 +978,9 @@ func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st st
 	var incoming manifest.Ref
 	if err := json.Unmarshal(newRefBody, &incoming); err != nil || strings.TrimSpace(incoming.Snapshot) == "" {
 		return http.StatusBadRequest, fmt.Errorf("branch %q is protected: ref payload must be valid JSON with a non-empty snapshot", branch)
+	}
+	if err := validateRefManifest(ctx, st, newRefBody); err != nil {
+		return http.StatusBadRequest, err
 	}
 
 	// Fail closed on any storage read error other than ErrNotFound.
