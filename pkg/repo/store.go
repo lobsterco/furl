@@ -108,17 +108,41 @@ func (l *layered) Delete(ctx context.Context, key string) error {
 	return l.local.Delete(ctx, key)
 }
 
-// PrefetchGetURLs forwards batch GET presigning to the remote store when it
-// supports GetPrefetcher.
+// PrefetchGetURLs forwards batch GET presigning to the remote store ONLY for
+// keys absent from l.local, preserving zero-network/offline local reads.
 func (l *layered) PrefetchGetURLs(ctx context.Context, keys []string) error {
-	if l.remote == nil {
+	if l.remote == nil || len(keys) == 0 {
 		return nil
 	}
 	pf := store.AsGetPrefetcher(l.remote)
 	if pf == nil {
 		return nil
 	}
-	return pf.PrefetchGetURLs(ctx, keys)
+	type localHaser interface {
+		Has(key string) bool
+	}
+	haser, _ := l.local.(localHaser)
+	missing := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if l.local != nil {
+			if haser != nil {
+				if haser.Has(key) {
+					continue
+				}
+			} else {
+				rc, _, err := l.local.Get(ctx, key)
+				if err == nil {
+					_ = rc.Close()
+					continue
+				}
+			}
+		}
+		missing = append(missing, key)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return pf.PrefetchGetURLs(ctx, missing)
 }
 
 // copyPrefix copies every object under prefix from src to dst, skipping

@@ -395,6 +395,9 @@ func (h *Hub) PrefetchGetURLs(ctx context.Context, keys []string) error {
 	if len(pending) == 0 {
 		return nil
 	}
+	if len(pending) > maxGetURLCacheEntries {
+		pending = pending[:maxGetURLCacheEntries]
+	}
 	for start := 0; start < len(pending); start += signBatchMaxKeys {
 		end := start + signBatchMaxKeys
 		if end > len(pending) {

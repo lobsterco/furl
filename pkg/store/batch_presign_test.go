@@ -234,6 +234,24 @@ func TestHubPrefetchGetURLsAndGetRangeReuse(t *testing.T) {
 	if got := signGetCalls.Load(); got != 1 {
 		t.Fatalf("sign-get calls after cached 403 retry = %d, want 1", got)
 	}
+
+	// Same 403 eviction + single re-sign retry path on GetRange.
+	failNextBlob.Store(true)
+	rr, err := h.GetRange(ctx, key, 6, 5)
+	if err != nil {
+		t.Fatalf("GetRange after 403 on cached URL: %v", err)
+	}
+	gotRange, rerr := io.ReadAll(rr)
+	_ = rr.Close()
+	if rerr != nil {
+		t.Fatalf("read retried GetRange body: %v", rerr)
+	}
+	if string(gotRange) != string(payload[6:11]) {
+		t.Fatalf("retried GetRange = %q, want %q", gotRange, payload[6:11])
+	}
+	if got := signGetCalls.Load(); got != 2 {
+		t.Fatalf("sign-get calls after GetRange 403 retry = %d, want 2", got)
+	}
 	if got := signBatchCalls.Load(); got != 1 {
 		t.Fatalf("sign-batch calls = %d, want still 1", got)
 	}

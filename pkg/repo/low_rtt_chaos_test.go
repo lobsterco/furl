@@ -878,6 +878,44 @@ func TestSyncIndexesFromRunsInParallelAndPrefetchesGetURLs(t *testing.T) {
 	}
 }
 
+func TestLayeredPrefetchGetURLsSkipsLocalKeys(t *testing.T) {
+	ctx := context.Background()
+	local, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteBase, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.PutIfAbsent(ctx, "manifests/local-a.zst", bytes.NewReader([]byte("a"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.PutIfAbsent(ctx, "manifests/local-b.zst", bytes.NewReader([]byte("b"))); err != nil {
+		t.Fatal(err)
+	}
+
+	remote := &getPrefetchCountingStore{Store: remoteBase}
+	ly := &layered{local: local, remote: remote}
+
+	// All keys present locally -> 0 remote PrefetchGetURLs calls (offline-safe).
+	if err := ly.PrefetchGetURLs(ctx, []string{"manifests/local-a.zst", "manifests/local-b.zst"}); err != nil {
+		t.Fatalf("PrefetchGetURLs all-local: %v", err)
+	}
+	if got := remote.prefetchedKeys(); len(got) != 0 {
+		t.Fatalf("all-local PrefetchGetURLs forwarded %v to remote, want 0 calls", got)
+	}
+
+	// Mixed local + remote keys -> only missing keys forwarded to remote.
+	if err := ly.PrefetchGetURLs(ctx, []string{"manifests/local-a.zst", "manifests/remote-c.zst", "packs/remote-d.pack"}); err != nil {
+		t.Fatalf("PrefetchGetURLs partial-local: %v", err)
+	}
+	got := remote.prefetchedKeys()
+	if len(got) != 1 || len(got[0]) != 2 || got[0][0] != "manifests/remote-c.zst" || got[0][1] != "packs/remote-d.pack" {
+		t.Fatalf("partial-local forwarded %v, want [[manifests/remote-c.zst packs/remote-d.pack]]", got)
+	}
+}
+
 func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
 	ctx := context.Background()
 
