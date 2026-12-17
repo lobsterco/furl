@@ -88,7 +88,7 @@ func TestPRChecksPanelAndCollapsibleMetadataDisclosure(t *testing.T) {
 		t.Fatalf("GET PR #1 = %d, want 200", resp.StatusCode)
 	}
 	for _, want := range []string{
-		`class="pr-checks-panel pr-checks-failure" open`,
+		`<details class="pr-checks-panel pr-checks-failure">`,
 		`Some checks failed`,
 		`1 failing · 1 in progress · 1 passing`,
 		`github-actions`,
@@ -109,6 +109,16 @@ func TestPRChecksPanelAndCollapsibleMetadataDisclosure(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("GET PR #1 missing %q", want)
 		}
+	}
+	if strings.Contains(body, `class="pr-checks-panel pr-checks-failure" open`) {
+		t.Fatal("GET PR #1 should default the checks panel to closed")
+	}
+	// Failing checks should appear before pending checks, which appear before passing checks.
+	failIdx := strings.Index(body, `ci/unsafe-url`)
+	pendIdx := strings.Index(body, `buildkite/deploy`)
+	passIdx := strings.Index(body, `github-actions`)
+	if !(failIdx > 0 && pendIdx > failIdx && passIdx > pendIdx) {
+		t.Fatalf("expected failure (%d) < pending (%d) < success (%d) ordering in checks list", failIdx, pendIdx, passIdx)
 	}
 	if strings.Contains(body, "pr-meta-drawer") {
 		t.Fatal("GET PR #1 still renders obsolete pr-meta-drawer")

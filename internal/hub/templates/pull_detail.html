@@ -141,7 +141,7 @@
   {{end}}
 
   {{if .HeadStatuses}}
-    <details class="pr-checks-panel pr-checks-{{.CheckSummary.OverallState}}"{{if .CheckSummary.DefaultOpen}} open{{end}}>
+    <details class="pr-checks-panel pr-checks-{{.CheckSummary.OverallState}}">
       <summary class="pr-checks-summary">
         <span class="pr-checks-summary-left">
           <span class="pr-check-icon pr-check-icon-{{.CheckSummary.OverallState}}" aria-hidden="true">
