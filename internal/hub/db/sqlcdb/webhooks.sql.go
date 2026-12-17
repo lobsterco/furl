@@ -10,6 +10,51 @@ import (
 	"time"
 )
 
+const claimSlackOAuthFlow = `-- name: ClaimSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'completing', state_hash = ''
+WHERE id = $1 AND status = 'pending' AND state_hash = $2 AND expires_at > now()
+`
+
+type ClaimSlackOAuthFlowParams struct {
+	ID        string `json:"id"`
+	StateHash string `json:"state_hash"`
+}
+
+func (q *Queries) ClaimSlackOAuthFlow(ctx context.Context, arg ClaimSlackOAuthFlowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimSlackOAuthFlow, arg.ID, arg.StateHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const completeSlackOAuthFlow = `-- name: CompleteSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'completed', integration_id = $2, channel_name = $3, team_name = $4, error_text = ''
+WHERE id = $1 AND status = 'completing'
+`
+
+type CompleteSlackOAuthFlowParams struct {
+	ID            string `json:"id"`
+	IntegrationID string `json:"integration_id"`
+	ChannelName   string `json:"channel_name"`
+	TeamName      string `json:"team_name"`
+}
+
+func (q *Queries) CompleteSlackOAuthFlow(ctx context.Context, arg CompleteSlackOAuthFlowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeSlackOAuthFlow,
+		arg.ID,
+		arg.IntegrationID,
+		arg.ChannelName,
+		arg.TeamName,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteRepoIntegration = `-- name: DeleteRepoIntegration :execrows
 DELETE FROM repo_integrations WHERE repo_id = $1 AND id = $2
 `
@@ -34,6 +79,25 @@ DELETE FROM repo_linear_integrations WHERE repo_id = $1
 func (q *Queries) DeleteRepoLinearIntegration(ctx context.Context, repoID string) error {
 	_, err := q.db.Exec(ctx, deleteRepoLinearIntegration, repoID)
 	return err
+}
+
+const failSlackOAuthFlow = `-- name: FailSlackOAuthFlow :execrows
+UPDATE slack_oauth_flows
+SET status = 'failed', error_text = $2, state_hash = ''
+WHERE id = $1 AND status IN ('pending', 'completing')
+`
+
+type FailSlackOAuthFlowParams struct {
+	ID        string `json:"id"`
+	ErrorText string `json:"error_text"`
+}
+
+func (q *Queries) FailSlackOAuthFlow(ctx context.Context, arg FailSlackOAuthFlowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failSlackOAuthFlow, arg.ID, arg.ErrorText)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getRepoIntegration = `-- name: GetRepoIntegration :one
@@ -90,6 +154,37 @@ func (q *Queries) GetRepoLinearIntegration(ctx context.Context, repoID string) (
 		&i.LastSyncAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getSlackOAuthFlow = `-- name: GetSlackOAuthFlow :one
+SELECT id, repo_id, user_id, mode, name, events, branch_filter, send_test, state_hash,
+       status, integration_id, channel_name, team_name, error_text, expires_at, created_at
+FROM slack_oauth_flows
+WHERE id = $1
+`
+
+func (q *Queries) GetSlackOAuthFlow(ctx context.Context, id string) (SlackOauthFlow, error) {
+	row := q.db.QueryRow(ctx, getSlackOAuthFlow, id)
+	var i SlackOauthFlow
+	err := row.Scan(
+		&i.ID,
+		&i.RepoID,
+		&i.UserID,
+		&i.Mode,
+		&i.Name,
+		&i.Events,
+		&i.BranchFilter,
+		&i.SendTest,
+		&i.StateHash,
+		&i.Status,
+		&i.IntegrationID,
+		&i.ChannelName,
+		&i.TeamName,
+		&i.ErrorText,
+		&i.ExpiresAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -179,6 +274,45 @@ func (q *Queries) InsertRepoIntegration(ctx context.Context, arg InsertRepoInteg
 	var i InsertRepoIntegrationRow
 	err := row.Scan(&i.CreatedAt, &i.UpdatedAt)
 	return i, err
+}
+
+const insertSlackOAuthFlow = `-- name: InsertSlackOAuthFlow :one
+INSERT INTO slack_oauth_flows (
+    id, repo_id, user_id, mode, name, events, branch_filter, send_test, state_hash, expires_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING created_at
+`
+
+type InsertSlackOAuthFlowParams struct {
+	ID           string    `json:"id"`
+	RepoID       string    `json:"repo_id"`
+	UserID       string    `json:"user_id"`
+	Mode         string    `json:"mode"`
+	Name         string    `json:"name"`
+	Events       []string  `json:"events"`
+	BranchFilter string    `json:"branch_filter"`
+	SendTest     bool      `json:"send_test"`
+	StateHash    string    `json:"state_hash"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+func (q *Queries) InsertSlackOAuthFlow(ctx context.Context, arg InsertSlackOAuthFlowParams) (time.Time, error) {
+	row := q.db.QueryRow(ctx, insertSlackOAuthFlow,
+		arg.ID,
+		arg.RepoID,
+		arg.UserID,
+		arg.Mode,
+		arg.Name,
+		arg.Events,
+		arg.BranchFilter,
+		arg.SendTest,
+		arg.StateHash,
+		arg.ExpiresAt,
+	)
+	var created_at time.Time
+	err := row.Scan(&created_at)
+	return created_at, err
 }
 
 const insertWebhookDelivery = `-- name: InsertWebhookDelivery :one
@@ -322,6 +456,25 @@ func (q *Queries) ListWebhookDeliveries(ctx context.Context, arg ListWebhookDeli
 		return nil, err
 	}
 	return items, nil
+}
+
+const setSlackOAuthFlowState = `-- name: SetSlackOAuthFlowState :execrows
+UPDATE slack_oauth_flows
+SET state_hash = $2
+WHERE id = $1 AND status = 'pending' AND expires_at > now()
+`
+
+type SetSlackOAuthFlowStateParams struct {
+	ID        string `json:"id"`
+	StateHash string `json:"state_hash"`
+}
+
+func (q *Queries) SetSlackOAuthFlowState(ctx context.Context, arg SetSlackOAuthFlowStateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setSlackOAuthFlowState, arg.ID, arg.StateHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const toggleRepoIntegration = `-- name: ToggleRepoIntegration :execrows

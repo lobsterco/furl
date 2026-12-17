@@ -754,8 +754,9 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"hub slack": {
 		Synopsis: "furl hub slack <setup|ls|test|rm> [args...]",
-		Summary:  "Configure, list, test, or remove Slack Block Kit incoming webhook notifications for a furl Hub repository.",
+		Summary:  "Configure, list, test, or remove Slack Block Kit notifications for a furl Hub repository. Omit --url on setup to launch the 1-click Slack channel picker in your browser.",
 		Examples: []string{
+			"furl hub slack setup --repo owner/repo",
 			"furl hub slack setup --repo owner/repo --url https://hooks.slack.com/services/... --name \"#eng-alerts\"",
 			"furl hub slack ls --repo owner/repo",
 			"furl hub slack test <integration-id>",

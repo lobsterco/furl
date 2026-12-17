@@ -344,6 +344,25 @@ type RepoLinearIntegration struct {
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
+type SlackOAuthFlow struct {
+	ID            string
+	RepoID        string
+	UserID        string
+	Mode          string // "web" | "cli"
+	Name          string
+	Events        []string
+	BranchFilter  string
+	SendTest      bool
+	StateHash     string
+	Status        string // "pending" | "completing" | "completed" | "failed"
+	IntegrationID string
+	ChannelName   string
+	TeamName      string
+	ErrorText     string
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
+}
+
 // IsInline reports whether this comment is anchored to a file/selection in the diff.
 func (c PRComment) IsInline() bool {
 	return c.FilePath != ""

@@ -265,9 +265,15 @@
       {{end}}
 
       <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+        {{if .SlackOAuthEnabled}}
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/slack/connect" class="btn btn-primary btn-sm" hx-boost="false">Add to Slack →</a>
+            <span class="muted" style="font-size:11.5px;">Pick a channel in Slack (<code>incoming-webhook</code> scope only).</span>
+          </div>
+        {{end}}
         <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://hooks.slack.com/services/...</div>
-          <button type="button" class="btn btn-sm" data-copy="furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://hooks.slack.com/services/...">Copy</button>
+          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}}{{if not .SlackOAuthEnabled}} --url https://hooks.slack.com/services/...{{end}}</div>
+          <button type="button" class="btn btn-sm" data-copy="furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}}{{if not .SlackOAuthEnabled}} --url https://hooks.slack.com/services/...{{end}}">Copy</button>
         </div>
         <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub webhook setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://...</div>

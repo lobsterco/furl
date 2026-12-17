@@ -1491,6 +1491,95 @@ func (s *Store) DeleteRepoLinearIntegration(ctx context.Context, repoID string) 
 	return s.q().DeleteRepoLinearIntegration(ctx, repoID)
 }
 
+func (s *Store) CreateSlackOAuthFlow(ctx context.Context, f SlackOAuthFlow) (*SlackOAuthFlow, error) {
+	if f.ID == "" {
+		f.ID = NewID("sof")
+	}
+	if f.Mode == "" {
+		f.Mode = "web"
+	}
+	if len(f.Events) == 0 {
+		f.Events = []string{"push", "pull_request", "pull_request_comment", "commit_status"}
+	}
+	createdAt, err := s.q().InsertSlackOAuthFlow(ctx, sqlcdb.InsertSlackOAuthFlowParams{
+		ID:           f.ID,
+		RepoID:       f.RepoID,
+		UserID:       f.UserID,
+		Mode:         f.Mode,
+		Name:         f.Name,
+		Events:       f.Events,
+		BranchFilter: f.BranchFilter,
+		SendTest:     f.SendTest,
+		StateHash:    f.StateHash,
+		ExpiresAt:    f.ExpiresAt,
+	})
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	f.Status = "pending"
+	f.CreatedAt = createdAt
+	return &f, nil
+}
+
+func (s *Store) GetSlackOAuthFlow(ctx context.Context, id string) (*SlackOAuthFlow, error) {
+	row, err := s.q().GetSlackOAuthFlow(ctx, id)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return &SlackOAuthFlow{
+		ID:            row.ID,
+		RepoID:        row.RepoID,
+		UserID:        row.UserID,
+		Mode:          row.Mode,
+		Name:          row.Name,
+		Events:        row.Events,
+		BranchFilter:  row.BranchFilter,
+		SendTest:      row.SendTest,
+		StateHash:     row.StateHash,
+		Status:        row.Status,
+		IntegrationID: row.IntegrationID,
+		ChannelName:   row.ChannelName,
+		TeamName:      row.TeamName,
+		ErrorText:     row.ErrorText,
+		ExpiresAt:     row.ExpiresAt,
+		CreatedAt:     row.CreatedAt,
+	}, nil
+}
+
+func (s *Store) SetSlackOAuthFlowState(ctx context.Context, id, stateHash string) (bool, error) {
+	n, err := s.q().SetSlackOAuthFlowState(ctx, sqlcdb.SetSlackOAuthFlowStateParams{
+		ID:        id,
+		StateHash: stateHash,
+	})
+	return n > 0, mapPGError(err)
+}
+
+func (s *Store) ClaimSlackOAuthFlow(ctx context.Context, id, stateHash string) (bool, error) {
+	n, err := s.q().ClaimSlackOAuthFlow(ctx, sqlcdb.ClaimSlackOAuthFlowParams{
+		ID:        id,
+		StateHash: stateHash,
+	})
+	return n > 0, mapPGError(err)
+}
+
+func (s *Store) CompleteSlackOAuthFlow(ctx context.Context, id, integrationID, channelName, teamName string) (bool, error) {
+	n, err := s.q().CompleteSlackOAuthFlow(ctx, sqlcdb.CompleteSlackOAuthFlowParams{
+		ID:            id,
+		IntegrationID: integrationID,
+		ChannelName:   channelName,
+		TeamName:      teamName,
+	})
+	return n > 0, mapPGError(err)
+}
+
+func (s *Store) FailSlackOAuthFlow(ctx context.Context, id, errText string) error {
+	_, err := s.q().FailSlackOAuthFlow(ctx, sqlcdb.FailSlackOAuthFlowParams{
+		ID:        id,
+		ErrorText: errText,
+	})
+	return mapPGError(err)
+}
+
 // ListOpenPullRequestsByHeadSnapshot returns open pull requests whose current
 // head snapshot matches snapshotHash (used to refresh Linear attachments when
 // commit statuses change).
