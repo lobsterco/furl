@@ -1539,6 +1539,52 @@ a.pr-file-link:hover { background: var(--bg); }
 .stack-parent-pill {
   vertical-align: middle;
 }
+.commit-meta-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-medium);
+  background: var(--bg);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.commit-meta-icon-btn:hover {
+  border-color: var(--border);
+  color: var(--ink);
+  background: var(--surface-alt);
+}
+.commit-meta-dl {
+  margin: 0;
+  padding: 0;
+  font-size: 12.5px;
+}
+.commit-meta-kv {
+  display: grid;
+  grid-template-columns: minmax(110px, auto) minmax(0, 1fr);
+  gap: 6px 14px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border-soft);
+  align-items: baseline;
+}
+.commit-meta-kv:last-child { border-bottom: 0; }
+.commit-meta-kv dt {
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.commit-meta-kv dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .base-edit-form select,
 .base-edit-form .fselect-wrap { width: auto; min-width: 160px; max-width: 240px; }
 .base-edit-form .fselect-btn { padding: 4px 10px; font-size: 12.5px; }

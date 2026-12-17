@@ -132,7 +132,7 @@
 
     <section style="padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
       <h3 class="display" style="margin:0 0 8px;font-size:17px;">Slack &amp; Webhooks</h3>
-      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations" style="margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations" style="margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
         <div class="form-row">
           <label class="field-label" for="integ_kind">Type</label>
           <select id="integ_kind" name="kind">
@@ -211,11 +211,11 @@
     </div>
     <p class="muted" style="margin:0 0 12px;font-size:12px;">Run CI on GitHub Actions or Blacksmith runners triggered by Hub <code>repository_dispatch</code> events, and report commit statuses back to Hub. The CLI writes the workflow, stores the secret, and registers the integration automatically:</p>
     <div style="display:flex;flex-direction:column;gap:8px;">
-      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
         <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404</div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">Configure a GitHub Actions / Blacksmith CI workflow + <code>github_actions</code> integration for this repo.</div>
       </div>
-      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:#fff;">
+      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
         <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub mirror setup --github owner/repo</div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">Mirror pushes one-way from GitHub to Hub with <code>furl import git --incremental</code> and <code>furl push</code>.</div>
       </div>

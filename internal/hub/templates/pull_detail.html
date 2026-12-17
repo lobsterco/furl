@@ -284,7 +284,7 @@
                 <strong class="mono" style="color:var(--navy);">@{{.AuthorHandle}}</strong>
                 {{if .IsInline}}
                   <span>commented on</span>
-                  <a href="{{commentPermalink $.Repo $.PR .}}" data-jump-comment="{{.ID}}" onclick="return jumpToCommentInDiff(event, this)" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored comment in diff">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
+                  <a href="{{commentPermalink $.Repo $.PR .}}" hx-boost="false" data-jump-comment="{{.ID}}" onclick="return jumpToCommentInDiff(event, this)" class="pill pill-sky" style="font-size:11px;text-decoration:none;" title="Jump to anchored comment in diff">{{.FilePath}}{{if .AnchorLabel}} · {{.AnchorLabel}}{{end}}</a>
                   {{if and .SnapshotHash $.Compare (ne .SnapshotHash $.Compare.HeadSnapshot)}}
                     <span class="pill pill-yellow" style="font-size:10px;">pinned {{shortHash .SnapshotHash}}</span>
                   {{end}}
@@ -309,7 +309,7 @@
               <div id="cmt-view-{{.ID}}" class="md-body" style="font-size:14px;line-height:1.6;">{{autolinkHTML (renderMarkdown .Body) $.Linear}}</div>
             </div>
             {{if $canEditCmt}}
-              <form id="cmt-form-{{.ID}}" method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/edit" style="display:none;margin:0;" data-md-editor="cmt-{{.ID}}">
+              <form id="cmt-form-{{.ID}}" method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/pull/{{$.PR.Number}}/comments/{{.ID}}/edit" hx-swap="outerHTML" style="display:none;margin:0;" data-md-editor="cmt-{{.ID}}">
                 <div class="pr-composer">
                   <div class="pr-composer-head" style="background:var(--cream);">
                     <div class="md-tab-group">
@@ -335,7 +335,7 @@
 
     {{if .User}}
       <div class="card-flat pr-composer" data-md-editor="new-comment">
-        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;">
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" hx-swap="outerHTML" style="margin:0;">
           <input type="hidden" name="return_to" value="{{.CurrentPath}}" />
           <div class="pr-composer-head">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -562,7 +562,7 @@
                                 <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
                                 <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
                               {{end}}
-                              <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                              <a href="#comment-{{$c.ID}}" hx-boost="false" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                             </div>
                           </div>
                           <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
@@ -606,7 +606,7 @@
                                 <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
                                 <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
                               {{end}}
-                              <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                              <a href="#comment-{{$c.ID}}" hx-boost="false" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
                             </div>
                           </div>
                           <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
@@ -668,7 +668,7 @@
                   <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
                   <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
                 {{end}}
-                <a href="#comment-{{$c.ID}}" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
+                <a href="#comment-{{$c.ID}}" hx-boost="false" onclick="return jumpToConversationComment(event, '{{$c.ID}}')" style="text-decoration:underline;font-size:11.5px;">in conversation</a>
               </div>
             </div>
             <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
@@ -768,7 +768,7 @@
   <template id="inline-cmt-template">
     <tr class="diff-inline-composer-row"><td colspan="99" class="diff-inline-thread">
       <div class="card-flat pr-composer" data-md-editor="inline-active">
-        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;">
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" style="margin:0;" hx-boost="false">
           <input type="hidden" name="snapshot_hash" value="{{.ActiveDiffSnap}}" />
           <input type="hidden" name="file_path" value="" />
           <input type="hidden" name="anchor_kind" value="" />
@@ -1458,6 +1458,7 @@
 
     var convLink = document.createElement('a');
     convLink.href = convHref;
+    convLink.setAttribute('hx-boost', 'false');
     convLink.onclick = function(ev) { return jumpToConversationComment(ev, data.id || ''); };
     convLink.style.cssText = 'text-decoration:underline;font-size:11.5px;';
     convLink.textContent = 'in conversation';
@@ -1486,7 +1487,8 @@
 
     var form = document.createElement('form');
     form.className = 'inline-cmt-edit-form';
-    form.style.cssText = 'padding:10px 12px;background:#fff;';
+    form.setAttribute('hx-boost', 'false');
+    form.style.cssText = 'padding:10px 12px;background:var(--surface);';
 
     var ta = document.createElement('textarea');
     ta.name = 'body';
@@ -1581,15 +1583,74 @@
     ta.focus();
   }
 
+  function removeCommentFromUI(id) {
+    if (!id) return;
+    var convCard = document.getElementById('comment-' + id);
+    if (convCard) convCard.remove();
+    var removedInline = false;
+    var inlineCards = document.querySelectorAll('.inline-cmt-card[data-inline-cmt-id="' + id + '"]');
+    inlineCards.forEach(function(card) {
+      var threadCell = card.parentElement;
+      card.remove();
+      removedInline = true;
+      if (threadCell && !threadCell.querySelector('.inline-cmt-card')) {
+        if (threadCell.classList.contains('file-comments-wrap')) {
+          if (!threadCell.querySelector('.file-composer-slot')) threadCell.style.display = 'none';
+        } else {
+          var inlineRow = threadCell.closest('tr.diff-inline-row');
+          if (inlineRow) inlineRow.remove();
+        }
+      }
+    });
+    var cnt = document.getElementById('conversation-count');
+    if (cnt && (convCard || removedInline)) {
+      var cur = parseInt(cnt.textContent, 10) || 0;
+      cnt.textContent = String(Math.max(0, cur - 1));
+    }
+  }
+
   function confirmCommentFormDelete(ev, form) {
-    ev.preventDefault();
+    if (ev && ev.preventDefault) ev.preventDefault();
+    var card = form && form.closest ? form.closest('[id^="comment-"]') : null;
+    var id = card ? card.id.slice('comment-'.length) : '';
+    if (!id && form) {
+      var action = form.getAttribute('action') || '';
+      var m = /\/comments\/([^\/]+)\/delete/.exec(action);
+      if (m) id = decodeURIComponent(m[1]);
+    }
+    if (!id || !form) return false;
+    var delBtn = form.querySelector('button[type="submit"]');
     furlConfirm({
       title: 'Delete comment?',
       message: 'This comment will be permanently removed from the pull request.',
       confirmLabel: 'Delete comment',
       danger: true
     }).then(function(ok) {
-      if (ok) form.submit();
+      if (!ok) return;
+      if (delBtn) { delBtn.disabled = true; delBtn.textContent = 'Deleting…'; }
+      if (card) {
+        var oldErr = card.querySelector('.alert-err');
+        if (oldErr) oldErr.remove();
+      }
+      fetch(form.action, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' }
+      }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+          if (!resp.ok) throw new Error(data.error || ('Could not delete comment (HTTP ' + resp.status + ')'));
+          return data;
+        });
+      }).then(function() {
+        removeCommentFromUI(id);
+      }).catch(function(err) {
+        if (delBtn) { delBtn.disabled = false; delBtn.textContent = 'Delete'; }
+        var alertEl = document.createElement('div');
+        alertEl.className = 'alert alert-err';
+        alertEl.style.margin = '8px 12px';
+        alertEl.textContent = (err && err.message) ? err.message : 'Could not delete comment.';
+        if (card) card.appendChild(alertEl);
+      });
     });
     return false;
   }
@@ -1619,23 +1680,7 @@
           return data;
         });
       }).then(function() {
-        var threadCell = card.parentElement;
-        card.remove();
-        if (threadCell && !threadCell.querySelector('.inline-cmt-card')) {
-          if (threadCell.classList.contains('file-comments-wrap')) {
-            if (!threadCell.querySelector('.file-composer-slot')) threadCell.style.display = 'none';
-          } else {
-            var inlineRow = threadCell.closest('tr.diff-inline-row');
-            if (inlineRow) inlineRow.remove();
-          }
-        }
-        var convCard = document.getElementById('comment-' + id);
-        if (convCard) convCard.remove();
-        var cnt = document.getElementById('conversation-count');
-        if (cnt) {
-          var cur = parseInt(cnt.textContent, 10) || 0;
-          cnt.textContent = String(Math.max(0, cur - 1));
-        }
+        removeCommentFromUI(id);
       }).catch(function(err) {
         btn.disabled = false;
         btn.textContent = 'Delete';
@@ -1664,7 +1709,7 @@
     left.style.cssText = 'display:flex;align-items:center;flex-wrap:wrap;gap:6px;';
     var author = document.createElement('strong');
     author.className = 'mono';
-    author.style.color = 'var(--navy)';
+    author.style.color = 'var(--ink)';
     author.textContent = '@' + (data.author_handle || '');
     left.appendChild(author);
     if (data.file_path) {
@@ -1673,6 +1718,7 @@
       left.appendChild(sp);
       var fl = document.createElement('a');
       fl.href = '#' + (data.anchor_fragment || '');
+      fl.setAttribute('hx-boost', 'false');
       fl.dataset.jumpComment = data.id || '';
       fl.onclick = function(ev) { return jumpToCommentInDiff(ev, fl); };
       fl.className = 'pill pill-sky mono';
@@ -1684,6 +1730,34 @@
     ts.textContent = '· just now';
     left.appendChild(ts);
     hdr.appendChild(left);
+
+    if (data.can_edit) {
+      var actions = document.createElement('div');
+      actions.id = 'cmt-actions-' + data.id;
+      actions.style.cssText = 'display:flex;gap:6px;align-items:center;';
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-sm';
+      editBtn.style.cssText = 'padding:3px 9px;font-size:11.5px;';
+      editBtn.textContent = 'Edit';
+      editBtn.onclick = function() { toggleCommentEdit(data.id, true); };
+      actions.appendChild(editBtn);
+
+      var delForm = document.createElement('form');
+      delForm.method = 'POST';
+      delForm.action = PR_COMMENTS_URL + '/' + encodeURIComponent(data.id) + '/delete';
+      delForm.style.margin = '0';
+      delForm.setAttribute('hx-boost', 'false');
+      delForm.onsubmit = function(ev) { return confirmCommentFormDelete(ev, delForm); };
+      var delBtn = document.createElement('button');
+      delBtn.type = 'submit';
+      delBtn.className = 'btn btn-sm btn-del-subtle';
+      delBtn.style.cssText = 'padding:3px 9px;font-size:11.5px;';
+      delBtn.textContent = 'Delete';
+      delForm.appendChild(delBtn);
+      actions.appendChild(delForm);
+      hdr.appendChild(actions);
+    }
 
     var inner = document.createElement('div');
     inner.style.padding = '14px 16px';
@@ -1706,7 +1780,85 @@
 
     wrap.appendChild(hdr);
     wrap.appendChild(inner);
+
+    if (data.can_edit) {
+      var editForm = document.createElement('form');
+      editForm.id = 'cmt-form-' + data.id;
+      editForm.method = 'POST';
+      editForm.action = PR_COMMENTS_URL + '/' + encodeURIComponent(data.id) + '/edit';
+      editForm.style.display = 'none';
+      editForm.style.margin = '0';
+      editForm.setAttribute('data-md-editor', 'cmt-' + data.id);
+      editForm.setAttribute('hx-swap', 'outerHTML');
+
+      var composer = document.createElement('div');
+      composer.className = 'pr-composer';
+      var head = document.createElement('div');
+      head.className = 'pr-composer-head';
+      head.style.background = 'var(--cream)';
+      var tabs = document.createElement('div');
+      tabs.className = 'md-tab-group';
+      var writeBtn = document.createElement('button');
+      writeBtn.type = 'button';
+      writeBtn.className = 'md-tab-btn active';
+      writeBtn.setAttribute('data-md-tab', 'write');
+      writeBtn.textContent = 'Write';
+      writeBtn.onclick = function() { setMarkdownTab('cmt-' + data.id, false); };
+      var previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = 'md-tab-btn';
+      previewBtn.setAttribute('data-md-tab', 'preview');
+      previewBtn.textContent = 'Preview';
+      previewBtn.onclick = function() { setMarkdownTab('cmt-' + data.id, true); };
+      tabs.appendChild(writeBtn);
+      tabs.appendChild(previewBtn);
+      head.appendChild(tabs);
+      var hint = document.createElement('span');
+      hint.className = 'muted';
+      hint.style.fontSize = '11.5px';
+      hint.appendChild(document.createTextNode('Markdown & '));
+      var hintCode = document.createElement('code');
+      hintCode.textContent = '@mentions';
+      hint.appendChild(hintCode);
+      head.appendChild(hint);
+
+      var ta = document.createElement('textarea');
+      ta.name = 'body';
+      ta.rows = 4;
+      ta.className = 'mono';
+      ta.style.fontSize = '13px';
+      ta.required = true;
+      ta.value = data.body || '';
+
+      var pane = document.createElement('div');
+      pane.className = 'md-preview-pane md-body';
+
+      var foot = document.createElement('div');
+      foot.className = 'pr-composer-foot';
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn btn-sm';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = function() { toggleCommentEdit(data.id, false); };
+      var saveBtn = document.createElement('button');
+      saveBtn.type = 'submit';
+      saveBtn.className = 'btn btn-primary btn-sm';
+      saveBtn.textContent = 'Save changes';
+      foot.appendChild(cancelBtn);
+      foot.appendChild(saveBtn);
+
+      composer.appendChild(head);
+      composer.appendChild(ta);
+      composer.appendChild(pane);
+      composer.appendChild(foot);
+      editForm.appendChild(composer);
+      wrap.appendChild(editForm);
+    }
+
     list.appendChild(wrap);
+    if (window.htmx && typeof window.htmx.process === 'function') {
+      window.htmx.process(wrap);
+    }
 
     var cnt = document.getElementById('conversation-count');
     if (cnt) {
@@ -1866,7 +2018,7 @@
     if (!cmtId) return true;
     var el = document.getElementById('comment-' + cmtId);
     if (!el) return true;
-    if (ev) ev.preventDefault();
+    if (ev) { ev.preventDefault(); ev.stopPropagation(); }
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     el.classList.remove('inline-cmt-flash');
     void el.offsetWidth;
@@ -1885,7 +2037,7 @@
     // 1. Prefer scrolling directly to the rendered inline comment card on this page (zero reload!).
     var card = cmtId ? document.querySelector('.inline-cmt-card[data-inline-cmt-id="' + cmtId + '"]') : null;
     if (card) {
-      if (ev) ev.preventDefault();
+      if (ev) { ev.preventDefault(); ev.stopPropagation(); }
       var details = card.closest ? card.closest('details.diff-file') : null;
       if (details) {
         details.open = true;
@@ -1912,7 +2064,7 @@
     if (mSlug) {
       var fileEl = document.getElementById('diff-' + mSlug[1]);
       if (fileEl) {
-        if (ev) ev.preventDefault();
+        if (ev) { ev.preventDefault(); ev.stopPropagation(); }
         openDiffFile('diff-' + mSlug[1]);
         if (window.history && window.history.replaceState) {
           window.history.replaceState(null, '', window.location.pathname + window.location.search + '#' + frag);

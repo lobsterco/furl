@@ -232,6 +232,19 @@ func New(cfg Config) (*Server, error) {
 			}
 			return m[k]
 		},
+		"extraCommitMeta": extraCommitMeta,
+		"commitMetaJSON": func(m map[string]string) string {
+			kvs := extraCommitMeta(m, nil)
+			if len(kvs) == 0 {
+				return "[]"
+			}
+			b, err := json.Marshal(kvs)
+			if err != nil {
+				return "[]"
+			}
+			return string(b)
+		},
+		"shortGitSHA": shortGitSHA,
 		"dict": func(kv ...any) map[string]any {
 			m := make(map[string]any, len(kv)/2)
 			for i := 0; i+1 < len(kv); i += 2 {
@@ -1271,7 +1284,9 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request) {
 				snapHash = tg.Snapshot
 			}
 			if snapHash != "" && !meta.Encrypted {
-				commits, metaKeys, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
+				var rawMetaKeys []string
+				commits, rawMetaKeys, _ = readRepoLog(r.Context(), st, s.db, rp, snapHash, 50, tagsBySnap)
+				metaKeys, _ = splitCommitTableMetaKeys(rawMetaKeys, 3)
 			}
 		}
 	}

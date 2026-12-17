@@ -65,6 +65,65 @@ type BrowseCommit struct {
 	Statuses         []db.CommitStatus
 }
 
+// CommitMetaKV is a single key/value metadata pair rendered in the commit
+// metadata overflow drawer.
+type CommitMetaKV struct {
+	Key   string
+	Value string
+}
+
+// splitCommitTableMetaKeys selects user metadata keys worth showing as
+// top-level table columns on the commits page. Internal git_* provenance keys
+// (git_sha, git_author_tz, git_committer*) are never table columns, and user
+// keys are capped at maxCols so wide metadata cannot crush the message column.
+// hasOverflow reports whether any key was omitted from the table columns.
+func splitCommitTableMetaKeys(metaKeys []string, maxCols int) (colKeys []string, hasOverflow bool) {
+	if maxCols < 0 {
+		maxCols = 0
+	}
+	for _, k := range metaKeys {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "git_") {
+			hasOverflow = true
+			continue
+		}
+		if len(colKeys) >= maxCols {
+			hasOverflow = true
+			continue
+		}
+		colKeys = append(colKeys, k)
+	}
+	return colKeys, hasOverflow
+}
+
+// extraCommitMeta returns every metadata pair on a commit that is not already
+// rendered as a top-level table column, sorted by key so the overflow drawer is
+// deterministic. Nothing is ever lost from the commits page.
+func extraCommitMeta(meta map[string]string, colKeys []string) []CommitMetaKV {
+	if len(meta) == 0 {
+		return nil
+	}
+	shown := make(map[string]struct{}, len(colKeys))
+	for _, k := range colKeys {
+		shown[k] = struct{}{}
+	}
+	out := make([]CommitMetaKV, 0, len(meta))
+	for k, v := range meta {
+		if _, ok := shown[k]; ok {
+			continue
+		}
+		out = append(out, CommitMetaKV{Key: k, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func shortGitSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
 // Subject returns the first line of the commit message.
 func (c BrowseCommit) Subject() string {
 	msg := strings.ReplaceAll(c.Message, "\r\n", "\n")
