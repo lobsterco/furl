@@ -14,12 +14,13 @@
    - **Data plane (immutable objects: packs, indexes, manifests, snapshots):** `store.Hub` requests short-lived presigned URLs from Hub and streams bytes directly to/from object storage (R2/S3/GCS). Hub never mints presigned PUT URLs for `refs/` and never allows overwriting existing immutable objects.
    - **Control plane (refs: `refs/*`):** `store.Hub` routes ref operations through Hub (`PUT /api/v1/repos/{owner}/{repo}/refs/...`), where Hub enforces auth, branch protection on `refs/branches/*` (`require_pr`, fast-forward ancestry, `require_signed`), and fail-closed `CompareAndSwap` against storage.
 
-3. **Zero VCS Logic Duplication in `internal/hub`.**
+3. **Zero VCS Logic Duplication in `furl-hub`.**
+   - `furl-hub` lives in a separate private Go module (`github.com/lobsterco/furl-hub`) and imports this repository's exported `pkg/*` packages directly.
    - Whenever Hub performs server-side VCS operations (branch protection `IsAncestor` / signature verification, web file & commit browsing, pull request semantic diffs, manifest-only 3-way web merge), it **MUST** import and reuse the exact same core packages as the CLI:
      - `pkg/manifest` (Prolly manifests, snapshots, refs, ancestry, ignore/entries)
      - `pkg/chunk` (pack/index framing, chunk range reads)
      - `pkg/diff` (semantic diff adapters and comparison semantics)
-   - Never re-implement snapshot JSON parsing, Prolly manifest traversal/merging, ancestry walks, or diff algorithms separately inside `internal/hub`. If Hub needs a new VCS capability, add or expose the clean primitive in `pkg/manifest`, `pkg/chunk`, or `pkg/diff` so both CLI and Hub stay 100% identical.
+   - Never re-implement snapshot JSON parsing, Prolly manifest traversal/merging, ancestry walks, or diff algorithms separately inside `furl-hub`. If Hub needs a new VCS capability, add or expose the clean primitive in `pkg/manifest`, `pkg/chunk`, or `pkg/diff` so both CLI and Hub stay 100% identical.
 
 ---
 
@@ -33,14 +34,14 @@ Client-side encrypted repositories (`config.json` `"encryption"` enabled via `ag
   - Gracefully disable or guard server-side merge/diff/browse actions on encrypted repos instead of showing opaque parse/decryption errors.
 - **Future On-Prem / Trusted-Key-Holder Hub mode:**
   - Offer an opt-in **on-prem / self-hosted Hub** configuration where the organization's Hub instance acts as an explicit **trusted recipient / key holder** (e.g., via an org-managed age/SSH identity or KMS/HSM-backed key added to the repo's recipients).
-  - In that mode, `internal/hub` passes a `*crypto.Cipher` into the exact same `manifest.*Sealed` / `chunk.*WithCipher` helpers already used by the CLI, unlocking full web browsing, PR semantic diffs, and server-side 3-way merges for encrypted repos without exposing plaintext on a shared multi-tenant cloud control plane.
+  - In that mode, `furl-hub` passes a `*crypto.Cipher` into the exact same `manifest.*Sealed` / `chunk.*WithCipher` helpers already used by the CLI, unlocking full web browsing, PR semantic diffs, and server-side 3-way merges for encrypted repos without exposing plaintext on a shared multi-tenant cloud control plane.
 
 ---
 
 ## 3. Future Research — Small-Object Presign Latency Optimization
 
 - **Problem:** Under `store.Hub`, every immutable object read or write currently performs 2 HTTP round-trips: (1) ask Hub for a presigned URL (`POST /objects/sign-get` or `/objects/sign-put`), then (2) `GET`/`PUT` directly against R2/S3. For large `.pack` files this is ideal (zero data through Hub), but for workflows touching dozens of small metadata objects (`snapshots/*.json`, `manifests/*.zst`, `indexes/*.idx`), the extra round-trip adds noticeable latency on `clone`/`push`/`pull`.
-- **Research options (strictly encapsulated inside `pkg/store/hub.go` + `internal/hub/remote_api.go`, zero `pkg/repo` changes):**
+- **Research options (strictly encapsulated inside `pkg/store/hub.go` + `furl-hub` remote API, zero `pkg/repo` changes):**
   1. **Batch presigning (`POST /api/v1/repos/{owner}/{repo}/objects/sign-batch`):** sign a batch of up to N object keys in one control-plane call before parallel direct-to-blob transfers.
   2. **Small-object inline fast path (`< 64 KiB`):** allow tiny immutable metadata objects (snapshots, manifests, small indexes) to be fetched/uploaded in a single Hub round-trip while keeping large packs direct-to-blob via presigned URLs.
   3. **Benchmark & compare** wall-clock latency, Hub Cloud Run egress/CPU cost, and R2/S3 concurrency across small-commit histories and large ML checkpoint repos before choosing a default.
