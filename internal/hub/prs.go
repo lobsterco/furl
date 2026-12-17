@@ -2147,6 +2147,66 @@ func buildPRTimeline(comments []db.PRComment, reviews []db.PRReview) []PRTimelin
 	return out
 }
 
+// PRCheckSummary summarizes all commit statuses reported for a PR head
+// snapshot across any CI provider (GitHub Actions, Blacksmith, Buildkite,
+// CircleCI, custom webhooks, or `furl hub status set`).
+type PRCheckSummary struct {
+	Total        int
+	SuccessCount int
+	PendingCount int
+	FailureCount int
+	OverallState string // "failure", "pending", "success", or ""
+	Title        string
+	Detail       string
+	DefaultOpen  bool
+}
+
+func summarizePRChecks(statuses []db.CommitStatus) PRCheckSummary {
+	var out PRCheckSummary
+	out.Total = len(statuses)
+	if out.Total == 0 {
+		return out
+	}
+	for _, st := range statuses {
+		switch st.State {
+		case "success":
+			out.SuccessCount++
+		case "pending":
+			out.PendingCount++
+		default:
+			out.FailureCount++
+		}
+	}
+	var parts []string
+	if out.FailureCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d failing", out.FailureCount))
+	}
+	if out.PendingCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d in progress", out.PendingCount))
+	}
+	if out.SuccessCount > 0 {
+		if out.FailureCount == 0 && out.PendingCount == 0 {
+			parts = append(parts, fmt.Sprintf("%d/%d passing", out.SuccessCount, out.Total))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d passing", out.SuccessCount))
+		}
+	}
+	out.Detail = strings.Join(parts, " · ")
+	switch {
+	case out.FailureCount > 0:
+		out.OverallState = "failure"
+		out.Title = "Some checks failed"
+	case out.PendingCount > 0:
+		out.OverallState = "pending"
+		out.Title = "Checks in progress"
+	default:
+		out.OverallState = "success"
+		out.Title = "All checks passed"
+	}
+	out.DefaultOpen = out.FailureCount > 0 || out.PendingCount > 0 || out.Total <= 4
+	return out
+}
+
 func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
@@ -2317,6 +2377,7 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Stack":             stack,
 		"StackBranches":     stackBranches,
 		"HeadStatuses":      headStatuses,
+		"CheckSummary":      summarizePRChecks(headStatuses),
 		"OpenCount":         openCnt,
 		"PinnedSnapshot":    pinnedSnap,
 		"PinnedScopeAll":    pinnedScopeAll,

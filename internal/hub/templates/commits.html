@@ -49,7 +49,12 @@
           {{end}}
           <td>
             {{range .Statuses}}
-              <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
+              {{$url := safeHTTPURL .TargetURL}}
+              {{if $url}}
+                <a href="{{$url}}" target="_blank" rel="noopener noreferrer" class="pill pill-link {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}"{{if .Description}} title="{{.Description}}"{{end}}>{{.Context}}: {{.State}} ↗</a>
+              {{else}}
+                <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}"{{if .Description}} title="{{.Description}}"{{end}}>{{.Context}}: {{.State}}</span>
+              {{end}}
             {{end}}
           </td>
           <td class="muted" style="font-size:12px;white-space:nowrap;">{{timeAgo .CreatedAt}}</td>

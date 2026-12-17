@@ -148,6 +148,7 @@ func New(cfg Config) (*Server, error) {
 		"timeAgo":          timeAgo,
 		"pathEscape":       url.PathEscape,
 		"pathSegments":     escapePathSegments,
+		"safeHTTPURL":      safeHTTPURL,
 		"renderMentions":   renderMentionsHTML,
 		"renderMarkdown":   renderMarkdownHTML,
 		"autolinkText":     autolinkLinearPlain,
@@ -643,6 +644,25 @@ func (s *Server) handleStaticAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveStaticFile(name, ct)(w, r)
+}
+
+// safeHTTPURL returns raw trimmed if it is a valid absolute http:// or https://
+// URL with a non-empty host and no ASCII control characters, otherwise "".
+// Used in templates before rendering external CI target_url links so malformed
+// or javascript:/data: URLs can never become clickable links.
+func safeHTTPURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n\t\x00") {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
+		return ""
+	}
+	return u.String()
 }
 
 func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
