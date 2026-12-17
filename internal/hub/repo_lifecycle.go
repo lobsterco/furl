@@ -190,8 +190,15 @@ func (s *Server) handleRepoBranchCreate(w http.ResponseWriter, r *http.Request) 
 		redirectRepoBranches(w, r, rp, "", "Source branch not found")
 		return
 	}
+	manifestHash := srcRef.Manifest
+	if manifestHash == "" {
+		if srcSnap, serr := manifest.ReadSnapshot(r.Context(), st, srcRef.Snapshot); serr == nil {
+			manifestHash = srcSnap.Manifest
+		}
+	}
 	newRef := manifest.Ref{
 		Snapshot:  srcRef.Snapshot,
+		Manifest:  manifestHash,
 		UpdatedAt: time.Now().UTC(),
 		UpdatedBy: u.Handle,
 	}
@@ -548,8 +555,15 @@ func (s *Server) handleAPICreateBranch(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		updatedBy = u.Handle
 	}
+	manifestHash := srcRef.Manifest
+	if manifestHash == "" {
+		if srcSnap, serr := manifest.ReadSnapshot(r.Context(), st, srcRef.Snapshot); serr == nil {
+			manifestHash = srcSnap.Manifest
+		}
+	}
 	newRef := manifest.Ref{
 		Snapshot:  srcRef.Snapshot,
+		Manifest:  manifestHash,
 		UpdatedAt: time.Now().UTC(),
 		UpdatedBy: updatedBy,
 	}

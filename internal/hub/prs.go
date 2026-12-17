@@ -1482,6 +1482,58 @@ func findThreeWayConflicts(ctx context.Context, st store.Store, lcaHash, baseHas
 	return conflicts, nil
 }
 
+// writeMergedManifestSidecars persists dirs/ and locs/ accelerators for a
+// Hub-created merge manifest so subsequent browses/reads stay on the low-RTT
+// fast path.
+func writeMergedManifestSidecars(ctx context.Context, st store.Store, built *manifest.Built, manifestHash string, entries []manifest.Entry) error {
+	idx := manifest.BuildDirIndex(manifestHash, entries)
+	if built != nil {
+		idx.SetReadmeLeafFromPages(built.Root.Pages)
+	}
+	if err := manifest.WriteDirIndex(ctx, st, idx); err != nil {
+		return err
+	}
+	needed := map[string]struct{}{}
+	for _, e := range entries {
+		for _, h := range e.Chunks {
+			needed[h] = struct{}{}
+		}
+	}
+	var (
+		locs   map[string]chunk.Location
+		locErr error
+		hasLoc = len(needed) > 0
+	)
+	if hasLoc {
+		locs, locErr = locateChunks(ctx, st, needed)
+		if locErr != nil {
+			return locErr
+		}
+	}
+	lookup := func(h string) (chunk.Location, bool) {
+		loc, ok := locs[h]
+		return loc, ok
+	}
+	if built != nil && len(built.Leaves) > 0 {
+		for _, leaf := range built.Leaves {
+			sidecar := manifest.BuildLeafChunkLocs(leaf.Hash, leaf.Manifest.Entries, lookup)
+			if sidecar == nil {
+				continue
+			}
+			if err := manifest.WriteLeafChunkLocs(ctx, st, sidecar); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if sidecar := manifest.BuildLeafChunkLocs(manifestHash, entries, lookup); sidecar != nil {
+		if err := manifest.WriteLeafChunkLocs(ctx, st, sidecar); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // mergePullRequestInStore executes a fast-forward or manifest-only 3-way merge
 // directly against blob storage (0 pack bytes copied!) and atomically
 // CAS-updates refs/branches/<base>.
@@ -1570,8 +1622,15 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 
 	// Case 2: Clean fast-forward merge (base is ancestor of head) -> 1 atomic ref CAS!
 	if isFF, aerr := manifest.IsAncestor(ctx, st, baseSnap, headSnap); aerr == nil && isFF {
+		headManifest := headRef.Manifest
+		if headManifest == "" {
+			if hs, serr := manifest.ReadSnapshot(ctx, st, headSnap); serr == nil {
+				headManifest = hs.Manifest
+			}
+		}
 		newRef := manifest.Ref{
 			Snapshot:  headSnap,
+			Manifest:  headManifest,
 			UpdatedAt: time.Now().UTC(),
 			UpdatedBy: actor.Handle,
 		}
@@ -1673,6 +1732,7 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 	if actor.Email != "" {
 		authorDisplay = fmt.Sprintf("%s <%s>", actor.Handle, actor.Email)
 	}
+	mergeAncestors := manifest.BuildAncestors(baseSnap, baseSnapObj)
 	mergeSnapshot := manifest.Snapshot{
 		Version:     1,
 		Parents:     []string{baseSnap, headSnap},
@@ -1683,13 +1743,27 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 		AuthorEmail: actor.Email,
 		Message:     fmt.Sprintf("Merge pull request #%d from %s: %s", pr.Number, pr.HeadBranch, pr.Title),
 		Meta:        headSnapObj.Meta,
+		Ancestors:   mergeAncestors,
 	}
 	mergedSnap, err = manifest.WriteSnapshot(ctx, st, mergeSnapshot)
 	if err != nil {
 		return "", "", "", err
 	}
+	if err := writeMergedManifestSidecars(ctx, st, built, mergedManifestHash, mergedEntries); err != nil {
+		return "", "", "", err
+	}
+	if len(mergeAncestors) > 0 {
+		if err := manifest.WriteAncestors(ctx, st, &manifest.AncestorList{
+			Version:   manifest.AncestorListVersion,
+			Snapshot:  mergedSnap,
+			Ancestors: mergeAncestors,
+		}); err != nil {
+			return "", "", "", err
+		}
+	}
 	newRef := manifest.Ref{
 		Snapshot:  mergedSnap,
+		Manifest:  mergedManifestHash,
 		UpdatedAt: time.Now().UTC(),
 		UpdatedBy: actor.Handle,
 	}

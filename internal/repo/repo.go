@@ -22,6 +22,7 @@ import (
 	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/view"
 	"github.com/lobsterco/furl/internal/workspace"
+	"golang.org/x/sync/errgroup"
 )
 
 // Repo is an opened working checkout plus its shared object stores.
@@ -467,6 +468,9 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := writeManifestAccelerators(ctx, r.Content, built, nil, r.Cipher, r.lookupChunk); err != nil {
+		return "", err
+	}
 	cfg := r.Config()
 	snap := manifest.Snapshot{
 		Version:     1,
@@ -487,7 +491,7 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ref := manifest.Ref{Snapshot: snapHash, UpdatedAt: time.Now().UTC(), UpdatedBy: cfg.AuthorDisplay()}
+	ref := manifest.RefForSnapshot(snapHash, &snap, time.Now().UTC(), cfg.AuthorDisplay())
 	if _, err := manifest.WriteRef(ctx, r.Local, r.Info.Branch, ref, ""); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return "", err
 	}
@@ -752,7 +756,8 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if strings.Trim(message, " \t\r\n\v\f") == "" {
 		return "", fmt.Errorf("repo: commit message is required")
 	}
-	if _, err := r.HeadSnapshot(ctx); err != nil {
+	headSnap, err := r.HeadSnapshot(ctx)
+	if err != nil {
 		return "", err
 	}
 
@@ -791,6 +796,9 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
+	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.lookupChunk); err != nil {
+		return "", err
+	}
 
 	parents := []string{r.Info.Head}
 	seenParent := map[string]struct{}{r.Info.Head: {}}
@@ -818,6 +826,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		AuthorEmail: cfg.UserEmail,
 		Message:     message,
 		Meta:        opts.Meta,
+		Ancestors:   manifest.BuildAncestors(r.Info.Head, headSnap),
 	}
 
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
@@ -841,8 +850,11 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
+	if err := writeAncestorsSidecar(ctx, r.Content, snapHash, &snap, r.Cipher); err != nil {
+		return "", err
+	}
 
-	if err := r.advanceBranch(ctx, snapHash); err != nil {
+	if err := r.advanceBranch(ctx, snapHash, manifestHash); err != nil {
 		return "", err
 	}
 
@@ -906,12 +918,12 @@ func (r *Repo) indexLocalPacks(ctx context.Context, packs []chunk.PackInfo) erro
 	return err
 }
 
-func (r *Repo) advanceBranch(ctx context.Context, snapHash string) error {
+func (r *Repo) advanceBranch(ctx context.Context, snapHash, manifestHash string) error {
 	if r.Info.Branch == "" {
 		// Detached checkout: update HEAD only, never write a branch ref.
 		return nil
 	}
-	ref := manifest.Ref{Snapshot: snapHash, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	ref := manifest.Ref{Snapshot: snapHash, Manifest: manifestHash, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	if _, _, err := manifest.ReadRef(ctx, r.Local, r.Info.Branch); err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			return err
@@ -983,25 +995,18 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 
 	var out []LogEntry
 	seen := map[string]struct{}{}
-	for cur != "" && (opts.Limit <= 0 || len(out) < opts.Limit) {
-		if _, ok := seen[cur]; ok {
-			break
-		}
-		seen[cur] = struct{}{}
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
-		if err != nil {
-			return nil, err
-		}
+	includeSnap := func(hash string, snap *manifest.Snapshot) error {
 		include := true
+		var err error
 		if filterPath != "" {
 			include, err = r.snapshotTouchesPath(ctx, snap, filterPath)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if include {
 			entry := LogEntry{
-				Hash:        cur,
+				Hash:        hash,
 				Parents:     snap.Parents,
 				Message:     snap.Message,
 				Author:      snap.DisplayAuthor(),
@@ -1017,10 +1022,101 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 			}
 			out = append(out, entry)
 		}
+		return nil
+	}
+	limitReached := func() bool { return opts.Limit > 0 && len(out) >= opts.Limit }
+	if cur == "" {
+		return out, nil
+	}
+	tipSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	seen[cur] = struct{}{}
+	if err := includeSnap(cur, tipSnap); err != nil {
+		return nil, err
+	}
+	if limitReached() || len(tipSnap.Parents) == 0 {
+		return out, nil
+	}
+	next := tipSnap.Parents[0]
+
+	if opts.Limit != 1 {
+		chain := tipSnap.Ancestors
+		if len(chain) == 0 {
+			if anc, aerr := manifest.ReadAncestorsSealed(ctx, r.Content, cur, r.Cipher); aerr == nil {
+				chain = anc
+			}
+		}
+		if len(chain) > 0 {
+			n := len(chain)
+			if opts.Limit > 0 {
+				if remaining := opts.Limit - len(out); remaining < n {
+					n = remaining
+				}
+			}
+			if n > 0 {
+				hashes := make([]string, n)
+				copy(hashes, chain[:n])
+				snaps := make([]*manifest.Snapshot, n)
+				g, gctx := errgroup.WithContext(ctx)
+				g.SetLimit(16)
+				for i := range hashes {
+					i := i
+					g.Go(func() error {
+						s, serr := manifest.ReadSnapshotSealed(gctx, r.Content, hashes[i], r.Cipher)
+						if serr != nil {
+							return serr
+						}
+						snaps[i] = s
+						return nil
+					})
+				}
+				if err := g.Wait(); err != nil {
+					return nil, err
+				}
+				for i := 0; i < n; i++ {
+					h := hashes[i]
+					if _, dup := seen[h]; dup {
+						next = ""
+						break
+					}
+					if h != next {
+						break
+					}
+					seen[h] = struct{}{}
+					if err := includeSnap(h, snaps[i]); err != nil {
+						return nil, err
+					}
+					if len(snaps[i].Parents) == 0 {
+						next = ""
+					} else {
+						next = snaps[i].Parents[0]
+					}
+					if limitReached() {
+						return out, nil
+					}
+				}
+			}
+		}
+	}
+
+	for next != "" && !limitReached() {
+		if _, ok := seen[next]; ok {
+			break
+		}
+		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, next, r.Cipher)
+		if err != nil {
+			return nil, err
+		}
+		seen[next] = struct{}{}
+		if err := includeSnap(next, snap); err != nil {
+			return nil, err
+		}
 		if len(snap.Parents) == 0 {
 			break
 		}
-		cur = snap.Parents[0]
+		next = snap.Parents[0]
 	}
 	return out, nil
 }

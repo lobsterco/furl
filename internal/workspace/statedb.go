@@ -320,6 +320,13 @@ func (d *DB) KnownChunks() (map[string]struct{}, error) {
 	return out, rows.Err()
 }
 
+// DeleteChunkLocation evicts one cached chunk location so a subsequent remote
+// index sync can re-index it from a newer pack index.
+func (d *DB) DeleteChunkLocation(hash string) error {
+	_, err := d.sql.Exec(`DELETE FROM pack_index WHERE chunk_hash = ?`, hash)
+	return err
+}
+
 // PutChunkLocation records a chunk location.
 func (d *DB) PutChunkLocation(hash string, l chunk.Location, source string) error {
 	_, err := d.sql.Exec(packIndexInsert, hash, l.PackHash, l.Offset, l.StoredLen, l.RawLen, l.Compression, source)

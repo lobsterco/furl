@@ -225,6 +225,9 @@ func isImmutableKey(key string) bool {
 		strings.HasPrefix(key, "indexes/") ||
 		strings.HasPrefix(key, "manifests/") ||
 		strings.HasPrefix(key, "snapshots/") ||
+		strings.HasPrefix(key, "dirs/") ||
+		strings.HasPrefix(key, "locs/") ||
+		strings.HasPrefix(key, "ancestors/") ||
 		strings.HasPrefix(key, "keys/") ||
 		strings.HasPrefix(key, "events/") ||
 		strings.HasPrefix(key, ".furl-probe-")

@@ -28,6 +28,7 @@ import (
 type BrowseBranch struct {
 	Name      string
 	Snapshot  string
+	Manifest  string
 	ShortHash string
 	UpdatedAt time.Time
 	UpdatedBy string
@@ -37,6 +38,7 @@ type BrowseBranch struct {
 type BrowseTag struct {
 	Name      string
 	Snapshot  string
+	Manifest  string
 	ShortHash string
 	UpdatedAt time.Time
 	UpdatedBy string
@@ -238,6 +240,7 @@ func branchesFromRefs(refs map[string]manifest.Ref, rules []db.BranchRule) []Bro
 		out = append(out, BrowseBranch{
 			Name:      name,
 			Snapshot:  ref.Snapshot,
+			Manifest:  ref.Manifest,
 			ShortHash: shortHash(ref.Snapshot),
 			UpdatedAt: ref.UpdatedAt,
 			UpdatedBy: ref.UpdatedBy,
@@ -255,6 +258,7 @@ func tagsFromRefs(refs map[string]manifest.Ref) ([]BrowseTag, map[string][]strin
 		out = append(out, BrowseTag{
 			Name:      name,
 			Snapshot:  ref.Snapshot,
+			Manifest:  ref.Manifest,
 			ShortHash: shortHash(ref.Snapshot),
 			UpdatedAt: ref.UpdatedAt,
 			UpdatedBy: ref.UpdatedBy,
@@ -313,10 +317,11 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 	if branch == "" {
 		branch = rp.DefaultBranch
 	}
-	var snapHash string
+	var snapHash, manifestHash string
 	for _, b := range branches {
 		if b.Name == branch {
 			snapHash = b.Snapshot
+			manifestHash = b.Manifest
 			break
 		}
 	}
@@ -324,6 +329,7 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 		for _, tg := range tags {
 			if tg.Name == branch {
 				snapHash = tg.Snapshot
+				manifestHash = tg.Manifest
 				break
 			}
 		}
@@ -333,9 +339,11 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 		if reqRef == "" && len(branches) > 0 {
 			branch = branches[0].Name
 			snapHash = branches[0].Snapshot
+			manifestHash = branches[0].Manifest
 		} else if reqRef == "" && len(tags) > 0 {
 			branch = tags[0].Name
 			snapHash = tags[0].Snapshot
+			manifestHash = tags[0].Manifest
 		} else {
 			// Might be a direct snapshot hash.
 			snapHash = branch
@@ -348,12 +356,86 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 		return state, nil
 	}
 
-	snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
-	if err != nil {
-		return nil, err
+	var snap *manifest.Snapshot
+	var dirIdx *manifest.DirIndex
+	if manifestHash != "" {
+		var snapErr error
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			snap, snapErr = manifest.ReadSnapshot(gctx, st, snapHash)
+			return nil
+		})
+		g.Go(func() error {
+			dirIdx, _ = manifest.ReadDirIndex(gctx, st, manifestHash)
+			return nil
+		})
+		_ = g.Wait()
+		if snapErr != nil {
+			return nil, snapErr
+		}
+	} else {
+		snap, err = manifest.ReadSnapshot(ctx, st, snapHash)
+		if err != nil {
+			return nil, err
+		}
+		manifestHash = snap.Manifest
+		dirIdx, _ = manifest.ReadDirIndex(ctx, st, manifestHash)
+	}
+	if snap != nil && snap.Manifest != "" && manifestHash != snap.Manifest {
+		manifestHash = snap.Manifest
+		dirIdx, _ = manifest.ReadDirIndex(ctx, st, manifestHash)
 	}
 	state.Snapshot = snap
+	if manifestHash == "" {
+		manifestHash = snap.Manifest
+	}
 
+	if dirIdx != nil {
+		if state.DirPath != "" {
+			if _, ok := dirIdx.Dirs[state.DirPath]; !ok {
+				// Distrust a sidecar that has no record for an existing directory:
+				// fall back to the manifest and self-heal.
+				dirIdx = nil
+			}
+		}
+	}
+	if dirIdx != nil {
+		populateBrowseStateFromDirIndex(state, dirIdx)
+		if state.DirPath == "" && dirIdx.ReadmeEntry != nil {
+			locKey := dirIdx.ReadmeLeafHash
+			if locKey == "" {
+				locKey = manifestHash
+			}
+			s.loadReadmePreview(ctx, st, rp, locKey, dirIdx.ReadmeEntry, state)
+		}
+		return state, nil
+	}
+	return s.browseRepoTreeFromManifest(ctx, st, rp, snap, state)
+}
+
+func populateBrowseStateFromDirIndex(state *RepoBrowseState, dirIdx *manifest.DirIndex) {
+	state.TotalFiles = dirIdx.TotalFiles
+	state.TotalBytes = dirIdx.TotalBytes
+	state.Views = nil
+	for _, vp := range dirIdx.Views {
+		base := strings.TrimSuffix(path.Base(vp), ".view")
+		state.Views = append(state.Views, BrowseView{Name: base, Path: vp})
+	}
+	children := dirIdx.Dirs[state.DirPath]
+	state.Entries = make([]BrowseEntry, 0, len(children))
+	for _, c := range children {
+		state.Entries = append(state.Entries, BrowseEntry{
+			Name:  c.Name,
+			Path:  c.Path,
+			Kind:  c.Kind,
+			Size:  c.Size,
+			Files: c.Files,
+		})
+	}
+	state.Breadcrumbs = buildBreadcrumbs(state.DirPath)
+}
+
+func (s *Server) browseRepoTreeFromManifest(ctx context.Context, st store.Store, rp *db.Repo, snap *manifest.Snapshot, state *RepoBrowseState) (*RepoBrowseState, error) {
 	m, err := manifest.Load(ctx, st, snap.Manifest)
 	if err != nil {
 		return nil, err
@@ -361,58 +443,129 @@ func (s *Server) browseRepoTree(ctx context.Context, st store.Store, rp *db.Repo
 	state.TotalFiles = m.TotalFiles
 	state.TotalBytes = m.TotalBytes
 
-	// Discover versioned sparse views from .furl/views/*.view.
-	if viewEntries, verr := manifest.WalkPrefix(ctx, st, m, ".furl/views/"); verr == nil {
-		for _, ve := range viewEntries {
-			if strings.HasSuffix(ve.Path, ".view") {
-				base := strings.TrimSuffix(path.Base(ve.Path), ".view")
-				state.Views = append(state.Views, BrowseView{Name: base, Path: ve.Path})
-			}
-		}
-	}
-
+	var viewEntries []manifest.Entry
 	var rawEntries []manifest.Entry
 	if state.DirPath == "" {
 		rawEntries, err = manifest.Entries(ctx, st, m)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range rawEntries {
+			if strings.HasPrefix(e.Path, ".furl/views/") && strings.HasSuffix(e.Path, ".view") {
+				viewEntries = append(viewEntries, e)
+			}
+		}
 	} else {
-		rawEntries, err = manifest.WalkPrefix(ctx, st, m, state.DirPath+"/")
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			entries, verr := manifest.WalkPrefix(gctx, st, m, ".furl/views/")
+			if verr == nil {
+				viewEntries = entries
+			}
+			return nil
+		})
+		g.Go(func() error {
+			entries, werr := manifest.WalkPrefix(gctx, st, m, state.DirPath+"/")
+			if werr != nil {
+				return werr
+			}
+			rawEntries = entries
+			return nil
+		})
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
+	for _, ve := range viewEntries {
+		if strings.HasSuffix(ve.Path, ".view") {
+			base := strings.TrimSuffix(path.Base(ve.Path), ".view")
+			state.Views = append(state.Views, BrowseView{Name: base, Path: ve.Path})
+		}
 	}
-
 	state.Entries = aggregateDirEntries(rawEntries, state.DirPath)
 	state.Breadcrumbs = buildBreadcrumbs(state.DirPath)
 
-	// Load root README preview when viewing repo root (cached by immutable FileHash).
 	if state.DirPath == "" {
-		for _, e := range rawEntries {
+		for i := range rawEntries {
+			e := &rawEntries[i]
 			if e.IsSymlink() {
 				continue
 			}
 			low := strings.ToLower(e.Path)
 			if low == "readme.md" || low == "readme" || low == "readme.txt" {
-				cacheKey := ""
-				if s.objCache != nil && e.FileHash != "" {
-					cacheKey = rp.ID + "/readme/" + e.FileHash
-					if cached, _, ok := s.objCache.Get(cacheKey); ok {
-						state.ReadmeName = e.Path
-						state.ReadmeContent = string(cached)
-						break
-					}
+				locKey := leafHashForManifestPath(m, e.Path)
+				if locKey == "" {
+					locKey = snap.Manifest
 				}
-				if data, rerr := readEntryBytes(ctx, st, e, 128<<10); rerr == nil && utf8.Valid(data) {
-					state.ReadmeName = e.Path
-					state.ReadmeContent = string(data)
-					if cacheKey != "" {
-						s.objCache.Put(cacheKey, data, e.FileHash)
-					}
-				}
+				s.loadReadmePreview(ctx, st, rp, locKey, e, state)
 				break
 			}
 		}
 	}
+
+	snapManifest := snap.Manifest
+	if state.DirPath == "" {
+		entriesCopy := make([]manifest.Entry, len(rawEntries))
+		copy(entriesCopy, rawEntries)
+		pagesCopy := append([]manifest.PageRef(nil), m.Pages...)
+		s.enqueueBackfill(rp, "dirs/"+snapManifest, func(bgCtx context.Context, rawStore store.Store) {
+			idx := manifest.BuildDirIndex(snapManifest, entriesCopy)
+			idx.SetReadmeLeafFromPages(pagesCopy)
+			_ = manifest.WriteDirIndex(bgCtx, rawStore, idx)
+		})
+	} else {
+		s.enqueueBackfill(rp, "dirs/"+snapManifest, func(bgCtx context.Context, rawStore store.Store) {
+			root, lerr := manifest.Load(bgCtx, rawStore, snapManifest)
+			if lerr != nil {
+				return
+			}
+			all, eerr := manifest.Entries(bgCtx, rawStore, root)
+			if eerr != nil {
+				return
+			}
+			idx := manifest.BuildDirIndex(snapManifest, all)
+			idx.SetReadmeLeafFromPages(root.Pages)
+			_ = manifest.WriteDirIndex(bgCtx, rawStore, idx)
+		})
+	}
 	return state, nil
+}
+
+func leafHashForManifestPath(m *manifest.Manifest, p string) string {
+	if m == nil || len(m.Pages) == 0 {
+		return ""
+	}
+	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].FirstPath > p }) - 1
+	if idx < 0 || idx >= len(m.Pages) {
+		return ""
+	}
+	page := m.Pages[idx]
+	if p < page.FirstPath || p > page.LastPath {
+		return ""
+	}
+	return page.Hash
+}
+
+func (s *Server) loadReadmePreview(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, e *manifest.Entry, state *RepoBrowseState) {
+	if e == nil || e.IsSymlink() {
+		return
+	}
+	cacheKey := ""
+	if s.objCache != nil && e.FileHash != "" {
+		cacheKey = rp.ID + "/readme/" + e.FileHash
+		if cached, _, ok := s.objCache.Get(cacheKey); ok {
+			state.ReadmeName = e.Path
+			state.ReadmeContent = string(cached)
+			return
+		}
+	}
+	if data, rerr := s.readEntryBytesForRepo(ctx, st, rp, locKeyHash, *e, 128<<10); rerr == nil && utf8.Valid(data) {
+		state.ReadmeName = e.Path
+		state.ReadmeContent = string(data)
+		if cacheKey != "" && s.objCache != nil {
+			s.objCache.Put(cacheKey, data, e.FileHash)
+		}
+	}
 }
 
 func aggregateDirEntries(entries []manifest.Entry, dirPrefix string) []BrowseEntry {
@@ -494,12 +647,66 @@ func buildBreadcrumbs(dirPath string) []Breadcrumb {
 	return out
 }
 
-func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Repo, snapHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, []string, error) {
+func fetchSnapshotsParallel(ctx context.Context, st store.Store, hashes []string) ([]*manifest.Snapshot, error) {
+	snaps := make([]*manifest.Snapshot, len(hashes))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, h := range hashes {
+		i, h := i, h
+		g.Go(func() error {
+			sn, err := manifest.ReadSnapshot(gctx, st, h)
+			if err != nil {
+				return err
+			}
+			snaps[i] = sn
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return snaps, nil
+}
+
+func (s *Server) enqueueAncestorsBackfill(rp *db.Repo, snapHash string, tip *manifest.Snapshot) {
+	if tip == nil || len(tip.Parents) == 0 {
+		return
+	}
+	firstParent := tip.Parents[0]
+	s.enqueueBackfill(rp, "ancestors/"+snapHash, func(bgCtx context.Context, rawStore store.Store) {
+		ancestors := make([]string, 0, manifest.MaxSnapshotAncestors)
+		seen := map[string]struct{}{}
+		cur := firstParent
+		for cur != "" && len(ancestors) < manifest.MaxSnapshotAncestors {
+			if _, dup := seen[cur]; dup {
+				break
+			}
+			sn, err := manifest.ReadSnapshot(bgCtx, rawStore, cur)
+			if err != nil {
+				break
+			}
+			seen[cur] = struct{}{}
+			ancestors = append(ancestors, cur)
+			if len(sn.Parents) == 0 {
+				break
+			}
+			cur = sn.Parents[0]
+		}
+		if len(ancestors) == 0 {
+			return
+		}
+		_ = manifest.WriteAncestors(bgCtx, rawStore, &manifest.AncestorList{
+			Version:   manifest.AncestorListVersion,
+			Snapshot:  snapHash,
+			Ancestors: ancestors,
+		})
+	})
+}
+
+func readRepoLog(ctx context.Context, s *Server, st store.Store, hubDB *db.Store, rp *db.Repo, snapHash string, limit int, tagsBySnap map[string][]string) ([]BrowseCommit, []string, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	cur := snapHash
-	seen := map[string]struct{}{}
 	metaKeysSet := map[string]struct{}{}
 	var out []BrowseCommit
 	var hashes []string
@@ -508,36 +715,117 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Re
 	if tagsBySnap == nil {
 		_, tagsBySnap, _ = listRepoTags(ctx, st)
 	}
-	for cur != "" && len(out) < limit {
-		if _, dup := seen[cur]; dup {
-			break
-		}
-		seen[cur] = struct{}{}
-		snap, err := manifest.ReadSnapshot(ctx, st, cur)
-		if err != nil {
-			return nil, nil, err
-		}
+
+	seen := map[string]struct{}{}
+	addCommit := func(hash string, snap *manifest.Snapshot) {
 		for k := range snap.Meta {
 			metaKeysSet[k] = struct{}{}
 		}
-		hashes = append(hashes, cur)
+		hashes = append(hashes, hash)
 		signed, unverified := verifyCommitSignature(snap, allowed)
 		out = append(out, BrowseCommit{
-			Hash:             cur,
-			ShortHash:        shortHash(cur),
+			Hash:             hash,
+			ShortHash:        shortHash(hash),
 			Parents:          snap.Parents,
 			Message:          snap.Message,
 			Author:           snap.DisplayAuthor(),
 			CreatedAt:        snap.CreatedAt,
 			Signed:           signed,
 			SignedUnverified: unverified,
-			Tags:             tagsBySnap[cur],
+			Tags:             tagsBySnap[hash],
 			Meta:             snap.Meta,
 		})
-		if len(snap.Parents) == 0 {
-			break
+	}
+
+	tip, err := manifest.ReadSnapshot(ctx, st, snapHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen[snapHash] = struct{}{}
+	addCommit(snapHash, tip)
+
+	ancestors := append([]string(nil), tip.Ancestors...)
+	sidecarFound := false
+	if len(ancestors) == 0 {
+		if list, aerr := manifest.ReadAncestors(ctx, st, snapHash); aerr == nil {
+			sidecarFound = true
+			ancestors = list
 		}
-		cur = snap.Parents[0]
+	}
+	hasAncestorHints := len(ancestors) > 0 || sidecarFound
+
+	if len(out) < limit && hasAncestorHints && len(ancestors) > 0 {
+		want := limit - len(out)
+		take := len(ancestors)
+		if take > want {
+			take = want
+		}
+		if take > 0 {
+			snaps, perr := fetchSnapshotsParallel(ctx, st, ancestors[:take])
+			if perr != nil {
+				return nil, nil, perr
+			}
+			var lastSnap *manifest.Snapshot
+			stopped := false
+			for i := 0; i < take; i++ {
+				h := ancestors[i]
+				if _, dup := seen[h]; dup {
+					stopped = true
+					break
+				}
+				if snaps[i] == nil {
+					stopped = true
+					break
+				}
+				seen[h] = struct{}{}
+				addCommit(h, snaps[i])
+				lastSnap = snaps[i]
+				if len(out) >= limit {
+					break
+				}
+			}
+			if !stopped && len(out) < limit && take == len(ancestors) && lastSnap != nil && len(lastSnap.Parents) > 0 {
+				cur := lastSnap.Parents[0]
+				for cur != "" && len(out) < limit {
+					if _, dup := seen[cur]; dup {
+						break
+					}
+					seen[cur] = struct{}{}
+					sn, rerr := manifest.ReadSnapshot(ctx, st, cur)
+					if rerr != nil {
+						return nil, nil, rerr
+					}
+					addCommit(cur, sn)
+					if len(sn.Parents) == 0 {
+						break
+					}
+					cur = sn.Parents[0]
+				}
+			}
+		}
+	} else if len(out) < limit {
+		if !hasAncestorHints && len(tip.Parents) > 0 {
+			s.enqueueAncestorsBackfill(rp, snapHash, tip)
+		}
+		cur := ""
+		if len(tip.Parents) > 0 {
+			cur = tip.Parents[0]
+		}
+		for cur != "" && len(out) < limit {
+			if _, dup := seen[cur]; dup {
+				break
+			}
+			seen[cur] = struct{}{}
+			sn, rerr := manifest.ReadSnapshot(ctx, st, cur)
+			if rerr != nil {
+				return nil, nil, rerr
+			}
+			addCommit(cur, sn)
+			if len(sn.Parents) == 0 {
+				break
+			}
+			cur = sn.Parents[0]
+		}
 	}
 
 	if hubDB != nil && rp != nil && len(hashes) > 0 {
@@ -556,37 +844,63 @@ func readRepoLog(ctx context.Context, st store.Store, hubDB *db.Store, rp *db.Re
 	return out, metaKeys, nil
 }
 
-func findEntryAtRef(ctx context.Context, st store.Store, branch, filePath string) (*manifest.Entry, string, error) {
-	snapHash := branch
-	if ref, _, err := manifest.ReadRef(ctx, st, branch); err == nil {
-		snapHash = ref.Snapshot
-	} else if tg, _, terr := manifest.ReadTag(ctx, st, branch); terr == nil {
+// findEntryAtRef resolves ref (branch, tag, or raw snapshot hash) through the
+// cached repo metadata and locates filePath in a single Prolly leaf.
+func (s *Server) findEntryAtRef(ctx context.Context, st store.Store, rp *db.Repo, meta cachedRepoMeta, ref, filePath string) (*manifest.Entry, string, string, string, error) {
+	ref = strings.TrimSpace(ref)
+	var snapHash, manifestHash string
+	if br, ok := meta.Branches[ref]; ok {
+		snapHash = br.Snapshot
+		manifestHash = br.Manifest
+	} else if tg, ok := meta.Tags[ref]; ok {
 		snapHash = tg.Snapshot
+		manifestHash = tg.Manifest
+	} else if rf, _, rerr := manifest.ReadRef(ctx, st, ref); rerr == nil {
+		snapHash = rf.Snapshot
+		manifestHash = rf.Manifest
+	} else if tg, _, terr := manifest.ReadTag(ctx, st, ref); terr == nil {
+		snapHash = tg.Snapshot
+		manifestHash = tg.Manifest
+	} else {
+		snapHash = ref
 	}
-	snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
-	if err != nil {
-		return nil, "", err
+	if snapHash == "" {
+		return nil, "", "", "", store.ErrNotFound
 	}
-	m, err := manifest.Load(ctx, st, snap.Manifest)
+	if manifestHash == "" {
+		snap, err := manifest.ReadSnapshot(ctx, st, snapHash)
+		if err != nil {
+			return nil, snapHash, "", "", err
+		}
+		manifestHash = snap.Manifest
+	}
+	m, err := manifest.Load(ctx, st, manifestHash)
 	if err != nil {
-		return nil, "", err
+		return nil, snapHash, manifestHash, "", err
 	}
 	filePath = strings.Trim(filePath, "/")
-	entries, err := manifest.WalkPrefix(ctx, st, m, filePath)
+	entry, leafHash, err := manifest.FindEntry(ctx, st, m, filePath)
 	if err != nil {
-		return nil, "", err
+		return nil, snapHash, manifestHash, leafHash, err
 	}
-	for i := range entries {
-		if entries[i].Path == filePath {
-			return &entries[i], snapHash, nil
-		}
-	}
-	return nil, snapHash, store.ErrNotFound
+	return entry, snapHash, manifestHash, leafHash, nil
+}
+
+// repoReadStore carries the server-side context used by readEntryBytes so blob
+// viewers transparently use the locs/ chunk-locator fast path.
+type repoReadStore struct {
+	store.Store
+	s          *Server
+	rp         *db.Repo
+	locKeyHash string
 }
 
 // readEntryBytes materializes up to maxBytes of one file entry directly from
 // blob storage pack byte ranges without cloning the repository.
 func readEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, maxBytes int64) ([]byte, error) {
+	if rs, ok := st.(*repoReadStore); ok {
+		return rs.s.readEntryBytesWithLocs(ctx, rs.Store, rs.rp, rs.locKeyHash, entry, maxBytes)
+	}
 	if entry.Size == 0 || len(entry.Chunks) == 0 {
 		return nil, nil
 	}
@@ -626,19 +940,82 @@ func readEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, m
 	return buf.Bytes(), nil
 }
 
-// prepareEntryChunks locates every chunk for entry up front so HTTP handlers
-// can return a proper 500 error before committing response headers.
-func prepareEntryChunks(ctx context.Context, st store.Store, entry manifest.Entry) (map[string]chunk.Location, error) {
+func (s *Server) readEntryBytesForRepo(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry, maxBytes int64) ([]byte, error) {
+	return s.readEntryBytesWithLocsOpt(ctx, st, rp, locKeyHash, entry, maxBytes, false)
+}
+
+func (s *Server) enqueueLocsBackfill(rp *db.Repo, locKeyHash string) {
+	if locKeyHash == "" {
+		return
+	}
+	s.enqueueBackfill(rp, "locs/"+locKeyHash, func(bgCtx context.Context, rawStore store.Store) {
+		m, err := manifest.Load(bgCtx, rawStore, locKeyHash)
+		if err != nil {
+			return
+		}
+		needed := map[string]struct{}{}
+		for _, e := range m.Entries {
+			for _, h := range e.Chunks {
+				needed[h] = struct{}{}
+			}
+		}
+		if len(needed) == 0 {
+			return
+		}
+		locs, lerr := locateChunks(bgCtx, rawStore, needed)
+		if lerr != nil {
+			return
+		}
+		sidecar := manifest.BuildLeafChunkLocs(locKeyHash, m.Entries, func(h string) (chunk.Location, bool) {
+			loc, ok := locs[h]
+			return loc, ok
+		})
+		if sidecar == nil {
+			return
+		}
+		_ = manifest.WriteLeafChunkLocs(bgCtx, rawStore, sidecar)
+	})
+}
+
+// locateEntryChunks resolves every chunk location for entry through the
+// locs/<locKeyHash>.zst sidecar fast path (0 index List/GET calls), falling
+// back to pack indexes/ and enqueuing a self-healing backfill on a miss.
+func (s *Server) locateEntryChunks(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry) (map[string]chunk.Location, error) {
+	return s.locateEntryChunksOpt(ctx, st, rp, locKeyHash, entry, true)
+}
+
+func (s *Server) locateEntryChunksOpt(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry, allowBackfill bool) (map[string]chunk.Location, error) {
 	if entry.Size == 0 || len(entry.Chunks) == 0 {
 		return nil, nil
 	}
-	needed := map[string]struct{}{}
+	needed := make(map[string]struct{}, len(entry.Chunks))
 	for _, h := range entry.Chunks {
 		needed[h] = struct{}{}
+	}
+	if locKeyHash != "" {
+		if sidecar, err := manifest.ReadLeafChunkLocs(ctx, st, locKeyHash); err == nil {
+			complete := true
+			for h := range needed {
+				if _, ok := sidecar[h]; !ok {
+					complete = false
+					break
+				}
+			}
+			if complete {
+				out := make(map[string]chunk.Location, len(needed))
+				for h := range needed {
+					out[h] = sidecar[h]
+				}
+				return out, nil
+			}
+		}
 	}
 	locs, err := locateChunks(ctx, st, needed)
 	if err != nil {
 		return nil, err
+	}
+	if allowBackfill {
+		s.enqueueLocsBackfill(rp, locKeyHash)
 	}
 	for _, h := range entry.Chunks {
 		if _, ok := locs[h]; !ok {
@@ -648,24 +1025,89 @@ func prepareEntryChunks(ctx context.Context, st store.Store, entry manifest.Entr
 	return locs, nil
 }
 
+func (s *Server) readChunkWithFallback(ctx context.Context, st store.Store, locs map[string]chunk.Location, h string) ([]byte, error) {
+	loc, ok := locs[h]
+	if !ok {
+		return nil, fmt.Errorf("hub: chunk %s not found in pack indexes", shortHash(h))
+	}
+	raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
+		Hash:        h,
+		Offset:      loc.Offset,
+		StoredLen:   loc.StoredLen,
+		RawLen:      loc.RawLen,
+		Compression: loc.Compression,
+	})
+	if err == nil {
+		return raw, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	found, lerr := locateChunksExcluding(ctx, st, map[string]struct{}{h: {}}, map[string]struct{}{loc.PackHash: {}})
+	if lerr != nil {
+		return nil, lerr
+	}
+	retryLoc, ok := found[h]
+	if !ok {
+		return nil, err
+	}
+	locs[h] = retryLoc
+	return chunk.ReadChunk(ctx, st, retryLoc.PackHash, chunk.PackEntry{
+		Hash:        h,
+		Offset:      retryLoc.Offset,
+		StoredLen:   retryLoc.StoredLen,
+		RawLen:      retryLoc.RawLen,
+		Compression: retryLoc.Compression,
+	})
+}
+
+func (s *Server) readEntryBytesWithLocs(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry, maxBytes int64) ([]byte, error) {
+	return s.readEntryBytesWithLocsOpt(ctx, st, rp, locKeyHash, entry, maxBytes, true)
+}
+
+func (s *Server) readEntryBytesWithLocsOpt(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry, maxBytes int64, allowBackfill bool) ([]byte, error) {
+	if entry.Size == 0 || len(entry.Chunks) == 0 {
+		return nil, nil
+	}
+	locs, err := s.locateEntryChunksOpt(ctx, st, rp, locKeyHash, entry, allowBackfill)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for _, h := range entry.Chunks {
+		raw, err := s.readChunkWithFallback(ctx, st, locs, h)
+		if err != nil {
+			return nil, err
+		}
+		if maxBytes > 0 && int64(buf.Len())+int64(len(raw)) > maxBytes {
+			rem := maxBytes - int64(buf.Len())
+			if rem > 0 {
+				buf.Write(raw[:rem])
+			}
+			break
+		}
+		buf.Write(raw)
+	}
+	return buf.Bytes(), nil
+}
+
+// prepareEntryChunks locates every chunk for entry up front so HTTP handlers
+// can return a proper 500 error before committing response headers.
+func (s *Server) prepareEntryChunks(ctx context.Context, st store.Store, rp *db.Repo, locKeyHash string, entry manifest.Entry) (map[string]chunk.Location, error) {
+	if entry.Size == 0 || len(entry.Chunks) == 0 {
+		return nil, nil
+	}
+	return s.locateEntryChunks(ctx, st, rp, locKeyHash, entry)
+}
+
 // streamEntryBytes streams file chunks directly to w one chunk at a time so
 // large raw downloads never buffer the entire file in memory.
-func streamEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, w io.Writer) error {
+func (s *Server) streamEntryBytes(ctx context.Context, st store.Store, entry manifest.Entry, locs map[string]chunk.Location, w io.Writer) error {
 	if entry.Size == 0 || len(entry.Chunks) == 0 {
 		return nil
 	}
 	for _, h := range entry.Chunks {
-		loc, ok := locs[h]
-		if !ok {
-			return fmt.Errorf("hub: chunk %s not found in pack indexes", shortHash(h))
-		}
-		raw, err := chunk.ReadChunk(ctx, st, loc.PackHash, chunk.PackEntry{
-			Hash:        h,
-			Offset:      loc.Offset,
-			StoredLen:   loc.StoredLen,
-			RawLen:      loc.RawLen,
-			Compression: loc.Compression,
-		})
+		raw, err := s.readChunkWithFallback(ctx, st, locs, h)
 		if err != nil {
 			return err
 		}
@@ -703,6 +1145,10 @@ func sortIndexInfosForLookup(infos []store.ObjectInfo) []store.ObjectInfo {
 }
 
 func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{}) (map[string]chunk.Location, error) {
+	return locateChunksExcluding(ctx, st, needed, nil)
+}
+
+func locateChunksExcluding(ctx context.Context, st store.Store, needed map[string]struct{}, excludePacks map[string]struct{}) (map[string]chunk.Location, error) {
 	if len(needed) == 0 {
 		return map[string]chunk.Location{}, nil
 	}
@@ -714,35 +1160,37 @@ func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{
 	if len(infos) == 0 {
 		return found, nil
 	}
+	sorted := sortIndexInfosForLookup(infos)
 
-	// Read compacted indexes first and stop as soon as every needed chunk is
-	// located, avoiding hundreds of cold GETs against old uncompacted indexes.
-	for _, info := range sortIndexInfosForLookup(infos) {
-		if len(found) == len(needed) {
-			break
-		}
-		rc, _, err := st.Get(ctx, info.Key)
-		if err != nil {
-			return nil, err
+	readIndex := func(rctx context.Context, info store.ObjectInfo) (map[string]chunk.Location, error) {
+		rc, _, gerr := st.Get(rctx, info.Key)
+		if gerr != nil {
+			return nil, gerr
 		}
 		data, rerr := io.ReadAll(rc)
 		_ = rc.Close()
 		if rerr != nil {
 			return nil, rerr
 		}
-		idx, err := chunk.ParseIndex(data)
-		if err != nil {
-			continue
+		idx, perr := chunk.ParseIndex(data)
+		if perr != nil {
+			return nil, nil
 		}
+		out := make(map[string]chunk.Location)
 		for _, p := range idx.Packs {
+			if excludePacks != nil {
+				if _, skip := excludePacks[p.PackHash]; skip {
+					continue
+				}
+			}
 			for _, c := range p.Chunks {
 				if _, want := needed[c.Hash]; !want {
 					continue
 				}
-				if _, exists := found[c.Hash]; exists {
+				if _, exists := out[c.Hash]; exists {
 					continue
 				}
-				found[c.Hash] = chunk.Location{
+				out[c.Hash] = chunk.Location{
 					PackHash:    p.PackHash,
 					Offset:      c.Offset,
 					StoredLen:   c.StoredLen,
@@ -750,6 +1198,54 @@ func locateChunks(ctx context.Context, st store.Store, needed map[string]struct{
 					Compression: c.Compression,
 				}
 			}
+		}
+		return out, nil
+	}
+	merge := func(res map[string]chunk.Location) {
+		for h, loc := range res {
+			if _, ok := found[h]; !ok {
+				found[h] = loc
+			}
+		}
+	}
+
+	// Wave 0: read the highest-priority index alone so a single compacted
+	// c-* index satisfies the lookup with exactly one GET and zero other reads.
+	res, rerr := readIndex(ctx, sorted[0])
+	if rerr != nil {
+		return nil, rerr
+	}
+	merge(res)
+	if len(found) == len(needed) {
+		return found, nil
+	}
+
+	const waveSize = 8
+	for start := 1; start < len(sorted) && len(found) < len(needed); start += waveSize {
+		end := start + waveSize
+		if end > len(sorted) {
+			end = len(sorted)
+		}
+		wave := sorted[start:end]
+		results := make([]map[string]chunk.Location, len(wave))
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(waveSize)
+		for i, info := range wave {
+			i, info := i, info
+			g.Go(func() error {
+				r, err := readIndex(gctx, info)
+				if err != nil {
+					return err
+				}
+				results[i] = r
+				return nil
+			})
+		}
+		if werr := g.Wait(); werr != nil {
+			return nil, werr
+		}
+		for _, r := range results {
+			merge(r)
 		}
 	}
 	return found, nil

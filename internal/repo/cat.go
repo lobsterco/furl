@@ -2,10 +2,12 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 
+	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/manifest"
 	"github.com/lobsterco/furl/internal/store"
 )
@@ -40,24 +42,13 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	if err != nil {
 		return err
 	}
-	entries, err := manifest.WalkPrefixSealed(ctx, r.Content, m, p, r.Cipher)
-	if err != nil {
+	entry, leafHash, err := manifest.FindEntrySealed(ctx, r.Content, m, p, r.Cipher)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	var entry *manifest.Entry
-	isDir := false
-	for i := range entries {
-		e := entries[i]
-		if e.Path == p {
-			entry = &e
-			break
-		}
-		if strings.HasPrefix(e.Path, p+"/") {
-			isDir = true
-		}
-	}
 	if entry == nil {
-		if isDir {
+		entries, werr := manifest.WalkPrefixSealed(ctx, r.Content, m, p+"/", r.Cipher)
+		if werr == nil && len(entries) > 0 {
 			return fmt.Errorf("repo: path %q is a directory at %s", p, ref)
 		}
 		return fmt.Errorf("repo: path %q not found at %s: %w", p, ref, store.ErrNotFound)
@@ -68,8 +59,14 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	if w == nil {
 		return nil
 	}
+	locHash := leafHash
+	if locHash == "" {
+		locHash = snap.Manifest
+	}
+	var sidecarLocs map[string]chunk.Location
+	sidecarLoaded := false
 	for _, h := range entry.Chunks {
-		data, err := r.fetchChunk(ctx, h)
+		data, err := r.fetchChunkForLeaf(ctx, h, locHash, &sidecarLocs, &sidecarLoaded)
 		if err != nil {
 			return fmt.Errorf("repo: cat %s: %w", p, err)
 		}
@@ -78,6 +75,74 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 		}
 	}
 	return nil
+}
+
+// fetchChunkForLeaf resolves one chunk through the cache, local index DB,
+// the leaf's immutable locs/ sidecar, then a lazy remote index sync.
+func (r *Repo) fetchChunkForLeaf(ctx context.Context, hash, locHash string, sidecarLocs *map[string]chunk.Location, sidecarLoaded *bool) ([]byte, error) {
+	if data, ok := r.getVerifiedCachedChunk(hash); ok {
+		return data, nil
+	}
+	readLoc := func(loc chunk.Location, source string) ([]byte, error) {
+		return chunk.ReadChunkWithCipher(ctx, r.storeForSource(ctx, source), loc.PackHash, chunk.PackEntry{
+			Hash:        hash,
+			Offset:      loc.Offset,
+			StoredLen:   loc.StoredLen,
+			RawLen:      loc.RawLen,
+			Compression: loc.Compression,
+		}, r.Cipher)
+	}
+	save := func(data []byte) ([]byte, error) {
+		if err := r.Cache.Put(hash, data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	if loc, source, ok, err := r.DB.ChunkLocationWithSource(hash); err != nil {
+		return nil, err
+	} else if ok {
+		data, rerr := readLoc(loc, source)
+		if rerr == nil {
+			return save(data)
+		}
+		if !errors.Is(rerr, store.ErrNotFound) {
+			return nil, rerr
+		}
+		if derr := r.DB.DeleteChunkLocation(hash); derr != nil {
+			return nil, derr
+		}
+	}
+	if locHash != "" {
+		if !*sidecarLoaded {
+			*sidecarLoaded = true
+			if locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, r.Content, locHash, r.Cipher); lerr == nil {
+				*sidecarLocs = locs
+			}
+		}
+		if loc, ok := (*sidecarLocs)[hash]; ok {
+			data, rerr := readLoc(loc, "")
+			if rerr == nil {
+				return save(data)
+			}
+			if !errors.Is(rerr, store.ErrNotFound) {
+				return nil, rerr
+			}
+		}
+	}
+	if r.Remote != nil {
+		if syncErr := r.SyncIndexes(ctx); syncErr == nil {
+			if loc, source, ok, serr := r.DB.ChunkLocationWithSource(hash); serr == nil && ok {
+				data, rerr := readLoc(loc, source)
+				if rerr == nil {
+					return save(data)
+				}
+				if !errors.Is(rerr, store.ErrNotFound) {
+					return nil, rerr
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("repo: chunk %s is unknown; run `furl pull`", hash)
 }
 
 func normalizeCatPath(p string) string {

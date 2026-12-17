@@ -173,7 +173,9 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	// Fast preflight on Hub remotes: fail in one round-trip on protected
 	// branches, read-only repos, or missing signatures before uploading any packs.
 	localSigned := false
+	var localSnap *manifest.Snapshot
 	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, localRef.Snapshot, r.Cipher); serr == nil {
+		localSnap = snap
 		localSigned = snap.Signature != nil
 	}
 	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
@@ -226,6 +228,11 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		}
 	}
 	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
+	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/"} {
+		if infos, lerr := r.Local.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
+			prefixes = append(prefixes, sidecarPrefix)
+		}
+	}
 	includeKeys := r.Cipher != nil
 	if !includeKeys {
 		if keyInfos, lerr := r.Local.List(ctx, "keys/"); lerr != nil || len(keyInfos) > 0 {
@@ -240,10 +247,11 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	for i, prefix := range prefixes {
 		i, prefix := i, prefix
 		prefixConc := conc
-		// Tiny immutable metadata objects (manifests ~2KB, snapshots ~500B) are
-		// latency-bound rather than bandwidth-bound; scale concurrency higher
-		// than large 32 MiB pack uploads so initial monorepo pushes fly.
-		if (prefix == "manifests/" || prefix == "snapshots/") && prefixConc < 64 {
+		// Tiny immutable metadata objects (manifests ~2KB, snapshots ~500B,
+		// sidecars) are latency-bound rather than bandwidth-bound; scale
+		// concurrency higher than large 32 MiB pack uploads so initial monorepo
+		// pushes fly.
+		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/") && prefixConc < 64 {
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {
@@ -276,7 +284,11 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	// Best-effort additive compaction of remote indexes (never fails a push).
 	r.maybeCompactRemoteIndexes(ctx, dst, remoteIndexInfos)
 
-	ref := manifest.Ref{Snapshot: localRef.Snapshot, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	refManifest := localRef.Manifest
+	if refManifest == "" && localSnap != nil {
+		refManifest = localSnap.Manifest
+	}
+	ref := manifest.Ref{Snapshot: localRef.Snapshot, Manifest: refManifest, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	for attempt := 0; attempt < 3; attempt++ {
 		_, err = manifest.WriteRef(ctx, dst, branch, ref, remoteETag)
 		if err == nil {

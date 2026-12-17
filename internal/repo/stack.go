@@ -557,6 +557,9 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 			return res, fmt.Errorf("repo: branch %q changed concurrently; retry `furl stack sync`", branch)
 		}
 		newRef := manifest.Ref{Snapshot: newSnap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+		if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, newSnap, r.Cipher); serr == nil {
+			newRef = manifest.RefForSnapshot(newSnap, snap, newRef.UpdatedAt, newRef.UpdatedBy)
+		}
 		if _, werr := manifest.WriteRef(ctx, r.Local, branch, newRef, etag); werr != nil {
 			return res, fmt.Errorf("repo: update branch %q: %w", branch, werr)
 		}
@@ -812,6 +815,9 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	if err != nil {
 		return "", nil, err
 	}
+	if err := writeManifestAccelerators(ctx, r.Content, built, mergedEntries, r.Cipher, r.lookupChunk); err != nil {
+		return "", nil, err
+	}
 	cfg := r.Config()
 	msg := fmt.Sprintf("Merge branch '%s' into %s (sync)", parent, branch)
 	snap := manifest.Snapshot{
@@ -824,6 +830,7 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 		AuthorEmail: cfg.UserEmail,
 		Message:     msg,
 		Meta:        childSnap.Meta,
+		Ancestors:   manifest.BuildAncestors(childHead, childSnap),
 	}
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
 	if shouldSign {
@@ -834,6 +841,9 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	}
 	snapHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := writeAncestorsSidecar(ctx, r.Content, snapHash, &snap, r.Cipher); err != nil {
 		return "", nil, err
 	}
 	return snapHash, nil, nil
