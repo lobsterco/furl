@@ -444,6 +444,74 @@ resource "google_cloud_run_v2_service" "hub" {
   ]
 }
 
+resource "google_cloud_run_v2_job" "hub_migrate" {
+  count               = var.enable_hub && var.enable_hub_service ? 1 : 0
+  project             = var.project_id
+  name                = "furl-hub-migrate"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = google_service_account.hub_runtime[0].email
+      max_retries     = 0
+      timeout         = "120s"
+
+      volumes {
+        name = "cloudsql"
+        cloud_sql_instance {
+          instances = [google_sql_database_instance.hub[0].connection_name]
+        }
+      }
+
+      containers {
+        image = var.hub_initial_image
+        args  = ["migrate"]
+
+        volume_mounts {
+          name       = "cloudsql"
+          mount_path = "/cloudsql"
+        }
+
+        env {
+          name = "DATABASE_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.hub["furl-hub-database-url"].secret_id
+              version = "latest"
+            }
+          }
+        }
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "512Mi"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.hub_apis,
+    google_project_iam_member.hub_cloudsql_client,
+    google_secret_manager_secret_iam_member.hub_accessor,
+    google_service_account_iam_member.tf_apply_act_as_hub_runtime,
+    google_sql_database.hub,
+  ]
+}
+
 resource "google_cloud_run_v2_service_iam_member" "hub_public" {
   count    = var.enable_hub && var.enable_hub_service ? 1 : 0
   project  = var.project_id

@@ -83,12 +83,13 @@ environment:
   HUB_ADMIN_HANDLE          optional initial admin handle (bootstrapped when users table is empty)
   HUB_ADMIN_EMAIL           optional initial admin email
   HUB_ADMIN_PASSWORD        optional initial admin password (min 8 chars)
+  HUB_AUTO_MIGRATE          "true" runs schema migrations on server startup (default: false; run 'furl-hub migrate' pre-deploy)
   HUB_LOG_FORMAT            "json" forces structured JSON logs (auto-enabled on Cloud Run)
 `)
 }
 
 func runMigrate() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
@@ -427,9 +428,22 @@ func runServe() error {
 	logger := buildLogger()
 	slog.SetDefault(logger)
 
-	pg, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
-	if err != nil {
-		return err
+	var pg *db.Store
+	var err error
+	if envBool("HUB_AUTO_MIGRATE", false) {
+		pg, err = db.Open(ctx, os.Getenv("DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+	} else {
+		pg, err = db.Connect(ctx, os.Getenv("DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		if err := pg.CheckSchema(ctx); err != nil {
+			pg.Close()
+			return err
+		}
 	}
 	defer pg.Close()
 
