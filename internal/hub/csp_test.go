@@ -14,7 +14,7 @@ import (
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
 	"github.com/lobsterco/furl/internal/hub/seed"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 func getCSPTestBody(t *testing.T, client *http.Client, url string) (*http.Response, string) {

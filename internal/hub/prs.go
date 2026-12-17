@@ -1,6 +1,6 @@
 // Boundary contract (docs/07-hub-and-store-boundary.md): server-side PR diffs
-// and manifest-only 3-way web merges MUST reuse internal/manifest, internal/chunk,
-// and internal/diff so Hub semantics never drift from the furl CLI.
+// and manifest-only 3-way web merges MUST reuse pkg/manifest, pkg/chunk,
+// and pkg/diff so Hub semantics never drift from the furl CLI.
 
 package hub
 
@@ -28,12 +28,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
-	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/diff"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
 )
 

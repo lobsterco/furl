@@ -1,5 +1,5 @@
 // Boundary contract (docs/07-hub-and-store-boundary.md): Hub web browsing MUST
-// reuse internal/manifest and internal/chunk rather than re-implementing Prolly
+// reuse pkg/manifest and pkg/chunk rather than re-implementing Prolly
 // manifest, snapshot, or pack logic. Encrypted repos without a trusted server
 // key cannot be inspected here and should be flagged explicitly in the UI/API.
 
@@ -18,10 +18,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
 )
 

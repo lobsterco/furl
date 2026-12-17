@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const (
@@ -957,7 +957,7 @@ func validateRefManifest(ctx context.Context, st store.Store, body []byte) error
 
 // enforceBranchProtection validates branch_rules fail-closed before ref CAS.
 // Boundary contract (docs/07-hub-and-store-boundary.md): always reuse
-// internal/manifest helpers (ReadRef, IsAncestor, ReadSnapshot) rather than
+// pkg/manifest helpers (ReadRef, IsAncestor, ReadSnapshot) rather than
 // duplicating VCS parsing/ancestry logic inside internal/hub.
 func (s *Server) enforceBranchProtection(ctx context.Context, rp *db.Repo, st store.Store, branch string, newRefBody []byte, expectedETag string) (int, error) {
 	rules, err := s.db.ListBranchRules(ctx, rp.ID)

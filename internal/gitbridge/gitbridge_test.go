@@ -16,11 +16,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/chunk"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/view"
 	"golang.org/x/crypto/ssh"
 )
 

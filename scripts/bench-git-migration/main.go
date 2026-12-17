@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/internal/gitbridge"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 type benchRow struct {

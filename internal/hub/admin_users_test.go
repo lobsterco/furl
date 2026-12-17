@@ -13,7 +13,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 func (e *inviteTestEnv) postLogin(t *testing.T, username, password string) (*http.Response, string) {

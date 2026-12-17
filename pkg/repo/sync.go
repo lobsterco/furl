@@ -1,0 +1,634 @@
+package repo
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
+	"github.com/lobsterco/furl/pkg/view"
+	"golang.org/x/sync/errgroup"
+)
+
+// Clone initializes a repository from a remote and materializes a branch.
+func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpec, endpoint string, pathStyle bool, verifyConditional bool) (*Repo, error) {
+	if branch == "" {
+		branch = "main"
+	}
+	r, rollback, err := initSkeleton(dir, remoteURI, endpoint, pathStyle)
+	if err != nil {
+		return nil, err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			rollback()
+		}
+	}()
+	if r.Remote == nil {
+		return nil, fmt.Errorf("repo: clone requires a remote")
+	}
+	if verifyConditional {
+		if prober, ok := r.Remote.(store.ConditionalProber); ok {
+			if err := prober.ProbeConditionalWrites(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Copy config.json and keys/ from remote into local-store so encrypted
+	// repos unlock cleanly and remain openable offline.
+	if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
+		return nil, fmt.Errorf("repo: fetch keys: %w", err)
+	}
+	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
+		cfgBytes, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
+			return nil, putErr
+		}
+		var remoteCfg struct {
+			RequireSigned bool `json:"require_signed"`
+		}
+		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
+			return nil, fmt.Errorf("repo: decode config.json: %w", err)
+		}
+		if remoteCfg.RequireSigned {
+			r.Cfg.RequireSigned = true
+			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
+				return nil, err
+			}
+		}
+	} else if !errors.Is(cerr, store.ErrNotFound) {
+		return nil, cerr
+	}
+	cipher, err := loadRepoCipher(ctx, r.Content, "")
+	if err != nil {
+		return nil, err
+	}
+	r.Cipher = cipher
+
+	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("repo: remote has no branch %q", branch)
+		}
+		return nil, err
+	}
+	if err := r.SyncIndexes(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
+		return nil, err
+	}
+
+	m, _, err := r.manifestAndHash(ctx, ref.Snapshot)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.hydrateViewDefs(ctx, entries); err != nil {
+		return nil, err
+	}
+	spec = r.resolveCheckoutView(spec, view.FullSpec())
+
+	r.Info.Branch = branch
+	r.Info.Head = ref.Snapshot
+	r.Info.View = spec
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return nil, err
+	}
+	if err := r.register(); err != nil {
+		return nil, err
+	}
+	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+		return nil, err
+	}
+	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
+		return nil, fmt.Errorf("repo: fetch tags: %w", err)
+	}
+
+	matcher, err := matcherFor(r.RepoRoot, spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.writeEntries(ctx, r.Dir, matcher, entries, ""); err != nil {
+		return nil, err
+	}
+	succeeded = true
+	return r, nil
+}
+
+// Push copies local objects to the default remote and fast-forwards the remote branch.
+func (r *Repo) Push(ctx context.Context) error {
+	return r.PushTo(ctx, "")
+}
+
+// PushTo copies objects to the named remote ("" means the default remote) and
+// fast-forwards the remote branch. When pushing to a secondary remote, objects
+// are sourced from local + default remote so cross-cloud mirroring and bucket
+// migrations (`clone s3://... && remote add r2 r2://... && push r2`) work in
+// one command.
+func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
+	if r.Info.Branch == "" {
+		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
+	}
+	return r.pushBranchTo(ctx, r.Info.Branch, remoteName)
+}
+
+// PushBranchTo pushes the named local branch to the named remote ("" means the
+// default remote), fast-forwarding only (CAS, never force-push).
+func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return fmt.Errorf("repo: branch name is required")
+	}
+	return r.pushBranchTo(ctx, branch, remoteName)
+}
+
+func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) error {
+	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
+	if err != nil {
+		return err
+	}
+	localRef, _, err := manifest.ReadRef(ctx, r.Local, branch)
+	if err != nil {
+		return fmt.Errorf("repo: read local branch %q: %w", branch, err)
+	}
+
+	// Fast preflight on Hub remotes: fail in one round-trip on protected
+	// branches, read-only repos, or missing signatures before uploading any packs.
+	localSigned := false
+	var localSnap *manifest.Snapshot
+	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, localRef.Snapshot, r.Cipher); serr == nil {
+		localSnap = snap
+		localSigned = snap.Signature != nil
+	}
+	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
+		return err
+	}
+
+	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
+		return err
+	}
+
+	var checkStore store.Store = r.Content
+	if dst != r.Remote {
+		checkStore = &layered{local: &layered{local: r.Local, remote: dst}, remote: r.Remote}
+	}
+
+	var (
+		remoteETag string
+		beforeSnap string
+	)
+	if remoteRef, etag, err := manifest.ReadRef(ctx, dst, branch); err == nil {
+		remoteETag = etag
+		beforeSnap = remoteRef.Snapshot
+		if remoteRef.Snapshot != localRef.Snapshot {
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+			if ancErr != nil {
+				return ancErr
+			}
+			if !ancestor {
+				if remoteName != "" {
+					return fmt.Errorf("repo: remote %s branch %q has commits you do not have; run `furl pull %s` first", dstName, branch, dstName)
+				}
+				return fmt.Errorf("repo: remote %q has commits you do not have; run `furl pull` first", branch)
+			}
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	conc := r.Cfg.Concurrency
+	if conc <= 0 {
+		conc = workspace.DefaultConcurrency
+	}
+	var src store.Store = r.Local
+	if dst != r.Remote && r.Remote != nil {
+		// Mirror from local + default remote when pushing to a secondary remote,
+		// unless default remote is unreachable/offline (in which case local-only
+		// uploads still proceed cleanly).
+		if _, listErr := r.Remote.List(ctx, "snapshots/"); listErr == nil {
+			src = r.Content
+		}
+	}
+	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
+	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/"} {
+		if infos, lerr := src.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
+			prefixes = append(prefixes, sidecarPrefix)
+		}
+	}
+	includeKeys := r.Cipher != nil
+	if !includeKeys {
+		if keyInfos, lerr := r.Local.List(ctx, "keys/"); lerr != nil || len(keyInfos) > 0 {
+			includeKeys = true
+		}
+	}
+	if includeKeys {
+		prefixes = append([]string{"keys/"}, prefixes...)
+	}
+	remoteInfosByPrefix := make([][]store.ObjectInfo, len(prefixes))
+	uploadGroup, uploadCtx := errgroup.WithContext(ctx)
+	for i, prefix := range prefixes {
+		i, prefix := i, prefix
+		prefixConc := conc
+		// Tiny immutable metadata objects (manifests ~2KB, snapshots ~500B,
+		// sidecars) are latency-bound rather than bandwidth-bound; scale
+		// concurrency higher than large 32 MiB pack uploads so initial monorepo
+		// pushes fly.
+		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/") && prefixConc < 64 {
+			prefixConc = 64
+		}
+		uploadGroup.Go(func() error {
+			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, prefixConc, "push")
+			if err != nil {
+				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
+			}
+			remoteInfosByPrefix[i] = listing
+			return nil
+		})
+	}
+	// All packs, indexes, manifests, and snapshots must finish uploading before
+	// the remote branch ref is CAS-updated below.
+	if err := uploadGroup.Wait(); err != nil {
+		return err
+	}
+	var remoteIndexInfos []store.ObjectInfo
+	for i, prefix := range prefixes {
+		if prefix == "indexes/" {
+			remoteIndexInfos = remoteInfosByPrefix[i]
+			break
+		}
+	}
+	// If localRef or any newly pushed ancestor commit references chunks pulled
+	// from another remote (e.g. `furl pull gcs && furl push origin`), ensure
+	// their packs & indexes are copied to dst too.
+	if err := r.copyReferencedSecondaryPacks(ctx, dst, dstName, localRef.Snapshot, beforeSnap, conc); err != nil {
+		return err
+	}
+	// Best-effort additive compaction of remote indexes (never fails a push).
+	r.maybeCompactRemoteIndexes(ctx, dst, remoteIndexInfos)
+
+	refManifest := localRef.Manifest
+	if localSnap != nil {
+		refManifest = localSnap.Manifest
+	}
+	ref := manifest.Ref{Snapshot: localRef.Snapshot, Manifest: refManifest, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	for attempt := 0; attempt < 3; attempt++ {
+		_, err = manifest.WriteRef(ctx, dst, branch, ref, remoteETag)
+		if err == nil {
+			if beforeSnap != localRef.Snapshot {
+				if evErr := r.emitPushEventTo(ctx, dst, branch, beforeSnap, localRef.Snapshot); evErr != nil {
+					return evErr
+				}
+			}
+			if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+				return fmt.Errorf("repo: push tags: %w", tagErr)
+			}
+			return nil
+		}
+		if !errors.Is(err, store.ErrPreconditionFailed) {
+			return err
+		}
+		if remoteRef, etag, readErr := manifest.ReadRef(ctx, dst, branch); readErr == nil {
+			if remoteRef.Snapshot == localRef.Snapshot {
+				if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+					return fmt.Errorf("repo: push tags: %w", tagErr)
+				}
+				return nil
+			}
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+			if ancErr != nil {
+				return ancErr
+			}
+			if !ancestor {
+				if remoteName != "" {
+					return fmt.Errorf("repo: remote %s branch %q has commits you do not have; run `furl pull %s` first", dstName, branch, dstName)
+				}
+				return fmt.Errorf("repo: remote %q has commits you do not have; run `furl pull` first", branch)
+			}
+			remoteETag = etag
+			beforeSnap = remoteRef.Snapshot
+		} else if errors.Is(readErr, store.ErrNotFound) {
+			remoteETag = ""
+			beforeSnap = ""
+		} else {
+			return readErr
+		}
+	}
+	return fmt.Errorf("repo: remote branch %q kept changing; retry", branch)
+}
+
+// compactIndexThreshold is the number of uncompacted remote .idx objects newer
+// than the latest compacted index that triggers a best-effort compacted
+// multi-pack index write during push.
+const (
+	compactIndexThreshold = 8
+	compactOverlapWindow  = 5 * time.Minute
+	compactIndexTimeout   = 10 * time.Second
+	compactConcurrency    = 8
+)
+
+// maybeCompactRemoteIndexes incrementally merges the latest compacted index
+// (if any) plus recently added uncompacted indexes into a single deterministic
+// indexes/c-<hash>.idx once at least compactIndexThreshold uncompacted indexes
+// are newer than the latest compacted index.
+//
+// Reads check r.Local before dst and run concurrently via errgroup inside a
+// bounded timeout so compaction stays O(compactIndexThreshold) and ~1-2 RTTs
+// regardless of repository history depth. Compaction is strictly best-effort
+// and additive (never deleting existing .idx files).
+func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, infos []store.ObjectInfo) {
+	if dst == nil || len(infos) == 0 {
+		return
+	}
+	var (
+		hasCompacted    bool
+		newestCompacted store.ObjectInfo
+		uncompacted     []store.ObjectInfo
+	)
+	for _, info := range infos {
+		if !strings.HasPrefix(info.Key, "indexes/") || !strings.HasSuffix(info.Key, ".idx") {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
+			if !hasCompacted ||
+				info.LastModified.After(newestCompacted.LastModified) ||
+				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size > newestCompacted.Size) ||
+				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size == newestCompacted.Size && info.Key < newestCompacted.Key) {
+				newestCompacted = info
+				hasCompacted = true
+			}
+			continue
+		}
+		uncompacted = append(uncompacted, info)
+	}
+
+	newUncompacted := 0
+	for _, info := range uncompacted {
+		if !hasCompacted || newestCompacted.LastModified.IsZero() || info.LastModified.After(newestCompacted.LastModified) {
+			newUncompacted++
+		}
+	}
+	if newUncompacted < compactIndexThreshold {
+		return
+	}
+
+	// Build minimal incremental read set: latest compacted index + uncompacted
+	// indexes within the overlap window (or all uncompacted when no timestamped
+	// compacted index exists yet).
+	toRead := make([]string, 0, newUncompacted+2)
+	if hasCompacted {
+		toRead = append(toRead, newestCompacted.Key)
+	}
+	cutoff := newestCompacted.LastModified.Add(-compactOverlapWindow)
+	for _, info := range uncompacted {
+		if !hasCompacted || newestCompacted.LastModified.IsZero() || info.LastModified.IsZero() || info.LastModified.After(cutoff) {
+			toRead = append(toRead, info.Key)
+		}
+	}
+	if len(toRead) == 0 {
+		return
+	}
+
+	compactCtx, cancel := context.WithTimeout(ctx, compactIndexTimeout)
+	defer cancel()
+
+	perFile := make([][]chunk.IndexEntry, len(toRead))
+	g, gctx := errgroup.WithContext(compactCtx)
+	g.SetLimit(compactConcurrency)
+	for i, key := range toRead {
+		g.Go(func() error {
+			var (
+				rc  io.ReadCloser
+				err error
+			)
+			if r.Local != nil {
+				rc, _, err = r.Local.Get(gctx, key)
+				if err != nil && rc != nil {
+					_ = rc.Close()
+					rc = nil
+				}
+			}
+			if rc == nil || err != nil {
+				rc, _, err = dst.Get(gctx, key)
+				if err != nil {
+					return err
+				}
+			}
+			data, rerr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rerr != nil {
+				return rerr
+			}
+			idx, perr := chunk.ParseIndexWithCipher(data, r.Cipher)
+			if perr != nil {
+				return perr
+			}
+			local := make([]chunk.IndexEntry, 0, 64)
+			for _, p := range idx.Packs {
+				for _, c := range p.Chunks {
+					local = append(local, chunk.IndexEntry{
+						ChunkHash:   c.Hash,
+						PackHash:    p.PackHash,
+						Offset:      c.Offset,
+						StoredLen:   c.StoredLen,
+						RawLen:      c.RawLen,
+						Compression: c.Compression,
+					})
+				}
+			}
+			perFile[i] = local
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return
+	}
+
+	total := 0
+	for _, s := range perFile {
+		total += len(s)
+	}
+	if total == 0 {
+		return
+	}
+	entries := make([]chunk.IndexEntry, 0, total)
+	for _, s := range perFile {
+		entries = append(entries, s...)
+	}
+	_, _ = chunk.WriteCompactedIndexWithCipher(compactCtx, dst, entries, r.Cipher)
+}
+
+// copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until
+// reaching beforeSnap), checks which referenced packs are NOT yet present on
+// dst, and copies indexes & packs only from source remotes that actually hold
+// missing packs (so offline remotes whose packs dst already has are never
+// contacted).
+func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store, dstName, snapHash, beforeSnap string, conc int) error {
+	if snapHash == "" || len(r.Cfg.Remotes) < 2 {
+		return nil
+	}
+	readStore := &layered{local: r.Local, remote: dst}
+	if r.Remote != nil && r.Remote != dst {
+		readStore = &layered{local: readStore, remote: r.Remote}
+	}
+
+	visited := map[string]bool{}
+	queue := []string{snapHash}
+	neededBySource := map[string]map[string]struct{}{}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == "" || cur == beforeSnap || visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		snap, err := manifest.ReadSnapshotSealed(ctx, readStore, cur, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: inspect pushed snapshot %s: %w", cur, err)
+		}
+		m, err := manifest.LoadSealed(ctx, readStore, snap.Manifest, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: load manifest for snapshot %s: %w", cur, err)
+		}
+		entries, err := manifest.EntriesSealed(ctx, readStore, m, r.Cipher)
+		if err != nil {
+			return fmt.Errorf("repo: read entries for snapshot %s: %w", cur, err)
+		}
+		for _, e := range entries {
+			for _, h := range e.Chunks {
+				loc, srcName, ok, err := r.DB.ChunkLocationWithSource(h)
+				if err != nil {
+					return err
+				}
+				if !ok || srcName == "" || srcName == "local" || srcName == "remote" || srcName == dstName {
+					continue
+				}
+				if neededBySource[srcName] == nil {
+					neededBySource[srcName] = map[string]struct{}{}
+				}
+				neededBySource[srcName][loc.PackHash] = struct{}{}
+			}
+		}
+		for _, parent := range snap.Parents {
+			if parent != "" && parent != beforeSnap && !visited[parent] {
+				queue = append(queue, parent)
+			}
+		}
+	}
+	if len(neededBySource) == 0 {
+		return nil
+	}
+
+	// Check which packs dst already has so we skip any source remote whose
+	// referenced packs are already mirrored (and never fail when it is offline).
+	dstPackObjs, err := dst.List(ctx, "packs/")
+	if err != nil {
+		return fmt.Errorf("repo: list destination packs: %w", err)
+	}
+	dstPacks := make(map[string]struct{}, len(dstPackObjs))
+	for _, info := range dstPackObjs {
+		dstPacks[info.Key] = struct{}{}
+	}
+
+	for srcName, packHashes := range neededBySource {
+		needsCopy := false
+		for ph := range packHashes {
+			if _, present := dstPacks["packs/"+ph+".pack"]; !present {
+				needsCopy = true
+				break
+			}
+		}
+		if !needsCopy {
+			continue
+		}
+		srcStore, _, err := r.openRemoteByName(ctx, srcName)
+		if err != nil {
+			return fmt.Errorf("repo: open source remote %q for cross-remote push: %w", srcName, err)
+		}
+		if srcStore == nil || srcStore == dst {
+			continue
+		}
+		// Copy indexes before packs so an interrupted pack copy leaves dst
+		// missing a pack and ensures retry re-copies both cleanly.
+		for _, prefix := range []string{"indexes/", "packs/"} {
+			if _, err := copyPrefixConcurrent(ctx, srcStore, dst, prefix, conc, "push"); err != nil {
+				return fmt.Errorf("repo: mirror %s from %s: %w", strings.TrimSuffix(prefix, "/"), srcName, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Pull fast-forwards the checkout onto the default remote branch.
+func (r *Repo) Pull(ctx context.Context) (string, error) {
+	return r.PullFrom(ctx, "")
+}
+
+// PullFrom fast-forwards the checkout onto the named remote's branch ("" means
+// the default remote).
+func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) {
+	src, srcName, err := r.openRemoteByName(ctx, remoteName)
+	if err != nil {
+		return "", err
+	}
+	branch := r.Info.Branch
+	ref, _, err := manifest.ReadRef(ctx, src, branch)
+	if err != nil {
+		return "", err
+	}
+	if err := r.syncIndexesFromRemote(ctx, src, srcName); err != nil {
+		return "", err
+	}
+	if src != r.Remote {
+		if err := r.cacheRemoteMetadata(ctx, src, ref.Snapshot); err != nil {
+			return "", err
+		}
+	}
+	if ref.Snapshot == r.Info.Head {
+		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+			return "", err
+		}
+		if err := syncMissingTags(ctx, src, r.Local); err != nil {
+			return "", fmt.Errorf("repo: fetch tags: %w", err)
+		}
+		return "already up to date", nil
+	}
+	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Snapshot, r.Cipher)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		mergeTarget := "remote/" + branch
+		if remoteName != "" {
+			mergeTarget = srcName + "/" + branch
+		}
+		return "", fmt.Errorf("repo: local branch and remote %q have diverged; run `furl merge %s` to reconcile", branch, mergeTarget)
+	}
+	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+		return "", err
+	}
+	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
+		return "", err
+	}
+	if err := syncMissingTags(ctx, src, r.Local); err != nil {
+		return "", fmt.Errorf("repo: fetch tags: %w", err)
+	}
+	return "fast-forwarded to " + ref.Snapshot, nil
+}

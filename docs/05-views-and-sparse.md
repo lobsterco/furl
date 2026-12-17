@@ -1,6 +1,6 @@
-# 05 — Named Sparse Views & Progressive Hydration (`internal/view`)
+# 05 — Named Sparse Views & Progressive Hydration (`pkg/view`)
 
-`internal/view` parses versioned `.view` include files, evaluates whether a repo path belongs to a checkout's materialized scope, and enforces the sparse-snapshot invariant so unmaterialized remote files are never accidentally deleted.
+`pkg/view` parses versioned `.view` include files, evaluates whether a repo path belongs to a checkout's materialized scope, and enforces the sparse-snapshot invariant so unmaterialized remote files are never accidentally deleted.
 
 ---
 

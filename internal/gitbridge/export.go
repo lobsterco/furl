@@ -14,8 +14,8 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 // ExportOptions configures `Export` (furl -> Git).

@@ -13,9 +13,9 @@ import (
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/store"
 	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const hubRequestTimeout = 30 * time.Second

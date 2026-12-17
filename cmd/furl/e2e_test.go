@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 // chdir moves the process into dir for the duration of the test. Tests in this

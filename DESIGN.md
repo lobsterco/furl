@@ -25,12 +25,12 @@ Each subsystem has a focused specification document that serves as the single so
 
 | Doc | Package | Scope |
 |---|---|---|
-| [`docs/01-store.md`](docs/01-store.md) | `internal/store` | Key namespace, `Store` interface, error sentinels, ETag normalization, `localfs` atomic CAS, `s3` conditional writes |
-| [`docs/02-chunks-and-packs.md`](docs/02-chunks-and-packs.md) | `internal/chunk` | FastCDC params, BLAKE3, zstd/raw selection, exact `.pack` binary format + footer, `.idx` codec, coalesced parallel range reads |
-| [`docs/03-manifest-and-snapshots.md`](docs/03-manifest-and-snapshots.md) | `internal/manifest` | Canonical JSON encoding, path/mode/symlink/`.furlignore` rules, 2-level Prolly tree split & fast diff, `Snapshot` & `Ref` schemas |
+| [`docs/01-store.md`](docs/01-store.md) | `pkg/store` | Key namespace, `Store` interface, error sentinels, ETag normalization, `localfs` atomic CAS, `s3` conditional writes |
+| [`docs/02-chunks-and-packs.md`](docs/02-chunks-and-packs.md) | `pkg/chunk` | FastCDC params, BLAKE3, zstd/raw selection, exact `.pack` binary format + footer, `.idx` codec, coalesced parallel range reads |
+| [`docs/03-manifest-and-snapshots.md`](docs/03-manifest-and-snapshots.md) | `pkg/manifest` | Canonical JSON encoding, path/mode/symlink/`.furlignore` rules, 2-level Prolly tree split & fast diff, `Snapshot` & `Ref` schemas |
 | [`docs/04-workspace-and-state.md`](docs/04-workspace-and-state.md) | `internal/workspace` | Primary `.furl/` vs forked `checkout.json`, strictly local SQLite DDL (WAL + `busy_timeout`), stat cache, LRU cache, CoW reflinks |
-| [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) | `internal/view` | `.furl/views/*.view` grammar, `@include` composition, glob matcher, `unfurl`/`shed`, sparse-snapshot carry-forward & collision guard |
-| [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) | `internal/diff` | Adapter resolution, external `furl-diff-*` CLI contract, `v1` JSON schema, 5 section kinds, built-in Go adapters, term/`--json`/`--web` renderers |
+| [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) | `pkg/view` | `.furl/views/*.view` grammar, `@include` composition, glob matcher, `unfurl`/`shed`, sparse-snapshot carry-forward & collision guard |
+| [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) | `pkg/diff` | Adapter resolution, external `furl-diff-*` CLI contract, `v1` JSON schema, 5 section kinds, built-in Go adapters, term/`--json`/`--web` renderers |
 
 For step-by-step implementation order and agent rules, see [`ROADMAP.md`](ROADMAP.md) and [`AGENTS.md`](AGENTS.md).
 

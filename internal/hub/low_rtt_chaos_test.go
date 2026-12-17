@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 type hubCounters struct {
