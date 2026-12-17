@@ -231,6 +231,10 @@ func (s *Server) handleAPIAddPullReview(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	if allowed, _, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, "write"); !allowed {
+		writeJSONError(w, http.StatusForbidden, reason)
+		return
+	}
 	num, err := strconv.Atoi(r.PathValue("number"))
 	if err != nil || num <= 0 {
 		writeJSONError(w, http.StatusNotFound, "pull request not found")

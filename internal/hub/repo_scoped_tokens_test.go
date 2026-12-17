@@ -56,6 +56,14 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Commit ocean: %v", err)
 	}
+	featSnap, err := ocean.Commit(ctx, "feat/pr", st.team.Owner, "feat", []string{snap}, seed.FileTree{}.SetString("README.md", "# ocean v2\n"))
+	if err != nil {
+		t.Fatalf("Commit feat: %v", err)
+	}
+	_ = featSnap
+	if _, err := ocean.OpenPR(ctx, st.team.Owner, "Test PR", "body", "feat/pr", "main", ""); err != nil {
+		t.Fatalf("OpenPR ocean: %v", err)
+	}
 	if _, err := st.env.RecreateRepo(ctx, st.team.Owner, "other-private", "Other private repo", "private"); err != nil {
 		t.Fatalf("RecreateRepo other-private: %v", err)
 	}
@@ -108,7 +116,7 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 	}); code != http.StatusOK {
 		t.Fatalf("POST status(ciTok) = %d: %s", code, string(body))
 	}
-	// Blocked writes, other repos, admin, and account routes:
+	// Blocked writes, sign-batch put, PR review/patch/comment, other repos (including private admin oracle), admin, and account routes:
 	for _, tc := range []struct {
 		method   string
 		path     string
@@ -116,13 +124,19 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 		wantCode int
 	}{
 		{http.MethodPost, "/api/v1/repos/taylor/ocean/preflight", map[string]any{"branch": "main"}, http.StatusForbidden},
+		{http.MethodPost, "/api/v1/repos/taylor/ocean/objects/sign-batch", map[string]any{"op": "put", "keys": []string{"config.json"}}, http.StatusForbidden},
+		{http.MethodPost, "/api/v1/repos/taylor/ocean/pulls/1/reviews", map[string]any{"state": "approved"}, http.StatusForbidden},
+		{http.MethodPatch, "/api/v1/repos/taylor/ocean/pulls/1", map[string]any{"title": "pwned"}, http.StatusForbidden},
+		{http.MethodPost, "/api/v1/repos/taylor/ocean/pulls/1/comments", map[string]any{"body": "pwned"}, http.StatusForbidden},
 		{http.MethodGet, "/api/v1/repos/taylor/other-private", nil, http.StatusNotFound},
+		{http.MethodPatch, "/api/v1/repos/taylor/other-private", map[string]any{"description": "probe"}, http.StatusNotFound},
 		{http.MethodGet, "/api/v1/repos/taylor/other-public", nil, http.StatusForbidden},
 		{http.MethodGet, "/api/v1/repos/taylor/ocean/integrations", nil, http.StatusForbidden},
 		{http.MethodPost, "/api/v1/tokens", map[string]string{"name": "escalate"}, http.StatusForbidden},
 		{http.MethodPost, "/api/v1/repos", map[string]string{"name": "escalate-repo"}, http.StatusForbidden},
 		{http.MethodGet, "/api/v1/user/keys", nil, http.StatusForbidden},
 		{http.MethodGet, "/settings/tokens", nil, http.StatusForbidden},
+		{http.MethodPost, "/api/v1/repos/taylor/ocean/../../../tokens", map[string]string{"name": "dotdot"}, http.StatusForbidden},
 	} {
 		got, respBody := tokenAPIRequest(t, st.client, tc.method, st.ts.URL+tc.path, ciTok, tc.body)
 		if got != tc.wantCode {
@@ -130,9 +144,12 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 		}
 	}
 
-	// 2. `repo:write` repo-scoped token: allowed push preflight + status on ocean, blocked on admin & other repos.
+	// 2. `repo:write` repo-scoped token: allowed push preflight + status on ocean, blocked on admin, admin object delete, & other repos.
 	if code, body := tokenAPIRequest(t, st.client, http.MethodPost, st.ts.URL+"/api/v1/repos/taylor/ocean/preflight", writeTok, map[string]any{"branch": "main"}); code != http.StatusOK {
 		t.Fatalf("preflight(writeTok) = %d: %s", code, string(body))
+	}
+	if code, _ := tokenAPIRequest(t, st.client, http.MethodDelete, st.ts.URL+"/api/v1/repos/taylor/ocean/objects/config.json", writeTok, nil); code != http.StatusForbidden {
+		t.Fatalf("DELETE config.json(writeTok) = %d, want 403", code)
 	}
 	if code, _ := tokenAPIRequest(t, st.client, http.MethodGet, st.ts.URL+"/api/v1/repos/taylor/ocean/integrations", writeTok, nil); code != http.StatusForbidden {
 		t.Fatalf("integrations(writeTok) = %d, want 403", code)
@@ -141,7 +158,7 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 		t.Fatalf("other-public(writeTok) = %d, want 403", code)
 	}
 
-	// 3. `repo:read` repo-scoped token: allowed read on ocean, blocked on status POST and push preflight.
+	// 3. `repo:read` repo-scoped token: allowed read on ocean, blocked on status POST, push preflight, sign-batch put, and PR mutations.
 	if code, _ := tokenAPIRequest(t, st.client, http.MethodGet, st.ts.URL+"/api/v1/repos/taylor/ocean", readTok, nil); code != http.StatusOK {
 		t.Fatalf("GET ocean(readTok) = %d, want 200", code)
 	}
@@ -151,8 +168,14 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 	if code, _ := tokenAPIRequest(t, st.client, http.MethodPost, st.ts.URL+"/api/v1/repos/taylor/ocean/preflight", readTok, map[string]any{"branch": "main"}); code != http.StatusForbidden {
 		t.Fatalf("preflight(readTok) = %d, want 403", code)
 	}
+	if code, _ := tokenAPIRequest(t, st.client, http.MethodPost, st.ts.URL+"/api/v1/repos/taylor/ocean/objects/sign-batch", readTok, map[string]any{"op": "put", "keys": []string{"config.json"}}); code != http.StatusForbidden {
+		t.Fatalf("sign-batch put(readTok) = %d, want 403", code)
+	}
+	if code, _ := tokenAPIRequest(t, st.client, http.MethodPost, st.ts.URL+"/api/v1/repos/taylor/ocean/pulls/1/reviews", readTok, map[string]any{"state": "approved"}); code != http.StatusForbidden {
+		t.Fatalf("PR review(readTok) = %d, want 403", code)
+	}
 
-	// 4. User-wide `repo:read` token cannot escalate to mint tokens, create repos, or add SSH keys.
+	// 4. User-wide `repo:read` token cannot escalate via API OR Web HTML routes (e.g. POST /settings/tokens with Origin).
 	plainRO, preRO, hashRO := hub.NewAPIToken()
 	if _, err := st.pg.CreateAPIToken(ctx, db.APIToken{UserID: st.team.Owner.ID, Name: "ro-user", TokenPrefix: preRO, TokenHash: hashRO, Scopes: "repo:read"}); err != nil {
 		t.Fatalf("CreateAPIToken ro-user: %v", err)
@@ -162,6 +185,18 @@ func TestRepoScopedTokensSecurityMatrixAndAPI(t *testing.T) {
 	}
 	if code, _ := tokenAPIRequest(t, st.client, http.MethodPost, st.ts.URL+"/api/v1/repos", plainRO, map[string]string{"name": "esc"}); code != http.StatusForbidden {
 		t.Fatalf("user-wide repo:read POST /api/v1/repos = %d, want 403", code)
+	}
+	webEscReq, _ := http.NewRequest(http.MethodPost, st.ts.URL+"/settings/tokens", strings.NewReader("name=pwn&scope=repo:write&repo="))
+	webEscReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	webEscReq.Header.Set("Origin", st.ts.URL)
+	webEscReq.Header.Set("Authorization", "Bearer "+plainRO)
+	webEscResp, err := st.client.Do(webEscReq)
+	if err != nil {
+		t.Fatalf("web escalation request: %v", err)
+	}
+	_ = webEscResp.Body.Close()
+	if webEscResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user-wide repo:read POST /settings/tokens = %d, want 403", webEscResp.StatusCode)
 	}
 
 	// 5. Listing + revoking tokens works and immediately invalidates the revoked token.

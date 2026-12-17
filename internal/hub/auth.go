@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -77,6 +78,9 @@ func normalizeTokenScope(raw string) (string, bool) {
 // token/key management, repo creation/listing, web HTML, and admin pages — is
 // rejected fail-closed before reaching handlers.
 func repoScopedTokenPathAllowed(method, reqPath string) bool {
+	if reqPath == "" || path.Clean(reqPath) != reqPath || strings.Contains(reqPath, "..") {
+		return false
+	}
 	if method == http.MethodGet && reqPath == "/api/v1/whoami" {
 		return true
 	}

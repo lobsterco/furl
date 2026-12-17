@@ -172,6 +172,16 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 		writeJSONError(w, http.StatusInternalServerError, "repository lookup failed")
 		return nil, nil, "", false
 	}
+	// Enforce single-repo token binding BEFORE checking user role so probing an
+	// out-of-scope private repository never leaks its existence via a 403.
+	if tok := apiTokenFromContext(r.Context()); tok != nil && tok.RepoID != "" && tok.RepoID != rp.ID {
+		if rp.Visibility == "private" {
+			writeJSONError(w, http.StatusNotFound, "repository not found")
+		} else {
+			writeJSONError(w, http.StatusForbidden, "token is scoped to a different repository")
+		}
+		return nil, nil, "", false
+	}
 	role, err := s.db.EffectiveRole(r.Context(), rp, u)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "authorization lookup failed")
@@ -437,6 +447,10 @@ func (s *Server) handleAPISignBatch(w http.ResponseWriter, r *http.Request) {
 			} else {
 				writeJSONError(w, http.StatusForbidden, "insufficient permissions for repository")
 			}
+			return
+		}
+		if allowed, _, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, "write"); !allowed {
+			writeJSONError(w, http.StatusForbidden, reason)
 			return
 		}
 		if rp.StorageMode == "byobs" {
@@ -769,9 +783,15 @@ func (s *Server) handleAPIDeleteObject(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if !strings.HasPrefix(key, ".furl-probe-") && role != "admin" {
-		writeJSONError(w, http.StatusForbidden, "only repository admins may delete stored objects")
-		return
+	} else if !strings.HasPrefix(key, ".furl-probe-") {
+		if role != "admin" {
+			writeJSONError(w, http.StatusForbidden, "only repository admins may delete stored objects")
+			return
+		}
+		if allowed, _, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, "admin"); !allowed {
+			writeJSONError(w, http.StatusForbidden, reason)
+			return
+		}
 	}
 
 	st, err := s.repoStoreFor(r.Context(), rp)

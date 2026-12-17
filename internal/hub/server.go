@@ -435,13 +435,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if info := requestLogInfoFromContext(r.Context()); info != nil {
 			info.user = u.Handle
 		}
-		if apiTok != nil && apiTok.RepoID != "" && !repoScopedTokenPathAllowed(r.Method, r.URL.Path) {
-			if strings.HasPrefix(r.URL.Path, "/api/") {
-				writeJSONError(w, http.StatusForbidden, "repo-scoped token cannot access this endpoint")
-			} else {
-				http.Error(w, "repo-scoped token cannot access this endpoint", http.StatusForbidden)
+		if apiTok != nil {
+			scope := strings.ToLower(strings.TrimSpace(apiTok.Scopes))
+			isRestricted := apiTok.RepoID != "" || (scope != "" && scope != "repo:write")
+			if isRestricted {
+				// Restricted API tokens (repo-scoped, repo:read, or ci) may never
+				// access web UI/form routes (e.g. /settings/tokens, /device, /new, /admin/*).
+				if !strings.HasPrefix(r.URL.Path, "/api/") {
+					http.Error(w, "restricted API tokens cannot access web UI routes", http.StatusForbidden)
+					return
+				}
+				if apiTok.RepoID != "" && !repoScopedTokenPathAllowed(r.Method, r.URL.Path) {
+					writeJSONError(w, http.StatusForbidden, "repo-scoped token cannot access this endpoint")
+					return
+				}
 			}
-			return
 		}
 		if apiTok == nil && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if !s.verifySameOrigin(r) {
@@ -1626,14 +1634,17 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plain, prefix, hash := NewAPIToken()
-	_, _ = s.db.CreateAPIToken(r.Context(), db.APIToken{
+	if _, err := s.db.CreateAPIToken(r.Context(), db.APIToken{
 		UserID:      u.ID,
 		Name:        name,
 		TokenPrefix: prefix,
 		TokenHash:   hash,
 		Scopes:      scope,
 		RepoID:      repoID,
-	})
+	}); err != nil {
+		http.Redirect(w, r, "/settings/tokens?err="+url.QueryEscape("Could not create token"), http.StatusSeeOther)
+		return
+	}
 	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
 	repos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 	s.render(w, r, "tokens.html", map[string]any{

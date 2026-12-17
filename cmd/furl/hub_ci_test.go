@@ -861,4 +861,35 @@ github.com
 	if !strings.Contains(ciLocalOut.String(), "test dispatch skipped") {
 		t.Fatalf("runHubCISetup --write-local output missing skip notice:\n%s", ciLocalOut.String())
 	}
+
+	// 6. JSON 404 (e.g. typoed --repo) from POST /api/v1/tokens FAILS CLOSED and never pushes the personal PAT.
+	secretLeaked := false
+	failClosedRunner := &fakeExecRunner{handler: func(name string, args []string, stdin string) (string, string, error) {
+		switch {
+		case argsContainSequence(args, "auth", "status"):
+			return "  - Token scopes: 'repo', 'workflow'\n", "", nil
+		case argsContainSequence(args, "secret", "set"):
+			secretLeaked = true
+			return "", "", nil
+		default:
+			return "", "", fmt.Errorf("unexpected gh args: %v", args)
+		}
+	}}
+	notFoundHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"repository not found"}`)
+	}))
+	t.Cleanup(notFoundHub.Close)
+	if err := runHubMirrorSetup([]string{
+		"--github", "lobsterco/furl",
+		"--repo", "taylor/typo-repo",
+		"--hub", notFoundHub.URL,
+		"--hub-token", "personal_pat_must_not_leak",
+	}, failClosedRunner, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "repository not found") {
+		t.Fatalf("expected fail-closed error on JSON 404 from /api/v1/tokens, got %v", err)
+	}
+	if secretLeaked {
+		t.Fatal("personal PAT was leaked to gh secret set after JSON 404 from /api/v1/tokens")
+	}
 }

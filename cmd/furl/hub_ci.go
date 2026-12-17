@@ -816,10 +816,15 @@ func resolveGitHubPAT(flagValue string, useGH bool, runner execRunner, ghRepo st
 
 // mintRepoScopedHubToken calls POST /api/v1/tokens to create a single-repo
 // scoped token (e.g. scope="ci" for CI runners or scope="repo:write" for
-// GitHub->Hub mirrors). Falls back cleanly (minted=false, err=nil) ONLY when
-// the target Hub does not support /api/v1/tokens (404/405) or the caller
-// already supplied a scoped token (403); all other errors fail closed so a
-// personal PAT is never silently pushed on failure.
+// GitHub->Hub mirrors). It falls back cleanly (minted=false, err=nil) ONLY
+// when:
+//   - the target Hub predates /api/v1/tokens (non-JSON 404/405), or
+//   - the caller explicitly supplied a token that is ALREADY scoped to the
+//     same target repository (verified via GET /api/v1/whoami).
+//
+// Any JSON 403/404 from /api/v1/tokens (e.g. typoed --repo or insufficient
+// permissions) or transport/5xx error fails closed so a personal PAT is never
+// silently pushed into GitHub Secrets.
 func mintRepoScopedHubToken(client *hubAPIClient, name, repoSlug, scope string) (plainToken, tokenID string, minted bool, err error) {
 	payload, err := json.Marshal(map[string]string{
 		"name":  name,
@@ -843,8 +848,24 @@ func mintRepoScopedHubToken(client *hubAPIClient, name, repoSlug, scope string) 
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusForbidden {
+	isJSON := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json")
+	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) && !isJSON {
 		return "", "", false, nil
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && strings.Contains(strings.ToLower(errBody.Error), "repo-scoped token") {
+			if rawWho, werr := client.do(http.MethodGet, "/api/v1/whoami", nil); werr == nil {
+				var who struct {
+					TokenRepo string `json:"token_repo"`
+				}
+				if json.Unmarshal(rawWho, &who) == nil && strings.EqualFold(strings.TrimSpace(who.TokenRepo), strings.TrimSpace(repoSlug)) {
+					return "", "", false, nil
+				}
+			}
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))

@@ -287,21 +287,6 @@ func inviteFromModel(i sqlcdb.Invite) Invite {
 	}
 }
 
-func apiTokenFromModel(t sqlcdb.ApiToken) APIToken {
-	return APIToken{
-		ID:          t.ID,
-		UserID:      t.UserID,
-		Name:        t.Name,
-		TokenPrefix: t.TokenPrefix,
-		TokenHash:   t.TokenHash,
-		Scopes:      t.Scopes,
-		LastUsedAt:  timePtr(t.LastUsedAt),
-		ExpiresAt:   timePtr(t.ExpiresAt),
-		RevokedAt:   timePtr(t.RevokedAt),
-		CreatedAt:   t.CreatedAt,
-	}
-}
-
 func repoFromFields(
 	id, ownerID, ownerHandle, name, description, visibility,
 	storageMode, storagePrefix, storageURI, storageEndpoint string,
