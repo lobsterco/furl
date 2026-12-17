@@ -58,22 +58,47 @@
         </div>
       </a>
       <nav class="nav" id="hub-nav">
-        {{if .User}}
-          <a href="/explore" class="btn btn-ghost btn-sm">Explore</a>
-          <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
-          <a href="/settings/tokens" class="btn btn-ghost btn-sm">Tokens</a>
-          {{if .User.IsAdmin}}
-            <a href="/admin/invites" class="btn btn-accent btn-sm">Admin</a>
-          {{end}}
-          <span class="pill">@{{.User.Handle}}</span>
-          <form method="POST" action="/logout" style="margin:0;" hx-boost="false">
-            <button type="submit" class="btn btn-ghost btn-sm">Sign out</button>
-          </form>
-        {{else}}
-          {{if not .PrivateAlpha}}<a href="/explore" class="btn btn-ghost btn-sm">Explore</a>{{end}}
-          <a href="/login" class="btn btn-sm">Sign in</a>
-          <a href="/register" class="btn btn-accent btn-sm">Join with invite</a>
+        {{if or .User (not .PrivateAlpha)}}
+          <div class="nav-primary">
+            <a href="/explore" class="nav-link">Explore</a>
+          </div>
         {{end}}
+        <div class="nav-end">
+          {{if .User}}
+            <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
+            <details class="user-menu" id="user-menu">
+              <summary class="btn btn-sm user-menu-trigger" aria-label="Account menu for @{{.User.Handle}}">
+                <span class="mono">@{{.User.Handle}}</span>
+                <svg class="user-menu-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4.25 6.25 8 10l3.75-3.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </summary>
+              <div class="user-menu-pop" role="menu">
+                <div class="user-menu-head">
+                  <span class="muted">Signed in as</span>
+                  <strong class="mono">@{{.User.Handle}}</strong>
+                </div>
+                <a href="/" class="user-menu-item" role="menuitem">Repositories</a>
+                <a href="/settings/tokens" class="user-menu-item" role="menuitem">API Tokens</a>
+                <a href="/settings/keys" class="user-menu-item" role="menuitem">SSH Keys</a>
+                {{if .User.IsAdmin}}
+                  <div class="user-menu-sep" role="separator"></div>
+                  <a href="/admin/invites" class="user-menu-item user-menu-item-split" role="menuitem">
+                    <span>Admin</span>
+                    <span class="pill pill-yellow" style="font-size:10px;padding:1px 6px;">admin</span>
+                  </a>
+                {{end}}
+                <div class="user-menu-sep" role="separator"></div>
+                <form method="POST" action="/logout" style="margin:0;" hx-boost="false">
+                  <button type="submit" class="user-menu-item user-menu-danger" role="menuitem">Sign out</button>
+                </form>
+              </div>
+            </details>
+          {{else}}
+            <a href="/login" class="btn btn-sm">Sign in</a>
+            <a href="/register" class="btn btn-accent btn-sm">Join with invite</a>
+          {{end}}
+        </div>
       </nav>
       <div class="topbar-actions">
         <button type="button" id="theme-toggle" class="icon-btn" aria-label="Switch to dark mode" title="Switch theme">

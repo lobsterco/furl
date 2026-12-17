@@ -2,38 +2,16 @@
 <table class="diff-code-tbl" data-file-slug="{{.File.Slug}}" data-file-path="{{.File.Path}}" data-sec-key="{{.SecKey}}">
   <tbody>
     {{range $h := .Hunks}}
-      <tr><td colspan="3" class="diff-hunk-hdr">@@ -{{$h.OldStart}},{{$h.OldLines}} +{{$h.NewStart}},{{$h.NewLines}} @@</td></tr>
+      <tr><td colspan="4" class="diff-hunk-hdr">@@ -{{$h.OldStart}},{{$h.OldLines}} +{{$h.NewStart}},{{$h.NewLines}} @@</td></tr>
       {{range $ln := $h.Lines}}
-        <tr id="{{$ln.AnchorID}}" class="{{$ln.Class}}" data-diff-line="1" data-file-slug="{{$.File.Slug}}" data-file-path="{{$.File.Path}}" data-sec-key="{{$.SecKey}}" data-sec-title="{{$.SecTitle}}" data-side="{{$ln.Side}}" data-old-num="{{$ln.OldNum}}" data-new-num="{{$ln.NewNum}}" data-line-num="{{$ln.LineNum}}" data-line-text="{{$ln.Text}}" onmousedown="startDiffLineDrag(this, event)" onmouseenter="extendDiffLineDrag(this)">
+        {{$lineCmts := inlineCommentsForLine $.File $ln}}
+        {{$cmtIDs := lineCommentIDs $.File $ln}}
+        <tr id="{{$ln.AnchorID}}" class="{{$ln.Class}}{{if $cmtIDs}} diff-line-commented{{end}}" data-diff-line="1" data-file-slug="{{$.File.Slug}}" data-file-path="{{$.File.Path}}" data-sec-key="{{$.SecKey}}" data-sec-title="{{$.SecTitle}}" data-side="{{$ln.Side}}" data-old-num="{{$ln.OldNum}}" data-new-num="{{$ln.NewNum}}" data-line-num="{{$ln.LineNum}}" data-line-text="{{$ln.Text}}"{{if $cmtIDs}} data-comment-ids="{{$cmtIDs}}"{{end}} onmousedown="startDiffLineDrag(this, event)" onmouseenter="extendDiffLineDrag(this)">
           <td class="diff-ln" data-col-side="old">{{if $ln.OldNum}}{{$ln.OldNum}}{{end}}</td>
           <td class="diff-ln" data-col-side="new">{{if $ln.NewNum}}{{$ln.NewNum}}{{end}}</td>
+          <td class="diff-cmt-col">{{if $lineCmts}}<span class="diff-cmt-pins">{{range $c := $lineCmts}}<a href="{{$.PRBackURL}}#comment-{{$c.ID}}"{{if not $.PRBackURL}} hx-boost="false" onclick="return jumpToConversationComment(event, '{{$c.ID}}')"{{end}} onmousedown="event.stopPropagation()" class="diff-cmt-pin" data-cmt-pin="{{$c.ID}}" title="@{{$c.AuthorHandle}}: {{commentPreview $c.Body}} — jump to comment in conversation" aria-label="Jump to comment by @{{$c.AuthorHandle}} in conversation"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></a>{{end}}</span>{{end}}</td>
           <td class="diff-code-cell">{{if $ln.HTML}}{{$ln.HTML}}{{else}}{{$ln.Text}}{{end}}</td>
         </tr>
-        {{$lineCmts := inlineCommentsForLine $.File $ln}}
-        {{if $lineCmts}}
-          <tr class="diff-inline-row"><td colspan="3" class="diff-inline-thread">
-            {{range $c := $lineCmts}}
-              {{$canEditCmt := and $.User (or $.IsAdmin (eq $c.AuthorID $.User.ID))}}
-              <div class="card-flat inline-cmt-card" data-inline-cmt-id="{{$c.ID}}" data-raw-body="{{$c.Body}}" style="margin-bottom:8px;">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--cream-dark);border-bottom:1px solid rgba(20,33,61,0.14);font-size:12px;" class="muted">
-                  <div>
-                    <strong class="mono" style="color:var(--navy);">@{{$c.AuthorHandle}}</strong>
-                    {{if $c.AnchorLabel}} <span class="pill" style="font-size:10px;padding:0 6px;">{{$c.AnchorLabel}}</span>{{end}}
-                    · {{timeAgo $c.CreatedAt}}
-                  </div>
-                  <div style="display:flex;align-items:center;gap:8px;">
-                    {{if $canEditCmt}}
-                      <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="openInlineCommentEdit(this)">Edit</button>
-                      <button type="button" class="btn btn-sm" style="padding:1px 7px;font-size:11px;" onclick="deleteInlineComment(this)">Delete</button>
-                    {{end}}
-                    <a href="{{$.PRBackURL}}#comment-{{$c.ID}}"{{if not $.PRBackURL}} hx-boost="false" onclick="return jumpToConversationComment(event, '{{$c.ID}}')"{{end}} style="text-decoration:underline;font-size:11.5px;">in conversation</a>
-                  </div>
-                </div>
-                <div class="md-body inline-cmt-body" style="padding:10px 12px;font-size:13.5px;line-height:1.55;">{{autolinkHTML (renderMarkdown $c.Body) $.Linear}}</div>
-              </div>
-            {{end}}
-          </td></tr>
-        {{end}}
       {{end}}
     {{end}}
   </tbody>

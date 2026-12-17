@@ -256,7 +256,7 @@ func TestCompareLRUClonesIsolatedPerRequestStateAndSkipsDegraded(t *testing.T) {
 	if !ok {
 		t.Fatal("expected cache hit")
 	}
-	if clean.Files[0].InlineComments != nil || clean.Files[0].RawLineCommentCount != 0 || len(clean.Commits[0].Statuses) != 0 {
+	if clean.Files[0].InlineComments != nil || clean.Files[0].CommentedRanges != nil || clean.Files[0].RawLineCommentCount != 0 || len(clean.Commits[0].Statuses) != 0 {
 		t.Fatalf("cached entry mutated across requests: %+v", clean)
 	}
 

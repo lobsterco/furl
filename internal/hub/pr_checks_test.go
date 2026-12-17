@@ -100,15 +100,18 @@ func TestPRChecksPanelAndCollapsibleMetadataDisclosure(t *testing.T) {
 		`Details ↗`,
 		`ci/unsafe-url`,
 		`Lint check failed`,
-		`data-toggle-target="pr-meta-drawer"`,
-		`id="pr-meta-drawer" class="pr-meta-strip" hidden`,
+		`onclick="openPRMetaModal()"`,
+		`id="pr-meta-modal"`,
 		`git_sha`,
 		`e003875e619e107446eb08fdee7519dde8227183`,
-		`<strong>lr</strong>`,
+		`<dt>lr</dt>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("GET PR #1 missing %q", want)
 		}
+	}
+	if strings.Contains(body, "pr-meta-drawer") {
+		t.Fatal("GET PR #1 still renders obsolete pr-meta-drawer")
 	}
 	if strings.Contains(body, "javascript:alert") {
 		t.Fatal("GET PR #1 leaked unsafe javascript: target_url into HTML")
