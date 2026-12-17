@@ -400,8 +400,9 @@ func estimateCompareBytes(r *CompareResult) int64 {
 }
 
 // cloneCompareForRequest creates an isolated copy of CompareResult whose
-// mutable per-request fields (Files[i].InlineComments, RawLineCommentCount,
-// BaseRef/HeadRef, and Commits[i].Statuses/Tags) can be mutated safely without
+// mutable per-request fields (Files[i].InlineComments, Files[i].CommentedRanges,
+// RawLineCommentCount, BaseRef/HeadRef, and Commits[i].Statuses/Tags) can be
+// mutated safely without
 // racing against other concurrent HTTP requests sharing the cached diff data.
 func cloneCompareForRequest(src *CompareResult, baseRef, headRef string) *CompareResult {
 	if src == nil {
@@ -414,6 +415,7 @@ func cloneCompareForRequest(src *CompareResult, baseRef, headRef string) *Compar
 		cp.Files = make([]WebDiffFile, len(src.Files))
 		for i, f := range src.Files {
 			f.InlineComments = nil
+			f.CommentedRanges = nil
 			f.RawLineCommentCount = 0
 			cp.Files[i] = f
 		}

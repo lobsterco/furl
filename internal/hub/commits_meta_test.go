@@ -101,22 +101,40 @@ func TestInlineCommentTemplateHxBoostAndConversationActions(t *testing.T) {
 		if !strings.Contains(formTag, `hx-boost="false"`) {
 			t.Fatalf("%s inline-cmt-template form missing hx-boost=\"false\": %s", name, formTag)
 		}
-
-		editFn := extractJSFunctionForTest(t, src, "openInlineCommentEdit")
-		for _, want := range []string{
-			`form.setAttribute('hx-boost', 'false')`,
-			"background:var(--surface)",
-		} {
-			if !strings.Contains(editFn, want) {
-				t.Fatalf("%s openInlineCommentEdit missing %q", name, want)
+		if strings.Contains(src, "diff-inline-row") || strings.Contains(src, "inline-cmt-card") {
+			t.Fatalf("%s still renders inline diff comment cards", name)
+		}
+		for _, want := range []string{"buildDiffCommentPin", "markCommentedAnchorInDiff"} {
+			if !strings.Contains(src, want) {
+				t.Fatalf("%s missing %q", name, want)
 			}
 		}
-		if strings.Contains(editFn, "background:#fff") {
-			t.Fatalf("%s openInlineCommentEdit still uses hardcoded white background", name)
+	}
+
+	diffText := templateSourceForTest(t, "diff_text_table.html")
+	for _, want := range []string{"diff-cmt-pin", "diff-line-commented", "lineCommentIDs", "commentPreview"} {
+		if !strings.Contains(diffText, want) {
+			t.Fatalf("diff_text_table.html missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"diff-inline-row", "inline-cmt-card", "openInlineCommentEdit", "deleteInlineComment"} {
+		if strings.Contains(diffText, forbidden) {
+			t.Fatalf("diff_text_table.html still contains obsolete %q", forbidden)
 		}
 	}
 
 	detail := templateSourceForTest(t, "pull_detail.html")
+	for _, want := range []string{
+		"markCommentedAnchorInDiff",
+		"removeCommentFromUI",
+		"jumpToCommentInDiff",
+		"openPRMetaModal",
+		"pr-meta-modal",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("pull_detail.html missing %q", want)
+		}
+	}
 	appendFn := extractJSFunctionForTest(t, detail, "appendConversationCard")
 	for _, want := range []string{
 		"cmt-actions-",
@@ -140,5 +158,27 @@ func TestInlineCommentTemplateHxBoostAndConversationActions(t *testing.T) {
 	}
 	if !strings.Contains(detail, `action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/pull/{{.PR.Number}}/comments" hx-swap="outerHTML" style="margin:0;"`) {
 		t.Fatalf("pull_detail.html new comment form missing hx-swap=\"outerHTML\"")
+	}
+}
+
+func TestTopbarHeaderLayoutAndHomeNoDuplicateNewRepoButton(t *testing.T) {
+	layout := templateSourceForTest(t, "layout.html")
+	for _, want := range []string{
+		`class="nav-primary"`,
+		`class="nav-end"`,
+		`href="/new" class="btn btn-primary btn-sm">+ New Repo</a>`,
+		`id="user-menu"`,
+		`href="/settings/tokens"`,
+		`href="/settings/keys"`,
+		`href="/admin/invites"`,
+		`action="/logout"`,
+	} {
+		if !strings.Contains(layout, want) {
+			t.Fatalf("layout.html missing %q", want)
+		}
+	}
+	home := templateSourceForTest(t, "home.html")
+	if strings.Contains(home, "+ New Repository") {
+		t.Fatalf("home.html should not duplicate the topbar + New Repo button")
 	}
 }

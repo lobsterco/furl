@@ -153,6 +153,8 @@ func TestInlineBuildWebTextHunksAndTemplatePreservesPlainText(t *testing.T) {
 
 	tmpl, err := template.New("diff_text_table").Funcs(template.FuncMap{
 		"inlineCommentsForLine": func(WebDiffFile, WebDiffLine) []db.PRComment { return nil },
+		"lineCommentIDs":        lineCommentIDs,
+		"commentPreview":        commentPreview,
 		"timeAgo":               func(time.Time) string { return "now" },
 		"renderMarkdown":        func(v any) template.HTML { return template.HTML("") },
 		"autolinkHTML":          func(v any, _ any) template.HTML { return template.HTML("") },

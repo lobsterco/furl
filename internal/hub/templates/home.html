@@ -1,17 +1,12 @@
 {{define "content"}}
-<div style="display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:16px;margin-bottom:24px;">
-  <div>
-    <h1 class="display" style="margin:0;font-size:32px;letter-spacing:-0.02em;">
-      {{if .User}}Welcome back, @{{.User.Handle}}{{else}}Object-storage-native VCS Hub{{end}}
-    </h1>
-    <p class="muted" style="margin:6px 0 0;font-size:14.5px;">
-      Direct-to-blob packs, Prolly tree browsing, branch protection, and zero-egress ML &amp; code repositories.
-      {{if .InviteOnly}}<span class="pill pill-yellow" style="margin-left:6px;">Invite-Only Alpha</span>{{end}}
-    </p>
-  </div>
-  {{if .User}}
-    <a href="/new" class="btn btn-primary">+ New Repository</a>
-  {{end}}
+<div style="margin-bottom:24px;">
+  <h1 class="display" style="margin:0;font-size:32px;letter-spacing:-0.02em;">
+    {{if .User}}Welcome back, @{{.User.Handle}}{{else}}Object-storage-native VCS Hub{{end}}
+  </h1>
+  <p class="muted" style="margin:6px 0 0;font-size:14.5px;">
+    Direct-to-blob packs, Prolly tree browsing, branch protection, and zero-egress ML &amp; code repositories.
+    {{if .InviteOnly}}<span class="pill pill-yellow" style="margin-left:6px;">Invite-Only Alpha</span>{{end}}
+  </p>
 </div>
 
 {{if .User}}

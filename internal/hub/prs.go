@@ -200,6 +200,7 @@ type WebDiffFile struct {
 	RawLineCommentCount int
 	Truncated           bool
 	InlineComments      map[string][]db.PRComment
+	CommentedRanges     map[string][]string
 	degraded            bool
 }
 
@@ -288,14 +289,14 @@ func commentAnchorKey(c db.PRComment) string {
 	if c.AnchorKind == "file" {
 		return "file"
 	}
-	end := c.LineEnd
-	if end <= 0 {
-		end = c.LineStart
+	start := c.LineStart
+	if start <= 0 {
+		start = c.LineEnd
 	}
 	if c.AnchorKind == "row" {
-		return fmt.Sprintf("row:%d", end)
+		return fmt.Sprintf("row:%d", start)
 	}
-	return fmt.Sprintf("line:%s:%d", normalizeLineSide(c.Side), end)
+	return fmt.Sprintf("line:%s:%d", normalizeLineSide(c.Side), start)
 }
 
 func commentAnchorFragment(c db.PRComment) string {
@@ -1054,6 +1055,80 @@ func inlineCommentsForLine(f WebDiffFile, ln WebDiffLine) []db.PRComment {
 		}
 	}
 	return out
+}
+
+// lineCommentIDs returns the comma-joined unique comment IDs covering ln,
+// checking both the line's own anchor key and the old-side key for context
+// lines (matching inlineCommentsForLine), plus any multi-line CommentedRanges
+// entries so every line in a commented range is highlighted.
+func lineCommentIDs(f WebDiffFile, ln WebDiffLine) string {
+	seen := map[string]struct{}{}
+	var ids []string
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, c := range inlineCommentsForLine(f, ln) {
+		add(c.ID)
+	}
+	if len(f.CommentedRanges) > 0 {
+		for _, id := range f.CommentedRanges[ln.AnchorKey] {
+			add(id)
+		}
+		if ln.OldNum > 0 && ln.Side == "new" {
+			secAnchor := ""
+			if ln.SecKey != "" {
+				secAnchor = ":" + ln.SecKey
+			}
+			oldKey := fmt.Sprintf("line:old%s:%d", secAnchor, ln.OldNum)
+			if oldKey != ln.AnchorKey {
+				for _, id := range f.CommentedRanges[oldKey] {
+					add(id)
+				}
+			}
+		}
+	}
+	return strings.Join(ids, ",")
+}
+
+// rowCommentIDs returns the comma-joined unique comment IDs from the
+// CommentedRanges map for a structured row anchor key.
+func rowCommentIDs(f WebDiffFile, key string) string {
+	if len(f.CommentedRanges) == 0 {
+		return ""
+	}
+	seen := map[string]struct{}{}
+	var ids []string
+	for _, id := range f.CommentedRanges[key] {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return strings.Join(ids, ",")
+}
+
+// commentPreview collapses whitespace/newlines to single spaces and trims the
+// result to at most 80 bytes (ellipsis included) for compact hover tooltips.
+func commentPreview(body string) string {
+	s := strings.Join(strings.Fields(body), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 80 {
+		return s
+	}
+	return truncateUTF8(s, 77) + "…"
 }
 
 func buildWebKVRows(slug string, items []diff.KVItem, startRow int) []WebDiffKVRow {
@@ -1961,6 +2036,27 @@ func attachInlineComments(files []WebDiffFile, comments []db.PRComment) {
 		}
 		key := commentAnchorKey(c)
 		files[idx].InlineComments[key] = append(files[idx].InlineComments[key], c)
+		if (c.AnchorKind == "line" || c.AnchorKind == "row") && c.LineStart > 0 {
+			if files[idx].CommentedRanges == nil {
+				files[idx].CommentedRanges = map[string][]string{}
+			}
+			end := c.LineEnd
+			if end < c.LineStart {
+				end = c.LineStart
+			}
+			if maxEnd := c.LineStart + 500; end > maxEnd {
+				end = maxEnd
+			}
+			for n := c.LineStart; n <= end; n++ {
+				var rangeKey string
+				if c.AnchorKind == "row" {
+					rangeKey = fmt.Sprintf("row:%d", n)
+				} else {
+					rangeKey = fmt.Sprintf("line:%s:%d", normalizeLineSide(c.Side), n)
+				}
+				files[idx].CommentedRanges[rangeKey] = append(files[idx].CommentedRanges[rangeKey], c.ID)
+			}
+		}
 		if len(files[idx].RawTextHunks) > 0 && c.AnchorKind == "line" {
 			files[idx].RawLineCommentCount++
 		}

@@ -165,6 +165,9 @@ func New(cfg Config) (*Server, error) {
 			return f.InlineComments[key]
 		},
 		"inlineCommentsForLine": inlineCommentsForLine,
+		"lineCommentIDs":        lineCommentIDs,
+		"rowCommentIDs":         rowCommentIDs,
+		"commentPreview":        commentPreview,
 		"diffTableData": func(f WebDiffFile, hunks []WebDiffHunk, user *db.User, isAdmin bool, prBackURL string, secKey string, secTitle string, linear ...*db.RepoLinearIntegration) map[string]any {
 			var linearCfg *db.RepoLinearIntegration
 			if len(linear) > 0 {

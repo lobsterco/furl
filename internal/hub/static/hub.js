@@ -983,6 +983,26 @@ function copyText(text, btn) {
       if (window.innerWidth > 760 && navEl.classList.contains('open')) setNavOpen(false);
     });
   }
+
+  var userMenu = document.getElementById('user-menu');
+  if (userMenu) {
+    document.addEventListener('click', function(e) {
+      if (userMenu.open && !userMenu.contains(e.target)) {
+        userMenu.open = false;
+      }
+    });
+    userMenu.addEventListener('click', function(e) {
+      var a = e.target && e.target.closest ? e.target.closest('a') : null;
+      if (a) userMenu.open = false;
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && userMenu.open) {
+        userMenu.open = false;
+        var sum = userMenu.querySelector('summary');
+        if (sum) sum.focus();
+      }
+    });
+  }
 })();
 (function() {
   function scrollActiveStackNodeIntoView() {

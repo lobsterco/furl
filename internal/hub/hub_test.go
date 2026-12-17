@@ -1234,7 +1234,7 @@ func TestHubPullRequestsSemanticDiffMentionsAndManifestMerge(t *testing.T) {
 	pinHTML2Bytes, _ := io.ReadAll(pinResp2.Body)
 	_ = pinResp2.Body.Close()
 	pinHTML2 := string(pinHTML2Bytes)
-	for _, want := range []string{"Nice script!", "train.py · L1", "in conversation", "diff-quote-tbl-wrap", "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot} {
+	for _, want := range []string{"Nice script!", "train.py · L1", "diff-cmt-pin", "diff-line-commented", "diff-quote-tbl-wrap", "/taylor/reef/pull/1/commits/" + prEdited.HeadSnapshot} {
 		if !strings.Contains(pinHTML2, want) {
 			t.Fatalf("PR page with inline comment missing %q", want)
 		}
