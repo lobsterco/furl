@@ -86,18 +86,23 @@ type Hub struct {
 	client *http.Client
 
 	putMu       sync.Mutex
-	putURLCache map[string]cachedPutURL
+	putURLCache map[string]cachedSignedURL
+
+	getMu       sync.Mutex
+	getURLCache map[string]cachedSignedURL
 }
 
-type cachedPutURL struct {
+type cachedSignedURL struct {
 	pr      PresignedRequest
 	expires time.Time
+	created time.Time
 }
 
 const (
 	signBatchMaxKeys = 100
 	// Hub presigns with a 15-minute TTL; cache conservatively for 10 minutes.
-	putURLCacheTTL = 10 * time.Minute
+	putURLCacheTTL        = 10 * time.Minute
+	maxGetURLCacheEntries = 4096
 
 	hubListPageLimit = 1000
 	hubListMaxPages  = 1000
@@ -328,13 +333,14 @@ func (h *Hub) PrefetchPutURLs(ctx context.Context, keys []string) error {
 			}
 			validated[key] = vpr
 		}
-		expires := time.Now().Add(putURLCacheTTL)
+		now := time.Now()
+		expires := now.Add(putURLCacheTTL)
 		h.putMu.Lock()
 		if h.putURLCache == nil {
-			h.putURLCache = make(map[string]cachedPutURL, len(batch))
+			h.putURLCache = make(map[string]cachedSignedURL, len(batch))
 		}
 		for key, pr := range validated {
-			h.putURLCache[key] = cachedPutURL{pr: pr, expires: expires}
+			h.putURLCache[key] = cachedSignedURL{pr: pr, expires: expires, created: now}
 		}
 		h.putMu.Unlock()
 	}
@@ -353,6 +359,175 @@ func (h *Hub) takePutURL(key string) (PresignedRequest, bool) {
 		return PresignedRequest{}, false
 	}
 	return entry.pr, true
+}
+
+// PrefetchGetURLs batch-presigns upcoming Get/GetRange keys in chunks of 100
+// in one control-plane RTT per chunk and caches them for Get/GetRange to
+// reuse. Older Hub servers without /objects/sign-batch return 404/405 and
+// degrade cleanly to nil (Get/GetRange fall back to /objects/sign-get).
+func (h *Hub) PrefetchGetURLs(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		if err := ValidateKey(key); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	seen := make(map[string]struct{}, len(keys))
+	pending := make([]string, 0, len(keys))
+	h.getMu.Lock()
+	for _, key := range keys {
+		if isRefKey(key) {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if entry, ok := h.getURLCache[key]; ok && now.Before(entry.expires) {
+			continue
+		}
+		pending = append(pending, key)
+	}
+	h.getMu.Unlock()
+	if len(pending) == 0 {
+		return nil
+	}
+	for start := 0; start < len(pending); start += signBatchMaxKeys {
+		end := start + signBatchMaxKeys
+		if end > len(pending) {
+			end = len(pending)
+		}
+		batch := pending[start:end]
+		payload, err := json.Marshal(struct {
+			Op   string   `json:"op"`
+			Keys []string `json:"keys"`
+		}{Op: "get", Keys: batch})
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.repoAPI("/objects/sign-batch"), bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		h.setAuth(req)
+		resp, err := h.client.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := decodeHubError(resp)
+			_ = resp.Body.Close()
+			return err
+		}
+		var br struct {
+			URLs map[string]PresignedRequest `json:"urls"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&br)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return fmt.Errorf("store: decode hub sign-batch response: %w", decErr)
+		}
+		validated := make(map[string]PresignedRequest, len(batch))
+		for _, key := range batch {
+			pr, ok := br.URLs[key]
+			if !ok {
+				return fmt.Errorf("store: hub sign-batch missing key %q", key)
+			}
+			vpr, verr := h.validatePresignedRequest(pr, http.MethodGet)
+			if verr != nil {
+				return verr
+			}
+			validated[key] = vpr
+		}
+		storedAt := time.Now()
+		expires := storedAt.Add(putURLCacheTTL)
+		h.getMu.Lock()
+		if h.getURLCache == nil {
+			h.getURLCache = make(map[string]cachedSignedURL, len(batch))
+		}
+		for key, pr := range validated {
+			h.getURLCache[key] = cachedSignedURL{pr: pr, expires: expires, created: storedAt}
+		}
+		h.pruneGetURLCacheLocked(storedAt)
+		h.getMu.Unlock()
+	}
+	return nil
+}
+
+func (h *Hub) pruneGetURLCacheLocked(now time.Time) {
+	for key, entry := range h.getURLCache {
+		if now.After(entry.expires) {
+			delete(h.getURLCache, key)
+		}
+	}
+	for len(h.getURLCache) > maxGetURLCacheEntries {
+		var (
+			oldestKey string
+			oldest    time.Time
+			first     = true
+		)
+		for key, entry := range h.getURLCache {
+			if first || entry.created.Before(oldest) {
+				oldestKey, oldest, first = key, entry.created, false
+			}
+		}
+		delete(h.getURLCache, oldestKey)
+	}
+}
+
+func (h *Hub) peekGetURL(key string) (PresignedRequest, bool) {
+	h.getMu.Lock()
+	defer h.getMu.Unlock()
+	entry, ok := h.getURLCache[key]
+	if !ok {
+		return PresignedRequest{}, false
+	}
+	if time.Now().After(entry.expires) {
+		delete(h.getURLCache, key)
+		return PresignedRequest{}, false
+	}
+	return entry.pr, true
+}
+
+func (h *Hub) storeGetURL(key string, pr PresignedRequest) {
+	now := time.Now()
+	h.getMu.Lock()
+	if h.getURLCache == nil {
+		h.getURLCache = make(map[string]cachedSignedURL, 1)
+	}
+	h.getURLCache[key] = cachedSignedURL{pr: pr, expires: now.Add(putURLCacheTTL), created: now}
+	h.pruneGetURLCacheLocked(now)
+	h.getMu.Unlock()
+}
+
+func (h *Hub) evictGetURL(key string) {
+	h.getMu.Lock()
+	delete(h.getURLCache, key)
+	h.getMu.Unlock()
+}
+
+// getSignedURL returns a cached presigned GET request when available, else
+// signs one via /objects/sign-get and caches it. The bool reports whether the
+// returned request came from the cache.
+func (h *Hub) getSignedURL(ctx context.Context, key string) (PresignedRequest, bool, error) {
+	if pr, ok := h.peekGetURL(key); ok {
+		return pr, true, nil
+	}
+	pr, err := h.signObject(ctx, "/objects/sign-get", key)
+	if err != nil {
+		return PresignedRequest{}, false, err
+	}
+	h.storeGetURL(key, pr)
+	return pr, false, nil
 }
 
 // PreflightPush checks write access and branch protection rules on the Hub in
@@ -422,31 +597,54 @@ func (h *Hub) Get(ctx context.Context, key string) (io.ReadCloser, string, error
 		return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
 	}
 
-	pr, err := h.signObject(ctx, "/objects/sign-get", key)
+	pr, cached, err := h.getSignedURL(ctx, key)
 	if err != nil {
 		return nil, "", err
 	}
+	for attempt := 0; ; attempt++ {
+		req, err := newPresignedGetRequest(ctx, pr)
+		if err != nil {
+			return nil, "", err
+		}
+		resp, err := h.client.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		if resp.StatusCode == http.StatusForbidden && cached && attempt == 0 {
+			// Cached presigned URLs can expire or skew against server clocks;
+			// evict and re-sign once before surfacing the error.
+			_ = resp.Body.Close()
+			h.evictGetURL(key)
+			pr, err = h.signObject(ctx, "/objects/sign-get", key)
+			if err != nil {
+				return nil, "", err
+			}
+			h.storeGetURL(key, pr)
+			cached = false
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := decodeHubError(resp)
+			_ = resp.Body.Close()
+			return nil, "", err
+		}
+		return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	}
+}
+
+func newPresignedGetRequest(ctx context.Context, pr PresignedRequest) (*http.Request, error) {
 	method := pr.Method
 	if method == "" {
 		method = http.MethodGet
 	}
 	req, err := http.NewRequestWithContext(ctx, method, pr.URL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	for k, v := range pr.Headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		err := decodeHubError(resp)
-		_ = resp.Body.Close()
-		return nil, "", err
-	}
-	return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return req, nil
 }
 
 func (h *Hub) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
@@ -459,50 +657,56 @@ func (h *Hub) GetRange(ctx context.Context, key string, offset, length int64) (i
 	if length == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	pr, err := h.signObject(ctx, "/objects/sign-get", key)
+	pr, cached, err := h.getSignedURL(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	method := pr.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	req, err := http.NewRequestWithContext(ctx, method, pr.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range pr.Headers {
-		req.Header.Set(k, v)
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusPartialContent {
-		return resp.Body, nil
-	}
-	if resp.StatusCode == http.StatusOK {
-		// Some servers return 200 for full-body responses; slice to requested
-		// range after bounding how much of the body we are willing to buffer.
-		const maxRangeFullBodyBytes = 64 << 20
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRangeFullBodyBytes))
+	for attempt := 0; ; attempt++ {
+		req, err := newPresignedGetRequest(ctx, pr)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+		resp, err := h.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusForbidden && cached && attempt == 0 {
+			_ = resp.Body.Close()
+			h.evictGetURL(key)
+			pr, err = h.signObject(ctx, "/objects/sign-get", key)
+			if err != nil {
+				return nil, err
+			}
+			h.storeGetURL(key, pr)
+			cached = false
+			continue
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			return resp.Body, nil
+		}
+		if resp.StatusCode == http.StatusOK {
+			// Some servers return 200 for full-body responses; slice to requested
+			// range after bounding how much of the body we are willing to buffer.
+			const maxRangeFullBodyBytes = 64 << 20
+			data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRangeFullBodyBytes))
+			_ = resp.Body.Close()
+			if rerr != nil {
+				return nil, rerr
+			}
+			if offset >= int64(len(data)) {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			end := offset + length
+			if end > int64(len(data)) {
+				end = int64(len(data))
+			}
+			return io.NopCloser(bytes.NewReader(data[offset:end])), nil
+		}
+		err = decodeHubError(resp)
 		_ = resp.Body.Close()
-		if rerr != nil {
-			return nil, rerr
-		}
-		if offset >= int64(len(data)) {
-			return io.NopCloser(bytes.NewReader(nil)), nil
-		}
-		end := offset + length
-		if end > int64(len(data)) {
-			end = int64(len(data))
-		}
-		return io.NopCloser(bytes.NewReader(data[offset:end])), nil
+		return nil, err
 	}
-	err = decodeHubError(resp)
-	_ = resp.Body.Close()
-	return nil, err
 }
 
 func (h *Hub) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {

@@ -9,12 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/storetest"
@@ -737,6 +739,143 @@ func (s *concurrentGetStore) Get(ctx context.Context, key string) (io.ReadCloser
 	rc, etag, err := s.Store.Get(ctx, key)
 	s.inFlight.Add(-1)
 	return rc, etag, err
+}
+
+type getPrefetchCountingStore struct {
+	store.Store
+	delay       time.Duration
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	gets        atomic.Int64
+	mu          sync.Mutex
+	prefetches  [][]string
+}
+
+func (s *getPrefetchCountingStore) PrefetchGetURLs(ctx context.Context, keys []string) error {
+	s.mu.Lock()
+	s.prefetches = append(s.prefetches, append([]string(nil), keys...))
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *getPrefetchCountingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	n := s.inFlight.Add(1)
+	for {
+		m := s.maxInFlight.Load()
+		if n <= m || s.maxInFlight.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	s.gets.Add(1)
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	rc, etag, err := s.Store.Get(ctx, key)
+	s.inFlight.Add(-1)
+	return rc, etag, err
+}
+
+func (s *getPrefetchCountingStore) prefetchedKeys() [][]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]string, len(s.prefetches))
+	for i, k := range s.prefetches {
+		out[i] = append([]string(nil), k...)
+	}
+	return out
+}
+
+func TestSyncIndexesFromRunsInParallelAndPrefetchesGetURLs(t *testing.T) {
+	ctx := context.Background()
+
+	remote, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const indexCount = 10
+	wantChunks := make(map[string]string, indexCount)
+	for i := 0; i < indexCount; i++ {
+		packHash := fmt.Sprintf("%064x", i+1)
+		chunkHash := fmt.Sprintf("%064x", 1000+i)
+		key, werr := chunk.WriteIndex(ctx, remote, []chunk.PackInfo{{
+			PackHash: packHash,
+			PackSize: 64,
+			Entries: []chunk.PackEntry{{
+				Hash:        chunkHash,
+				Offset:      0,
+				StoredLen:   10,
+				RawLen:      10,
+				Compression: 0,
+			}},
+		}})
+		if werr != nil {
+			t.Fatalf("WriteIndex %d: %v", i, werr)
+		}
+		if key == "" {
+			t.Fatalf("WriteIndex %d returned empty key", i)
+		}
+		wantChunks[chunkHash] = packHash
+	}
+	infos, err := remote.List(ctx, "indexes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != indexCount {
+		t.Fatalf("remote indexes = %d, want %d", len(infos), indexCount)
+	}
+	wantKeys := make([]string, len(infos))
+	for i, info := range infos {
+		wantKeys[i] = info.Key
+	}
+	sort.Strings(wantKeys)
+
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	wrapped := &getPrefetchCountingStore{Store: remote, delay: 5 * time.Millisecond}
+	if err := r.syncIndexesFromRemote(ctx, wrapped, "origin"); err != nil {
+		t.Fatalf("syncIndexesFromRemote: %v", err)
+	}
+	if got := wrapped.gets.Load(); got != indexCount {
+		t.Fatalf("index Gets = %d, want %d", got, indexCount)
+	}
+	if got := wrapped.maxInFlight.Load(); got < 2 {
+		t.Fatalf("index fetch peak in-flight = %d, want >= 2", got)
+	}
+	prefetches := wrapped.prefetchedKeys()
+	if len(prefetches) != 1 {
+		t.Fatalf("PrefetchGetURLs calls = %d, want 1: %v", len(prefetches), prefetches)
+	}
+	if len(prefetches[0]) != indexCount {
+		t.Fatalf("prefetched keys = %v, want %d keys", prefetches[0], indexCount)
+	}
+	gotKeys := append([]string(nil), prefetches[0]...)
+	sort.Strings(gotKeys)
+	for i := range wantKeys {
+		if gotKeys[i] != wantKeys[i] {
+			t.Fatalf("prefetched key[%d] = %q, want %q", i, gotKeys[i], wantKeys[i])
+		}
+	}
+
+	for chunkHash, packHash := range wantChunks {
+		loc, source, ok, lerr := r.DB.ChunkLocationWithSource(chunkHash)
+		if lerr != nil {
+			t.Fatalf("ChunkLocationWithSource(%s): %v", chunkHash, lerr)
+		}
+		if !ok {
+			t.Fatalf("chunk %s not ingested", chunkHash)
+		}
+		if loc.PackHash != packHash {
+			t.Fatalf("chunk %s pack = %s, want %s", chunkHash, loc.PackHash, packHash)
+		}
+		if source != "origin" {
+			t.Fatalf("chunk %s source = %q, want origin", chunkHash, source)
+		}
+	}
 }
 
 func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {

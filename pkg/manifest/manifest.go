@@ -541,6 +541,15 @@ func EntriesSealed(ctx context.Context, st store.Store, m *Manifest, cipher *fur
 		return m.Entries, nil
 	}
 	pageEntries := make([][]Entry, len(m.Pages))
+	if len(m.Pages) > 1 {
+		if pf := store.AsGetPrefetcher(st); pf != nil {
+			leafKeys := make([]string, len(m.Pages))
+			for i, p := range m.Pages {
+				leafKeys[i] = "manifests/" + p.Hash + ".zst"
+			}
+			_ = pf.PrefetchGetURLs(ctx, leafKeys)
+		}
+	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
 	for i, p := range m.Pages {
@@ -635,6 +644,15 @@ func WalkPrefixSealed(ctx context.Context, st store.Store, m *Manifest, prefix s
 		return nil, nil
 	}
 	pageEntries := make([][]Entry, len(matching))
+	if len(matching) > 1 {
+		if pf := store.AsGetPrefetcher(st); pf != nil {
+			leafKeys := make([]string, len(matching))
+			for i, p := range matching {
+				leafKeys[i] = "manifests/" + p.Hash + ".zst"
+			}
+			_ = pf.PrefetchGetURLs(ctx, leafKeys)
+		}
+	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
 	for i, p := range matching {

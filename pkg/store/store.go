@@ -113,6 +113,29 @@ func AsPutPrefetcher(s Store) PutPrefetcher {
 	return nil
 }
 
+// GetPrefetcher is an optional capability implemented by stores (such as
+// Hub) that can batch-presign upcoming Get/GetRange keys in a single
+// control-plane round-trip instead of signing one key at a time.
+type GetPrefetcher interface {
+	PrefetchGetURLs(ctx context.Context, keys []string) error
+}
+
+// AsGetPrefetcher unwraps wrapper stores (such as RetryStore) to locate an
+// underlying GetPrefetcher implementation, returning nil when unsupported.
+func AsGetPrefetcher(s Store) GetPrefetcher {
+	for s != nil {
+		if p, ok := s.(GetPrefetcher); ok {
+			return p
+		}
+		u, ok := s.(interface{ Unwrap() Store })
+		if !ok {
+			return nil
+		}
+		s = u.Unwrap()
+	}
+	return nil
+}
+
 // PageLister is an optional capability implemented by stores that can
 // return one bounded lexicographical page of objects starting strictly
 // after startAfter without scanning the rest of the bucket.

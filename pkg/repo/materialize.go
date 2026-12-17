@@ -135,6 +135,19 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 	if conc <= 0 {
 		conc = workspace.DefaultConcurrency
 	}
+	if pf := store.AsGetPrefetcher(r.Content); pf != nil {
+		seenPacks := make(map[string]struct{}, len(ranges))
+		packKeys := make([]string, 0, len(ranges))
+		for _, sr := range ranges {
+			key := "packs/" + sr.rg.PackHash + ".pack"
+			if _, ok := seenPacks[key]; ok {
+				continue
+			}
+			seenPacks[key] = struct{}{}
+			packKeys = append(packKeys, key)
+		}
+		_ = pf.PrefetchGetURLs(ctx, packKeys)
+	}
 
 	out := make(map[string][]byte, len(locs))
 	var mu sync.Mutex

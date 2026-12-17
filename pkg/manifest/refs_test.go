@@ -3,6 +3,10 @@ package manifest
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +54,115 @@ func TestRefLifecycle(t *testing.T) {
 	}
 	if len(refs) != 1 || refs["main"].Snapshot != "snap-b" {
 		t.Fatalf("branches = %+v", refs)
+	}
+}
+
+type delayedGetStore struct {
+	store.Store
+	delay       time.Duration
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	gets        atomic.Int64
+}
+
+func (s *delayedGetStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	n := s.inFlight.Add(1)
+	for {
+		m := s.maxInFlight.Load()
+		if n <= m || s.maxInFlight.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	s.gets.Add(1)
+	time.Sleep(s.delay)
+	rc, etag, err := s.Store.Get(ctx, key)
+	s.inFlight.Add(-1)
+	return rc, etag, err
+}
+
+func TestListBranchesAndTagsParallelAndZeroGetNames(t *testing.T) {
+	ctx := context.Background()
+	lf, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 20
+	branchNames := make([]string, 0, count)
+	tagNames := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		bname := fmt.Sprintf("b-%02d", (i*7+3)%count)
+		tname := fmt.Sprintf("t-%02d", (i*9+5)%count)
+		branchNames = append(branchNames, bname)
+		tagNames = append(tagNames, tname)
+		if _, err := WriteRef(ctx, lf, bname, Ref{Snapshot: fmt.Sprintf("snap-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
+			t.Fatalf("WriteRef(%s): %v", bname, err)
+		}
+		if _, err := WriteTag(ctx, lf, tname, Ref{Snapshot: fmt.Sprintf("tag-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
+			t.Fatalf("WriteTag(%s): %v", tname, err)
+		}
+	}
+	sort.Strings(branchNames)
+	sort.Strings(tagNames)
+
+	// Parallel ref-body fetches: peak in-flight must reach 2+ with 20 refs
+	// and a 5ms per-Get delay.
+	branchStore := &delayedGetStore{Store: lf, delay: 5 * time.Millisecond}
+	branches, err := ListBranches(ctx, branchStore)
+	if err != nil {
+		t.Fatalf("ListBranches: %v", err)
+	}
+	if len(branches) != count {
+		t.Fatalf("ListBranches returned %d refs, want %d", len(branches), count)
+	}
+	if got := branchStore.maxInFlight.Load(); got < 2 {
+		t.Fatalf("ListBranches peak in-flight = %d, want >= 2", got)
+	}
+
+	tagStore := &delayedGetStore{Store: lf, delay: 5 * time.Millisecond}
+	tags, err := ListTags(ctx, tagStore)
+	if err != nil {
+		t.Fatalf("ListTags: %v", err)
+	}
+	if len(tags) != count {
+		t.Fatalf("ListTags returned %d refs, want %d", len(tags), count)
+	}
+	if got := tagStore.maxInFlight.Load(); got < 2 {
+		t.Fatalf("ListTags peak in-flight = %d, want >= 2", got)
+	}
+
+	// Name-only listing must issue zero ref GETs.
+	nameBranchStore := &delayedGetStore{Store: lf}
+	gotBranches, err := ListBranchNames(ctx, nameBranchStore)
+	if err != nil {
+		t.Fatalf("ListBranchNames: %v", err)
+	}
+	if len(gotBranches) != count {
+		t.Fatalf("ListBranchNames returned %d names, want %d", len(gotBranches), count)
+	}
+	for i := range branchNames {
+		if gotBranches[i] != branchNames[i] {
+			t.Fatalf("ListBranchNames[%d] = %q, want %q", i, gotBranches[i], branchNames[i])
+		}
+	}
+	if got := nameBranchStore.gets.Load(); got != 0 {
+		t.Fatalf("ListBranchNames made %d Get calls, want 0", got)
+	}
+
+	nameTagStore := &delayedGetStore{Store: lf}
+	gotTags, err := ListTagNames(ctx, nameTagStore)
+	if err != nil {
+		t.Fatalf("ListTagNames: %v", err)
+	}
+	if len(gotTags) != count {
+		t.Fatalf("ListTagNames returned %d names, want %d", len(gotTags), count)
+	}
+	for i := range tagNames {
+		if gotTags[i] != tagNames[i] {
+			t.Fatalf("ListTagNames[%d] = %q, want %q", i, gotTags[i], tagNames[i])
+		}
+	}
+	if got := nameTagStore.gets.Load(); got != 0 {
+		t.Fatalf("ListTagNames made %d Get calls, want 0", got)
 	}
 }
 

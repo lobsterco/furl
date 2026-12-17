@@ -540,6 +540,7 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 	if err != nil {
 		return err
 	}
+	pending := make([]string, 0, len(infos))
 	for _, info := range infos {
 		done, err := r.DB.IndexIngested(info.Key)
 		if err != nil {
@@ -548,19 +549,53 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 		if done {
 			continue
 		}
-		body, _, err := st.Get(ctx, info.Key)
-		if err != nil {
-			return err
+		pending = append(pending, info.Key)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	// Ingest compacted multi-pack indexes first, then remaining keys
+	// lexicographically, so deterministic first-wins chunk locations match
+	// scanIndexesForChunk's preference for c-* indexes.
+	sort.SliceStable(pending, func(i, j int) bool {
+		ci := strings.HasPrefix(strings.TrimPrefix(pending[i], "indexes/"), "c-")
+		cj := strings.HasPrefix(strings.TrimPrefix(pending[j], "indexes/"), "c-")
+		if ci != cj {
+			return ci
 		}
-		data, readErr := io.ReadAll(body)
-		_ = body.Close()
-		if readErr != nil {
-			return readErr
-		}
-		idx, err := chunk.ParseIndexWithCipher(data, r.Cipher)
-		if err != nil {
-			return fmt.Errorf("repo: parse %s: %w", info.Key, err)
-		}
+		return pending[i] < pending[j]
+	})
+	if pf := store.AsGetPrefetcher(st); pf != nil {
+		_ = pf.PrefetchGetURLs(ctx, pending)
+	}
+	parsed := make([]*chunk.Index, len(pending))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, key := range pending {
+		i, key := i, key
+		g.Go(func() error {
+			body, _, err := st.Get(gctx, key)
+			if err != nil {
+				return err
+			}
+			data, readErr := io.ReadAll(body)
+			_ = body.Close()
+			if readErr != nil {
+				return readErr
+			}
+			idx, perr := chunk.ParseIndexWithCipher(data, r.Cipher)
+			if perr != nil {
+				return fmt.Errorf("repo: parse %s: %w", key, perr)
+			}
+			parsed[i] = idx
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for i, key := range pending {
+		idx := parsed[i]
 		var rows []workspace.ChunkLocationRow
 		for _, p := range idx.Packs {
 			for _, c := range p.Chunks {
@@ -580,7 +615,7 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 		if err := r.DB.PutChunkLocations(rows); err != nil {
 			return err
 		}
-		if err := r.DB.MarkIndexIngested(info.Key); err != nil {
+		if err := r.DB.MarkIndexIngested(key); err != nil {
 			return err
 		}
 	}
@@ -1058,6 +1093,13 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 			if n > 0 {
 				hashes := make([]string, n)
 				copy(hashes, chain[:n])
+				if pf := store.AsGetPrefetcher(r.Content); pf != nil {
+					snapKeys := make([]string, n)
+					for i := range hashes {
+						snapKeys[i] = "snapshots/" + hashes[i] + ".json"
+					}
+					_ = pf.PrefetchGetURLs(ctx, snapKeys)
+				}
 				snaps := make([]*manifest.Snapshot, n)
 				g, gctx := errgroup.WithContext(ctx)
 				g.SetLimit(16)

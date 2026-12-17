@@ -108,6 +108,19 @@ func (l *layered) Delete(ctx context.Context, key string) error {
 	return l.local.Delete(ctx, key)
 }
 
+// PrefetchGetURLs forwards batch GET presigning to the remote store when it
+// supports GetPrefetcher.
+func (l *layered) PrefetchGetURLs(ctx context.Context, keys []string) error {
+	if l.remote == nil {
+		return nil
+	}
+	pf := store.AsGetPrefetcher(l.remote)
+	if pf == nil {
+		return nil
+	}
+	return pf.PrefetchGetURLs(ctx, keys)
+}
+
 // copyPrefix copies every object under prefix from src to dst, skipping
 // objects dst already has (making interrupted uploads 100% resumable without
 // re-streaming already-present packs) and uploading missing objects in
