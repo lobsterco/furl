@@ -150,6 +150,7 @@ func New(cfg Config) (*Server, error) {
 		"pathEscape":       url.PathEscape,
 		"pathSegments":     escapePathSegments,
 		"safeHTTPURL":      safeHTTPURL,
+		"githubRepoSlug":   githubRepoSlugFromTargetURL,
 		"renderMentions":   renderMentionsHTML,
 		"renderMarkdown":   renderMarkdownHTML,
 		"autolinkText":     autolinkLinearPlain,
@@ -575,6 +576,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/statuses/{snapshot}", s.handleAPIListStatuses)
 	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations", s.handleAPIListIntegrations)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations", s.handleAPICreateIntegration)
+	s.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIGetLinear)
+	s.mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIUpsertLinear)
+	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/integrations/linear", s.handleAPIDeleteLinear)
+	s.mux.HandleFunc("PATCH /api/v1/repos/{owner}/{repo}/integrations/{id}", s.handleAPIToggleIntegration)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/integrations/{id}/test", s.handleAPITestIntegration)
 	s.mux.HandleFunc("DELETE /api/v1/repos/{owner}/{repo}/integrations/{id}", s.handleAPIDeleteIntegration)
 	s.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/pulls", s.handleAPICreatePull)
@@ -696,6 +701,21 @@ func safeHTTPURL(raw string) string {
 		return ""
 	}
 	return u.String()
+}
+
+// githubRepoSlugFromTargetURL extracts "owner/repo" from a GitHub Actions
+// dispatch URL ("https://api.github.com/repos/owner/repo/dispatches"), falling
+// back to targetURL if it does not match.
+func githubRepoSlugFromTargetURL(targetURL string) string {
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil {
+		return targetURL
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) == 4 && parts[0] == "repos" && parts[3] == "dispatches" && parts[1] != "" && parts[2] != "" {
+		return parts[1] + "/" + parts[2]
+	}
+	return targetURL
 }
 
 func (s *Server) serveStaticFile(name, contentType string) http.HandlerFunc {
@@ -1384,6 +1404,14 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
 	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	integrations, _ := s.db.ListRepoIntegrations(r.Context(), rp.ID)
+	var ciIntegrations, notifyIntegrations []db.RepoIntegration
+	for _, in := range integrations {
+		if in.Kind == "github_actions" {
+			ciIntegrations = append(ciIntegrations, in)
+		} else {
+			notifyIntegrations = append(notifyIntegrations, in)
+		}
+	}
 	linearCfg := s.linearConfigForRepo(r.Context(), rp.ID)
 	starred := false
 	if u != nil {
@@ -1391,21 +1419,23 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	openPRs, _, _, _ := s.db.CountPullRequestsByState(r.Context(), rp.ID)
 	s.render(w, r, "repo_settings.html", map[string]any{
-		"Title":             fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
-		"Repo":              rp,
-		"Role":              role,
-		"IsAdmin":           true,
-		"Starred":           starred,
-		"Collaborators":     collabs,
-		"BranchRules":       rules,
-		"WebhookDeliveries": deliveries,
-		"Integrations":      integrations,
-		"Linear":            linearCfg,
-		"LinearHasKey":      linearCfg != nil && strings.TrimSpace(linearCfg.APIKeyEnc) != "",
-		"OpenCount":         openPRs,
-		"Flash":             r.URL.Query().Get("msg"),
-		"Error":             r.URL.Query().Get("err"),
-		"ActiveTab":         "settings",
+		"Title":              fmt.Sprintf("Settings · %s/%s · furl hub", rp.OwnerHandle, rp.Name),
+		"Repo":               rp,
+		"Role":               role,
+		"IsAdmin":            true,
+		"Starred":            starred,
+		"Collaborators":      collabs,
+		"BranchRules":        rules,
+		"WebhookDeliveries":  deliveries,
+		"Integrations":       integrations,
+		"CIIntegrations":     ciIntegrations,
+		"NotifyIntegrations": notifyIntegrations,
+		"Linear":             linearCfg,
+		"LinearHasKey":       linearCfg != nil && strings.TrimSpace(linearCfg.APIKeyEnc) != "",
+		"OpenCount":          openPRs,
+		"Flash":              r.URL.Query().Get("msg"),
+		"Error":              r.URL.Query().Get("err"),
+		"ActiveTab":          "settings",
 	})
 }
 

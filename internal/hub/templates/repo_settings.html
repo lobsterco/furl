@@ -79,102 +79,166 @@
 
 <div class="card" style="margin-bottom:20px;">
   <h2 class="display" style="margin:0 0 6px;font-size:22px;">Integrations</h2>
-  <p class="muted" style="margin:0 0 16px;font-size:12.5px;">Send events to Slack or signed webhooks, and link issues in pull requests and commits to Linear.</p>
+  <p class="muted" style="margin:0 0 16px;font-size:12.5px;">CLI-first setup for Blacksmith / GitHub Actions CI, Linear, Slack, and custom signed webhooks — every active configuration is reflected below.</p>
+
+  <section style="margin-bottom:16px;padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h3 class="display" style="margin:0;font-size:17px;">GitHub Actions / Blacksmith CI</h3>
+        <span class="pill pill-teal">repository_dispatch</span>
+      </div>
+      {{if .CIIntegrations}}
+        <span class="pill pill-teal">{{len .CIIntegrations}} connected</span>
+      {{else}}
+        <span class="pill">not configured</span>
+      {{end}}
+    </div>
+    <p class="muted" style="margin:0 0 12px;font-size:12px;">Trigger GitHub Actions or Blacksmith runners on pushes and pull requests, minting a least-privilege single-repo <code>ci</code> token automatically.</p>
+
+    {{if .CIIntegrations}}
+      <table class="tbl" style="margin-bottom:12px;">
+        <tbody>
+          {{range .CIIntegrations}}
+            <tr>
+              <td>
+                <span class="pill pill-teal">github_actions</span>
+                <strong class="mono" style="margin-left:6px;">{{githubRepoSlug .TargetURL}}</strong>
+                {{if .Name}}<span class="muted" style="margin-left:6px;font-size:12px;">({{.Name}})</span>{{end}}
+                <div class="muted" style="font-size:11.5px;margin-top:3px;">events: {{join .Events ", "}}{{if .BranchFilter}} · branch: <code>{{.BranchFilter}}</code>{{end}}</div>
+              </td>
+              <td style="text-align:right;white-space:nowrap;">
+                <div style="display:inline-flex;gap:6px;justify-content:flex-end;align-items:center;flex-wrap:wrap;">
+                  {{if .Enabled}}<span class="pill pill-teal">enabled</span>{{else}}<span class="pill pill-coral">disabled</span>{{end}}
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/test" style="margin:0;">
+                    <button type="submit" class="btn btn-sm btn-accent">Test</button>
+                  </form>
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/toggle" style="margin:0;">
+                    <input type="hidden" name="enabled" value="{{if .Enabled}}off{{else}}on{{end}}" />
+                    <button type="submit" class="btn btn-sm">{{if .Enabled}}Disable{{else}}Enable{{end}}</button>
+                  </form>
+                  <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/integrations/{{.ID}}/delete" style="margin:0;">
+                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                  </form>
+                </div>
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{end}}
+
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="min-width:0;flex:1;">
+          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404</div>
+          <div class="muted" style="font-size:11.5px;margin-top:3px;">Configure a GitHub Actions / Blacksmith CI workflow, scoped <code>ci</code> token, and <code>github_actions</code> dispatch for this repo.</div>
+        </div>
+        <button type="button" class="btn btn-sm" data-copy="furl hub ci setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404">Copy</button>
+      </div>
+      <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="min-width:0;flex:1;">
+          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub mirror setup --github owner/repo</div>
+          <div class="muted" style="font-size:11.5px;margin-top:3px;">Mirror pushes one-way from GitHub to Hub with incremental import and a repo-scoped token.</div>
+        </div>
+        <button type="button" class="btn btn-sm" data-copy="furl hub mirror setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --github owner/repo">Copy</button>
+      </div>
+    </div>
+  </section>
 
   <div class="grid-2">
     <section style="padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
         <h3 class="display" style="margin:0;font-size:17px;">Linear</h3>
         {{if .Linear}}
-          {{if .Linear.LastSyncStatus}}<span class="pill {{if hasPrefix .Linear.LastSyncStatus "Sync failed"}}pill-coral{{else if eq .Linear.LastSyncStatus "Synced 0 issue(s)"}}pill-yellow{{else}}pill-teal{{end}}">{{.Linear.LastSyncStatus}}</span>{{end}}
+          <div style="display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="pill pill-teal">configured</span>
+            {{if .Linear.LastSyncStatus}}<span class="pill {{if hasPrefix .Linear.LastSyncStatus "Sync failed"}}pill-coral{{else if eq .Linear.LastSyncStatus "Synced 0 issue(s)"}}pill-yellow{{else}}pill-teal{{end}}">{{.Linear.LastSyncStatus}}</span>{{end}}
+          </div>
         {{else}}
           <span class="pill">not configured</span>
         {{end}}
       </div>
-      <p class="muted" style="margin:0 0 12px;font-size:12px;">Autolink <code>ENG-123</code> references in issues, comments, and commits. Providing an API key verifies it, discovers your workspace/teams, attaches PRs, and moves issues to In Review / Done.</p>
-      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear">
-        <input type="hidden" name="toggles_present" value="1" />
-        <div class="form-row">
-          <label class="field-label" for="linear_api_key">Linear API Key (optional for autolinks-only)</label>
-          <input id="linear_api_key" name="api_key" type="password" class="mono" value="" autocomplete="off"
-            placeholder="{{if .LinearHasKey}}configured — leave blank to keep{{else}}lin_api_...{{end}}" />
-          {{if .LinearHasKey}}
-            <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
-              <input type="checkbox" name="clear_api_key" style="width:auto;" /> Clear stored API key
-            </label>
-          {{end}}
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="linear_workspace">Workspace Slug</label>
-          <input id="linear_workspace" name="workspace_slug" type="text" class="mono" value="{{if .Linear}}{{.Linear.WorkspaceSlug}}{{end}}" placeholder="acme" />
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="linear_teams">Team Keys (comma-separated)</label>
-          <input id="linear_teams" name="team_keys" type="text" class="mono" value="{{if .Linear}}{{join .Linear.TeamKeys ", "}}{{end}}" placeholder="ENG, OPS" />
-        </div>
-        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12.5px;">
-          <label><input type="checkbox" name="auto_attach_pr" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.AutoAttachPR}}checked{{end}}{{else}}checked{{end}} /> Attach PR links to Linear issues</label>
-          <label><input type="checkbox" name="transition_on_open" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnOpen}}checked{{end}}{{else}}checked{{end}} /> Move issues to In Review when a PR opens</label>
-          <label><input type="checkbox" name="transition_on_merge" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnMerge}}checked{{end}}{{else}}checked{{end}} /> Move issues to Done when a PR merges</label>
-          <label><input type="checkbox" name="only_closing_words" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.OnlyClosingWords}}checked{{end}}{{end}} /> Only transition to Done for closing keywords (closes/fixes/resolves)</label>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button type="submit" class="btn btn-primary btn-sm">Save Linear</button>
-          {{if .Linear}}{{if .Linear.LastSyncAt}}<span class="muted" style="font-size:11.5px;">last sync {{timeAgo .Linear.LastSyncAt}}</span>{{end}}{{end}}
-        </div>
-      </form>
+      <p class="muted" style="margin:0 0 12px;font-size:12px;">Autolink <code>ENG-123</code> references, attach PR links to Linear issues, and transition issues to In Review / Done.</p>
+
       {{if .Linear}}
-        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear/delete" style="margin:10px 0 0;">
-          <button type="submit" class="btn btn-sm btn-danger">Remove Linear</button>
-        </form>
+        <div style="padding:10px 12px;border:1.5px solid var(--border-soft);border-radius:10px;background:var(--surface);margin-bottom:12px;font-size:12.5px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div><strong>Workspace:</strong> <code class="mono">{{.Linear.WorkspaceSlug}}</code></div>
+            {{if .LinearHasKey}}<span class="pill pill-teal" style="font-size:10.5px;">API key configured</span>{{else}}<span class="pill" style="font-size:10.5px;">autolinks only</span>{{end}}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong>Teams:</strong>
+            {{range .Linear.TeamKeys}}<span class="pill pill-sky mono" style="font-size:10.5px;">{{.}}</span>{{end}}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            {{if .Linear.AutoAttachPR}}<span class="pill" style="font-size:10.5px;">Attach PRs</span>{{end}}
+            {{if .Linear.TransitionOnOpen}}<span class="pill" style="font-size:10.5px;">In Review on open</span>{{end}}
+            {{if .Linear.TransitionOnMerge}}<span class="pill" style="font-size:10.5px;">Done on merge</span>{{end}}
+            {{if .Linear.OnlyClosingWords}}<span class="pill pill-yellow" style="font-size:10.5px;">Closing words only</span>{{end}}
+            {{if .Linear.LastSyncAt}}<span class="muted" style="font-size:11px;">· last sync {{timeAgo .Linear.LastSyncAt}}</span>{{end}}
+          </div>
+          <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear/delete" style="margin:10px 0 0;">
+            <button type="submit" class="btn btn-sm btn-danger">Remove Linear</button>
+          </form>
+        </div>
       {{end}}
+
+      <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub linear setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}}</div>
+        <button type="button" class="btn btn-sm" data-copy="furl hub linear setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}}">Copy</button>
+      </div>
+
+      <details style="padding:8px 10px;border:1.5px solid var(--border-soft);border-radius:10px;background:var(--surface);">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;">{{if .Linear}}Edit Linear in browser{{else}}Configure Linear in browser{{end}}</summary>
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations/linear" style="margin-top:10px;">
+          <input type="hidden" name="toggles_present" value="1" />
+          <div class="form-row">
+            <label class="field-label" for="linear_api_key">Linear API Key (optional for autolinks-only)</label>
+            <input id="linear_api_key" name="api_key" type="password" class="mono" value="" autocomplete="off"
+              placeholder="{{if .LinearHasKey}}configured — leave blank to keep{{else}}lin_api_...{{end}}" />
+            {{if .LinearHasKey}}
+              <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12.5px;">
+                <input type="checkbox" name="clear_api_key" style="width:auto;" /> Clear stored API key
+              </label>
+            {{end}}
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="linear_workspace">Workspace Slug</label>
+            <input id="linear_workspace" name="workspace_slug" type="text" class="mono" value="{{if .Linear}}{{.Linear.WorkspaceSlug}}{{end}}" placeholder="acme" />
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="linear_teams">Team Keys (comma-separated)</label>
+            <input id="linear_teams" name="team_keys" type="text" class="mono" value="{{if .Linear}}{{join .Linear.TeamKeys ", "}}{{end}}" placeholder="ENG, OPS" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12.5px;">
+            <label><input type="checkbox" name="auto_attach_pr" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.AutoAttachPR}}checked{{end}}{{else}}checked{{end}} /> Attach PR links to Linear issues</label>
+            <label><input type="checkbox" name="transition_on_open" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnOpen}}checked{{end}}{{else}}checked{{end}} /> Move issues to In Review when a PR opens</label>
+            <label><input type="checkbox" name="transition_on_merge" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.TransitionOnMerge}}checked{{end}}{{else}}checked{{end}} /> Move issues to Done when a PR merges</label>
+            <label><input type="checkbox" name="only_closing_words" style="width:auto;margin-right:6px;" {{if .Linear}}{{if .Linear.OnlyClosingWords}}checked{{end}}{{end}} /> Only transition to Done for closing keywords (closes/fixes/resolves)</label>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Save Linear</button>
+        </form>
+      </details>
     </section>
 
     <section style="padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
-      <h3 class="display" style="margin:0 0 8px;font-size:17px;">Slack &amp; Webhooks</h3>
-      <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations" style="margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
-        <div class="form-row">
-          <label class="field-label" for="integ_kind">Type</label>
-          <select id="integ_kind" name="kind">
-            <option value="slack">Slack Incoming Webhook (Block Kit)</option>
-            <option value="webhook">Custom Signed Webhook</option>
-          </select>
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="integ_name">Name (optional)</label>
-          <input id="integ_name" name="name" type="text" placeholder="e.g. #eng-alerts" />
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="integ_target">Target URL</label>
-          <input id="integ_target" name="target_url" type="url" class="mono" placeholder="https://hooks.slack.com/..." required />
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="integ_secret">Signing Secret (custom webhook only)</label>
-          <input id="integ_secret" name="secret" type="password" class="mono" value="" autocomplete="off" placeholder="optional HMAC-SHA256 secret" />
-        </div>
-        <div class="form-row">
-          <label class="field-label">Events</label>
-          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;">
-            <label><input type="checkbox" name="events" value="push" checked style="width:auto;margin-right:5px;" />push</label>
-            <label><input type="checkbox" name="events" value="pull_request" checked style="width:auto;margin-right:5px;" />pull_request</label>
-            <label><input type="checkbox" name="events" value="pull_request_comment" checked style="width:auto;margin-right:5px;" />pull_request_comment</label>
-            <label><input type="checkbox" name="events" value="commit_status" checked style="width:auto;margin-right:5px;" />commit_status</label>
-          </div>
-        </div>
-        <div class="form-row">
-          <label class="field-label" for="integ_branch">Branch Filter (optional glob, e.g. main or release/*)</label>
-          <input id="integ_branch" name="branch_filter" type="text" class="mono" placeholder="main or release/*" />
-        </div>
-        <button type="submit" class="btn btn-primary btn-sm">Add Integration</button>
-      </form>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <h3 class="display" style="margin:0;font-size:17px;">Slack &amp; Webhooks</h3>
+        {{if .NotifyIntegrations}}
+          <span class="pill pill-sky">{{len .NotifyIntegrations}} configured</span>
+        {{else}}
+          <span class="pill">not configured</span>
+        {{end}}
+      </div>
+      <p class="muted" style="margin:0 0 12px;font-size:12px;">Send Block Kit notifications to Slack channels or signed JSON events (<code>X-Furl-Signature-256</code>) to custom endpoints.</p>
 
-      {{if .Integrations}}
-        <table class="tbl">
+      {{if .NotifyIntegrations}}
+        <table class="tbl" style="margin-bottom:12px;">
           <tbody>
-            {{range .Integrations}}
+            {{range .NotifyIntegrations}}
               <tr>
                 <td>
-                  <span class="pill {{if eq .Kind "slack"}}pill-sky{{else if eq .Kind "github_actions"}}pill-teal{{else}}pill-yellow{{end}}">{{.Kind}}</span>
+                  <span class="pill {{if eq .Kind "slack"}}pill-sky{{else}}pill-yellow{{end}}">{{.Kind}}</span>
                   {{if .Name}}<strong style="margin-left:6px;">{{.Name}}</strong>{{end}}
                   <div class="mono muted" style="font-size:11px;overflow-wrap:anywhere;">{{.TargetURL}}</div>
                   <div class="muted" style="font-size:11px;">events: {{join .Events ", "}}{{if .BranchFilter}} · branch: <code>{{.BranchFilter}}</code>{{end}}</div>
@@ -198,29 +262,59 @@
             {{end}}
           </tbody>
         </table>
-      {{else}}
-        <p class="muted" style="font-size:13px;margin:0;">No Slack, webhook, or GitHub Actions integrations configured yet.</p>
       {{end}}
+
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+        <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://hooks.slack.com/services/...</div>
+          <button type="button" class="btn btn-sm" data-copy="furl hub slack setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://hooks.slack.com/services/...">Copy</button>
+        </div>
+        <div style="padding:9px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="mono" style="font-size:12px;overflow-wrap:anywhere;flex:1;min-width:0;">furl hub webhook setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://...</div>
+          <button type="button" class="btn btn-sm" data-copy="furl hub webhook setup --repo {{.Repo.OwnerHandle}}/{{.Repo.Name}} --url https://...">Copy</button>
+        </div>
+      </div>
+
+      <details style="padding:8px 10px;border:1.5px solid var(--border-soft);border-radius:10px;background:var(--surface);">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;">Add Slack or webhook in browser</summary>
+        <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/integrations" style="margin-top:10px;">
+          <div class="form-row">
+            <label class="field-label" for="integ_kind">Type</label>
+            <select id="integ_kind" name="kind">
+              <option value="slack">Slack Incoming Webhook (Block Kit)</option>
+              <option value="webhook">Custom Signed Webhook</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="integ_name">Name (optional)</label>
+            <input id="integ_name" name="name" type="text" placeholder="e.g. #eng-alerts" />
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="integ_target">Target URL</label>
+            <input id="integ_target" name="target_url" type="url" class="mono" placeholder="https://hooks.slack.com/..." required />
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="integ_secret">Signing Secret (custom webhook only)</label>
+            <input id="integ_secret" name="secret" type="password" class="mono" value="" autocomplete="off" placeholder="optional HMAC-SHA256 secret" />
+          </div>
+          <div class="form-row">
+            <label class="field-label">Events</label>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;">
+              <label><input type="checkbox" name="events" value="push" checked style="width:auto;margin-right:5px;" />push</label>
+              <label><input type="checkbox" name="events" value="pull_request" checked style="width:auto;margin-right:5px;" />pull_request</label>
+              <label><input type="checkbox" name="events" value="pull_request_comment" checked style="width:auto;margin-right:5px;" />pull_request_comment</label>
+              <label><input type="checkbox" name="events" value="commit_status" checked style="width:auto;margin-right:5px;" />commit_status</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="integ_branch">Branch Filter (optional glob, e.g. main or release/*)</label>
+            <input id="integ_branch" name="branch_filter" type="text" class="mono" placeholder="main or release/*" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Add Integration</button>
+        </form>
+      </details>
     </section>
   </div>
-
-  <section style="margin-top:16px;padding:14px;border:2px solid var(--navy);border-radius:12px;background:var(--cream);">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-      <h3 class="display" style="margin:0;font-size:17px;">GitHub Actions / Blacksmith CI</h3>
-      <span class="pill pill-teal">repository_dispatch</span>
-    </div>
-    <p class="muted" style="margin:0 0 12px;font-size:12px;">Run CI on GitHub Actions or Blacksmith runners triggered by Hub <code>repository_dispatch</code> events, and report commit statuses back to Hub. The CLI writes the workflow, stores the secret, and registers the integration automatically:</p>
-    <div style="display:flex;flex-direction:column;gap:8px;">
-      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
-        <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404</div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px;">Configure a GitHub Actions / Blacksmith CI workflow + <code>github_actions</code> integration for this repo.</div>
-      </div>
-      <div style="padding:10px 12px;border:2px dashed var(--navy);border-radius:10px;background:var(--surface);">
-        <div class="mono" style="font-size:12px;overflow-wrap:anywhere;">furl hub mirror setup --github owner/repo</div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px;">Mirror pushes one-way from GitHub to Hub with <code>furl import git --incremental</code> and <code>furl push</code>.</div>
-      </div>
-    </div>
-  </section>
 </div>
 
 <div class="grid-2" style="margin-bottom:20px;">
