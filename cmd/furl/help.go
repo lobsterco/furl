@@ -722,6 +722,16 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl hub diff share main exp --hub https://hub.furl.sh --json",
 		},
 	},
+	"hub token": {
+		Synopsis: "furl hub token <ls|create|revoke> [args...]",
+		Summary:  "List, mint, or revoke furl Hub API tokens. Supports single-repository scoping (--repo owner/repo) and least-privilege scopes (repo:write, ci, repo:read).",
+		Examples: []string{
+			"furl hub token ls",
+			"furl hub token create ocean-mirror --repo taylor/ocean --scope repo:write",
+			"furl hub token create ocean-ci --repo taylor/ocean --scope ci",
+			"furl hub token revoke tok_...",
+		},
+	},
 	"hub ci": {
 		Synopsis: "furl hub ci <setup> [args...]",
 		Summary:  "Set up GitHub Actions / Blacksmith CI for a furl Hub repository using Hub repository_dispatch events.",

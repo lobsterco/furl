@@ -177,7 +177,7 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 		writeJSONError(w, http.StatusInternalServerError, "authorization lookup failed")
 		return nil, nil, "", false
 	}
-	if !roleAtLeast(role, minRole) {
+	if !roleAtLeast(role, requiredUserRole(minRole)) {
 		if u == nil {
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 		} else if rp.Visibility == "private" && role == "" {
@@ -187,7 +187,22 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 		}
 		return nil, nil, "", false
 	}
+	if allowed, hideNotFound, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, minRole); !allowed {
+		if hideNotFound {
+			writeJSONError(w, http.StatusNotFound, "repository not found")
+		} else {
+			writeJSONError(w, http.StatusForbidden, reason)
+		}
+		return nil, nil, "", false
+	}
 	return rp, u, role, true
+}
+
+func requiredUserRole(minRole string) string {
+	if minRole == "status" {
+		return "write"
+	}
+	return minRole
 }
 
 // isImmutableKey defines the strict allowlist of key prefixes that clients may
@@ -984,9 +999,8 @@ func matchBranchPattern(pattern, branch string) bool {
 // --- Repo & Commit Status JSON APIs ---
 
 func (s *Server) handleAPICreateRepo(w http.ResponseWriter, r *http.Request) {
-	u := userFromContext(r.Context())
-	if u == nil {
-		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -1125,7 +1139,7 @@ func (s *Server) handleAPIGetRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIPostStatus(w http.ResponseWriter, r *http.Request) {
-	rp, u, _, ok := s.lookupRepoAuth(w, r, "write")
+	rp, u, _, ok := s.lookupRepoAuth(w, r, "status")
 	if !ok {
 		return
 	}

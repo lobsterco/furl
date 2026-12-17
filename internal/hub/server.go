@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"log/slog"
@@ -397,7 +398,7 @@ func isNoStorePath(p string) bool {
 	case "/login", "/register", "/reset-password", "/forgot-password", "/verify-email", "/device":
 		return true
 	}
-	for _, prefix := range []string{"/auth/", "/api/v1/auth/", "/api/v1/whoami", "/verify-email/", "/settings/tokens", "/settings/keys", "/api/v1/user/keys", "/admin/"} {
+	for _, prefix := range []string{"/auth/", "/api/v1/auth/", "/api/v1/whoami", "/api/v1/tokens", "/verify-email/", "/settings/tokens", "/settings/keys", "/api/v1/user/keys", "/admin/"} {
 		if strings.HasPrefix(p, prefix) {
 			return true
 		}
@@ -429,12 +430,20 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 
-	u, isBearer := s.authenticate(r)
+	u, apiTok := s.authenticate(r)
 	if u != nil {
 		if info := requestLogInfoFromContext(r.Context()); info != nil {
 			info.user = u.Handle
 		}
-		if !isBearer && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if apiTok != nil && apiTok.RepoID != "" && !repoScopedTokenPathAllowed(r.Method, r.URL.Path) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSONError(w, http.StatusForbidden, "repo-scoped token cannot access this endpoint")
+			} else {
+				http.Error(w, "repo-scoped token cannot access this endpoint", http.StatusForbidden)
+			}
+			return
+		}
+		if apiTok == nil && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if !s.verifySameOrigin(r) {
 				if strings.HasPrefix(r.URL.Path, "/api/") {
 					writeJSONError(w, http.StatusForbidden, "cross-origin cookie request rejected")
@@ -444,7 +453,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
+		ctx := context.WithValue(r.Context(), ctxKeyUser{}, u)
+		if apiTok != nil {
+			ctx = context.WithValue(ctx, ctxKeyToken{}, apiTok)
+		}
+		r = r.WithContext(ctx)
 	}
 	// /og/ cards and /badge/ SVGs are dispatched here instead of via ServeMux
 	// because their multi-segment paths overlap /{owner}/{repo}/... web routes.
@@ -521,6 +534,9 @@ func (s *Server) routes() {
 
 	// Auth & Repo JSON API
 	s.mux.HandleFunc("GET /api/v1/whoami", s.handleAPIWhoami)
+	s.mux.HandleFunc("GET /api/v1/tokens", s.handleAPIListTokens)
+	s.mux.HandleFunc("POST /api/v1/tokens", s.handleAPICreateToken)
+	s.mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.handleAPIRevokeToken)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAPIPasswordLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/device/start", s.handleAPIDeviceStart)
 	s.mux.HandleFunc("POST /api/v1/auth/device/poll", s.handleAPIDevicePoll)
@@ -1541,11 +1557,47 @@ func (s *Server) handleTokensPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
+	repos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 	s.render(w, r, "tokens.html", map[string]any{
 		"Title":         "Access tokens · furl hub",
 		"Tokens":        tokens,
+		"Repos":         repos,
+		"Error":         r.URL.Query().Get("err"),
 		"GitHubEnabled": s.githubEnabled(),
 	})
+}
+
+func (s *Server) resolveTokenRepoTarget(ctx context.Context, u *db.User, repoSpec, scope string) (repoID, repoSlug string, status int, errMsg string) {
+	repoSpec = strings.TrimSpace(repoSpec)
+	if repoSpec == "" {
+		return "", "", 0, ""
+	}
+	owner, name, ok := strings.Cut(repoSpec, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return "", "", http.StatusBadRequest, "repo must be formatted as owner/repo"
+	}
+	rp, err := s.db.GetRepoByOwnerName(ctx, owner, name)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return "", "", http.StatusNotFound, "repository not found"
+		}
+		return "", "", http.StatusInternalServerError, "repository lookup failed"
+	}
+	role, err := s.db.EffectiveRole(ctx, rp, u)
+	if err != nil {
+		return "", "", http.StatusInternalServerError, "authorization lookup failed"
+	}
+	needRole := "write"
+	if scope == "repo:read" {
+		needRole = "read"
+	}
+	if !roleAtLeast(role, needRole) {
+		if rp.Visibility == "private" && role == "" {
+			return "", "", http.StatusNotFound, "repository not found"
+		}
+		return "", "", http.StatusForbidden, "insufficient permissions to mint a token for this repository"
+	}
+	return rp.ID, rp.OwnerHandle + "/" + rp.Name, 0, ""
 }
 
 func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
@@ -1563,18 +1615,31 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "personal-token"
 	}
+	scope, ok := normalizeTokenScope(r.FormValue("scope"))
+	if !ok {
+		http.Redirect(w, r, "/settings/tokens?err="+url.QueryEscape("Invalid token scope"), http.StatusSeeOther)
+		return
+	}
+	repoID, _, status, errMsg := s.resolveTokenRepoTarget(r.Context(), u, r.FormValue("repo"), scope)
+	if status != 0 {
+		http.Redirect(w, r, "/settings/tokens?err="+url.QueryEscape(errMsg), http.StatusSeeOther)
+		return
+	}
 	plain, prefix, hash := NewAPIToken()
 	_, _ = s.db.CreateAPIToken(r.Context(), db.APIToken{
 		UserID:      u.ID,
 		Name:        name,
 		TokenPrefix: prefix,
 		TokenHash:   hash,
-		Scopes:      "repo:write",
+		Scopes:      scope,
+		RepoID:      repoID,
 	})
 	tokens, _ := s.db.ListAPITokens(r.Context(), u.ID)
+	repos, _ := s.db.ListReposForUser(r.Context(), u.ID)
 	s.render(w, r, "tokens.html", map[string]any{
 		"Title":         "Access tokens · furl hub",
 		"Tokens":        tokens,
+		"Repos":         repos,
 		"NewToken":      plain,
 		"GitHubEnabled": s.githubEnabled(),
 	})
@@ -1592,6 +1657,108 @@ func (s *Server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.db.RevokeAPIToken(r.Context(), u.ID, r.PathValue("id"))
 	http.Redirect(w, r, "/settings/tokens", http.StatusSeeOther)
+}
+
+func (s *Server) handleAPIListTokens(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
+		return
+	}
+	tokens, err := s.db.ListAPITokens(r.Context(), u.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list tokens")
+		return
+	}
+	out := make([]map[string]any, 0, len(tokens))
+	for _, t := range tokens {
+		item := map[string]any{
+			"id":           t.ID,
+			"name":         t.Name,
+			"prefix":       t.TokenPrefix,
+			"scope":        t.Scopes,
+			"repo":         t.RepoSlug,
+			"last_used_at": t.LastUsedAt,
+			"expires_at":   t.ExpiresAt,
+			"created_at":   t.CreatedAt,
+		}
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
+}
+
+func (s *Server) handleAPICreateToken(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name  string `json:"name"`
+		Scope string `json:"scope"`
+		Repo  string `json:"repo"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		writeJSONError(w, http.StatusBadRequest, "token name is required")
+		return
+	}
+	if len(name) > 120 {
+		writeJSONError(w, http.StatusBadRequest, "token name too long (max 120 characters)")
+		return
+	}
+	scope, validScope := normalizeTokenScope(body.Scope)
+	if !validScope {
+		writeJSONError(w, http.StatusBadRequest, "scope must be repo:write, ci, or repo:read")
+		return
+	}
+	repoID, repoSlug, status, errMsg := s.resolveTokenRepoTarget(r.Context(), u, body.Repo, scope)
+	if status != 0 {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+	plain, prefix, hash := NewAPIToken()
+	tok, err := s.db.CreateAPIToken(r.Context(), db.APIToken{
+		UserID:      u.ID,
+		Name:        name,
+		TokenPrefix: prefix,
+		TokenHash:   hash,
+		Scopes:      scope,
+		RepoID:      repoID,
+		RepoSlug:    repoSlug,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not create token")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":         tok.ID,
+		"name":       tok.Name,
+		"token":      plain,
+		"prefix":     tok.TokenPrefix,
+		"scope":      tok.Scopes,
+		"repo":       repoSlug,
+		"created_at": tok.CreatedAt,
+	})
+}
+
+func (s *Server) handleAPIRevokeToken(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "token id is required")
+		return
+	}
+	if err := s.db.RevokeAPIToken(r.Context(), u.ID, id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not revoke token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
 func (s *Server) handleAdminInvitesPage(w http.ResponseWriter, r *http.Request) {

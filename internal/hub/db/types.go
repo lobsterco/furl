@@ -129,6 +129,8 @@ type APIToken struct {
 	TokenPrefix string
 	TokenHash   string
 	Scopes      string
+	RepoID      string // empty = user-wide PAT; non-empty = locked to a single repository
+	RepoSlug    string // "owner/repo" when RepoID != ""
 	LastUsedAt  *time.Time
 	ExpiresAt   *time.Time
 	RevokedAt   *time.Time

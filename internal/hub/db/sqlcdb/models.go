@@ -21,6 +21,7 @@ type ApiToken struct {
 	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
 	RevokedAt   pgtype.Timestamptz `json:"revoked_at"`
 	CreatedAt   time.Time          `json:"created_at"`
+	RepoID      *string            `json:"repo_id"`
 }
 
 type BranchRule struct {
