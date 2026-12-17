@@ -111,7 +111,7 @@ variable "hub_github_client_id" {
 variable "enable_hub_slack_oauth" {
   description = "Bind Slack OAuth credentials into Cloud Run furl-hub (enable after adding a version to furl-hub-slack-client-secret)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "hub_slack_client_id" {
