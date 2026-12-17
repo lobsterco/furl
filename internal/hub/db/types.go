@@ -204,6 +204,7 @@ type BranchRule struct {
 	RequireSigned     bool
 	RequireCI         bool
 	RequiredApprovals int
+	RequiredChecks    []string
 	CreatedAt         time.Time
 }
 

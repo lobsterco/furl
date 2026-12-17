@@ -79,22 +79,16 @@ func requireCIForBranch(rules []db.BranchRule, branch string) bool {
 	return false
 }
 
-// ciGateState maps a snapshot's commit statuses to the merge-gate state
-// label used in error messages and PR UI: success, pending, failing, or missing.
-func ciGateState(statuses []db.CommitStatus, err error) (string, bool) {
-	if err != nil || len(statuses) == 0 {
-		return "missing", false
-	}
-	switch summarizeCommitStatuses(statuses) {
-	case "success":
-		return "success", true
-	case "pending":
-		return "pending", false
-	case "failure":
-		return "failing", false
-	default:
-		return "missing", false
-	}
+// CIGateResult is the outcome of evaluating all RequireCI branch rules that
+// match a PR's base branch against the head snapshot's commit statuses.
+type CIGateResult struct {
+	Required         bool
+	Passing          bool
+	State            string // "success", "pending", "failing", "missing"
+	Reason           string
+	MissingChecks    []string
+	RequiredContexts map[string]bool
+	OptionalContexts map[string]bool
 }
 
 // ciGateError is returned when a PR's base branch requires passing CI checks
@@ -102,10 +96,314 @@ func ciGateState(statuses []db.CommitStatus, err error) (string, bool) {
 type ciGateError struct {
 	Branch string
 	State  string
+	Reason string
 }
 
 func (e *ciGateError) Error() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
 	return fmt.Sprintf("base branch %q requires passing CI checks (CI status: %s)", e.Branch, e.State)
+}
+
+// normalizeRequiredChecks cleans raw required-check patterns from form input:
+// trims whitespace, splits comma/newline-delimited tokens, drops empties and a
+// bare "!", de-duplicates case-sensitively preserving order, and caps the list
+// at 100 entries of at most 200 bytes each.
+func normalizeRequiredChecks(raw []string) []string {
+	out := []string{}
+	seen := make(map[string]bool)
+	for _, entry := range raw {
+		tokens := strings.FieldsFunc(entry, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r'
+		})
+		for _, token := range tokens {
+			tok := strings.TrimSpace(token)
+			if tok == "" || tok == "!" {
+				continue
+			}
+			if strings.HasPrefix(tok, "!") {
+				rest := strings.TrimSpace(strings.TrimPrefix(tok, "!"))
+				if rest == "" {
+					continue
+				}
+				tok = "!" + rest
+			}
+			if len(tok) > 200 {
+				tok = strings.TrimSpace(truncateUTF8(tok, 200))
+			}
+			if tok == "" || tok == "!" {
+				continue
+			}
+			if seen[tok] {
+				continue
+			}
+			seen[tok] = true
+			out = append(out, tok)
+			if len(out) >= 100 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// matchCheckWildcard reports whether s matches pattern, where "*" matches any
+// sequence of characters (including "/"). Exact match is used when pattern has
+// no wildcard. Never uses path.Match, so patterns like "ci/*" match slashes.
+func matchCheckWildcard(pattern, s string) bool {
+	if !strings.Contains(pattern, "*") {
+		return pattern == s
+	}
+	p, si := 0, 0
+	star := -1
+	match := 0
+	for si < len(s) {
+		switch {
+		case p < len(pattern) && pattern[p] == s[si]:
+			p++
+			si++
+		case p < len(pattern) && pattern[p] == '*':
+			star = p
+			p++
+			match = si
+		case star != -1:
+			p = star + 1
+			match++
+			si = match
+		default:
+			return false
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
+}
+
+// countMatchingCheckContexts counts how many known repo status contexts match
+// pattern after stripping a leading "!" negation marker.
+func countMatchingCheckContexts(pattern string, known []string) int {
+	p := strings.TrimSpace(pattern)
+	p = strings.TrimPrefix(p, "!")
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return 0
+	}
+	count := 0
+	for _, ctx := range known {
+		if matchCheckWildcard(p, ctx) {
+			count++
+		}
+	}
+	return count
+}
+
+func splitCheckPatterns(patterns []string) (positives, negatives []string) {
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" || p == "!" {
+			continue
+		}
+		if strings.HasPrefix(p, "!") {
+			neg := strings.TrimSpace(strings.TrimPrefix(p, "!"))
+			if neg != "" {
+				negatives = append(negatives, neg)
+			}
+			continue
+		}
+		positives = append(positives, p)
+	}
+	return positives, negatives
+}
+
+func matchesAnyCheckPattern(patterns []string, context string) bool {
+	for _, p := range patterns {
+		if matchCheckWildcard(p, context) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCheckRequiredByPatterns reports whether a single check context is
+// blocking under one rule's pattern list. Negation always excludes; an empty
+// or negation-only list requires every non-excluded check.
+func isCheckRequiredByPatterns(patterns []string, context string) bool {
+	positives, negatives := splitCheckPatterns(patterns)
+	if matchesAnyCheckPattern(negatives, context) {
+		return false
+	}
+	if len(positives) == 0 {
+		return true
+	}
+	return matchesAnyCheckPattern(positives, context)
+}
+
+func ciGateStateRank(state string) int {
+	switch state {
+	case "failing":
+		return 3
+	case "pending":
+		return 2
+	case "missing":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func maxCIGateState(a, b string) string {
+	if ciGateStateRank(b) > ciGateStateRank(a) {
+		return b
+	}
+	return a
+}
+
+func sortedCheckKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// evaluateCIGate evaluates every RequireCI branch rule matching branch against
+// the head snapshot's reported commit statuses. Multiple matching rules combine
+// strictly: a check is blocking if any matching rule requires it, and the
+// overall state takes the worst rule state (failing > pending > missing >
+// success).
+func evaluateCIGate(rules []db.BranchRule, branch string, statuses []db.CommitStatus, statusErr error) CIGateResult {
+	var matching []db.BranchRule
+	for _, rule := range rules {
+		if rule.RequireCI && matchBranchPattern(rule.Pattern, branch) {
+			matching = append(matching, rule)
+		}
+	}
+	if len(matching) == 0 {
+		return CIGateResult{Required: false, Passing: true}
+	}
+	res := CIGateResult{
+		Required:         true,
+		RequiredContexts: make(map[string]bool),
+		OptionalContexts: make(map[string]bool),
+	}
+	if statusErr != nil {
+		statuses = nil
+	}
+	reported := make(map[string]db.CommitStatus, len(statuses))
+	for _, st := range statuses {
+		reported[st.Context] = st
+	}
+
+	for _, st := range statuses {
+		required := false
+		for _, rule := range matching {
+			if isCheckRequiredByPatterns(rule.RequiredChecks, st.Context) {
+				required = true
+				break
+			}
+		}
+		if required {
+			res.RequiredContexts[st.Context] = true
+		} else {
+			res.OptionalContexts[st.Context] = true
+		}
+	}
+
+	missingSet := make(map[string]bool)
+	failingSet := make(map[string]bool)
+	pendingSet := make(map[string]bool)
+	overall := "success"
+
+	for _, rule := range matching {
+		positives, negatives := splitCheckPatterns(rule.RequiredChecks)
+		nonNegated := make([]db.CommitStatus, 0, len(statuses))
+		for _, st := range statuses {
+			if !matchesAnyCheckPattern(negatives, st.Context) {
+				nonNegated = append(nonNegated, st)
+			}
+		}
+
+		ruleState := "success"
+		if len(positives) == 0 {
+			if len(nonNegated) == 0 {
+				ruleState = maxCIGateState(ruleState, "missing")
+			}
+		} else {
+			for _, p := range positives {
+				if matchesAnyCheckPattern(negatives, p) {
+					continue
+				}
+				if strings.Contains(p, "*") {
+					matched := false
+					for _, st := range nonNegated {
+						if matchCheckWildcard(p, st.Context) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						if p != "*" {
+							missingSet[p] = true
+							res.RequiredContexts[p] = true
+						}
+						ruleState = maxCIGateState(ruleState, "missing")
+					}
+					continue
+				}
+				if _, ok := reported[p]; !ok {
+					missingSet[p] = true
+					res.RequiredContexts[p] = true
+					ruleState = maxCIGateState(ruleState, "missing")
+				}
+			}
+		}
+
+		for _, st := range nonNegated {
+			if !isCheckRequiredByPatterns(rule.RequiredChecks, st.Context) {
+				continue
+			}
+			switch st.State {
+			case "failure", "error":
+				failingSet[st.Context] = true
+				ruleState = maxCIGateState(ruleState, "failing")
+			case "pending":
+				pendingSet[st.Context] = true
+				ruleState = maxCIGateState(ruleState, "pending")
+			}
+		}
+		overall = maxCIGateState(overall, ruleState)
+	}
+
+	res.State = overall
+	res.Passing = overall == "success"
+	res.MissingChecks = sortedCheckKeys(missingSet)
+	switch overall {
+	case "failing":
+		if names := sortedCheckKeys(failingSet); len(names) > 0 {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (CI status: failing: %s)", branch, strings.Join(names, ", "))
+		} else {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (CI status: failing)", branch)
+		}
+	case "pending":
+		if names := sortedCheckKeys(pendingSet); len(names) > 0 {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (CI status: pending: %s)", branch, strings.Join(names, ", "))
+		} else {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (CI status: pending)", branch)
+		}
+	case "missing":
+		if len(res.MissingChecks) > 0 {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (waiting for: %s)", branch, strings.Join(res.MissingChecks, ", "))
+		} else {
+			res.Reason = fmt.Sprintf("base branch %q requires passing CI checks (CI status: missing)", branch)
+		}
+	}
+	return res
 }
 
 func normalizeReviewState(raw string) string {

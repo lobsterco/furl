@@ -1554,8 +1554,9 @@ func (s *Server) mergePullRequestInStore(ctx context.Context, rp *db.Repo, pr *d
 
 	if requireCIForBranch(rules, pr.BaseBranch) {
 		statuses, serr := s.db.ListCommitStatuses(ctx, rp.ID, headSnap)
-		if state, passing := ciGateState(statuses, serr); !passing {
-			return "", "", "", &ciGateError{Branch: pr.BaseBranch, State: state}
+		gate := evaluateCIGate(rules, pr.BaseBranch, statuses, serr)
+		if gate.Required && !gate.Passing {
+			return "", "", "", &ciGateError{Branch: pr.BaseBranch, State: gate.State, Reason: gate.Reason}
 		}
 	}
 
@@ -2332,6 +2333,177 @@ func summarizePRChecks(statuses []db.CommitStatus) PRCheckSummary {
 	return out
 }
 
+// PRCheckRow is one row in the PR Checks panel: either a reported commit
+// status or a required check pattern that has not reported yet.
+type PRCheckRow struct {
+	Context     string
+	State       string // "failure", "error", "pending", "missing", "success"
+	Description string
+	TargetURL   string
+	UpdatedAt   time.Time
+	Requirement string // "required", "optional", or ""
+	NeverSeen   bool
+	IsMissing   bool
+}
+
+func buildPRCheckRows(statuses []db.CommitStatus, gate CIGateResult, knownContexts []string) []PRCheckRow {
+	rows := make([]PRCheckRow, 0, len(statuses)+len(gate.MissingChecks))
+	for _, st := range statuses {
+		requirement := ""
+		if gate.Required {
+			if gate.RequiredContexts[st.Context] {
+				requirement = "required"
+			} else {
+				requirement = "optional"
+			}
+		}
+		rows = append(rows, PRCheckRow{
+			Context:     st.Context,
+			State:       st.State,
+			Description: st.Description,
+			TargetURL:   st.TargetURL,
+			UpdatedAt:   st.UpdatedAt,
+			Requirement: requirement,
+		})
+	}
+	for _, pattern := range gate.MissingChecks {
+		rows = append(rows, PRCheckRow{
+			Context:     pattern,
+			State:       "missing",
+			Description: "Expected — waiting for status to be reported",
+			Requirement: "required",
+			NeverSeen:   countMatchingCheckContexts(pattern, knownContexts) == 0,
+			IsMissing:   true,
+		})
+	}
+	sortPRCheckRows(rows)
+	return rows
+}
+
+func prCheckRowBucket(row PRCheckRow) int {
+	required := row.Requirement == "required"
+	failing := row.State == "failure" || row.State == "error"
+	pending := row.State == "pending"
+	missing := row.IsMissing || row.State == "missing"
+	switch {
+	case required && failing:
+		return 0
+	case required && pending:
+		return 1
+	case required && missing:
+		return 2
+	case !required && failing:
+		return 3
+	case !required && pending:
+		return 4
+	case required:
+		return 5
+	default:
+		return 6
+	}
+}
+
+// sortPRCheckRows orders rows: required failures → required pending → required
+// missing/waiting → optional failures → optional pending → required passing →
+// optional passing, alphabetical by Context within each bucket.
+func sortPRCheckRows(rows []PRCheckRow) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		bi, bj := prCheckRowBucket(rows[i]), prCheckRowBucket(rows[j])
+		if bi != bj {
+			return bi < bj
+		}
+		if rows[i].Context != rows[j].Context {
+			return rows[i].Context < rows[j].Context
+		}
+		return rows[i].State < rows[j].State
+	})
+}
+
+// summarizePRChecksForGate builds the PR checks panel summary. When ciRequired
+// is false it preserves the existing all-checks summary; when true the overall
+// state, title, and primary counts reflect required checks, with optional
+// checks reported separately in the detail line.
+func summarizePRChecksForGate(rows []PRCheckRow, ciRequired bool) PRCheckSummary {
+	if !ciRequired {
+		statuses := make([]db.CommitStatus, 0, len(rows))
+		for _, row := range rows {
+			if row.IsMissing {
+				continue
+			}
+			statuses = append(statuses, db.CommitStatus{Context: row.Context, State: row.State})
+		}
+		return summarizePRChecks(statuses)
+	}
+	var out PRCheckSummary
+	out.Total = len(rows)
+	var reqFail, reqPend, reqMiss, reqPass int
+	var optFail, optPend, optPass int
+	for _, row := range rows {
+		required := row.Requirement == "required"
+		failing := row.State == "failure" || row.State == "error"
+		pending := row.State == "pending"
+		missing := row.IsMissing || row.State == "missing"
+		switch {
+		case required && failing:
+			reqFail++
+		case required && pending:
+			reqPend++
+		case required && missing:
+			reqMiss++
+		case required:
+			reqPass++
+		case failing:
+			optFail++
+		case pending:
+			optPend++
+		default:
+			optPass++
+		}
+	}
+	var parts []string
+	if reqFail > 0 {
+		parts = append(parts, fmt.Sprintf("%d required failing", reqFail))
+	}
+	if reqPend > 0 {
+		parts = append(parts, fmt.Sprintf("%d required in progress", reqPend))
+	}
+	if reqMiss > 0 {
+		parts = append(parts, fmt.Sprintf("%d waiting", reqMiss))
+	}
+	if reqPass > 0 {
+		parts = append(parts, fmt.Sprintf("%d required passing", reqPass))
+	}
+	if optFail > 0 {
+		parts = append(parts, fmt.Sprintf("%d optional failing", optFail))
+	}
+	if optPend > 0 {
+		parts = append(parts, fmt.Sprintf("%d optional in progress", optPend))
+	}
+	if optPass > 0 {
+		parts = append(parts, fmt.Sprintf("%d optional passing", optPass))
+	}
+	out.SuccessCount = reqPass + optPass
+	out.PendingCount = reqPend + optPend + reqMiss
+	out.FailureCount = reqFail + optFail
+	out.Detail = strings.Join(parts, " · ")
+	reqTotal := reqFail + reqPend + reqMiss + reqPass
+	switch {
+	case reqFail > 0:
+		out.OverallState = "failure"
+		out.Title = "Some required checks failed"
+	case reqPend > 0:
+		out.OverallState = "pending"
+		out.Title = "Required checks in progress"
+	case reqMiss > 0 || reqTotal == 0:
+		out.OverallState = "pending"
+		out.Title = "Waiting for required checks"
+	default:
+		out.OverallState = "success"
+		out.Title = "All required checks passed"
+	}
+	return out
+}
+
 func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 	rp, u, role, ok := s.lookupRepoWeb(w, r, "read")
 	if !ok {
@@ -2432,17 +2604,27 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 
 	ciPassing := true
 	ciBlockReason := ""
+	var ciGate CIGateResult
 	if ciRequired {
 		headSnap := pr.HeadSnapshot
 		if pr.State == "open" && cmp != nil && cmp.HeadSnapshot != "" {
 			headSnap = cmp.HeadSnapshot
 		}
 		ciStatuses, ciErr := s.db.ListCommitStatuses(r.Context(), rp.ID, headSnap)
-		if state, passing := ciGateState(ciStatuses, ciErr); !passing {
+		ciGate = evaluateCIGate(rules, pr.BaseBranch, ciStatuses, ciErr)
+		if len(ciStatuses) > 0 {
+			headStatuses = ciStatuses
+		}
+		if ciGate.Required && !ciGate.Passing {
 			ciPassing = false
-			ciBlockReason = (&ciGateError{Branch: pr.BaseBranch, State: state}).Error()
+			ciBlockReason = (&ciGateError{Branch: pr.BaseBranch, State: ciGate.State, Reason: ciGate.Reason}).Error()
 		}
 	}
+	var knownContexts []string
+	if ciGate.Required && len(ciGate.MissingChecks) > 0 {
+		knownContexts, _ = s.db.ListRepoStatusContexts(r.Context(), rp.ID)
+	}
+	checkRows := buildPRCheckRows(headStatuses, ciGate, knownContexts)
 	reviewBlocked := false
 	reviewBlockReason := ""
 	if requiredApprovals > 0 {
@@ -2502,7 +2684,8 @@ func (s *Server) handleRepoPullDetail(w http.ResponseWriter, r *http.Request) {
 		"Stack":             stack,
 		"StackBranches":     stackBranches,
 		"HeadStatuses":      sortPRCheckStatuses(headStatuses),
-		"CheckSummary":      summarizePRChecks(headStatuses),
+		"CheckRows":         checkRows,
+		"CheckSummary":      summarizePRChecksForGate(checkRows, ciGate.Required),
 		"OpenCount":         openCnt,
 		"PinnedSnapshot":    pinnedSnap,
 		"PinnedScopeAll":    pinnedScopeAll,

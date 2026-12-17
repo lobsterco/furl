@@ -1595,6 +1595,10 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 	if rule.Pattern == "" {
 		return nil, ErrInvalidInput
 	}
+	requiredChecks := rule.RequiredChecks
+	if requiredChecks == nil {
+		requiredChecks = []string{}
+	}
 	row, err := s.q().UpsertBranchRule(ctx, sqlcdb.UpsertBranchRuleParams{
 		ID:                rule.ID,
 		RepoID:            rule.RepoID,
@@ -1604,6 +1608,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 		RequireSigned:     rule.RequireSigned,
 		RequireCi:         rule.RequireCI,
 		RequiredApprovals: int32(rule.RequiredApprovals),
+		RequiredChecks:    requiredChecks,
 	})
 	if err != nil {
 		return nil, err
@@ -1629,6 +1634,7 @@ func (s *Store) ListBranchRules(ctx context.Context, repoID string) ([]BranchRul
 			RequireSigned:     row.RequireSigned,
 			RequireCI:         row.RequireCi,
 			RequiredApprovals: int(row.RequiredApprovals),
+			RequiredChecks:    row.RequiredChecks,
 			CreatedAt:         row.CreatedAt,
 		})
 	}
@@ -1734,6 +1740,19 @@ func (s *Store) ListCommitStatusesForSnapshots(ctx context.Context, repoID strin
 		out[cs.SnapshotHash] = append(out[cs.SnapshotHash], cs)
 	}
 	return out, nil
+}
+
+// ListRepoStatusContexts returns every distinct commit status context ever
+// reported on the repository, ordered alphabetically.
+func (s *Store) ListRepoStatusContexts(ctx context.Context, repoID string) ([]string, error) {
+	rows, err := s.q().ListRepoStatusContexts(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []string{}
+	}
+	return rows, nil
 }
 
 // --- Pull Requests & Comments ---
