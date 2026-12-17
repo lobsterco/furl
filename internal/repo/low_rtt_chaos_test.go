@@ -235,6 +235,264 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 	}
 }
 
+func TestChaosLogToleratesMissingHashAndTamperedAncestorsSidecar(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const commits = 12
+	legacyHashes := []string{r.Info.Head}
+	prev := r.Info.Head
+	for i := 1; i < commits; i++ {
+		snap := manifest.Snapshot{
+			Version:   1,
+			Parents:   []string{prev},
+			Manifest:  baseSnap.Manifest,
+			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
+			Author:    "Legacy <legacy@example.com>",
+			Message:   fmt.Sprintf("legacy %d", i),
+		}
+		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		legacyHashes = append(legacyHashes, h)
+		prev = h
+	}
+	r.Info.Head = prev
+
+	writeSidecar := func(anc []string) {
+		t.Helper()
+		if derr := r.Local.Delete(ctx, manifest.AncestorsKey(prev)); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+			t.Fatalf("delete ancestors sidecar: %v", derr)
+		}
+		if werr := manifest.WriteAncestorsSealed(ctx, r.Content, &manifest.AncestorList{
+			Version:   manifest.AncestorListVersion,
+			Snapshot:  prev,
+			Ancestors: anc,
+		}, r.Cipher); werr != nil {
+			t.Fatalf("write ancestors sidecar: %v", werr)
+		}
+	}
+	assertTrueChain := func(label string) {
+		t.Helper()
+		entries, lerr := r.Log(ctx, 30)
+		if lerr != nil {
+			t.Fatalf("%s: Log: %v", label, lerr)
+		}
+		if len(entries) != len(legacyHashes) {
+			t.Fatalf("%s: Log returned %d entries, want %d", label, len(entries), len(legacyHashes))
+		}
+		for i, e := range entries {
+			want := legacyHashes[len(legacyHashes)-1-i]
+			if e.Hash != want {
+				t.Fatalf("%s: Log[%d].Hash = %s, want %s", label, i, e.Hash, want)
+			}
+		}
+	}
+
+	t.Run("missing_hash", func(t *testing.T) {
+		writeSidecar([]string{strings.Repeat("e", 64), legacyHashes[commits-2]})
+		assertTrueChain("missing_hash")
+	})
+	t.Run("tampered_valid_hashes", func(t *testing.T) {
+		writeSidecar([]string{legacyHashes[3], legacyHashes[4], legacyHashes[5]})
+		assertTrueChain("tampered_valid_hashes")
+	})
+	t.Run("self_cycle", func(t *testing.T) {
+		writeSidecar([]string{prev, legacyHashes[commits-2]})
+		assertTrueChain("self_cycle")
+	})
+}
+
+func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *testing.T) {
+	ctx := context.Background()
+	p := storetest.AcquireOrLocal(t)
+	raw := storetest.Open(t, ctx, p)
+
+	keepBytes := deterministicNoise(31337, 64<<10)
+	aliceDir := t.TempDir()
+	alice, err := Init(aliceDir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+	writeFile(t, aliceDir, "keep.txt", keepBytes)
+	if _, err := alice.Commit(ctx, "v1", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ref, _, err := manifest.ReadRef(ctx, alice.Content, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := manifest.ReadSnapshotSealed(ctx, alice.Content, ref.Snapshot, alice.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootM, err := manifest.LoadSealed(ctx, alice.Content, snap.Manifest, alice.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _, err := manifest.FindEntrySealed(ctx, alice.Content, rootM, "keep.txt", alice.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entry.Chunks) == 0 {
+		t.Fatal("keep.txt has no chunks")
+	}
+	keepChunk := entry.Chunks[0]
+	oldLoc, _, ok, err := alice.DB.ChunkLocationWithSource(keepChunk)
+	if err != nil || !ok {
+		t.Fatalf("alice chunk location: loc=%+v ok=%v err=%v", oldLoc, ok, err)
+	}
+
+	oldPacks, err := raw.List(ctx, "packs/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIndexInfos, err := raw.List(ctx, "indexes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oldPacks) == 0 || len(oldIndexInfos) == 0 {
+		t.Fatal("expected alice pack and index on remote")
+	}
+	var oldIndexData [][]byte
+	for _, info := range oldIndexInfos {
+		rc, _, gerr := raw.Get(ctx, info.Key)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		b, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		oldIndexData = append(oldIndexData, b)
+	}
+
+	// Second repo stores the same chunk hash inside a distinct newer pack + index.
+	charlieDir := t.TempDir()
+	charlie, err := Init(charlieDir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer charlie.Close()
+	writeFile(t, charlieDir, "copy.txt", keepBytes)
+	writeFile(t, charlieDir, "extra.txt", []byte("distinct newer pack payload\n"))
+	if _, err := charlie.Commit(ctx, "v1", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "packs/", 4, "test"); err != nil {
+		t.Fatal(err)
+	}
+	newIndexInfos, err := charlie.Local.List(ctx, "indexes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, info := range newIndexInfos {
+		rc, _, gerr := charlie.Local.Get(ctx, info.Key)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		b, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		key := fmt.Sprintf("indexes/zzzz-new-%02d.idx", i)
+		if _, perr := raw.PutIfAbsent(ctx, key, bytes.NewReader(b)); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+
+	// Rewrite old indexes under keys that sort lexicographically BEFORE the
+	// new indexes, keeping both old and new .idx objects alongside each other.
+	for _, info := range oldIndexInfos {
+		if derr := raw.Delete(ctx, info.Key); derr != nil {
+			t.Fatal(derr)
+		}
+	}
+	for i, b := range oldIndexData {
+		key := fmt.Sprintf("indexes/0000-old-%02d.idx", i)
+		if _, perr := raw.PutIfAbsent(ctx, key, bytes.NewReader(b)); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+
+	// Warm clone ingests BOTH indexes while the old pack still exists; because
+	// the old index sorts first, the chunk location row points at the old pack.
+	warmDir := t.TempDir()
+	warm, err := Clone(ctx, p.URI, warmDir, "main", view.FullSpec(), p.Endpoint, p.PathStyle, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, _, ok, err := warm.DB.ChunkLocationWithSource(keepChunk)
+	if err != nil || !ok {
+		t.Fatalf("warm chunk location: loc=%+v ok=%v err=%v", loc, ok, err)
+	}
+	if loc.PackHash != oldLoc.PackHash {
+		t.Fatalf("warm pre-ingested location pack = %s, want old pack %s (old.idx must sort first)", loc.PackHash, oldLoc.PackHash)
+	}
+
+	if err := warm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(warmDir, ".furl", "cache")); err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range oldPacks {
+		if derr := raw.Delete(ctx, info.Key); derr != nil {
+			t.Fatal(derr)
+		}
+	}
+	warm, err = Open(warmDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warm.Close()
+
+	var buf bytes.Buffer
+	if err := warm.Cat(ctx, "", "keep.txt", &buf); err != nil {
+		t.Fatalf("warm Cat with old index present and old pack deleted: %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), keepBytes) {
+		t.Fatalf("warm Cat returned %d bytes, want %d exact bytes", buf.Len(), len(keepBytes))
+	}
+
+	recoveredLoc, _, ok, err := warm.DB.ChunkLocationWithSource(keepChunk)
+	if err != nil || !ok {
+		t.Fatalf("warm recovered chunk location: loc=%+v ok=%v err=%v", recoveredLoc, ok, err)
+	}
+	if recoveredLoc.PackHash == oldLoc.PackHash {
+		t.Fatalf("warm DB location still points at dead pack %s after recovery", oldLoc.PackHash)
+	}
+
+	// Subsequent read after cache eviction must use the repaired DB location.
+	for _, h := range entry.Chunks {
+		warm.Cache.Delete(h)
+	}
+	var buf2 bytes.Buffer
+	if err := warm.Cat(ctx, "", "keep.txt", &buf2); err != nil {
+		t.Fatalf("second warm Cat after cache clear: %v", err)
+	}
+	if !bytes.Equal(buf2.Bytes(), keepBytes) {
+		t.Fatalf("second warm Cat returned %d bytes, want %d exact bytes", buf2.Len(), len(keepBytes))
+	}
+}
+
 func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 	ctx := context.Background()
 	p := storetest.AcquireOrLocal(t)

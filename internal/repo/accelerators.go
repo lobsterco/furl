@@ -46,29 +46,30 @@ func writeManifestAccelerators(ctx context.Context, st store.Store, built *manif
 	return nil
 }
 
-// WriteAcceleratorsForManifest loads an already-persisted manifest from st and
-// writes its dirs/ and locs/ sidecars. Used by bulk importers that cannot
-// retain every built leaf in memory.
-func WriteAcceleratorsForManifest(ctx context.Context, st store.Store, manifestHash string, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
-	root, err := manifest.LoadSealed(ctx, st, manifestHash, cipher)
+// WriteAcceleratorsForManifest loads an already-persisted manifest from readSt
+// and writes its dirs/ and locs/ sidecars to writeSt. Used by bulk importers
+// that cannot retain every built leaf in memory; readSt may be a layered
+// local+remote store so leaves that exist only on the remote still resolve.
+func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Store, manifestHash string, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
+	root, err := manifest.LoadSealed(ctx, readSt, manifestHash, cipher)
 	if err != nil {
 		return err
 	}
 	if len(root.Pages) == 0 {
 		built := &manifest.Built{Root: *root, RootHash: manifestHash}
-		return writeManifestAccelerators(ctx, st, built, root.Entries, cipher, lookup)
+		return writeManifestAccelerators(ctx, writeSt, built, root.Entries, cipher, lookup)
 	}
 	built := &manifest.Built{Root: *root, RootHash: manifestHash}
 	var all []manifest.Entry
 	for _, p := range root.Pages {
-		leaf, lerr := manifest.LoadSealed(ctx, st, p.Hash, cipher)
+		leaf, lerr := manifest.LoadSealed(ctx, readSt, p.Hash, cipher)
 		if lerr != nil {
 			return lerr
 		}
 		built.Leaves = append(built.Leaves, manifest.Leaf{Hash: p.Hash, Manifest: *leaf})
 		all = append(all, leaf.Entries...)
 	}
-	return writeManifestAccelerators(ctx, st, built, all, cipher, lookup)
+	return writeManifestAccelerators(ctx, writeSt, built, all, cipher, lookup)
 }
 
 // writeAncestorsSidecar persists the ancestors/<snapHash>.zst sidecar when the

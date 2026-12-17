@@ -934,6 +934,154 @@ func TestHubConcurrentBackfillRaceAndBYOBSReadOnly(t *testing.T) {
 	}
 }
 
+func TestHubPutRefRejectsMismatchedManifest(t *testing.T) {
+	env := newLowRTTHub(t, seedRTTRepoOptions{writeSidecars: true})
+	ctx := context.Background()
+
+	plain, prefix, hash := NewAPIToken()
+	if _, err := env.pg.CreateAPIToken(ctx, db.APIToken{
+		UserID:      env.seed.owner.ID,
+		Name:        "put-ref-chaos",
+		TokenPrefix: prefix,
+		TokenHash:   hash,
+		Scopes:      "repo:write",
+	}); err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+
+	refURL := env.ts.URL + "/api/v1/repos/owner/lowrtt/refs/branches/main"
+	getRef := func() (string, string, manifest.Ref) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, refURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest GET ref: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+plain)
+		resp, err := env.client.Do(req)
+		if err != nil {
+			t.Fatalf("GET ref: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, rerr := io.ReadAll(resp.Body)
+		if rerr != nil {
+			t.Fatalf("read GET ref body: %v", rerr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET ref = %d (%s), want 200", resp.StatusCode, body)
+		}
+		var ref manifest.Ref
+		if err := json.Unmarshal(body, &ref); err != nil {
+			t.Fatalf("decode ref: %v", err)
+		}
+		return resp.Header.Get("ETag"), string(body), ref
+	}
+
+	etag, beforeBody, beforeRef := getRef()
+	if beforeRef.Snapshot != env.seed.tipHash {
+		t.Fatalf("initial branch snapshot = %s, want %s", beforeRef.Snapshot, env.seed.tipHash)
+	}
+
+	badBody := fmt.Sprintf(`{"snapshot":%q,"manifest":%q}`, env.seed.tipHash, strings.Repeat("a", 64))
+	putReq, err := http.NewRequest(http.MethodPut, refURL, strings.NewReader(badBody))
+	if err != nil {
+		t.Fatalf("NewRequest PUT ref: %v", err)
+	}
+	putReq.Header.Set("Authorization", "Bearer "+plain)
+	putReq.Header.Set("Content-Type", "application/json")
+	if etag != "" {
+		putReq.Header.Set("If-Match", etag)
+	}
+	putResp, err := env.client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT ref: %v", err)
+	}
+	putRespBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT mismatched-manifest ref = %d (%s), want 400", putResp.StatusCode, putRespBody)
+	}
+	if !strings.Contains(string(putRespBody), "ref manifest does not match snapshot manifest") {
+		t.Fatalf("PUT mismatched-manifest error = %q, want manifest mismatch message", putRespBody)
+	}
+
+	afterETag, afterBody, afterRef := getRef()
+	if afterRef.Snapshot != env.seed.tipHash {
+		t.Fatalf("branch snapshot changed to %s after rejected PUT, want %s", afterRef.Snapshot, env.seed.tipHash)
+	}
+	if afterBody != beforeBody {
+		t.Fatalf("branch ref body changed after rejected PUT:\nbefore=%s\nafter=%s", beforeBody, afterBody)
+	}
+	if afterETag != etag {
+		t.Fatalf("branch ref ETag changed from %q to %q after rejected PUT", etag, afterETag)
+	}
+}
+
+func TestHubAncestorsSidecarTamperingAndMissingHashFallback(t *testing.T) {
+	env := newLowRTTHub(t, seedRTTRepoOptions{writeSidecars: true, legacySnapshots: true})
+	ctx := context.Background()
+	baseURL := env.ts.URL + "/owner/lowrtt"
+	tip := env.seed.tipHash
+
+	unrelated, err := manifest.WriteSnapshot(ctx, env.seed.sub, manifest.Snapshot{
+		Version:   1,
+		Manifest:  env.seed.manifestHash,
+		CreatedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
+		Author:    "Mallory <mallory@example.com>",
+		Message:   "INJECTED unrelated commit",
+	})
+	if err != nil {
+		t.Fatalf("WriteSnapshot(unrelated): %v", err)
+	}
+
+	writeSidecar := func(ancestors []string) {
+		t.Helper()
+		if derr := env.seed.sub.Delete(ctx, manifest.AncestorsKey(tip)); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+			t.Fatalf("Delete(ancestors sidecar): %v", derr)
+		}
+		if werr := manifest.WriteAncestors(ctx, env.seed.sub, &manifest.AncestorList{
+			Version:   manifest.AncestorListVersion,
+			Snapshot:  tip,
+			Ancestors: ancestors,
+		}); werr != nil {
+			t.Fatalf("WriteAncestors: %v", werr)
+		}
+	}
+
+	assertTrueChain := func(label string) {
+		t.Helper()
+		resetHubReadCaches(env.srv)
+		status, body := mustHubGET(t, env.client, baseURL+"/commits/main")
+		if status != http.StatusOK {
+			t.Fatalf("%s: GET /commits/main = %d, want 200", label, status)
+		}
+		if strings.Contains(body, "INJECTED unrelated commit") {
+			t.Fatalf("%s: commits page included injected unrelated commit", label)
+		}
+		prevPos := -1
+		for i := len(env.seed.snapHashes) - 1; i >= 0; i-- {
+			msg := fmt.Sprintf("commit %02d: low rtt payload", i)
+			pos := strings.Index(body, msg)
+			if pos < 0 {
+				t.Fatalf("%s: commits page missing %q", label, msg)
+			}
+			if pos <= prevPos {
+				t.Fatalf("%s: commits page out of true first-parent order at %q", label, msg)
+			}
+			prevPos = pos
+		}
+	}
+
+	// (a) A valid-JSON sidecar pointing to unrelated valid commits breaks the
+	// first-parent chain and must be rejected by chain verification.
+	writeSidecar([]string{unrelated, env.seed.snapHashes[5], env.seed.snapHashes[6]})
+	assertTrueChain("tampered sidecar")
+
+	// (b) A sidecar containing a missing snapshot hash must tolerate the fetch
+	// failure and fall back to the sequential true chain.
+	writeSidecar([]string{strings.Repeat("d", 64), env.seed.snapHashes[28]})
+	assertTrueChain("missing-hash sidecar")
+}
+
 func TestHubSignBatchAllowsSidecarPrefixes(t *testing.T) {
 	ctx := context.Background()
 	pg := db.OpenTestDB(t)

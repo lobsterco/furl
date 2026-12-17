@@ -656,14 +656,15 @@ func fetchSnapshotsParallel(ctx context.Context, st store.Store, hashes []string
 		g.Go(func() error {
 			sn, err := manifest.ReadSnapshot(gctx, st, h)
 			if err != nil {
-				return err
+				snaps[i] = nil
+				return nil
 			}
 			snaps[i] = sn
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return snaps, err
 	}
 	return snaps, nil
 }
@@ -744,6 +745,11 @@ func readRepoLog(ctx context.Context, s *Server, st store.Store, hubDB *db.Store
 	seen[snapHash] = struct{}{}
 	addCommit(snapHash, tip)
 
+	expectedNext := ""
+	if len(tip.Parents) > 0 {
+		expectedNext = tip.Parents[0]
+	}
+
 	ancestors := append([]string(nil), tip.Ancestors...)
 	sidecarFound := false
 	if len(ancestors) == 0 {
@@ -754,7 +760,7 @@ func readRepoLog(ctx context.Context, s *Server, st store.Store, hubDB *db.Store
 	}
 	hasAncestorHints := len(ancestors) > 0 || sidecarFound
 
-	if len(out) < limit && hasAncestorHints && len(ancestors) > 0 {
+	if len(out) < limit && expectedNext != "" && len(ancestors) > 0 {
 		want := limit - len(out)
 		take := len(ancestors)
 		if take > want {
@@ -765,66 +771,46 @@ func readRepoLog(ctx context.Context, s *Server, st store.Store, hubDB *db.Store
 			if perr != nil {
 				return nil, nil, perr
 			}
-			var lastSnap *manifest.Snapshot
-			stopped := false
 			for i := 0; i < take; i++ {
 				h := ancestors[i]
-				if _, dup := seen[h]; dup {
-					stopped = true
+				if snaps[i] == nil || h != expectedNext {
 					break
 				}
-				if snaps[i] == nil {
-					stopped = true
+				if _, dup := seen[h]; dup {
 					break
 				}
 				seen[h] = struct{}{}
 				addCommit(h, snaps[i])
-				lastSnap = snaps[i]
+				if len(snaps[i].Parents) == 0 {
+					expectedNext = ""
+				} else {
+					expectedNext = snaps[i].Parents[0]
+				}
 				if len(out) >= limit {
 					break
 				}
 			}
-			if !stopped && len(out) < limit && take == len(ancestors) && lastSnap != nil && len(lastSnap.Parents) > 0 {
-				cur := lastSnap.Parents[0]
-				for cur != "" && len(out) < limit {
-					if _, dup := seen[cur]; dup {
-						break
-					}
-					seen[cur] = struct{}{}
-					sn, rerr := manifest.ReadSnapshot(ctx, st, cur)
-					if rerr != nil {
-						return nil, nil, rerr
-					}
-					addCommit(cur, sn)
-					if len(sn.Parents) == 0 {
-						break
-					}
-					cur = sn.Parents[0]
-				}
-			}
 		}
-	} else if len(out) < limit {
-		if !hasAncestorHints && len(tip.Parents) > 0 {
+	}
+
+	if len(out) < limit && expectedNext != "" {
+		if !hasAncestorHints {
 			s.enqueueAncestorsBackfill(rp, snapHash, tip)
 		}
-		cur := ""
-		if len(tip.Parents) > 0 {
-			cur = tip.Parents[0]
-		}
-		for cur != "" && len(out) < limit {
-			if _, dup := seen[cur]; dup {
+		for expectedNext != "" && len(out) < limit {
+			if _, dup := seen[expectedNext]; dup {
 				break
 			}
-			seen[cur] = struct{}{}
-			sn, rerr := manifest.ReadSnapshot(ctx, st, cur)
+			seen[expectedNext] = struct{}{}
+			sn, rerr := manifest.ReadSnapshot(ctx, st, expectedNext)
 			if rerr != nil {
 				return nil, nil, rerr
 			}
-			addCommit(cur, sn)
+			addCommit(expectedNext, sn)
 			if len(sn.Parents) == 0 {
 				break
 			}
-			cur = sn.Parents[0]
+			expectedNext = sn.Parents[0]
 		}
 	}
 
@@ -875,6 +861,16 @@ func (s *Server) findEntryAtRef(ctx context.Context, st store.Store, rp *db.Repo
 		manifestHash = snap.Manifest
 	}
 	m, err := manifest.Load(ctx, st, manifestHash)
+	if errors.Is(err, store.ErrNotFound) {
+		snap, serr := manifest.ReadSnapshot(ctx, st, snapHash)
+		if serr != nil {
+			return nil, snapHash, manifestHash, "", serr
+		}
+		if snap.Manifest != manifestHash {
+			manifestHash = snap.Manifest
+		}
+		m, err = manifest.Load(ctx, st, manifestHash)
+	}
 	if err != nil {
 		return nil, snapHash, manifestHash, "", err
 	}

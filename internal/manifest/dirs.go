@@ -257,5 +257,8 @@ func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string
 	if idx.Dirs == nil {
 		return nil, fmt.Errorf("manifest: dirs %s missing directories", manifestHash)
 	}
+	if _, ok := idx.Dirs[""]; !ok {
+		return nil, fmt.Errorf("manifest: dirs %s missing root directory", manifestHash)
+	}
 	return &idx, nil
 }

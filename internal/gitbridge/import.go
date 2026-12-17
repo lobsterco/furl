@@ -605,7 +605,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 	for mh := range uniqueTipManifests {
-		if err := repo.WriteAcceleratorsForManifest(ctx, bulkLocal, mh, r.Cipher, lookup); err != nil {
+		if err := repo.WriteAcceleratorsForManifest(ctx, r.Content, bulkLocal, mh, r.Cipher, lookup); err != nil {
 			return nil, fmt.Errorf("gitbridge: write accelerators for %s: %w", mh, err)
 		}
 	}

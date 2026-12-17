@@ -333,6 +333,20 @@ func (d *DB) PutChunkLocation(hash string, l chunk.Location, source string) erro
 	return err
 }
 
+const packIndexUpsert = `
+INSERT INTO pack_index (chunk_hash, pack_hash, offset, stored_len, raw_len, compression, source)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(chunk_hash) DO UPDATE SET
+  pack_hash=excluded.pack_hash, offset=excluded.offset, stored_len=excluded.stored_len,
+  raw_len=excluded.raw_len, compression=excluded.compression, source=excluded.source`
+
+// UpsertChunkLocation records or replaces a chunk location so callers can
+// repair a stale pack_index row after recovering a chunk from a live pack.
+func (d *DB) UpsertChunkLocation(hash string, l chunk.Location, source string) error {
+	_, err := d.sql.Exec(packIndexUpsert, hash, l.PackHash, l.Offset, l.StoredLen, l.RawLen, l.Compression, source)
+	return err
+}
+
 // PutChunkLocations inserts many chunk locations in a single transaction.
 func (d *DB) PutChunkLocations(rows []ChunkLocationRow) error {
 	if len(rows) == 0 {

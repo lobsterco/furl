@@ -229,7 +229,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	}
 	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
 	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/"} {
-		if infos, lerr := r.Local.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
+		if infos, lerr := src.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
 			prefixes = append(prefixes, sidecarPrefix)
 		}
 	}
@@ -285,7 +285,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	r.maybeCompactRemoteIndexes(ctx, dst, remoteIndexInfos)
 
 	refManifest := localRef.Manifest
-	if refManifest == "" && localSnap != nil {
+	if localSnap != nil {
 		refManifest = localSnap.Manifest
 	}
 	ref := manifest.Ref{Snapshot: localRef.Snapshot, Manifest: refManifest, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}

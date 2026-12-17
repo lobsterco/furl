@@ -1066,7 +1066,8 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 					g.Go(func() error {
 						s, serr := manifest.ReadSnapshotSealed(gctx, r.Content, hashes[i], r.Cipher)
 						if serr != nil {
-							return serr
+							snaps[i] = nil
+							return nil
 						}
 						snaps[i] = s
 						return nil
@@ -1078,10 +1079,9 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 				for i := 0; i < n; i++ {
 					h := hashes[i]
 					if _, dup := seen[h]; dup {
-						next = ""
 						break
 					}
-					if h != next {
+					if snaps[i] == nil || h != next {
 						break
 					}
 					seen[h] = struct{}{}
