@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -42,36 +43,145 @@ func parseAuthForm(w http.ResponseWriter, r *http.Request) bool {
 }
 
 type ctxKeyUser struct{}
+type ctxKeyToken struct{}
 
 func userFromContext(ctx context.Context) *db.User {
 	u, _ := ctx.Value(ctxKeyUser{}).(*db.User)
 	return u
 }
 
+func apiTokenFromContext(ctx context.Context) *db.APIToken {
+	tok, _ := ctx.Value(ctxKeyToken{}).(*db.APIToken)
+	return tok
+}
+
+// normalizeTokenScope validates and canonicalizes an API token scope string.
+// Supported scopes:
+//   - "repo:write" (default): read/write access (and admin on user-wide tokens)
+//   - "ci": read/clone + commit status reporting (`POST .../statuses/{snap}`) only
+//   - "repo:read": read-only clone/pull access
+func normalizeTokenScope(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "repo:write", true
+	}
+	switch s {
+	case "repo:write", "repo:read", "ci":
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+// repoScopedTokenPathAllowed enforces a strict allowlist of API paths reachable
+// by a repository-scoped token (tok.RepoID != ""). Every other route — account
+// token/key management, repo creation/listing, web HTML, and admin pages — is
+// rejected fail-closed before reaching handlers.
+func repoScopedTokenPathAllowed(method, reqPath string) bool {
+	if reqPath == "" || path.Clean(reqPath) != reqPath || strings.Contains(reqPath, "..") {
+		return false
+	}
+	if method == http.MethodGet && reqPath == "/api/v1/whoami" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(reqPath, "/api/v1/repos/")
+	if !ok {
+		return false
+	}
+	// Require at least "{owner}/{repo}" (non-empty owner and repo segments).
+	owner, afterOwner, hasSlash := strings.Cut(rest, "/")
+	if !hasSlash || owner == "" {
+		return false
+	}
+	repoName, _, _ := strings.Cut(afterOwner, "/")
+	return repoName != ""
+}
+
+// tokenAllowsRepoAction checks whether an authenticated API token (nil for
+// browser cookie sessions) is permitted to access rp at minRole ("read",
+// "status", "write", or "admin").
+func tokenAllowsRepoAction(tok *db.APIToken, rp *db.Repo, minRole string) (allowed bool, hideNotFound bool, reason string) {
+	if tok == nil {
+		return true, false, ""
+	}
+	if tok.RepoID != "" {
+		if rp == nil || rp.ID != tok.RepoID {
+			return false, rp != nil && rp.Visibility == "private", "token is scoped to a different repository"
+		}
+		if minRole == "admin" {
+			return false, false, "repo-scoped tokens cannot perform repository admin actions"
+		}
+	}
+	scope := strings.ToLower(strings.TrimSpace(tok.Scopes))
+	if scope == "" {
+		scope = "repo:write"
+	}
+	switch scope {
+	case "repo:read":
+		if minRole == "read" {
+			return true, false, ""
+		}
+		return false, false, "token scope repo:read does not allow write actions"
+	case "ci":
+		if minRole == "read" || minRole == "status" {
+			return true, false, ""
+		}
+		return false, false, "token scope ci only allows read and commit status actions"
+	case "repo:write":
+		return true, false, ""
+	default:
+		return false, false, "token scope does not allow this action"
+	}
+}
+
+// requireFullAccountAuth verifies the request is authenticated as a user via
+// either a browser session or a full user-wide repo:write API token (never a
+// repo-scoped, repo:read, or ci token).
+func (s *Server) requireFullAccountAuth(w http.ResponseWriter, r *http.Request) (*db.User, bool) {
+	u := userFromContext(r.Context())
+	if u == nil {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return nil, false
+	}
+	if tok := apiTokenFromContext(r.Context()); tok != nil {
+		if tok.RepoID != "" {
+			writeJSONError(w, http.StatusForbidden, "repo-scoped token cannot access account-level endpoints")
+			return nil, false
+		}
+		scope := strings.ToLower(strings.TrimSpace(tok.Scopes))
+		if scope != "" && scope != "repo:write" {
+			writeJSONError(w, http.StatusForbidden, "token scope does not allow account-level management")
+			return nil, false
+		}
+	}
+	return u, true
+}
+
 // authenticate resolves the authenticated user from either an Authorization:
-// Bearer <token> header (for CLI/API) or the session cookie (for browser).
-func (s *Server) authenticate(r *http.Request) (*db.User, bool) {
+// Bearer <token> header (returning the matched APIToken) or the session cookie
+// (returning a nil APIToken).
+func (s *Server) authenticate(r *http.Request) (*db.User, *db.APIToken) {
 	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
 		if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 			tok := strings.TrimSpace(authz[7:])
 			if tok != "" {
-				u, _, err := s.db.AuthenticateAPIToken(r.Context(), HashToken(tok))
+				u, apiTok, err := s.db.AuthenticateAPIToken(r.Context(), HashToken(tok))
 				if err == nil && u.SuspendedAt == nil {
-					return u, true
+					return u, apiTok
 				}
 			}
 		}
-		return nil, false
+		return nil, nil
 	}
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || strings.TrimSpace(c.Value) == "" {
-		return nil, false
+		return nil, nil
 	}
 	u, err := s.db.GetUserBySessionHash(r.Context(), HashToken(c.Value))
 	if err != nil || u.SuspendedAt != nil {
-		return nil, false
+		return nil, nil
 	}
-	return u, false
+	return u, nil
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, userID string) error {
@@ -1288,12 +1398,19 @@ func (s *Server) handleAPIWhoami(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"id":           u.ID,
 		"handle":       u.Handle,
 		"display_name": u.DisplayName,
 		"is_admin":     u.IsAdmin,
-	})
+	}
+	if tok := apiTokenFromContext(r.Context()); tok != nil {
+		resp["token_scope"] = tok.Scopes
+		if tok.RepoSlug != "" {
+			resp["token_repo"] = tok.RepoSlug
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAPIPasswordLogin(w http.ResponseWriter, r *http.Request) {

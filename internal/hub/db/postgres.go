@@ -287,21 +287,6 @@ func inviteFromModel(i sqlcdb.Invite) Invite {
 	}
 }
 
-func apiTokenFromModel(t sqlcdb.ApiToken) APIToken {
-	return APIToken{
-		ID:          t.ID,
-		UserID:      t.UserID,
-		Name:        t.Name,
-		TokenPrefix: t.TokenPrefix,
-		TokenHash:   t.TokenHash,
-		Scopes:      t.Scopes,
-		LastUsedAt:  timePtr(t.LastUsedAt),
-		ExpiresAt:   timePtr(t.ExpiresAt),
-		RevokedAt:   timePtr(t.RevokedAt),
-		CreatedAt:   t.CreatedAt,
-	}
-}
-
 func repoFromFields(
 	id, ownerID, ownerHandle, name, description, visibility,
 	storageMode, storagePrefix, storageURI, storageEndpoint string,
@@ -851,6 +836,7 @@ func (s *Store) CreateAPIToken(ctx context.Context, t APIToken) (*APIToken, erro
 		TokenPrefix: t.TokenPrefix,
 		TokenHash:   t.TokenHash,
 		Scopes:      t.Scopes,
+		RepoID:      nullString(t.RepoID),
 		ExpiresAt:   pgTime(t.ExpiresAt),
 	})
 	if err != nil {
@@ -888,6 +874,8 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, tokenHash string) (*Us
 		TokenPrefix: row.TokenPrefix,
 		TokenHash:   row.TokenHash,
 		Scopes:      row.Scopes,
+		RepoID:      derefString(row.RepoID),
+		RepoSlug:    row.RepoSlug,
 		LastUsedAt:  timePtr(row.LastUsedAt),
 		ExpiresAt:   timePtr(row.ExpiresAt),
 		RevokedAt:   timePtr(row.RevokedAt),
@@ -909,7 +897,20 @@ func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]APIToken, e
 	}
 	out := make([]APIToken, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, apiTokenFromModel(row))
+		out = append(out, APIToken{
+			ID:          row.ID,
+			UserID:      row.UserID,
+			Name:        row.Name,
+			TokenPrefix: row.TokenPrefix,
+			TokenHash:   row.TokenHash,
+			Scopes:      row.Scopes,
+			RepoID:      derefString(row.RepoID),
+			RepoSlug:    row.RepoSlug,
+			LastUsedAt:  timePtr(row.LastUsedAt),
+			ExpiresAt:   timePtr(row.ExpiresAt),
+			RevokedAt:   timePtr(row.RevokedAt),
+			CreatedAt:   row.CreatedAt,
+		})
 	}
 	return out, nil
 }

@@ -40,10 +40,14 @@ SELECT u.id AS user_id, u.handle AS user_handle, u.email, u.email_verified_at,
        u.is_admin, u.invited_by, u.suspended_at,
        u.created_at AS user_created_at, u.updated_at AS user_updated_at,
        t.id AS token_id, t.user_id AS token_user_id, t.name AS token_name,
-       t.token_prefix, t.token_hash, t.scopes, t.last_used_at, t.expires_at,
+       t.token_prefix, t.token_hash, t.scopes, t.repo_id,
+       coalesce(ru.handle || '/' || r.name, '')::text AS repo_slug,
+       t.last_used_at, t.expires_at,
        t.revoked_at, t.created_at AS token_created_at
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id
+LEFT JOIN repos r ON r.id = t.repo_id
+LEFT JOIN users ru ON ru.id = r.owner_id
 WHERE t.token_hash = $1
   AND t.revoked_at IS NULL
   AND (t.expires_at IS NULL OR t.expires_at > now())
@@ -70,6 +74,8 @@ type AuthenticateAPITokenRow struct {
 	TokenPrefix     string             `json:"token_prefix"`
 	TokenHash       string             `json:"token_hash"`
 	Scopes          string             `json:"scopes"`
+	RepoID          *string            `json:"repo_id"`
+	RepoSlug        string             `json:"repo_slug"`
 	LastUsedAt      pgtype.Timestamptz `json:"last_used_at"`
 	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
 	RevokedAt       pgtype.Timestamptz `json:"revoked_at"`
@@ -100,6 +106,8 @@ func (q *Queries) AuthenticateAPIToken(ctx context.Context, tokenHash string) (A
 		&i.TokenPrefix,
 		&i.TokenHash,
 		&i.Scopes,
+		&i.RepoID,
+		&i.RepoSlug,
 		&i.LastUsedAt,
 		&i.ExpiresAt,
 		&i.RevokedAt,
@@ -252,8 +260,8 @@ func (q *Queries) GetUserBySessionHash(ctx context.Context, tokenHash string) (U
 }
 
 const insertAPIToken = `-- name: InsertAPIToken :one
-INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, repo_id, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING created_at
 `
 
@@ -264,6 +272,7 @@ type InsertAPITokenParams struct {
 	TokenPrefix string             `json:"token_prefix"`
 	TokenHash   string             `json:"token_hash"`
 	Scopes      string             `json:"scopes"`
+	RepoID      *string            `json:"repo_id"`
 	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
 }
 
@@ -275,6 +284,7 @@ func (q *Queries) InsertAPIToken(ctx context.Context, arg InsertAPITokenParams) 
 		arg.TokenPrefix,
 		arg.TokenHash,
 		arg.Scopes,
+		arg.RepoID,
 		arg.ExpiresAt,
 	)
 	var created_at time.Time
@@ -372,21 +382,40 @@ func (q *Queries) InsertUserSSHKey(ctx context.Context, arg InsertUserSSHKeyPara
 }
 
 const listAPITokens = `-- name: ListAPITokens :many
-SELECT id, user_id, name, token_prefix, token_hash, scopes, last_used_at, expires_at, revoked_at, created_at
-FROM api_tokens
-WHERE user_id = $1 AND revoked_at IS NULL
-ORDER BY created_at DESC
+SELECT t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scopes, t.repo_id,
+       coalesce(ru.handle || '/' || r.name, '')::text AS repo_slug,
+       t.last_used_at, t.expires_at, t.revoked_at, t.created_at
+FROM api_tokens t
+LEFT JOIN repos r ON r.id = t.repo_id
+LEFT JOIN users ru ON ru.id = r.owner_id
+WHERE t.user_id = $1 AND t.revoked_at IS NULL
+ORDER BY t.created_at DESC
 `
 
-func (q *Queries) ListAPITokens(ctx context.Context, userID string) ([]ApiToken, error) {
+type ListAPITokensRow struct {
+	ID          string             `json:"id"`
+	UserID      string             `json:"user_id"`
+	Name        string             `json:"name"`
+	TokenPrefix string             `json:"token_prefix"`
+	TokenHash   string             `json:"token_hash"`
+	Scopes      string             `json:"scopes"`
+	RepoID      *string            `json:"repo_id"`
+	RepoSlug    string             `json:"repo_slug"`
+	LastUsedAt  pgtype.Timestamptz `json:"last_used_at"`
+	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt   pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt   time.Time          `json:"created_at"`
+}
+
+func (q *Queries) ListAPITokens(ctx context.Context, userID string) ([]ListAPITokensRow, error) {
 	rows, err := q.db.Query(ctx, listAPITokens, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ApiToken{}
+	items := []ListAPITokensRow{}
 	for rows.Next() {
-		var i ApiToken
+		var i ListAPITokensRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.UserID,
@@ -394,6 +423,8 @@ func (q *Queries) ListAPITokens(ctx context.Context, userID string) ([]ApiToken,
 			&i.TokenPrefix,
 			&i.TokenHash,
 			&i.Scopes,
+			&i.RepoID,
+			&i.RepoSlug,
 			&i.LastUsedAt,
 			&i.ExpiresAt,
 			&i.RevokedAt,

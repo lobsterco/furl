@@ -208,9 +208,8 @@ func (s *Server) handleSSHKeyDelete(w http.ResponseWriter, r *http.Request) {
 // --- Account SSH Signing Keys JSON API ---
 
 func (s *Server) handleAPIListUserKeys(w http.ResponseWriter, r *http.Request) {
-	u := userFromContext(r.Context())
-	if u == nil {
-		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
 		return
 	}
 	keys, err := s.db.ListUserSSHKeys(r.Context(), u.ID)
@@ -225,9 +224,8 @@ func (s *Server) handleAPIListUserKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIAddUserKey(w http.ResponseWriter, r *http.Request) {
-	u := userFromContext(r.Context())
-	if u == nil {
-		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -269,9 +267,8 @@ func (s *Server) handleAPIAddUserKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIDeleteUserKey(w http.ResponseWriter, r *http.Request) {
-	u := userFromContext(r.Context())
-	if u == nil {
-		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
 		return
 	}
 	keyID := strings.TrimSpace(r.PathValue("id"))

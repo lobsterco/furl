@@ -172,12 +172,22 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 		writeJSONError(w, http.StatusInternalServerError, "repository lookup failed")
 		return nil, nil, "", false
 	}
+	// Enforce single-repo token binding BEFORE checking user role so probing an
+	// out-of-scope private repository never leaks its existence via a 403.
+	if tok := apiTokenFromContext(r.Context()); tok != nil && tok.RepoID != "" && tok.RepoID != rp.ID {
+		if rp.Visibility == "private" {
+			writeJSONError(w, http.StatusNotFound, "repository not found")
+		} else {
+			writeJSONError(w, http.StatusForbidden, "token is scoped to a different repository")
+		}
+		return nil, nil, "", false
+	}
 	role, err := s.db.EffectiveRole(r.Context(), rp, u)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "authorization lookup failed")
 		return nil, nil, "", false
 	}
-	if !roleAtLeast(role, minRole) {
+	if !roleAtLeast(role, requiredUserRole(minRole)) {
 		if u == nil {
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 		} else if rp.Visibility == "private" && role == "" {
@@ -187,7 +197,22 @@ func (s *Server) lookupRepoAuth(w http.ResponseWriter, r *http.Request, minRole 
 		}
 		return nil, nil, "", false
 	}
+	if allowed, hideNotFound, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, minRole); !allowed {
+		if hideNotFound {
+			writeJSONError(w, http.StatusNotFound, "repository not found")
+		} else {
+			writeJSONError(w, http.StatusForbidden, reason)
+		}
+		return nil, nil, "", false
+	}
 	return rp, u, role, true
+}
+
+func requiredUserRole(minRole string) string {
+	if minRole == "status" {
+		return "write"
+	}
+	return minRole
 }
 
 // isImmutableKey defines the strict allowlist of key prefixes that clients may
@@ -422,6 +447,10 @@ func (s *Server) handleAPISignBatch(w http.ResponseWriter, r *http.Request) {
 			} else {
 				writeJSONError(w, http.StatusForbidden, "insufficient permissions for repository")
 			}
+			return
+		}
+		if allowed, _, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, "write"); !allowed {
+			writeJSONError(w, http.StatusForbidden, reason)
 			return
 		}
 		if rp.StorageMode == "byobs" {
@@ -754,9 +783,15 @@ func (s *Server) handleAPIDeleteObject(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if !strings.HasPrefix(key, ".furl-probe-") && role != "admin" {
-		writeJSONError(w, http.StatusForbidden, "only repository admins may delete stored objects")
-		return
+	} else if !strings.HasPrefix(key, ".furl-probe-") {
+		if role != "admin" {
+			writeJSONError(w, http.StatusForbidden, "only repository admins may delete stored objects")
+			return
+		}
+		if allowed, _, reason := tokenAllowsRepoAction(apiTokenFromContext(r.Context()), rp, "admin"); !allowed {
+			writeJSONError(w, http.StatusForbidden, reason)
+			return
+		}
 	}
 
 	st, err := s.repoStoreFor(r.Context(), rp)
@@ -984,9 +1019,8 @@ func matchBranchPattern(pattern, branch string) bool {
 // --- Repo & Commit Status JSON APIs ---
 
 func (s *Server) handleAPICreateRepo(w http.ResponseWriter, r *http.Request) {
-	u := userFromContext(r.Context())
-	if u == nil {
-		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	u, ok := s.requireFullAccountAuth(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -1125,7 +1159,7 @@ func (s *Server) handleAPIGetRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIPostStatus(w http.ResponseWriter, r *http.Request) {
-	rp, u, _, ok := s.lookupRepoAuth(w, r, "write")
+	rp, u, _, ok := s.lookupRepoAuth(w, r, "status")
 	if !ok {
 		return
 	}

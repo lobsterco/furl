@@ -270,6 +270,14 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tokens":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "tok_ci_scoped",
+				"token": "furl_ci_scoped_secret_456",
+				"scope": "ci",
+				"repo":  "taylor/reef",
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/taylor/reef/integrations":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -393,17 +401,20 @@ func TestHubCISetupRoundTripMockedGHAndHubAPI(t *testing.T) {
 	if secretCall == nil {
 		t.Fatalf("missing gh secret set call")
 	}
-	if secretCall.Stdin != hubToken {
-		t.Fatalf("gh secret set stdin = %q, want hub token via stdin", secretCall.Stdin)
+	if secretCall.Stdin != "furl_ci_scoped_secret_456" {
+		t.Fatalf("gh secret set stdin = %q, want minted ci-scoped token via stdin", secretCall.Stdin)
 	}
 
 	mu.Lock()
 	reqs := append([]recordedHTTPRequest(nil), hubReqs...)
 	mu.Unlock()
-	if len(reqs) != 2 {
-		t.Fatalf("Hub API requests = %d, want 2: %+v", len(reqs), reqs)
+	if len(reqs) != 3 {
+		t.Fatalf("Hub API requests = %d, want 3: %+v", len(reqs), reqs)
 	}
-	createReq, testReq := reqs[0], reqs[1]
+	mintReq, createReq, testReq := reqs[0], reqs[1], reqs[2]
+	if mintReq.Method != http.MethodPost || mintReq.Path != "/api/v1/tokens" || mintReq.Body["repo"] != "taylor/reef" || mintReq.Body["scope"] != "ci" {
+		t.Fatalf("unexpected token mint request: %+v", mintReq)
+	}
 	if createReq.Method != http.MethodPost || createReq.Path != "/api/v1/repos/taylor/reef/integrations" || createReq.Auth != "Bearer "+hubToken {
 		t.Fatalf("unexpected create request: %+v", createReq)
 	}
@@ -472,6 +483,28 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	}
 
 	const hubToken = "mirror_hub_secret_token"
+	const mintedMirrorToken = "furl_scoped_mirror_tok_123"
+	mirrorHubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/tokens" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+hubToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["repo"] != "taylor/reef" || body["scope"] != "repo:write" {
+			http.Error(w, "unexpected scope/repo", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"tok_mirror_1","token":"`+mintedMirrorToken+`","scope":"repo:write","repo":"taylor/reef"}`)
+	}))
+	t.Cleanup(mirrorHubSrv.Close)
+
 	roundTripRunner := &fakeExecRunner{}
 	roundTripRunner.handler = func(name string, args []string, stdin string) (string, string, error) {
 		if name != "gh" {
@@ -494,7 +527,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	if err := runHubMirrorSetup([]string{
 		"--github", "taylor/furl-mirror",
 		"--repo", "taylor/reef",
-		"--hub", "https://hub.example.test",
+		"--hub", mirrorHubSrv.URL,
 		"--hub-token", hubToken,
 		"--branch", "main",
 		"--runner", "ubuntu-24.04",
@@ -505,7 +538,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	var secretCall, putCall *fakeExecCall
 	for i := range calls {
 		c := &calls[i]
-		if strings.Contains(strings.Join(c.Args, " "), hubToken) {
+		if strings.Contains(strings.Join(c.Args, " "), hubToken) || strings.Contains(strings.Join(c.Args, " "), mintedMirrorToken) {
 			t.Fatalf("mirror secret leaked into gh argv: %v", c.Args)
 		}
 		switch {
@@ -518,8 +551,8 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 			t.Fatalf("mirror gh secret set must not pass --body: %v", c.Args)
 		}
 	}
-	if secretCall == nil || secretCall.Stdin != hubToken {
-		t.Fatalf("mirror secret set call = %+v, want stdin token", secretCall)
+	if secretCall == nil || secretCall.Stdin != mintedMirrorToken {
+		t.Fatalf("mirror secret set call = %+v, want minted repo-scoped token %q", secretCall, mintedMirrorToken)
 	}
 	if putCall == nil {
 		t.Fatalf("mirror missing workflow PUT call")
@@ -531,7 +564,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 	for _, want := range []string{
 		`runs-on: "ubuntu-24.04"`,
 		`branches: ["main"]`,
-		"furl init https://hub.example.test/taylor/reef",
+		"furl init " + mirrorHubSrv.URL + "/taylor/reef",
 		"furl import git --incremental --no-checkout -b main --resolve-lfs .",
 		"furl push",
 	} {
@@ -539,7 +572,7 @@ func TestHubMirrorSetupDryRunAndRoundTrip(t *testing.T) {
 			t.Fatalf("mirror PUT workflow missing %q:\n%s", want, workflow)
 		}
 	}
-	if strings.Contains(out.String(), hubToken) {
+	if strings.Contains(out.String(), hubToken) || strings.Contains(out.String(), mintedMirrorToken) {
 		t.Fatalf("mirror output leaked hub token:\n%s", out.String())
 	}
 
@@ -700,6 +733,7 @@ func TestHubSetupWorkflowScopePreflightProtectedBranchPRAndWriteLocal(t *testing
 		"--repo", "taylor/reef",
 		"--hub", "https://hub.example.test",
 		"--hub-token", "hub_tok",
+		"--use-personal-token",
 		"--write-local",
 	}, missingScopeRunner, &localOut); err != nil {
 		t.Fatalf("--write-local failed: %v", err)
@@ -748,6 +782,7 @@ func TestHubSetupWorkflowScopePreflightProtectedBranchPRAndWriteLocal(t *testing
 		"--repo", "fivetentaylor/furl",
 		"--hub", "https://hub.example.test",
 		"--hub-token", "hub_tok",
+		"--use-personal-token",
 	}, protectedRunner, &prOut); err != nil {
 		t.Fatalf("protected branch PR fallback failed: %v", err)
 	}
@@ -801,6 +836,11 @@ github.com
 			testEndpointCalled = true
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/tokens" {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"tok_ci_local","token":"furl_ci_local_secret","scope":"ci","repo":"taylor/reef"}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"id":"int_local_123"}`)
 	}))
 	t.Cleanup(hubSrv.Close)
@@ -820,5 +860,36 @@ github.com
 	}
 	if !strings.Contains(ciLocalOut.String(), "test dispatch skipped") {
 		t.Fatalf("runHubCISetup --write-local output missing skip notice:\n%s", ciLocalOut.String())
+	}
+
+	// 6. JSON 404 (e.g. typoed --repo) from POST /api/v1/tokens FAILS CLOSED and never pushes the personal PAT.
+	secretLeaked := false
+	failClosedRunner := &fakeExecRunner{handler: func(name string, args []string, stdin string) (string, string, error) {
+		switch {
+		case argsContainSequence(args, "auth", "status"):
+			return "  - Token scopes: 'repo', 'workflow'\n", "", nil
+		case argsContainSequence(args, "secret", "set"):
+			secretLeaked = true
+			return "", "", nil
+		default:
+			return "", "", fmt.Errorf("unexpected gh args: %v", args)
+		}
+	}}
+	notFoundHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"repository not found"}`)
+	}))
+	t.Cleanup(notFoundHub.Close)
+	if err := runHubMirrorSetup([]string{
+		"--github", "lobsterco/furl",
+		"--repo", "taylor/typo-repo",
+		"--hub", notFoundHub.URL,
+		"--hub-token", "personal_pat_must_not_leak",
+	}, failClosedRunner, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "repository not found") {
+		t.Fatalf("expected fail-closed error on JSON 404 from /api/v1/tokens, got %v", err)
+	}
+	if secretLeaked {
+		t.Fatal("personal PAT was leaked to gh secret set after JSON 404 from /api/v1/tokens")
 	}
 }

@@ -246,6 +246,7 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	githubTokenFlag := fs.String("github-token", "", "GitHub PAT for repository_dispatch (or FURL_GITHUB_PAT)")
 	useGHToken := fs.Bool("use-gh-token", false, "use `gh auth token` as the GitHub PAT for instant testing")
 	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
+	usePersonalToken := fs.Bool("use-personal-token", false, "store the caller's Hub token directly instead of minting a single-repo ci token")
 	createRepo := fs.Bool("create-repo", false, "create the GitHub runner repo if it does not exist")
 	openPR := fs.Bool("pr", false, "commit the workflow to a branch and open a pull request (auto-used on protected default branches)")
 	writeLocal := fs.Bool("write-local", false, "write the workflow file locally instead of committing via the GitHub API")
@@ -371,14 +372,26 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 			return err
 		}
 	}
-	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
-		return err
-	}
 	client := &hubAPIClient{
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
 		ctx:     context.Background(),
+	}
+	secretToken := target.Token
+	scopedTokenID := ""
+	if !*usePersonalToken {
+		mintedTok, tokID, minted, merr := mintRepoScopedHubToken(client, "ci-"+ghRepo, target.repoLabel(), "ci")
+		if merr != nil {
+			return fmt.Errorf("mint repo-scoped CI token: %w", merr)
+		}
+		if minted {
+			secretToken = mintedTok
+			scopedTokenID = tokID
+		}
+	}
+	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", secretToken); err != nil {
+		return err
 	}
 	createBody := map[string]any{
 		"kind":        "github_actions",
@@ -440,18 +453,19 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 	}
 
 	summary := map[string]any{
-		"repo":           target.repoLabel(),
-		"hub_url":        target.BaseURL,
-		"github_repo":    ghRepo,
-		"workflow_path":  ciWorkflowPath,
-		"runner":         runnerLabel,
-		"command":        command,
-		"view":           viewName,
-		"branch_filter":  branchFilter,
-		"integration_id": integ.ID,
-		"test_delivery":  testDelivery,
-		"written_local":  *writeLocal,
-		"pr_url":         prURL,
+		"repo":            target.repoLabel(),
+		"hub_url":         target.BaseURL,
+		"github_repo":     ghRepo,
+		"workflow_path":   ciWorkflowPath,
+		"runner":          runnerLabel,
+		"command":         command,
+		"view":            viewName,
+		"branch_filter":   branchFilter,
+		"integration_id":  integ.ID,
+		"scoped_token_id": scopedTokenID,
+		"test_delivery":   testDelivery,
+		"written_local":   *writeLocal,
+		"pr_url":          prURL,
 	}
 	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
 		fmt.Fprintf(w, "configured GitHub Actions CI for %s\n", target.repoLabel())
@@ -459,6 +473,9 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		fmt.Fprintf(w, "  workflow: %s\n", ciWorkflowPath)
 		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
 		fmt.Fprintf(w, "  integration: %s\n", integ.ID)
+		if scopedTokenID != "" {
+			fmt.Fprintf(w, "  token: ci-scoped for %s (%s)\n", target.repoLabel(), scopedTokenID)
+		}
 		if *writeLocal {
 			fmt.Fprintf(w, "  written locally: %s\n", ciWorkflowPath)
 		}
@@ -481,6 +498,7 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 	branchFlag := fs.String("branch", "main", "Git branch to mirror")
 	runnerFlag := fs.String("runner", defaultMirrorRunner, "GitHub Actions runner label")
 	hubTokenFlag := fs.String("hub-token", "", "furl Hub API token (default: FURL_HUB_TOKEN or saved credentials)")
+	usePersonalToken := fs.Bool("use-personal-token", false, "store the caller's Hub token directly instead of minting a single-repo write token")
 	openPR := fs.Bool("pr", false, "commit the workflow to a branch and open a pull request (auto-used on protected default branches)")
 	writeLocal := fs.Bool("write-local", false, "write the workflow file locally instead of committing via the GitHub API")
 	dryRun := fs.Bool("dry-run", false, "print the generated workflow and gh commands without changing anything")
@@ -559,7 +577,25 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 	if err := ensureGitHubCLIAuth(runner, !*writeLocal); err != nil {
 		return err
 	}
-	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", target.Token); err != nil {
+	secretToken := target.Token
+	scopedTokenID := ""
+	if !*usePersonalToken {
+		client := &hubAPIClient{
+			baseURL: target.BaseURL,
+			token:   target.Token,
+			http:    &http.Client{Timeout: 30 * time.Second},
+			ctx:     context.Background(),
+		}
+		mintedTok, tokID, minted, merr := mintRepoScopedHubToken(client, "mirror-"+ghRepo, target.repoLabel(), "repo:write")
+		if merr != nil {
+			return fmt.Errorf("mint repo-scoped mirror token: %w", merr)
+		}
+		if minted {
+			secretToken = mintedTok
+			scopedTokenID = tokID
+		}
+	}
+	if err := setGitHubSecret(runner, ghRepo, "FURL_HUB_TOKEN", secretToken); err != nil {
 		return err
 	}
 	var prURL string
@@ -581,14 +617,15 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 		}
 	}
 	summary := map[string]any{
-		"repo":          target.repoLabel(),
-		"hub_url":       target.BaseURL,
-		"github_repo":   ghRepo,
-		"workflow_path": mirrorWorkflowPath,
-		"branch":        branch,
-		"runner":        runnerLabel,
-		"written_local": *writeLocal,
-		"pr_url":        prURL,
+		"repo":            target.repoLabel(),
+		"hub_url":         target.BaseURL,
+		"github_repo":     ghRepo,
+		"workflow_path":   mirrorWorkflowPath,
+		"branch":          branch,
+		"runner":          runnerLabel,
+		"scoped_token_id": scopedTokenID,
+		"written_local":   *writeLocal,
+		"pr_url":          prURL,
 	}
 	return writeHubCIResult(out, *asJSON, summary, func(w io.Writer) {
 		fmt.Fprintf(w, "configured GitHub → Hub mirror for %s\n", target.repoLabel())
@@ -596,6 +633,9 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 		fmt.Fprintf(w, "  workflow: %s\n", mirrorWorkflowPath)
 		fmt.Fprintf(w, "  branch: %s\n", branch)
 		fmt.Fprintf(w, "  runner: %s\n", runnerLabel)
+		if scopedTokenID != "" {
+			fmt.Fprintf(w, "  token: repo:write-scoped for %s (%s)\n", target.repoLabel(), scopedTokenID)
+		}
 		if *writeLocal {
 			fmt.Fprintf(w, "  written locally: %s\n", mirrorWorkflowPath)
 		}
@@ -772,6 +812,72 @@ func resolveGitHubPAT(flagValue string, useGH bool, runner execRunner, ghRepo st
 		return "", guidance()
 	}
 	return tok, nil
+}
+
+// mintRepoScopedHubToken calls POST /api/v1/tokens to create a single-repo
+// scoped token (e.g. scope="ci" for CI runners or scope="repo:write" for
+// GitHub->Hub mirrors). It falls back cleanly (minted=false, err=nil) ONLY
+// when:
+//   - the target Hub predates /api/v1/tokens (non-JSON 404/405), or
+//   - the caller explicitly supplied a token that is ALREADY scoped to the
+//     same target repository (verified via GET /api/v1/whoami).
+//
+// Any JSON 403/404 from /api/v1/tokens (e.g. typoed --repo or insufficient
+// permissions) or transport/5xx error fails closed so a personal PAT is never
+// silently pushed into GitHub Secrets.
+func mintRepoScopedHubToken(client *hubAPIClient, name, repoSlug, scope string) (plainToken, tokenID string, minted bool, err error) {
+	payload, err := json.Marshal(map[string]string{
+		"name":  name,
+		"repo":  repoSlug,
+		"scope": scope,
+	})
+	if err != nil {
+		return "", "", false, err
+	}
+	req, err := http.NewRequestWithContext(client.ctx, http.MethodPost, strings.TrimRight(client.baseURL, "/")+"/api/v1/tokens", bytes.NewReader(payload))
+	if err != nil {
+		return "", "", false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if client.token != "" {
+		req.Header.Set("Authorization", "Bearer "+client.token)
+	}
+	resp, err := client.http.Do(req)
+	if err != nil {
+		return "", "", false, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	isJSON := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json")
+	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) && !isJSON {
+		return "", "", false, nil
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && strings.Contains(strings.ToLower(errBody.Error), "repo-scoped token") {
+			if rawWho, werr := client.do(http.MethodGet, "/api/v1/whoami", nil); werr == nil {
+				var who struct {
+					TokenRepo string `json:"token_repo"`
+				}
+				if json.Unmarshal(rawWho, &who) == nil && strings.EqualFold(strings.TrimSpace(who.TokenRepo), strings.TrimSpace(repoSlug)) {
+					return "", "", false, nil
+				}
+			}
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var created struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil || strings.TrimSpace(created.Token) == "" {
+		return "", "", false, fmt.Errorf("decode minted token response: missing token")
+	}
+	return strings.TrimSpace(created.Token), strings.TrimSpace(created.ID), true, nil
 }
 
 func setGitHubSecret(runner execRunner, ghRepo, name, secretValue string) error {
