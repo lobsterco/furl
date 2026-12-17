@@ -140,7 +140,7 @@
     </script>
   {{end}}
 
-  {{if .HeadStatuses}}
+  {{if .CheckRows}}
     <details class="pr-checks-panel pr-checks-{{.CheckSummary.OverallState}}">
       <summary class="pr-checks-summary">
         <span class="pr-checks-summary-left">
@@ -156,19 +156,25 @@
         </span>
       </summary>
       <div class="pr-checks-list">
-        {{range .HeadStatuses}}
+        {{range .CheckRows}}
           {{$url := safeHTTPURL .TargetURL}}
-          <div class="pr-check-row">
-            <span class="pr-check-icon pr-check-icon-{{if eq .State "success"}}success{{else if eq .State "pending"}}pending{{else}}failure{{end}}" title="{{.State}}" aria-label="{{.State}}">
-              {{- if eq .State "success"}}✓{{else if eq .State "pending"}}●{{else}}✕{{end -}}
+          <div class="pr-check-row{{if .IsMissing}} pr-check-row-missing{{end}}">
+            <span class="pr-check-icon pr-check-icon-{{if .IsMissing}}missing{{else if eq .State "success"}}success{{else if eq .State "pending"}}pending{{else}}failure{{end}}" title="{{if .IsMissing}}waiting{{else}}{{.State}}{{end}}" aria-label="{{if .IsMissing}}waiting{{else}}{{.State}}{{end}}">
+              {{- if .IsMissing}}…{{else if eq .State "success"}}✓{{else if eq .State "pending"}}●{{else}}✕{{end -}}
             </span>
             <div class="pr-check-main">
               <span class="mono pr-check-context">{{.Context}}</span>
+              {{if $.CIRequired}}{{if .Requirement}}<span class="pill pr-check-req-pill {{if eq .Requirement "required"}}pr-check-req-required{{else}}pr-check-req-optional{{end}}">{{.Requirement}}</span>{{end}}{{end}}
               {{if .Description}}<span class="muted pr-check-desc">— {{.Description}}</span>{{end}}
+              {{if .NeverSeen}}<span class="pill pr-check-neverseen-pill">⚠ never seen on repo</span>{{end}}
             </div>
             <div class="pr-check-right">
-              <span class="muted pr-check-time" title="{{.UpdatedAt}}">{{timeAgo .UpdatedAt}}</span>
-              <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10.5px;padding:1px 7px;">{{.State}}</span>
+              {{if not .IsMissing}}<span class="muted pr-check-time" title="{{.UpdatedAt}}">{{timeAgo .UpdatedAt}}</span>{{end}}
+              {{if .IsMissing}}
+                <span class="pill pill-yellow" style="font-size:10.5px;padding:1px 7px;">waiting</span>
+              {{else}}
+                <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10.5px;padding:1px 7px;">{{.State}}</span>
+              {{end}}
               {{if $url}}
                 <a href="{{$url}}" target="_blank" rel="noopener noreferrer" class="btn btn-sm pr-check-details">Details ↗</a>
               {{end}}

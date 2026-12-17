@@ -311,7 +311,7 @@ func (q *Queries) IsStarred(ctx context.Context, arg IsStarredParams) (bool, err
 }
 
 const listBranchRules = `-- name: ListBranchRules :many
-SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, created_at
+SELECT id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, required_checks, created_at
 FROM branch_rules
 WHERE repo_id = $1
 ORDER BY pattern ASC
@@ -326,6 +326,7 @@ type ListBranchRulesRow struct {
 	RequireSigned     bool      `json:"require_signed"`
 	RequireCi         bool      `json:"require_ci"`
 	RequiredApprovals int32     `json:"required_approvals"`
+	RequiredChecks    []string  `json:"required_checks"`
 	CreatedAt         time.Time `json:"created_at"`
 }
 
@@ -347,6 +348,7 @@ func (q *Queries) ListBranchRules(ctx context.Context, repoID string) ([]ListBra
 			&i.RequireSigned,
 			&i.RequireCi,
 			&i.RequiredApprovals,
+			&i.RequiredChecks,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -556,6 +558,33 @@ func (q *Queries) ListPublicRepos(ctx context.Context, limit int32) ([]ListPubli
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRepoStatusContexts = `-- name: ListRepoStatusContexts :many
+SELECT DISTINCT context
+FROM commit_statuses
+WHERE repo_id = $1
+ORDER BY context ASC
+`
+
+func (q *Queries) ListRepoStatusContexts(ctx context.Context, repoID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRepoStatusContexts, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var context string
+		if err := rows.Scan(&context); err != nil {
+			return nil, err
+		}
+		items = append(items, context)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -934,26 +963,28 @@ func (q *Queries) UpdateRepoWebhookSecret(ctx context.Context, arg UpdateRepoWeb
 }
 
 const upsertBranchRule = `-- name: UpsertBranchRule :one
-INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+INSERT INTO branch_rules (id, repo_id, pattern, require_pr, allow_force_push, require_signed, require_ci, required_approvals, required_checks)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 ON CONFLICT (repo_id, pattern) DO UPDATE
 SET require_pr = EXCLUDED.require_pr,
     allow_force_push = EXCLUDED.allow_force_push,
     require_signed = EXCLUDED.require_signed,
     require_ci = EXCLUDED.require_ci,
-    required_approvals = EXCLUDED.required_approvals
+    required_approvals = EXCLUDED.required_approvals,
+    required_checks = EXCLUDED.required_checks
 RETURNING id, created_at
 `
 
 type UpsertBranchRuleParams struct {
-	ID                string `json:"id"`
-	RepoID            string `json:"repo_id"`
-	Pattern           string `json:"pattern"`
-	RequirePr         bool   `json:"require_pr"`
-	AllowForcePush    bool   `json:"allow_force_push"`
-	RequireSigned     bool   `json:"require_signed"`
-	RequireCi         bool   `json:"require_ci"`
-	RequiredApprovals int32  `json:"required_approvals"`
+	ID                string   `json:"id"`
+	RepoID            string   `json:"repo_id"`
+	Pattern           string   `json:"pattern"`
+	RequirePr         bool     `json:"require_pr"`
+	AllowForcePush    bool     `json:"allow_force_push"`
+	RequireSigned     bool     `json:"require_signed"`
+	RequireCi         bool     `json:"require_ci"`
+	RequiredApprovals int32    `json:"required_approvals"`
+	RequiredChecks    []string `json:"required_checks"`
 }
 
 type UpsertBranchRuleRow struct {
@@ -971,6 +1002,7 @@ func (q *Queries) UpsertBranchRule(ctx context.Context, arg UpsertBranchRulePara
 		arg.RequireSigned,
 		arg.RequireCi,
 		arg.RequiredApprovals,
+		arg.RequiredChecks,
 	)
 	var i UpsertBranchRuleRow
 	err := row.Scan(&i.ID, &i.CreatedAt)

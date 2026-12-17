@@ -327,50 +327,60 @@
 
 <div class="grid-2" style="margin-bottom:20px;">
   <section class="card">
-    <h2 class="display" style="margin:0 0 8px;font-size:20px;">Branch Protection Rules</h2>
-    <p class="muted" style="margin:0 0 14px;font-size:12.5px;">Enforced server-side on every ref CAS update (e.g. <code>main</code> or <code>release/*</code>).</p>
-    <form method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/branches" style="margin-bottom:16px;padding:12px;border:2px dashed var(--navy);border-radius:10px;background:var(--cream);">
-      <div class="form-row">
-        <label class="field-label" for="pattern">Branch Pattern</label>
-        <input id="pattern" name="pattern" type="text" class="mono" placeholder="main or release/*" required />
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px;">
+      <div style="min-width:0;flex:1;">
+        <h2 class="display" style="margin:0 0 4px;font-size:20px;">Branch Protection Rules</h2>
+        <p class="muted" style="margin:0;font-size:12.5px;">Enforced server-side on every ref CAS update (e.g. <code>main</code> or <code>release/*</code>).</p>
       </div>
-      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;">
-        <label><input type="checkbox" name="require_pr" checked style="width:auto;margin-right:6px;" /> Require Pull Request (block direct pushes)</label>
-        <label><input type="checkbox" name="require_ci" style="width:auto;margin-right:6px;" /> Require passing CI status checks before merging PRs</label>
-        <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>) — signers must register their key at <a href="/settings/keys">/settings/keys</a></label>
-        <label><input type="checkbox" name="allow_force_push" style="width:auto;margin-right:6px;" /> Allow non-fast-forward force pushes</label>
-      </div>
-      <div class="form-row">
-        <label class="field-label" for="required_approvals">Required approvals (0–10)</label>
-        <input id="required_approvals" name="required_approvals" type="number" min="0" max="10" value="0" style="width:110px;" />
-      </div>
-      <button type="submit" class="btn btn-primary btn-sm">Add / Update Rule</button>
-    </form>
+      <button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0;" onclick="openNewBranchRuleModal()">+ Add rule</button>
+    </div>
 
     {{if .BranchRules}}
-      <table class="tbl">
-        <tbody>
-          {{range .BranchRules}}
-            <tr>
-              <td class="mono" style="font-weight:700;">{{.Pattern}}</td>
-              <td>
-                {{if .RequirePR}}<span class="pill pill-yellow">require PR</span>{{end}}
-                {{if .RequireCI}}<span class="pill pill-teal">require CI</span>{{end}}
-                {{if gt .RequiredApprovals 0}}<span class="pill pill-sky">{{.RequiredApprovals}} approvals</span>{{end}}
-                {{if not .AllowForcePush}}<span class="pill pill-teal">no force</span>{{end}}
-                {{if .RequireSigned}}<span class="pill pill-sky">signed</span>{{end}}
-              </td>
-              <td style="text-align:right;">
+      <div class="branch-rule-list">
+        {{range .BranchRules}}
+          <div class="branch-rule-item">
+            <div class="branch-rule-item-head">
+              <span class="mono branch-rule-pattern">{{.Pattern}}</span>
+              <div class="branch-rule-actions">
+                <button type="button" class="btn btn-sm" data-rule-edit
+                  data-pattern="{{.Pattern}}"
+                  data-require-pr="{{if .RequirePR}}1{{else}}0{{end}}"
+                  data-require-ci="{{if .RequireCI}}1{{else}}0{{end}}"
+                  data-require-signed="{{if .RequireSigned}}1{{else}}0{{end}}"
+                  data-allow-force-push="{{if .AllowForcePush}}1{{else}}0{{end}}"
+                  data-required-approvals="{{.RequiredApprovals}}"
+                  data-required-checks="{{jsonStrings .RequiredChecks}}"
+                  onclick="editBranchRule(this)">Edit</button>
                 <form method="POST" action="/{{$.Repo.OwnerHandle}}/{{$.Repo.Name}}/settings/branches/{{.ID}}/delete" style="margin:0;">
                   <button type="submit" class="btn btn-sm btn-danger">Delete</button>
                 </form>
-              </td>
-            </tr>
-          {{end}}
-        </tbody>
-      </table>
+              </div>
+            </div>
+            <div class="branch-rule-pills">
+              {{if .RequirePR}}<span class="pill pill-yellow">require PR</span>{{end}}
+              {{if .RequireCI}}<span class="pill pill-teal">require CI</span>{{end}}
+              {{if gt .RequiredApprovals 0}}<span class="pill pill-sky">{{.RequiredApprovals}} approvals</span>{{end}}
+              {{if not .AllowForcePush}}<span class="pill pill-teal">no force</span>{{end}}
+              {{if .RequireSigned}}<span class="pill pill-sky">signed</span>{{end}}
+            </div>
+            {{if and .RequireCI .RequiredChecks}}
+              <div class="check-chips check-chips-static" style="margin-top:8px;">
+                {{range .RequiredChecks}}
+                  {{if ne . "*"}}
+                    {{$unseen := eq (checkPatternMatchCount . $.KnownCheckContexts) 0}}
+                    <span class="check-chip {{if isNegatedPattern .}}check-chip-neg {{end}}{{if $unseen}}check-chip-unseen{{end}}"{{if $unseen}} title="No check matching '{{.}}' has reported on this repo yet — check spelling or wait for first CI run"{{end}}>
+                      <span class="mono check-chip-label">{{.}}</span>
+                      {{if $unseen}}<span class="check-chip-unseen-badge">⚠ unseen</span>{{end}}
+                    </span>
+                  {{end}}
+                {{end}}
+              </div>
+            {{end}}
+          </div>
+        {{end}}
+      </div>
     {{else}}
-      <p class="muted" style="font-size:13px;margin:0;">No branch rules configured yet.</p>
+      <p class="muted" style="font-size:13px;margin:8px 0 0;">No branch protection rules configured yet. Click <strong>+ Add rule</strong> to protect a branch like <code>main</code>.</p>
     {{end}}
   </section>
 
@@ -380,6 +390,56 @@
     <a href="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/branches" class="btn btn-sm btn-accent">Manage branches →</a>
   </section>
 </div>
+
+<!-- Add / Edit Branch Protection Rule Modal -->
+<dialog id="branch-rule-modal" class="fmodal" onclick="if(event.target===this)this.close()">
+  <div class="fmodal-head">
+    <div style="min-width:0;flex:1;">
+      <h3 id="branch-rule-modal-title" class="display" style="margin:0;font-size:18px;line-height:1.25;">Add Branch Protection Rule</h3>
+      <p class="muted" style="margin:3px 0 0;font-size:12px;">Enforced server-side on every push and pull request merge.</p>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="document.getElementById('branch-rule-modal').close()" aria-label="Close">×</button>
+  </div>
+  <form id="branch-rule-form" method="POST" action="/{{.Repo.OwnerHandle}}/{{.Repo.Name}}/settings/branches" style="margin:0;">
+    <div class="fmodal-body">
+      <div class="form-row">
+        <label class="field-label" for="pattern">Branch Pattern</label>
+        <input id="pattern" name="pattern" type="text" class="mono" placeholder="main or release/*" required />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;margin-bottom:14px;font-size:13px;">
+        <label><input type="checkbox" name="require_pr" checked style="width:auto;margin-right:6px;" /> Require Pull Request (block direct pushes)</label>
+        <label><input type="checkbox" id="rule-require-ci" name="require_ci" style="width:auto;margin-right:6px;" /> Require passing CI status checks before merging PRs</label>
+        <label><input type="checkbox" name="require_signed" style="width:auto;margin-right:6px;" /> Require SSHSIG signed commits (<code>furl commit -S</code>) — signers must register their key at <a href="/settings/keys">/settings/keys</a></label>
+        <label><input type="checkbox" name="allow_force_push" style="width:auto;margin-right:6px;" /> Allow non-fast-forward force pushes</label>
+      </div>
+      <div id="req-checks-picker" class="check-picker" data-known-checks="{{jsonStrings .KnownCheckContexts}}" hidden>
+        <div class="check-picker-top">
+          <div class="check-mode-group" role="radiogroup" aria-label="Required checks mode">
+            <button type="button" class="check-mode-btn active" data-check-mode="all" aria-pressed="true">All checks required</button>
+            <button type="button" class="check-mode-btn" data-check-mode="selected" aria-pressed="false">Only selected</button>
+          </div>
+          <input id="req-checks-filter" type="text" class="check-filter-input" placeholder="Filter checks…" autocomplete="off" aria-label="Filter checks" />
+        </div>
+        <input type="hidden" id="req-checks-hidden" name="required_checks_list" value="" />
+        <div id="req-checks-list" class="check-checklist"></div>
+        <div class="check-add-row">
+          <input id="req-checks-input" type="text" class="mono" autocomplete="off"
+            placeholder="Add check name or glob (e.g. ci/deploy, ci/*)…" />
+          <button type="button" id="req-checks-add-btn" class="btn btn-sm btn-accent">+ Add</button>
+        </div>
+        <div id="req-checks-summary" class="check-picker-summary muted"></div>
+      </div>
+      <div class="form-row" style="margin-bottom:0;">
+        <label class="field-label" for="required_approvals">Required approvals (0–10)</label>
+        <input id="required_approvals" name="required_approvals" type="number" min="0" max="10" value="0" style="width:110px;" />
+      </div>
+    </div>
+    <div class="fmodal-foot">
+      <button type="button" class="btn btn-sm" onclick="document.getElementById('branch-rule-modal').close()">Cancel</button>
+      <button type="submit" id="branch-rule-submit-btn" class="btn btn-primary btn-sm">Save Rule</button>
+    </div>
+  </form>
+</dialog>
 
 <div class="grid-2" style="margin-bottom:20px;">
   <section class="card">
@@ -459,4 +519,544 @@
     <p class="muted" style="font-size:13px;margin:0;">No webhook deliveries yet.</p>
   {{end}}
 </section>
+
+<script>
+(function () {
+  var picker = document.getElementById('req-checks-picker');
+  if (!picker) return;
+  var form = document.getElementById('branch-rule-form');
+  var requireCI = document.getElementById('rule-require-ci');
+  var listEl = document.getElementById('req-checks-list');
+  var filterEl = document.getElementById('req-checks-filter');
+  var hidden = document.getElementById('req-checks-hidden');
+  var input = document.getElementById('req-checks-input');
+  var addBtn = document.getElementById('req-checks-add-btn');
+  var summary = document.getElementById('req-checks-summary');
+  var modeBtns = picker.querySelectorAll('[data-check-mode]');
+
+  var knownChecks = [];
+  try { knownChecks = JSON.parse(picker.getAttribute('data-known-checks') || '[]'); } catch (e) { knownChecks = []; }
+  if (!Array.isArray(knownChecks)) knownChecks = [];
+  var knownSet = {};
+  for (var ki = 0; ki < knownChecks.length; ki++) knownSet[knownChecks[ki]] = true;
+
+  var mode = 'all'; // 'all' or 'selected'
+  var checkedMap = {};
+  var customItems = []; // [{ name, checked }]
+  var explicitKnownPositives = {}; // known checks explicitly preserved alongside "*" in 'all' mode
+
+  function resetCheckedForMode(nextMode) {
+    checkedMap = {};
+    for (var i = 0; i < knownChecks.length; i++) {
+      checkedMap[knownChecks[i]] = (nextMode === 'all');
+    }
+  }
+  resetCheckedForMode('all');
+
+  function matchWildcard(pattern, s) {
+    if (pattern.indexOf('*') === -1) return pattern === s;
+    var p = 0, i = 0, star = -1, mark = 0;
+    while (i < s.length) {
+      if (p < pattern.length && pattern[p] === s[i]) {
+        p++; i++;
+      } else if (p < pattern.length && pattern[p] === '*') {
+        star = p; p++; mark = i;
+      } else if (star !== -1) {
+        p = star + 1; mark++; i = mark;
+      } else {
+        return false;
+      }
+    }
+    while (p < pattern.length && pattern[p] === '*') p++;
+    return p === pattern.length;
+  }
+
+  function matchingCount(pattern) {
+    var n = 0;
+    for (var i = 0; i < knownChecks.length; i++) {
+      if (matchWildcard(pattern, knownChecks[i])) n++;
+    }
+    return n;
+  }
+
+  function editDistance(a, b) {
+    var m = a.length, n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    var prev = [], cur = [];
+    for (var j = 0; j <= n; j++) prev[j] = j;
+    for (var i = 1; i <= m; i++) {
+      cur[0] = i;
+      for (var k = 1; k <= n; k++) {
+        var cost = a.charAt(i - 1) === b.charAt(k - 1) ? 0 : 1;
+        var v = prev[k] + 1;
+        if (cur[k - 1] + 1 < v) v = cur[k - 1] + 1;
+        if (prev[k - 1] + cost < v) v = prev[k - 1] + cost;
+        cur[k] = v;
+      }
+      var tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[n];
+  }
+
+  function closestKnown(base) {
+    var best = '', bestDist = 4;
+    for (var i = 0; i < knownChecks.length; i++) {
+      var d = editDistance(base, knownChecks[i]);
+      if (d < bestDist) {
+        bestDist = d;
+        best = knownChecks[i];
+      }
+    }
+    return bestDist <= 3 ? best : '';
+  }
+
+  function serializeChecks() {
+    var out = [];
+    if (mode === 'all') {
+      var excluded = [];
+      var explicitPositives = [];
+      for (var i = 0; i < knownChecks.length; i++) {
+        var k = knownChecks[i];
+        if (!checkedMap[k]) excluded.push('!' + k);
+        else if (explicitKnownPositives[k]) explicitPositives.push(k);
+      }
+      for (var j = 0; j < customItems.length; j++) {
+        var it = customItems[j];
+        if (it.checked) explicitPositives.push(it.name);
+        else excluded.push('!' + it.name);
+      }
+      if (explicitPositives.length > 0) {
+        out.push('*');
+        out = out.concat(excluded, explicitPositives);
+      } else {
+        out = excluded;
+      }
+    } else {
+      var selectedGlobs = [];
+      for (var b = 0; b < customItems.length; b++) {
+        if (customItems[b].checked) {
+          out.push(customItems[b].name);
+          if (customItems[b].name.indexOf('*') !== -1) selectedGlobs.push(customItems[b].name);
+        }
+      }
+      for (var a = 0; a < knownChecks.length; a++) {
+        var kn = knownChecks[a];
+        var coveredByGlob = false;
+        for (var g = 0; g < selectedGlobs.length; g++) {
+          if (matchWildcard(selectedGlobs[g], kn)) {
+            coveredByGlob = true;
+            break;
+          }
+        }
+        if (coveredByGlob) {
+          if (!checkedMap[kn]) out.push('!' + kn);
+        } else if (checkedMap[kn]) {
+          out.push(kn);
+        }
+      }
+      for (var c = 0; c < customItems.length; c++) {
+        if (!customItems[c].checked) out.push('!' + customItems[c].name);
+      }
+    }
+    return out.slice(0, 100);
+  }
+
+  function addCustom(raw) {
+    var parts = String(raw || '').split(/[\n\r,]+/);
+    for (var i = 0; i < parts.length; i++) {
+      var tok = parts[i].trim();
+      if (!tok || tok === '!' || tok === '*') continue;
+      var wantChecked = true;
+      if (tok.charAt(0) === '!') {
+        wantChecked = false;
+        tok = tok.slice(1).trim();
+      }
+      if (!tok || tok === '*') continue;
+      if (tok.length > 200) tok = tok.slice(0, 200).trim();
+      if (knownSet[tok]) {
+        checkedMap[tok] = wantChecked;
+        continue;
+      }
+      var found = false;
+      for (var j = 0; j < customItems.length; j++) {
+        if (customItems[j].name === tok) {
+          customItems[j].checked = wantChecked;
+          found = true;
+          break;
+        }
+      }
+      if (!found && customItems.length < 100) {
+        customItems.unshift({ name: tok, checked: wantChecked });
+      }
+      if (mode === 'selected' && wantChecked && tok.indexOf('*') !== -1) {
+        for (var k = 0; k < knownChecks.length; k++) {
+          if (matchWildcard(tok, knownChecks[k])) checkedMap[knownChecks[k]] = true;
+        }
+      }
+    }
+    render();
+  }
+
+  function removeCustom(name) {
+    customItems = customItems.filter(function (it) { return it.name !== name; });
+    render();
+  }
+
+  function replaceCustom(oldName, newName) {
+    var wasChecked = true;
+    for (var i = 0; i < customItems.length; i++) {
+      if (customItems[i].name === oldName) {
+        wasChecked = customItems[i].checked;
+        break;
+      }
+    }
+    customItems = customItems.filter(function (it) { return it.name !== oldName; });
+    if (knownSet[newName]) {
+      checkedMap[newName] = wasChecked;
+    } else {
+      customItems.unshift({ name: newName, checked: wasChecked });
+    }
+    render();
+  }
+
+  function syncModeButtons() {
+    for (var i = 0; i < modeBtns.length; i++) {
+      var m = modeBtns[i].getAttribute('data-check-mode');
+      var active = m === mode;
+      modeBtns[i].classList.toggle('active', active);
+      modeBtns[i].setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function buildRow(item) {
+    var row = document.createElement('label');
+    row.className = 'check-checklist-row' + (item.checked ? '' : ' is-optional');
+
+    var left = document.createElement('span');
+    left.className = 'check-checklist-left';
+
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = !!item.checked;
+    cb.addEventListener('change', function () {
+      if (item.isCustom) {
+        item.ref.checked = cb.checked;
+      } else {
+        checkedMap[item.name] = cb.checked;
+      }
+      render();
+    });
+    left.appendChild(cb);
+
+    var metaWrap = document.createElement('span');
+    metaWrap.className = 'check-checklist-main';
+
+    var nameEl = document.createElement('span');
+    nameEl.className = 'mono check-checklist-name';
+    nameEl.textContent = item.name;
+    metaWrap.appendChild(nameEl);
+
+    if (item.isCustom) {
+      var count = matchingCount(item.name);
+      var isGlob = item.name.indexOf('*') !== -1;
+      if (isGlob && count > 0) {
+        var matchPill = document.createElement('span');
+        matchPill.className = 'check-row-meta mono';
+        matchPill.textContent = 'matches ' + count;
+        metaWrap.appendChild(matchPill);
+      } else if (count === 0) {
+        var unseenEl = document.createElement('span');
+        unseenEl.className = 'check-chip-unseen-badge check-row-unseen';
+        unseenEl.textContent = '⚠ unseen';
+        metaWrap.appendChild(unseenEl);
+        if (!isGlob) {
+          var sug = closestKnown(item.name);
+          if (sug) {
+            var sugBtn = document.createElement('button');
+            sugBtn.type = 'button';
+            sugBtn.className = 'check-typo-suggestion mono';
+            sugBtn.textContent = 'Use ' + sug + '?';
+            (function (oldN, newN) {
+              sugBtn.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                replaceCustom(oldN, newN);
+              });
+            })(item.name, sug);
+            metaWrap.appendChild(sugBtn);
+          }
+        }
+      }
+    }
+    left.appendChild(metaWrap);
+    row.appendChild(left);
+
+    var right = document.createElement('span');
+    right.className = 'check-checklist-right';
+
+    var pill = document.createElement('span');
+    pill.className = 'pr-check-req-pill ' + (item.checked ? 'pr-check-req-required' : 'pr-check-req-optional');
+    pill.textContent = item.checked ? 'Required' : 'Optional';
+    right.appendChild(pill);
+
+    if (item.isCustom) {
+      var rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'check-chip-remove';
+      rm.setAttribute('aria-label', 'Remove ' + item.name);
+      rm.textContent = '×';
+      (function (n) {
+        rm.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          removeCustom(n);
+        });
+      })(item.name);
+      right.appendChild(rm);
+    }
+
+    row.appendChild(right);
+    return row;
+  }
+
+  function renderList() {
+    var q = filterEl ? filterEl.value.trim().toLowerCase() : '';
+    listEl.textContent = '';
+    var rows = [];
+    for (var i = 0; i < customItems.length; i++) {
+      rows.push({ name: customItems[i].name, checked: customItems[i].checked, isCustom: true, ref: customItems[i] });
+    }
+    for (var j = 0; j < knownChecks.length; j++) {
+      rows.push({ name: knownChecks[j], checked: !!checkedMap[knownChecks[j]], isCustom: false });
+    }
+    if (filterEl) {
+      filterEl.hidden = rows.length <= 6 && !q;
+    }
+    var visible = 0;
+    for (var r = 0; r < rows.length; r++) {
+      if (q && rows[r].name.toLowerCase().indexOf(q) === -1) continue;
+      listEl.appendChild(buildRow(rows[r]));
+      visible++;
+    }
+    if (visible === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'check-picker-empty muted';
+      empty.textContent = rows.length === 0
+        ? 'No CI checks have reported on this repo yet — every check will be required by default, or add check names below.'
+        : 'No checks match your filter.';
+      listEl.appendChild(empty);
+    }
+  }
+
+  function renderSummary() {
+    var unseen = 0;
+    for (var i = 0; i < customItems.length; i++) {
+      if (matchingCount(customItems[i].name) === 0) unseen++;
+    }
+    var text = '';
+    if (mode === 'all') {
+      var optCount = 0;
+      for (var k = 0; k < knownChecks.length; k++) {
+        if (!checkedMap[knownChecks[k]]) optCount++;
+      }
+      for (var c = 0; c < customItems.length; c++) {
+        if (!customItems[c].checked) optCount++;
+      }
+      text = optCount === 0
+        ? 'All reported checks block merge (including any new checks added later).'
+        : 'All checks block merge except ' + optCount + ' marked optional.';
+    } else {
+      var reqCount = 0;
+      for (var a = 0; a < knownChecks.length; a++) {
+        if (checkedMap[knownChecks[a]]) reqCount++;
+      }
+      for (var b = 0; b < customItems.length; b++) {
+        if (customItems[b].checked) reqCount++;
+      }
+      text = reqCount === 0
+        ? 'Select at least one check above (with none selected, all checks are required).'
+        : reqCount + ' selected check' + (reqCount === 1 ? ' blocks' : 's block') + ' merge; all other checks are optional.';
+    }
+    if (unseen > 0) {
+      text += ' · ⚠ ' + unseen + ' custom check' + (unseen === 1 ? ' has' : 's have') + ' not been seen on this repo yet.';
+    }
+    summary.textContent = text;
+  }
+
+  function render() {
+    syncModeButtons();
+    hidden.value = serializeChecks().join('\n');
+    renderList();
+    renderSummary();
+  }
+
+  function syncPickerVisibility() {
+    picker.hidden = !(requireCI && requireCI.checked);
+  }
+
+  if (requireCI) {
+    requireCI.addEventListener('change', syncPickerVisibility);
+  }
+  syncPickerVisibility();
+
+  for (var mi = 0; mi < modeBtns.length; mi++) {
+    modeBtns[mi].addEventListener('click', function () {
+      var next = this.getAttribute('data-check-mode');
+      if (next !== 'all' && next !== 'selected') return;
+      if (next === mode) return;
+      var allChecked = true, noneChecked = true;
+      for (var i = 0; i < knownChecks.length; i++) {
+        if (checkedMap[knownChecks[i]]) noneChecked = false;
+        else allChecked = false;
+      }
+      mode = next;
+      if (next === 'selected' && allChecked) resetCheckedForMode('selected');
+      else if (next === 'all' && noneChecked) resetCheckedForMode('all');
+      render();
+    });
+  }
+  if (filterEl) {
+    filterEl.addEventListener('input', renderList);
+  }
+  input.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (input.value.trim()) {
+        addCustom(input.value);
+        input.value = '';
+      }
+    }
+  });
+  if (addBtn) {
+    addBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (input.value.trim()) {
+        addCustom(input.value);
+        input.value = '';
+        input.focus();
+      }
+    });
+  }
+
+  var modal = document.getElementById('branch-rule-modal');
+  var modalTitle = document.getElementById('branch-rule-modal-title');
+  var submitBtn = document.getElementById('branch-rule-submit-btn');
+
+  function openRuleModal(title, submitLabel) {
+    if (modalTitle) modalTitle.textContent = title;
+    if (submitBtn) submitBtn.textContent = submitLabel;
+    if (filterEl) filterEl.value = '';
+    if (input) input.value = '';
+    if (modal) {
+      if (typeof modal.showModal === 'function') modal.showModal();
+      else modal.setAttribute('open', 'open');
+    }
+  }
+
+  window.openNewBranchRuleModal = function () {
+    if (!form) return;
+    var patternInput = form.elements['pattern'];
+    if (patternInput) patternInput.value = '';
+    var reqPr = form.elements['require_pr'];
+    if (reqPr) reqPr.checked = true;
+    var reqCi = form.elements['require_ci'];
+    if (reqCi) reqCi.checked = false;
+    var reqSigned = form.elements['require_signed'];
+    if (reqSigned) reqSigned.checked = false;
+    var allowForce = form.elements['allow_force_push'];
+    if (allowForce) allowForce.checked = false;
+    var approvals = form.elements['required_approvals'];
+    if (approvals) approvals.value = '0';
+    mode = 'all';
+    customItems = [];
+    explicitKnownPositives = {};
+    resetCheckedForMode('all');
+    syncPickerVisibility();
+    render();
+    openRuleModal('Add Branch Protection Rule', 'Add Rule');
+    if (patternInput) patternInput.focus();
+  };
+
+  window.editBranchRule = function (btn) {
+    if (!form) return;
+    try {
+      var patternInput = form.elements['pattern'];
+      if (patternInput) patternInput.value = btn.getAttribute('data-pattern') || '';
+      var reqPr = form.elements['require_pr'];
+      if (reqPr) reqPr.checked = btn.getAttribute('data-require-pr') === '1';
+      var reqCi = form.elements['require_ci'];
+      if (reqCi) reqCi.checked = btn.getAttribute('data-require-ci') === '1';
+      var reqSigned = form.elements['require_signed'];
+      if (reqSigned) reqSigned.checked = btn.getAttribute('data-require-signed') === '1';
+      var allowForce = form.elements['allow_force_push'];
+      if (allowForce) allowForce.checked = btn.getAttribute('data-allow-force-push') === '1';
+      var approvals = form.elements['required_approvals'];
+      if (approvals) approvals.value = btn.getAttribute('data-required-approvals') || '0';
+
+      var checks = [];
+      try { checks = JSON.parse(btn.getAttribute('data-required-checks') || '[]'); } catch (e2) { checks = []; }
+      var positives = [], negatives = [], hasStar = false;
+      if (Array.isArray(checks)) {
+        for (var i = 0; i < checks.length; i++) {
+          var tok = String(checks[i] || '').trim();
+          if (!tok || tok === '!') continue;
+          if (tok === '*') { hasStar = true; continue; }
+          if (tok.charAt(0) === '!') {
+            var neg = tok.slice(1).trim();
+            if (neg) negatives.push(neg);
+          } else {
+            positives.push(tok);
+          }
+        }
+      }
+      customItems = [];
+      explicitKnownPositives = {};
+      if (positives.length === 0 || hasStar) {
+        mode = 'all';
+        resetCheckedForMode('all');
+        for (var n = 0; n < negatives.length; n++) {
+          if (knownSet[negatives[n]]) checkedMap[negatives[n]] = false;
+          else customItems.push({ name: negatives[n], checked: false });
+        }
+        for (var p = 0; p < positives.length; p++) {
+          if (knownSet[positives[p]]) {
+            checkedMap[positives[p]] = true;
+            if (hasStar) explicitKnownPositives[positives[p]] = true;
+          } else {
+            customItems.push({ name: positives[p], checked: true });
+          }
+        }
+      } else {
+        mode = 'selected';
+        resetCheckedForMode('selected');
+        for (var q = 0; q < positives.length; q++) {
+          if (knownSet[positives[q]]) {
+            checkedMap[positives[q]] = true;
+          } else {
+            customItems.push({ name: positives[q], checked: true });
+            if (positives[q].indexOf('*') !== -1) {
+              for (var k = 0; k < knownChecks.length; k++) {
+                if (matchWildcard(positives[q], knownChecks[k])) checkedMap[knownChecks[k]] = true;
+              }
+            }
+          }
+        }
+        for (var r = 0; r < negatives.length; r++) {
+          if (knownSet[negatives[r]]) checkedMap[negatives[r]] = false;
+          else customItems.push({ name: negatives[r], checked: false });
+        }
+      }
+      syncPickerVisibility();
+      render();
+      openRuleModal('Edit Branch Protection Rule', 'Save Changes');
+      if (patternInput) patternInput.focus();
+    } catch (err) {
+      /* ignore edit failures */
+    }
+  };
+
+  render();
+})();
+</script>
 {{end}}

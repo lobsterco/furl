@@ -236,6 +236,22 @@ func New(cfg Config) (*Server, error) {
 			return ""
 		},
 		"commitMeta": sortedCommitMeta,
+		"jsonStrings": func(v []string) string {
+			if v == nil {
+				v = []string{}
+			}
+			b, err := json.Marshal(v)
+			if err != nil {
+				return "[]"
+			}
+			return string(b)
+		},
+		"checkPatternMatchCount": func(pattern string, known []string) int {
+			return countMatchingCheckContexts(pattern, known)
+		},
+		"isNegatedPattern": func(p string) bool {
+			return strings.HasPrefix(p, "!")
+		},
 		"commitMetaJSON": func(m map[string]string) string {
 			kvs := sortedCommitMeta(m)
 			if len(kvs) == 0 {
@@ -1410,6 +1426,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	collabs, _ := s.db.ListCollaborators(r.Context(), rp.ID)
 	rules, _ := s.db.ListBranchRules(r.Context(), rp.ID)
+	knownContexts, _ := s.db.ListRepoStatusContexts(r.Context(), rp.ID)
 	deliveries, _ := s.db.ListWebhookDeliveries(r.Context(), rp.ID, 20)
 	integrations, _ := s.db.ListRepoIntegrations(r.Context(), rp.ID)
 	var ciIntegrations, notifyIntegrations []db.RepoIntegration
@@ -1434,6 +1451,7 @@ func (s *Server) handleRepoSettingsPage(w http.ResponseWriter, r *http.Request) 
 		"Starred":            starred,
 		"Collaborators":      collabs,
 		"BranchRules":        rules,
+		"KnownCheckContexts": knownContexts,
 		"WebhookDeliveries":  deliveries,
 		"Integrations":       integrations,
 		"CIIntegrations":     ciIntegrations,
@@ -1570,6 +1588,12 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 	}
 	requireCI := r.FormValue("require_ci") != ""
 	requirePR := r.FormValue("require_pr") == "on" || requiredApprovals > 0 || requireCI
+	var requiredChecks []string
+	if requireCI {
+		rawChecks := append([]string{}, r.Form["required_checks_list"]...)
+		rawChecks = append(rawChecks, r.Form["required_checks"]...)
+		requiredChecks = normalizeRequiredChecks(rawChecks)
+	}
 	_, _ = s.db.UpsertBranchRule(r.Context(), db.BranchRule{
 		RepoID:            rp.ID,
 		Pattern:           pattern,
@@ -1578,6 +1602,7 @@ func (s *Server) handleRepoBranchRuleAdd(w http.ResponseWriter, r *http.Request)
 		RequireSigned:     r.FormValue("require_signed") == "on",
 		RequireCI:         requireCI,
 		RequiredApprovals: requiredApprovals,
+		RequiredChecks:    requiredChecks,
 	})
 	http.Redirect(w, r, fmt.Sprintf("/%s/%s/settings?msg=%s", rp.OwnerHandle, rp.Name, url.QueryEscape("Saved branch rule "+pattern)), http.StatusSeeOther)
 }
