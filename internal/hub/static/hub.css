@@ -561,10 +561,6 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
   align-items: center;
   gap: 5px;
 }
-.pr-meta-toggle.is-open {
-  background: var(--yellow);
-  color: #14213D;
-}
 .pr-meta-count {
   display: inline-flex;
   align-items: center;
@@ -577,11 +573,6 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
   font-weight: 800;
   background: var(--surface-alt);
   border: 1px solid var(--border-soft);
-}
-.pr-meta-toggle.is-open .pr-meta-count {
-  background: #14213D;
-  color: #FFFDF8;
-  border-color: #14213D;
 }
 .pr-checks-panel {
   border-top: 1.5px solid var(--border-soft);
@@ -1066,6 +1057,7 @@ mark.diff-word-del {
 }
 .diff-code-tbl tr.diff-line-selected td.diff-code-cell,
 .diff-code-tbl tr.diff-line-selected td.diff-ln,
+.diff-code-tbl tr.diff-line-selected td.diff-cmt-col,
 tr.diff-row-selected td {
   background: var(--diff-selected-bg) !important;
   color: var(--ink) !important;

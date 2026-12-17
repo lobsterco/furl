@@ -58,11 +58,11 @@
         </div>
       </a>
       <nav class="nav" id="hub-nav">
-        <div class="nav-primary">
-          {{if or .User (not .PrivateAlpha)}}
+        {{if or .User (not .PrivateAlpha)}}
+          <div class="nav-primary">
             <a href="/explore" class="nav-link">Explore</a>
-          {{end}}
-        </div>
+          </div>
+        {{end}}
         <div class="nav-end">
           {{if .User}}
             <a href="/new" class="btn btn-primary btn-sm">+ New Repo</a>
