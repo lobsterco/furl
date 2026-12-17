@@ -475,7 +475,12 @@ func (r *Repo) isDirty(ctx context.Context) (bool, error) {
 
 // setLocalRef writes the local branch ref to snap, creating it if needed.
 func (r *Repo) setLocalRef(ctx context.Context, branch, snap string) error {
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	now := time.Now().UTC()
+	by := r.Config().AuthorDisplay()
+	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
+	if s, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); err == nil {
+		ref = manifest.RefForSnapshot(snap, s, now, by)
+	}
 	if _, etag, err := manifest.ReadRef(ctx, r.Local, branch); err == nil {
 		_, err = manifest.WriteRef(ctx, r.Local, branch, ref, etag)
 		return err

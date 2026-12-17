@@ -25,6 +25,7 @@ type Snapshot struct {
 	Message     string                `json:"message"`
 	Meta        map[string]string     `json:"meta,omitempty"`
 	Signature   *furlcrypto.Signature `json:"signature,omitempty"`
+	Ancestors   []string              `json:"ancestors,omitempty"`
 }
 
 // DisplayAuthor formats the snapshot's author as "Name <email>", falling back
@@ -83,8 +84,51 @@ func (s Snapshot) Verify(allowed []furlcrypto.AllowedSigner) furlcrypto.VerifyRe
 // Ref is the mutable pointer stored under refs/.
 type Ref struct {
 	Snapshot  string    `json:"snapshot"`
+	Manifest  string    `json:"manifest,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
+}
+
+// RefForSnapshot builds a Ref that caches the snapshot's manifest hash.
+func RefForSnapshot(snapHash string, snap *Snapshot, updatedAt time.Time, updatedBy string) Ref {
+	ref := Ref{Snapshot: snapHash, UpdatedAt: updatedAt, UpdatedBy: updatedBy}
+	if snap != nil {
+		ref.Manifest = snap.Manifest
+	}
+	return ref
+}
+
+// MaxSnapshotAncestors caps the first-parent ancestor hint stored on snapshots.
+const MaxSnapshotAncestors = 49
+
+// BuildAncestors returns the first-parent ancestor hint for a snapshot whose
+// first parent is parentHash with snapshot parent.
+func BuildAncestors(parentHash string, parent *Snapshot) []string {
+	if parentHash == "" {
+		return nil
+	}
+	out := make([]string, 0, MaxSnapshotAncestors)
+	seen := map[string]struct{}{parentHash: {}}
+	out = append(out, parentHash)
+	if parent != nil {
+		for _, a := range parent.Ancestors {
+			if a == "" {
+				continue
+			}
+			if _, dup := seen[a]; dup {
+				continue
+			}
+			seen[a] = struct{}{}
+			out = append(out, a)
+			if len(out) >= MaxSnapshotAncestors {
+				break
+			}
+		}
+	}
+	if len(out) > MaxSnapshotAncestors {
+		out = out[:MaxSnapshotAncestors]
+	}
+	return out
 }
 
 // EncodeSnapshot renders canonical snapshot JSON.

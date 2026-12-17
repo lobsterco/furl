@@ -78,7 +78,12 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 	if snap == "" {
 		return "", fmt.Errorf("repo: ref %q has no snapshots yet", targetRef)
 	}
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	now := time.Now().UTC()
+	by := r.Config().AuthorDisplay()
+	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
+	if snapObj, serr := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); serr == nil {
+		ref = manifest.RefForSnapshot(snap, snapObj, now, by)
+	}
 
 	if !force {
 		if _, _, rerr := manifest.ReadTag(ctx, r.Local, name); rerr == nil {

@@ -219,6 +219,8 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	treeSubmodules := map[string]map[string]string{} // gitTreeOID -> submodule path -> commit OID
 	rawTreeCache := map[string][]rawTreeEntry{}      // gitTreeOID -> direct (unflattened) child entries only
 	writtenManifests := map[string]struct{}{}        // manifest hashes already persisted in r.Local
+	furlAncestors := map[string][]string{}           // gitSHA -> furl ancestor hint chain
+	manifestByGit := map[string]string{}             // gitSHA -> furl manifest hash
 
 	// Incremental tree & Prolly manifest state carried across commits in
 	// topological order: diffing prevTreeOID -> gc.Tree skips unchanged Git
@@ -354,6 +356,12 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			return nil, ctx.Err()
 		}
 		if _, already := gitToFurl[sha]; already {
+			if _, ok := furlAncestors[sha]; !ok {
+				if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, gitToFurl[sha], r.Cipher); serr == nil {
+					furlAncestors[sha] = snap.Ancestors
+					manifestByGit[sha] = snap.Manifest
+				}
+			}
 			rep.CommitsSkipped++
 			emitProgress("commits", idx+1, totalCommits, false)
 			continue
@@ -513,11 +521,21 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			parents = append(parents, pFurl)
 		}
 		ps.snap.Parents = parents
+		if len(parents) > 0 {
+			parentAnc, ok := furlAncestors[ps.parentGitSHA[0]]
+			if !ok {
+				ps.snap.Ancestors = manifest.BuildAncestors(parents[0], nil)
+			} else {
+				ps.snap.Ancestors = manifest.BuildAncestors(parents[0], &manifest.Snapshot{Ancestors: parentAnc})
+			}
+		}
 		furlHash, err := manifest.WriteSnapshotSealed(ctx, bulkLocal, ps.snap, r.Cipher)
 		if err != nil {
 			return nil, fmt.Errorf("gitbridge: write snapshot for %s: %w", ps.gitSHA, err)
 		}
 		gitToFurl[ps.gitSHA] = furlHash
+		furlAncestors[ps.gitSHA] = ps.snap.Ancestors
+		manifestByGit[ps.gitSHA] = ps.snap.Manifest
 		rep.CommitsImported++
 		emitProgress("snapshots", i+1, totalPending, false)
 	}
@@ -541,12 +559,73 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 
+	// 5c. Write dirs/, locs/, and ancestors/ sidecars for imported branch and
+	// tag tip manifests so fresh clones avoid a full tree walk on browse/cat.
+	lookup := func(hash string) (chunk.Location, bool) {
+		loc, _, ok, err := r.DB.ChunkLocationWithSource(hash)
+		if err != nil {
+			return chunk.Location{}, false
+		}
+		return loc, ok
+	}
+	tipManifest := func(gitSHA string) string {
+		if mh := manifestByGit[gitSHA]; mh != "" {
+			return mh
+		}
+		furlHash, ok := gitToFurl[gitSHA]
+		if !ok || furlHash == "" {
+			return ""
+		}
+		snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, furlHash, r.Cipher)
+		if serr != nil {
+			return ""
+		}
+		manifestByGit[gitSHA] = snap.Manifest
+		furlAncestors[gitSHA] = snap.Ancestors
+		return snap.Manifest
+	}
+	uniqueTipManifests := map[string]struct{}{}
+	uniqueTipAncestors := map[string][]string{}
+	for _, b := range branchNames {
+		sha := selectedBranches[b]
+		if mh := tipManifest(sha); mh != "" {
+			uniqueTipManifests[mh] = struct{}{}
+		}
+		if len(furlAncestors[sha]) > 0 {
+			uniqueTipAncestors[gitToFurl[sha]] = furlAncestors[sha]
+		}
+	}
+	for _, tg := range tagNames {
+		sha := selectedTags[tg]
+		if mh := tipManifest(sha); mh != "" {
+			uniqueTipManifests[mh] = struct{}{}
+		}
+		if len(furlAncestors[sha]) > 0 {
+			uniqueTipAncestors[gitToFurl[sha]] = furlAncestors[sha]
+		}
+	}
+	for mh := range uniqueTipManifests {
+		if err := repo.WriteAcceleratorsForManifest(ctx, r.Content, bulkLocal, mh, r.Cipher, lookup); err != nil {
+			return nil, fmt.Errorf("gitbridge: write accelerators for %s: %w", mh, err)
+		}
+	}
+	for furlHash, anc := range uniqueTipAncestors {
+		if err := manifest.WriteAncestorsSealed(ctx, bulkLocal, &manifest.AncestorList{
+			Version:   manifest.AncestorListVersion,
+			Snapshot:  furlHash,
+			Ancestors: anc,
+		}, r.Cipher); err != nil {
+			return nil, fmt.Errorf("gitbridge: write ancestors for %s: %w", furlHash, err)
+		}
+	}
+
 	// 6. Write imported branch and tag refs.
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
 	for _, b := range branchNames {
-		furlHash := gitToFurl[selectedBranches[b]]
-		if err := upsertLocalBranchRef(ctx, r.Local, b, furlHash, now, by); err != nil {
+		sha := selectedBranches[b]
+		furlHash := gitToFurl[sha]
+		if err := upsertLocalBranchRef(ctx, r.Local, b, furlHash, tipManifest(sha), now, by); err != nil {
 			return nil, fmt.Errorf("gitbridge: write branch %q: %w", b, err)
 		}
 		rep.Branches[b] = furlHash
@@ -555,8 +634,9 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		_ = r.Local.Delete(ctx, "refs/branches/main")
 	}
 	for _, tg := range tagNames {
-		furlHash := gitToFurl[selectedTags[tg]]
-		if err := upsertLocalTagRef(ctx, r.Local, tg, furlHash, now, by); err != nil {
+		sha := selectedTags[tg]
+		furlHash := gitToFurl[sha]
+		if err := upsertLocalTagRef(ctx, r.Local, tg, furlHash, tipManifest(sha), now, by); err != nil {
 			return nil, fmt.Errorf("gitbridge: write tag %q: %w", tg, err)
 		}
 		rep.Tags[tg] = furlHash
@@ -619,8 +699,8 @@ func stageBlobBytes(ctx context.Context, pw *chunk.PackWriter, known map[string]
 	}, nil
 }
 
-func upsertLocalBranchRef(ctx context.Context, st store.Store, branch, snap string, now time.Time, by string) error {
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
+func upsertLocalBranchRef(ctx context.Context, st store.Store, branch, snap, manifestHash string, now time.Time, by string) error {
+	ref := manifest.Ref{Snapshot: snap, Manifest: manifestHash, UpdatedAt: now, UpdatedBy: by}
 	_, etag, err := manifest.ReadRef(ctx, st, branch)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
@@ -629,8 +709,8 @@ func upsertLocalBranchRef(ctx context.Context, st store.Store, branch, snap stri
 	return err
 }
 
-func upsertLocalTagRef(ctx context.Context, st store.Store, tag, snap string, now time.Time, by string) error {
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
+func upsertLocalTagRef(ctx context.Context, st store.Store, tag, snap, manifestHash string, now time.Time, by string) error {
+	ref := manifest.Ref{Snapshot: snap, Manifest: manifestHash, UpdatedAt: now, UpdatedBy: by}
 	_, etag, err := manifest.ReadTag(ctx, st, tag)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err

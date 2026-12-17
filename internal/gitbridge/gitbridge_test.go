@@ -16,7 +16,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/repo"
 	"github.com/lobsterco/furl/pkg/view"
 	"golang.org/x/crypto/ssh"
@@ -335,6 +337,149 @@ func TestGitIncrementalImportMatchesFreshImport(t *testing.T) {
 	if err != nil || verified != 4 {
 		t.Fatalf("VerifyRoundTrip after incremental import = %d err=%v", verified, err)
 	}
+}
+
+func hasProllySplitBoundary(path string) bool {
+	h := chunk.HashBytes([]byte(path))
+	v := uint16(h[0]) | uint16(h[1])<<8
+	return v&2047 == 0
+}
+
+func TestIncrementalGitImportWritesAcceleratorsWhenLeavesOnlyInRemote(t *testing.T) {
+	ctx := context.Background()
+	srcGit := t.TempDir()
+	gitExec(t, srcGit, nil, "init", "-b", "main")
+
+	// Pick a path that forces a Prolly leaf split and sorts before the filler
+	// files so the initial manifest is genuinely multi-leaf.
+	boundary := ""
+	for i := 0; i < 100000; i++ {
+		p := fmt.Sprintf("a-%06d.txt", i)
+		if hasProllySplitBoundary(p) {
+			boundary = p
+			break
+		}
+	}
+	if boundary == "" {
+		t.Fatal("could not find a Prolly split boundary path")
+	}
+	totalFiles := manifest.InlineMaxEntries + 2
+	for i := 0; i < totalFiles; i++ {
+		p := fmt.Sprintf("z%06d.txt", i)
+		writeTestFile(t, srcGit, p, []byte(fmt.Sprintf("filler file %d\n", i)), 0o644)
+	}
+	writeTestFile(t, srcGit, boundary, []byte("boundary file\n"), 0o644)
+	gitExec(t, srcGit, nil, "add", "-A")
+	gitExec(t, srcGit, []string{
+		"GIT_AUTHOR_DATE=1700010000 +0000",
+		"GIT_COMMITTER_DATE=1700010000 +0000",
+	}, "commit", "-m", "g0")
+	g0 := gitExec(t, srcGit, nil, "rev-parse", "HEAD")
+
+	remoteURI := "file://" + filepath.Join(t.TempDir(), "remote")
+	aliceDir := t.TempDir()
+	alice, err := repo.Init(aliceDir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+	if _, err := Import(ctx, alice, ImportOptions{GitDir: srcGit, SkipSubmodules: true}); err != nil {
+		t.Fatalf("initial Import: %v", err)
+	}
+
+	ref, _, err := manifest.ReadRef(ctx, alice.Content, "main")
+	if err != nil {
+		t.Fatalf("alice ReadRef: %v", err)
+	}
+	snap, err := manifest.ReadSnapshotSealed(ctx, alice.Content, ref.Snapshot, alice.Cipher)
+	if err != nil {
+		t.Fatalf("alice ReadSnapshot: %v", err)
+	}
+	root, err := manifest.LoadSealed(ctx, alice.Content, snap.Manifest, alice.Cipher)
+	if err != nil {
+		t.Fatalf("alice LoadSealed root: %v", err)
+	}
+	if len(root.Pages) < 2 {
+		t.Fatalf("g0 manifest has %d leaf page(s), want multi-leaf (>= 2)", len(root.Pages))
+	}
+
+	// Change one file in every leaf so g1's manifest shares no leaf with g0.
+	for i, p := range root.Pages {
+		writeTestFile(t, srcGit, p.FirstPath, []byte(fmt.Sprintf("changed in g1 page %d\n", i)), 0o644)
+	}
+	gitExec(t, srcGit, nil, "add", "-A")
+	gitExec(t, srcGit, []string{
+		"GIT_AUTHOR_DATE=1700010100 +0000",
+		"GIT_COMMITTER_DATE=1700010100 +0000",
+	}, "commit", "-m", "g1")
+	if _, err := Import(ctx, alice, ImportOptions{GitDir: srcGit, Incremental: true, SkipSubmodules: true}); err != nil {
+		t.Fatalf("alice g1 incremental Import: %v", err)
+	}
+	if err := alice.Push(ctx); err != nil {
+		t.Fatalf("alice Push: %v", err)
+	}
+
+	// Clone main at g1: g0's manifest root/leaves remain only in r.Remote.
+	bobDir := t.TempDir()
+	bob, err := repo.Clone(ctx, remoteURI, bobDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.Close()
+
+	// Source Git now has a branch still pointing at g0 plus a new g2 commit.
+	gitExec(t, srcGit, nil, "branch", "legacy", g0)
+	writeTestFile(t, srcGit, "new.txt", []byte("brand new commit g2\n"), 0o644)
+	gitExec(t, srcGit, nil, "add", "new.txt")
+	gitExec(t, srcGit, []string{
+		"GIT_AUTHOR_DATE=1700010200 +0000",
+		"GIT_COMMITTER_DATE=1700010200 +0000",
+	}, "commit", "-m", "g2")
+
+	rep, err := Import(ctx, bob, ImportOptions{GitDir: srcGit, Incremental: true, SkipSubmodules: true})
+	if err != nil {
+		t.Fatalf("incremental Import on cloned repo: %v", err)
+	}
+	if rep.CommitsSkipped != 2 || rep.CommitsImported != 1 {
+		t.Fatalf("expected skipped=2 imported=1, got %+v", rep)
+	}
+
+	verifyAccelerators := func(branch string) {
+		t.Helper()
+		bref, _, rerr := manifest.ReadRef(ctx, bob.Local, branch)
+		if rerr != nil {
+			t.Fatalf("ReadRef(%s): %v", branch, rerr)
+		}
+		bsnap, serr := manifest.ReadSnapshotSealed(ctx, bob.Content, bref.Snapshot, bob.Cipher)
+		if serr != nil {
+			t.Fatalf("ReadSnapshot(%s): %v", branch, serr)
+		}
+		broot, lerr := manifest.LoadSealed(ctx, bob.Content, bsnap.Manifest, bob.Cipher)
+		if lerr != nil {
+			t.Fatalf("LoadSealed root(%s): %v", branch, lerr)
+		}
+		if len(broot.Pages) < 2 {
+			t.Fatalf("%s manifest has %d leaf page(s), want multi-leaf", branch, len(broot.Pages))
+		}
+		dirs, derr := manifest.ReadDirIndexSealed(ctx, bob.Local, bsnap.Manifest, bob.Cipher)
+		if derr != nil {
+			t.Fatalf("%s dirs/ sidecar: %v", branch, derr)
+		}
+		if dirs.ManifestHash != bsnap.Manifest {
+			t.Fatalf("%s dirs/ manifest hash = %q, want %q", branch, dirs.ManifestHash, bsnap.Manifest)
+		}
+		for _, page := range broot.Pages {
+			locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, bob.Local, page.Hash, bob.Cipher)
+			if lerr != nil {
+				t.Fatalf("%s locs/ sidecar for leaf %s: %v", branch, page.Hash[:8], lerr)
+			}
+			if len(locs) == 0 {
+				t.Fatalf("%s locs/ sidecar for leaf %s is empty", branch, page.Hash[:8])
+			}
+		}
+	}
+	verifyAccelerators("main")
+	verifyAccelerators("legacy")
 }
 
 // TestGitImportResolveLFSPointers verifies `--resolve-lfs` dereferences Git LFS
