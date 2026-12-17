@@ -731,11 +731,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub ci setup": {
-		Synopsis: "furl hub ci setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--runner LABEL] [--command CMD] [--view NAME] [--branch GLOB] [--github-token PAT | --use-gh-token] [--hub-token TOK] [--create-repo] [--dry-run] [--no-test] [--json]",
-		Summary:  "Configure a GitHub Actions / Blacksmith CI workflow, store the FURL_HUB_TOKEN secret via stdin, register a github_actions integration on Hub, and fire a test repository_dispatch. Orchestrates the gh CLI automatically and never puts tokens in process argv.",
+		Synopsis: "furl hub ci setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--runner LABEL] [--command CMD] [--view NAME] [--branch GLOB] [--github-token PAT | --use-gh-token] [--hub-token TOK] [--create-repo] [--pr | --write-local] [--dry-run] [--no-test] [--json]",
+		Summary:  "Configure a GitHub Actions / Blacksmith CI workflow, store the FURL_HUB_TOKEN secret via stdin, register a github_actions integration on Hub, and fire a test repository_dispatch. Automatically opens a PR on protected default branches (or pass --pr / --write-local).",
 		Examples: []string{
 			"furl hub ci setup --github owner/furl-ci --runner blacksmith-4vcpu-ubuntu-2404",
 			"furl hub ci setup --github owner/furl-ci --use-gh-token --create-repo",
+			"furl hub ci setup --github owner/furl-ci --pr",
 			"furl hub ci setup --github owner/furl-ci --dry-run",
 		},
 	},
@@ -748,11 +749,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub mirror setup": {
-		Synopsis: "furl hub mirror setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--branch NAME] [--runner LABEL] [--hub-token TOK] [--dry-run] [--json]",
-		Summary:  "Configure a GitHub Actions workflow that checks out the GitHub repo, installs furl, imports Git history incrementally, and pushes to a furl Hub repository. Stores FURL_HUB_TOKEN via stdin using the gh CLI.",
+		Synopsis: "furl hub mirror setup --github <owner/repo> [--repo <owner/repo>] [--hub URL] [--branch NAME] [--runner LABEL] [--hub-token TOK] [--pr | --write-local] [--dry-run] [--json]",
+		Summary:  "Configure a GitHub Actions workflow that checks out the GitHub repo, installs furl, imports Git history incrementally, and pushes to a furl Hub repository. Stores FURL_HUB_TOKEN via stdin using the gh CLI and automatically opens a PR on protected default branches.",
 		Examples: []string{
 			"furl hub mirror setup --github owner/repo",
 			"furl hub mirror setup --github owner/repo --branch main --runner ubuntu-latest",
+			"furl hub mirror setup --github owner/repo --pr",
 			"furl hub mirror setup --github owner/repo --dry-run",
 		},
 	},
