@@ -594,4 +594,29 @@ func TestBuildIncrementalMatchesFullAndReusesLeaves(t *testing.T) {
 	if bSealedFromPlain.RootHash != bSealedFresh.RootHash {
 		t.Fatalf("mismatched prev cipher produced wrong RootHash: got %s want %s", bSealedFromPlain.RootHash, bSealedFresh.RootHash)
 	}
+
+	// PersistAllSealedKnown must refuse mismatched cipher on multi-leaf Built,
+	// and fall back to keyed WriteSealed on inline Built.
+	stMismatch, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PersistAllSealedKnown(ctx, stMismatch, bPlain, cipher, nil); err == nil {
+		t.Fatal("expected PersistAllSealedKnown to reject multi-leaf cipher mismatch")
+	}
+	bInlinePlain, err := Build(mkEntries(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedHash, err := PersistAllSealed(ctx, stMismatch, bInlinePlain, cipher)
+	if err != nil {
+		t.Fatalf("PersistAllSealed inline with mismatched Built cipher: %v", err)
+	}
+	wantSealed, err := BuildWithCipher(mkEntries(5), cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealedHash != wantSealed.RootHash {
+		t.Fatalf("inline PersistAllSealed hash=%s, want keyed %s", sealedHash, wantSealed.RootHash)
+	}
 }

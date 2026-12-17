@@ -91,6 +91,8 @@ func (p *ttyProgress) update(ev repo.ProgressEvent) {
 	if s == nil {
 		s = &progressSeries{}
 		p.series[ev.Label] = s
+	} else if !ev.Done && s.done {
+		*s = progressSeries{}
 	}
 	if ev.TotalItems > s.totalItems {
 		s.totalItems = ev.TotalItems
@@ -142,6 +144,7 @@ func (p *ttyProgress) update(ev repo.ProgressEvent) {
 		} else if p.visible {
 			// Emit one clean completion line in CI logs only if we already printed heartbeats.
 			p.emitNonTTYLine(now, singleLbl, doneItems, totalItems, doneBytes, totalBytes)
+			p.visible = false
 		}
 		return
 	}

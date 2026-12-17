@@ -276,7 +276,9 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 		if prevLeaf, ok := prevByFirst[pageEntries[0].Path]; ok && entriesEqual(pageEntries, prevLeaf.Manifest.Entries) {
 			hash = prevLeaf.Hash
 			plain = prevLeaf.plain
-			leaf = prevLeaf.Manifest
+			// Bind the leaf to the current commit's sorted slice so prior
+			// commits' backing arrays become immediately GC-eligible.
+			leaf = Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
 		} else {
 			leaf = Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
 			var err error
@@ -451,8 +453,12 @@ func PersistAllSealed(ctx context.Context, st store.Store, b *Built, cipher *fur
 // present in written (when non-nil) and recording each newly persisted hash in
 // written. Uses pre-encoded bytes from Build* to avoid double JSON encoding.
 func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher *furlcrypto.Cipher, written map[string]struct{}) (string, error) {
+	cipherMatches := b.cipher == cipher
+	if !cipherMatches && len(b.Leaves) > 0 {
+		return "", fmt.Errorf("manifest: Built cipher does not match PersistAllSealedKnown cipher for multi-leaf manifest")
+	}
 	for _, l := range b.Leaves {
-		if written != nil && l.Hash != "" {
+		if cipherMatches && written != nil && l.Hash != "" {
 			if _, ok := written[l.Hash]; ok {
 				continue
 			}
@@ -461,7 +467,7 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 			hash string
 			err  error
 		)
-		if len(l.plain) > 0 && l.Hash != "" {
+		if cipherMatches && len(l.plain) > 0 && l.Hash != "" {
 			hash, err = writeEncodedSealed(ctx, st, l.plain, l.Hash, cipher)
 		} else {
 			hash, err = WriteSealed(ctx, st, l.Manifest, cipher)
@@ -473,7 +479,7 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 			written[hash] = struct{}{}
 		}
 	}
-	if written != nil && b.RootHash != "" {
+	if cipherMatches && written != nil && b.RootHash != "" {
 		if _, ok := written[b.RootHash]; ok {
 			return b.RootHash, nil
 		}
@@ -482,7 +488,7 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 		rootHash string
 		err      error
 	)
-	if len(b.rootPlain) > 0 && b.RootHash != "" {
+	if cipherMatches && len(b.rootPlain) > 0 && b.RootHash != "" {
 		rootHash, err = writeEncodedSealed(ctx, st, b.rootPlain, b.RootHash, cipher)
 	} else {
 		rootHash, err = WriteSealed(ctx, st, b.Root, cipher)

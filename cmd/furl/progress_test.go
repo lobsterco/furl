@@ -73,6 +73,16 @@ func TestTransferProgressAggregatesConcurrentPrefixesTTYAndNonTTY(t *testing.T) 
 		if !strings.Contains(out, "pushing manifests: 50%") || !strings.Contains(out, "pushing manifests: 100%") {
 			t.Fatalf("expected non-TTY heartbeat and completion lines, got %q", out)
 		}
+
+		// Reusing the same (phase, label) for a second transfer (e.g. secondary packs)
+		// must reset s.done and p.visible instead of spamming 100% completion lines.
+		buf.Reset()
+		p.nonTTYInterval = time.Hour
+		p.update(repo.ProgressEvent{Phase: "push", Label: "manifests", DoneItems: 1, TotalItems: 10, DoneBytes: 10 << 10, TotalBytes: 100 << 10})
+		p.update(repo.ProgressEvent{Phase: "push", Label: "manifests", DoneItems: 10, TotalItems: 10, DoneBytes: 100 << 10, TotalBytes: 100 << 10, Done: true})
+		if buf.Len() != 0 {
+			t.Fatalf("second fast non-TTY transfer on same label emitted unexpected output: %q", buf.String())
+		}
 	})
 }
 
