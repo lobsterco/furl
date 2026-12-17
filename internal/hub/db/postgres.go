@@ -1615,6 +1615,7 @@ func (s *Store) UpsertBranchRule(ctx context.Context, rule BranchRule) (*BranchR
 	}
 	rule.ID = row.ID
 	rule.CreatedAt = row.CreatedAt
+	rule.RequiredChecks = requiredChecks
 	return &rule, nil
 }
 

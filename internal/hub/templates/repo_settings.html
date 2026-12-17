@@ -535,6 +535,7 @@
   var mode = 'all'; // 'all' or 'selected'
   var checkedMap = {};
   var customItems = []; // [{ name, checked }]
+  var explicitKnownPositives = {}; // known checks explicitly preserved alongside "*" in 'all' mode
 
   function resetCheckedForMode(nextMode) {
     checkedMap = {};
@@ -606,28 +607,48 @@
     var out = [];
     if (mode === 'all') {
       var excluded = [];
-      var explicitCustom = [];
+      var explicitPositives = [];
       for (var i = 0; i < knownChecks.length; i++) {
         var k = knownChecks[i];
         if (!checkedMap[k]) excluded.push('!' + k);
+        else if (explicitKnownPositives[k]) explicitPositives.push(k);
       }
       for (var j = 0; j < customItems.length; j++) {
         var it = customItems[j];
-        if (it.checked) explicitCustom.push(it.name);
+        if (it.checked) explicitPositives.push(it.name);
         else excluded.push('!' + it.name);
       }
-      if (explicitCustom.length > 0) {
+      if (explicitPositives.length > 0) {
         out.push('*');
-        out = out.concat(excluded, explicitCustom);
+        out = out.concat(excluded, explicitPositives);
       } else {
         out = excluded;
       }
     } else {
-      for (var a = 0; a < knownChecks.length; a++) {
-        if (checkedMap[knownChecks[a]]) out.push(knownChecks[a]);
-      }
+      var selectedGlobs = [];
       for (var b = 0; b < customItems.length; b++) {
-        if (customItems[b].checked) out.push(customItems[b].name);
+        if (customItems[b].checked) {
+          out.push(customItems[b].name);
+          if (customItems[b].name.indexOf('*') !== -1) selectedGlobs.push(customItems[b].name);
+        }
+      }
+      for (var a = 0; a < knownChecks.length; a++) {
+        var kn = knownChecks[a];
+        var coveredByGlob = false;
+        for (var g = 0; g < selectedGlobs.length; g++) {
+          if (matchWildcard(selectedGlobs[g], kn)) {
+            coveredByGlob = true;
+            break;
+          }
+        }
+        if (coveredByGlob) {
+          if (!checkedMap[kn]) out.push('!' + kn);
+        } else if (checkedMap[kn]) {
+          out.push(kn);
+        }
+      }
+      for (var c = 0; c < customItems.length; c++) {
+        if (!customItems[c].checked) out.push('!' + customItems[c].name);
       }
     }
     return out.slice(0, 100);
@@ -643,7 +664,7 @@
         wantChecked = false;
         tok = tok.slice(1).trim();
       }
-      if (!tok) continue;
+      if (!tok || tok === '*') continue;
       if (tok.length > 200) tok = tok.slice(0, 200).trim();
       if (knownSet[tok]) {
         checkedMap[tok] = wantChecked;
@@ -659,6 +680,11 @@
       }
       if (!found && customItems.length < 100) {
         customItems.unshift({ name: tok, checked: wantChecked });
+      }
+      if (mode === 'selected' && wantChecked && tok.indexOf('*') !== -1) {
+        for (var k = 0; k < knownChecks.length; k++) {
+          if (matchWildcard(tok, knownChecks[k])) checkedMap[knownChecks[k]] = true;
+        }
       }
     }
     render();
@@ -936,6 +962,7 @@
     if (approvals) approvals.value = '0';
     mode = 'all';
     customItems = [];
+    explicitKnownPositives = {};
     resetCheckedForMode('all');
     syncPickerVisibility();
     render();
@@ -976,6 +1003,7 @@
         }
       }
       customItems = [];
+      explicitKnownPositives = {};
       if (positives.length === 0 || hasStar) {
         mode = 'all';
         resetCheckedForMode('all');
@@ -984,15 +1012,27 @@
           else customItems.push({ name: negatives[n], checked: false });
         }
         for (var p = 0; p < positives.length; p++) {
-          if (knownSet[positives[p]]) checkedMap[positives[p]] = true;
-          else customItems.push({ name: positives[p], checked: true });
+          if (knownSet[positives[p]]) {
+            checkedMap[positives[p]] = true;
+            if (hasStar) explicitKnownPositives[positives[p]] = true;
+          } else {
+            customItems.push({ name: positives[p], checked: true });
+          }
         }
       } else {
         mode = 'selected';
         resetCheckedForMode('selected');
         for (var q = 0; q < positives.length; q++) {
-          if (knownSet[positives[q]]) checkedMap[positives[q]] = true;
-          else customItems.push({ name: positives[q], checked: true });
+          if (knownSet[positives[q]]) {
+            checkedMap[positives[q]] = true;
+          } else {
+            customItems.push({ name: positives[q], checked: true });
+            if (positives[q].indexOf('*') !== -1) {
+              for (var k = 0; k < knownChecks.length; k++) {
+                if (matchWildcard(positives[q], knownChecks[k])) checkedMap[knownChecks[k]] = true;
+              }
+            }
+          }
         }
         for (var r = 0; r < negatives.length; r++) {
           if (knownSet[negatives[r]]) checkedMap[negatives[r]] = false;

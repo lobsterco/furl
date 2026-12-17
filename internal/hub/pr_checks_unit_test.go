@@ -310,4 +310,21 @@ func TestEvaluateCIGateRequiredNegatedAndMissingChecks(t *testing.T) {
 	}, nil); !res.Passing || res.State != "success" {
 		t.Fatalf("multi rule all passing = %+v, want success", res)
 	}
+
+	// 6. Fail closed whenever every positive pattern is shadowed by a negation
+	// (e.g. ["*", "!*"], ["ci/a", "!ci/*"], ["ci/unit", "!ci/unit"]).
+	for _, patterns := range [][]string{
+		{"*", "!*"},
+		{"*", "!*", "ci/deploy"},
+		{"ci/a", "!ci/*"},
+		{"ci/unit", "!ci/unit"},
+	} {
+		shadowed := []db.BranchRule{{Pattern: "main", RequireCI: true, RequiredChecks: patterns}}
+		if res := evaluateCIGate(shadowed, "main", nil, nil); res.Passing || res.State != "missing" {
+			t.Fatalf("shadowed positives %v with nil statuses = %+v, want fail-closed missing", patterns, res)
+		}
+		if res := evaluateCIGate(shadowed, "main", []db.CommitStatus{{Context: "ci/unit", State: "failure"}}, nil); res.Passing || res.State != "missing" {
+			t.Fatalf("shadowed positives %v with failing status = %+v, want fail-closed missing", patterns, res)
+		}
+	}
 }

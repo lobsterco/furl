@@ -838,11 +838,6 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
   border-style: dashed;
   background: var(--surface-alt);
 }
-.check-chip-count {
-  font-size: 10.5px;
-  color: var(--ink-muted);
-  font-weight: 600;
-}
 .check-chip-unseen {
   background: #FEF3C7;
   color: #78350F;
@@ -874,16 +869,6 @@ details.diff-file[open] > summary .chev { transform: rotate(90deg); }
 }
 .check-chip-remove:hover {
   opacity: 1;
-}
-.check-typo-hints {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: -2px 0 8px;
-}
-.check-typo-hint {
-  font-size: 11.5px;
-  color: var(--ink-muted);
 }
 .check-typo-suggestion {
   border: 1.5px dashed #D97706;

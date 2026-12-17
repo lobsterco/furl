@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -111,6 +112,18 @@ func TestRequiredCheckPatternsNegationAndUnseenTypoIndicator(t *testing.T) {
 	}
 	if pr, err := st.pg.GetPullRequestByNumber(ctx, rb.Repo.ID, 1); err != nil || pr.State != "open" {
 		t.Fatalf("PR after blocked merge = (%+v, %v), want open", pr, err)
+	}
+	// API merge must enforce the exact same required-check gate (409 Conflict).
+	apiReq, _ := http.NewRequest(http.MethodPost, st.ts.URL+"/api/v1/repos/taylor/check-rules/pulls/1/merge", nil)
+	apiReq.Header.Set("Authorization", "Bearer "+st.token)
+	apiResp, err := st.client.Do(apiReq)
+	if err != nil {
+		t.Fatalf("POST API merge: %v", err)
+	}
+	apiBodyBytes, _ := io.ReadAll(apiResp.Body)
+	_ = apiResp.Body.Close()
+	if apiResp.StatusCode != http.StatusConflict || !strings.Contains(string(apiBodyBytes), "ci/type-check-typo") {
+		t.Fatalf("POST API merge = (%d, %q), want 409 mentioning ci/type-check-typo", apiResp.StatusCode, string(apiBodyBytes))
 	}
 	prHTML := st.getHTML(t, "/taylor/check-rules/pull/1")
 	for _, want := range []string{

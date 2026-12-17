@@ -249,7 +249,6 @@ func New(cfg Config) (*Server, error) {
 		"isNegatedPattern": func(p string) bool {
 			return strings.HasPrefix(p, "!")
 		},
-		"joinStrings": strings.Join,
 		"commitMetaJSON": func(m map[string]string) string {
 			kvs := sortedCommitMeta(m)
 			if len(kvs) == 0 {

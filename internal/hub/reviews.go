@@ -335,10 +335,12 @@ func evaluateCIGate(rules []db.BranchRule, branch string, statuses []db.CommitSt
 				ruleState = maxCIGateState(ruleState, "missing")
 			}
 		} else {
+			activePositives := 0
 			for _, p := range positives {
 				if matchesAnyCheckPattern(negatives, p) {
 					continue
 				}
+				activePositives++
 				if strings.Contains(p, "*") {
 					matched := false
 					for _, st := range nonNegated {
@@ -361,6 +363,11 @@ func evaluateCIGate(rules []db.BranchRule, branch string, statuses []db.CommitSt
 					res.RequiredContexts[p] = true
 					ruleState = maxCIGateState(ruleState, "missing")
 				}
+			}
+			// Fail closed if every positive pattern was shadowed by a negation
+			// (e.g. ["*", "!*"] or ["ci/a", "!ci/*"]).
+			if activePositives == 0 {
+				ruleState = maxCIGateState(ruleState, "missing")
 			}
 		}
 
