@@ -1,5 +1,2 @@
 [tools]
 go = "1.27.3"
-terraform = "1.15.5"
-air = "1.67.5"
-mkcert = "1.4.4"
