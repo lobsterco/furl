@@ -56,9 +56,15 @@ func cmdHub(args []string) error {
 		return cmdHubCI(rest)
 	case "mirror":
 		return cmdHubMirror(rest)
+	case "linear":
+		return cmdHubLinear(rest)
+	case "slack":
+		return cmdHubSlack(rest)
+	case "webhook":
+		return cmdHubWebhook(rest)
 	default:
 		printCommandHelpTo(os.Stderr, "hub")
-		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, branch, key, token, status, diff, ci, or mirror)", sub)
+		return fmt.Errorf("unknown hub subcommand %q (expected login, logout, whoami, pr, repo, branch, key, token, status, diff, ci, mirror, linear, slack, or webhook)", sub)
 	}
 }
 
