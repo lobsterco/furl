@@ -17,6 +17,9 @@ func readTerminalPassword(f *os.File) (string, error) {
 }
 
 func readTerminalPasswordContext(ctx context.Context, f *os.File) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	type res struct {
 		line string
 		err  error

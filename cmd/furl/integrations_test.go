@@ -100,10 +100,10 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		t.Fatalf("cancelled ctx unexpectedly opened=%q secretCalled=%v", openedURL, secretCalled)
 	}
 
-	// 5. Ctrl-C (ctx cancellation) during the API key secret read (including --no-browser) aborts cleanly.
+	// 5. Ctrl-C (ctx cancellation) during the API key secret read waits for cleanup/restore before returning.
 	errOut.Reset()
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	cancel2()
+	restored := false
 	if _, err := promptLinearAPIKey(
 		ctx2,
 		strings.NewReader(""),
@@ -111,11 +111,34 @@ func TestPromptLinearAPIKeyBrowserJump(t *testing.T) {
 		true,
 		openFn,
 		func(rctx context.Context) (string, error) {
+			cancel2()
 			<-rctx.Done()
+			restored = true
 			return "", rctx.Err()
 		},
 	); err == nil {
 		t.Fatal("expected error when ctx cancelled during secret read")
+	}
+	if !restored {
+		t.Fatal("promptLinearAPIKey returned before readSecretFn finished cleanup/ECHO restore")
+	}
+
+	// 6. Unbuffered Enter read does not consume type-ahead bytes intended for readSecretFn.
+	errOut.Reset()
+	shared := strings.NewReader("\nlin_api_typeahead\n")
+	key, err = promptLinearAPIKey(
+		context.Background(),
+		shared,
+		&errOut,
+		false,
+		openFn,
+		func(context.Context) (string, error) {
+			rest, rerr := io.ReadAll(shared)
+			return string(rest), rerr
+		},
+	)
+	if err != nil || key != "lin_api_typeahead" {
+		t.Fatalf("typeahead = (%q, %v), want lin_api_typeahead", key, err)
 	}
 }
 

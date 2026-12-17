@@ -21,6 +21,9 @@ func readTerminalPassword(f *os.File) (string, error) {
 // readTerminalPasswordContext reads a line from a terminal with local echo
 // disabled and restores terminal echo immediately if ctx is cancelled.
 func readTerminalPasswordContext(ctx context.Context, f *os.File) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	fd := int(f.Fd())
 	old, err := unix.IoctlGetTermios(fd, unix.TCGETS)
 	if err != nil {

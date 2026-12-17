@@ -228,27 +228,19 @@ func promptLinearAPIKey(
 	} else {
 		fmt.Fprintf(errOut, "Create a Linear API key at %s\n", linearAPIKeysURL)
 	}
-	fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
-	type secretRes struct {
-		secret string
-		err    error
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	sch := make(chan secretRes, 1)
-	go func() {
-		s, err := readSecretFn(ctx)
-		sch <- secretRes{secret: s, err: err}
-	}()
-	var secret string
-	select {
-	case <-ctx.Done():
-		fmt.Fprintln(errOut)
-		return "", ctx.Err()
-	case sr := <-sch:
-		fmt.Fprintln(errOut)
-		if sr.err != nil {
-			return "", fmt.Errorf("linear setup cancelled: %w", sr.err)
+	fmt.Fprint(errOut, "Linear API key (lin_api_...): ")
+	// Call readSecretFn synchronously so terminal ECHO restoration inside
+	// readTerminalPasswordContext completes before promptLinearAPIKey returns.
+	secret, err := readSecretFn(ctx)
+	fmt.Fprintln(errOut)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		secret = sr.secret
+		return "", fmt.Errorf("linear setup cancelled: %w", err)
 	}
 	key := strings.TrimSpace(secret)
 	if key == "" {
