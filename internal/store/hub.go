@@ -111,8 +111,9 @@ func NewHub(uri, token string, client *http.Client) (*Hub, error) {
 	}
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConns = 128
-		tr.MaxIdleConnsPerHost = 64
+		tr.MaxIdleConns = 256
+		tr.MaxIdleConnsPerHost = 128
+		tr.ForceAttemptHTTP2 = true
 		client = &http.Client{
 			Timeout:   5 * time.Minute,
 			Transport: tr,

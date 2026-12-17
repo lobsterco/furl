@@ -129,41 +129,60 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 	if concurrency <= 0 {
 		concurrency = workspace.DefaultConcurrency
 	}
-	var (
-		srcInfos []store.ObjectInfo
-		dstInfos []store.ObjectInfo
-	)
-	listGroup, lctx := errgroup.WithContext(ctx)
-	listGroup.Go(func() error {
-		var err error
-		srcInfos, err = src.List(lctx, prefix)
-		return err
-	})
-	listGroup.Go(func() error {
-		var err error
-		dstInfos, err = dst.List(lctx, prefix)
-		return err
-	})
-	if err := listGroup.Wait(); err != nil {
+	srcInfos, err := src.List(ctx, prefix)
+	if err != nil {
 		return 0, nil, err
 	}
-
-	have := make(map[string]struct{}, len(dstInfos))
-	for _, info := range dstInfos {
-		have[info.Key] = struct{}{}
-	}
-
-	var missing []store.ObjectInfo
-	var totalBytes int64
+	var (
+		filteredSrc   []store.ObjectInfo
+		totalSrcBytes int64
+	)
 	for _, info := range srcInfos {
 		if !strings.HasPrefix(info.Key, prefix) {
 			continue
 		}
-		if _, exists := have[info.Key]; exists {
-			continue
+		filteredSrc = append(filteredSrc, info)
+		totalSrcBytes += info.Size
+	}
+
+	// Skip remote dst.List when src has nothing to upload (except indexes/,
+	// whose remote listing feeds best-effort remote index compaction) or when
+	// pushing a small batch of tiny immutable metadata objects (manifests/,
+	// snapshots/, keys/), where PutIfAbsent is idempotent and skips
+	// ErrAlreadyExists without paginating 100k+ remote keys.
+	const (
+		smallMetaDirectLimit = 64
+		smallMetaMaxBytes    = 1 << 20
+	)
+	isSmallMetaPrefix := prefix == "manifests/" || prefix == "snapshots/" || prefix == "keys/"
+	if len(filteredSrc) == 0 && prefix != "indexes/" {
+		return 0, nil, nil
+	}
+
+	var (
+		dstInfos   []store.ObjectInfo
+		missing    []store.ObjectInfo
+		totalBytes int64
+	)
+	if isSmallMetaPrefix && len(filteredSrc) <= smallMetaDirectLimit && totalSrcBytes <= smallMetaMaxBytes {
+		missing = filteredSrc
+		totalBytes = totalSrcBytes
+	} else {
+		dstInfos, err = dst.List(ctx, prefix)
+		if err != nil {
+			return 0, nil, err
 		}
-		missing = append(missing, info)
-		totalBytes += info.Size
+		have := make(map[string]struct{}, len(dstInfos))
+		for _, info := range dstInfos {
+			have[info.Key] = struct{}{}
+		}
+		for _, info := range filteredSrc {
+			if _, exists := have[info.Key]; exists {
+				continue
+			}
+			missing = append(missing, info)
+			totalBytes += info.Size
+		}
 	}
 	remoteInfos := append([]store.ObjectInfo(nil), dstInfos...)
 	if len(missing) == 0 {
