@@ -55,7 +55,14 @@
           {{autolinkText .PR.Title .Linear}} <span class="muted mono" style="font-weight:600;font-size:19px;">#{{.PR.Number}}</span>
         </h1>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+      <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;flex-wrap:wrap;">
+        {{if and .Compare .Compare.MetricDeltas}}
+          <button type="button" class="btn btn-sm pr-meta-toggle" data-toggle-target="pr-meta-drawer" aria-expanded="false" aria-controls="pr-meta-drawer" title="Inspect commit metadata (-k) diff">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+            <span>Metadata</span>
+            <span class="pr-meta-count mono">{{len .Compare.MetricDeltas}}</span>
+          </button>
+        {{end}}
         {{if .ActiveDiffSnap}}
           <button type="button" class="btn btn-sm" title="Copy snapshot-pinned permalink (shortcut: y)" onclick="copyPermalink(PR_PERMALINK_BASE, this)">Permalink</button>
         {{end}}
@@ -134,7 +141,7 @@
   {{end}}
 
   {{if and .Compare .Compare.MetricDeltas}}
-    <div class="pr-meta-strip">
+    <div id="pr-meta-drawer" class="pr-meta-strip" hidden>
       <span class="mono muted" style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.05em;">Metadata (<code>-k</code>)</span>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         {{range .Compare.MetricDeltas}}
@@ -153,6 +160,45 @@
         {{end}}
       </div>
     </div>
+  {{end}}
+
+  {{if .HeadStatuses}}
+    <details class="pr-checks-panel pr-checks-{{.CheckSummary.OverallState}}"{{if .CheckSummary.DefaultOpen}} open{{end}}>
+      <summary class="pr-checks-summary">
+        <span class="pr-checks-summary-left">
+          <span class="pr-check-icon pr-check-icon-{{.CheckSummary.OverallState}}" aria-hidden="true">
+            {{- if eq .CheckSummary.OverallState "success"}}✓{{else if eq .CheckSummary.OverallState "pending"}}●{{else}}✕{{end -}}
+          </span>
+          <strong class="pr-checks-title">{{.CheckSummary.Title}}</strong>
+          <span class="muted pr-checks-counts mono">{{.CheckSummary.Detail}}</span>
+        </span>
+        <span class="pr-checks-summary-right muted">
+          <span class="pr-checks-toggle-label">Checks</span>
+          <span class="pr-checks-chev" aria-hidden="true">▾</span>
+        </span>
+      </summary>
+      <div class="pr-checks-list">
+        {{range .HeadStatuses}}
+          {{$url := safeHTTPURL .TargetURL}}
+          <div class="pr-check-row">
+            <span class="pr-check-icon pr-check-icon-{{if eq .State "success"}}success{{else if eq .State "pending"}}pending{{else}}failure{{end}}" title="{{.State}}" aria-label="{{.State}}">
+              {{- if eq .State "success"}}✓{{else if eq .State "pending"}}●{{else}}✕{{end -}}
+            </span>
+            <div class="pr-check-main">
+              <span class="mono pr-check-context">{{.Context}}</span>
+              {{if .Description}}<span class="muted pr-check-desc">— {{.Description}}</span>{{end}}
+            </div>
+            <div class="pr-check-right">
+              <span class="muted pr-check-time" title="{{.UpdatedAt}}">{{timeAgo .UpdatedAt}}</span>
+              <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}" style="font-size:10.5px;padding:1px 7px;">{{.State}}</span>
+              {{if $url}}
+                <a href="{{$url}}" target="_blank" rel="noopener noreferrer" class="btn btn-sm pr-check-details">Details ↗</a>
+              {{end}}
+            </div>
+          </div>
+        {{end}}
+      </div>
+    </details>
   {{end}}
 
   <!-- Full-Width Merge, Reviews & Checks Footer -->
@@ -196,9 +242,6 @@
         {{end}}
       {{end}}
 
-      {{range .HeadStatuses}}
-        <span class="pill {{if eq .State "success"}}pill-teal{{else if eq .State "pending"}}pill-yellow{{else}}pill-coral{{end}}">{{.Context}}: {{.State}}</span>
-      {{end}}
       {{if .CIRequired}}
         {{if .CIPassing}}
           <span class="pill pill-teal">✓ CI passing</span>

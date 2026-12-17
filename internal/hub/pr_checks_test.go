@@ -1,0 +1,133 @@
+package hub_test
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/internal/hub/seed"
+)
+
+func TestPRChecksPanelAndCollapsibleMetadataDisclosure(t *testing.T) {
+	ctx := context.Background()
+	st := newStackedTestEnv(t)
+
+	rb, err := st.env.RecreateRepo(ctx, st.team.Owner, "checks-demo", "Demo repo for PR checks & metadata", "public")
+	if err != nil {
+		t.Fatalf("EnsureRepo: %v", err)
+	}
+	baseTree := seed.FileTree{}.SetString("README.md", "# Demo\n")
+	baseSnap, err := rb.Commit(ctx, "main", st.team.Owner, "initial import", nil, baseTree, seed.CommitOptions{
+		Meta: map[string]string{
+			"git_sha": "e003875e619e107446eb08fdee7519dde8227183",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Commit base: %v", err)
+	}
+	headTree := baseTree.Clone().SetString("README.md", "# Demo\n\nWith CI checks.\n")
+	headSnap, err := rb.Commit(ctx, "feat/ci-panel", st.team.Owner, "add checks panel", []string{baseSnap}, headTree, seed.CommitOptions{
+		Meta: map[string]string{
+			"lr": "3e-4",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Commit head: %v", err)
+	}
+	if _, err := rb.OpenPR(ctx, st.team.Owner, "Exercise multi-provider CI checks", "Testing GitHub Actions + Buildkite", "feat/ci-panel", "main", ""); err != nil {
+		t.Fatalf("OpenPR: %v", err)
+	}
+
+	// Record heterogeneous CI providers on PR head + base: GitHub Actions, Buildkite,
+	// and a hostile javascript: target_url that MUST NOT become a clickable link.
+	for _, cs := range []db.CommitStatus{
+		{
+			RepoID:       rb.Repo.ID,
+			SnapshotHash: headSnap,
+			Context:      "github-actions",
+			State:        "success",
+			Description:  "Blacksmith 4vcpu run passed",
+			TargetURL:    "https://github.com/lobsterco/furl/actions/runs/49931757975",
+		},
+		{
+			RepoID:       rb.Repo.ID,
+			SnapshotHash: headSnap,
+			Context:      "buildkite/deploy",
+			State:        "pending",
+			Description:  "Running staging smoke suite",
+			TargetURL:    "https://buildkite.com/lobsterco/furl/builds/108",
+		},
+		{
+			RepoID:       rb.Repo.ID,
+			SnapshotHash: headSnap,
+			Context:      "ci/unsafe-url",
+			State:        "failure",
+			Description:  "Lint check failed",
+			TargetURL:    "javascript:alert(1)",
+		},
+		{
+			RepoID:       rb.Repo.ID,
+			SnapshotHash: baseSnap,
+			Context:      "github-actions",
+			State:        "success",
+			Description:  "Main branch green",
+			TargetURL:    "https://github.com/lobsterco/furl/actions/runs/10001",
+		},
+	} {
+		if _, err := st.pg.UpsertCommitStatus(ctx, cs); err != nil {
+			t.Fatalf("UpsertCommitStatus(%s): %v", cs.Context, err)
+		}
+	}
+
+	// 1. PR detail page renders provider-agnostic Checks panel with clickable Details links,
+	// blocks javascript: URLs, and puts Metadata behind a collapsed toggle button preserving all keys.
+	resp, body := getBody(t, st.client, st.ts.URL+"/taylor/checks-demo/pull/1", st.cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET PR #1 = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`class="pr-checks-panel pr-checks-failure" open`,
+		`Some checks failed`,
+		`1 failing · 1 in progress · 1 passing`,
+		`github-actions`,
+		`Blacksmith 4vcpu run passed`,
+		`href="https://github.com/lobsterco/furl/actions/runs/49931757975"`,
+		`buildkite/deploy`,
+		`Running staging smoke suite`,
+		`href="https://buildkite.com/lobsterco/furl/builds/108"`,
+		`Details ↗`,
+		`ci/unsafe-url`,
+		`Lint check failed`,
+		`data-toggle-target="pr-meta-drawer"`,
+		`id="pr-meta-drawer" class="pr-meta-strip" hidden`,
+		`git_sha`,
+		`e003875e619e107446eb08fdee7519dde8227183`,
+		`<strong>lr</strong>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET PR #1 missing %q", want)
+		}
+	}
+	if strings.Contains(body, "javascript:alert") {
+		t.Fatal("GET PR #1 leaked unsafe javascript: target_url into HTML")
+	}
+
+	// 2. Repo page and Commits page turn valid TargetURL status pills into clickable links.
+	resp, repoBody := getBody(t, st.client, st.ts.URL+"/taylor/checks-demo", st.cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(repoBody, `href="https://github.com/lobsterco/furl/actions/runs/10001"`) || !strings.Contains(repoBody, `github-actions: success ↗`) {
+		t.Fatal("GET repo missing clickable commit status pill link")
+	}
+
+	resp, commitsBody := getBody(t, st.client, st.ts.URL+"/taylor/checks-demo/commits/main", st.cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET commits = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(commitsBody, `href="https://github.com/lobsterco/furl/actions/runs/10001"`) {
+		t.Fatal("GET commits missing clickable commit status pill link")
+	}
+}

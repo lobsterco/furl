@@ -465,6 +465,17 @@ function copyText(text, btn) {
         return;
       }
     }
+    var toggleBtn = e.target && e.target.closest ? e.target.closest('[data-toggle-target]') : null;
+    if (toggleBtn) {
+      var targetEl = document.getElementById(toggleBtn.getAttribute('data-toggle-target') || '');
+      if (targetEl) {
+        var willShow = targetEl.hidden;
+        targetEl.hidden = !willShow;
+        toggleBtn.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+        toggleBtn.classList.toggle('is-open', willShow);
+      }
+      return;
+    }
     var btn = e.target && e.target.closest ? e.target.closest('[data-copy]') : null;
     if (!btn) return;
     var text = btn.getAttribute('data-copy') || '';
