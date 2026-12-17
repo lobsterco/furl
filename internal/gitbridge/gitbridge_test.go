@@ -784,3 +784,151 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestGitImportBareSingleBranchAndTreeDiffEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	srcGit := t.TempDir()
+	gitExec(t, srcGit, nil, "init", "-b", "main")
+	gitExec(t, srcGit, nil, "config", "user.name", "Alice")
+	gitExec(t, srcGit, nil, "config", "user.email", "alice@example.com")
+
+	envAt := func(ts int) []string {
+		s := fmt.Sprintf("%d +0000", ts)
+		return []string{"GIT_AUTHOR_DATE=" + s, "GIT_COMMITTER_DATE=" + s}
+	}
+
+	// Commit 1: nested tree + regular file "swap" + script.sh (0644)
+	writeTestFile(t, srcGit, "a/b/c.txt", []byte("alpha\n"), 0o644)
+	writeTestFile(t, srcGit, "swap", []byte("i am a file\n"), 0o644)
+	writeTestFile(t, srcGit, "script.sh", []byte("#!/bin/sh\necho hi\n"), 0o644)
+	gitExec(t, srcGit, nil, "add", ".")
+	gitExec(t, srcGit, envAt(1700010000), "commit", "-m", "c1: initial")
+	gitExec(t, srcGit, nil, "tag", "v1.0.0")
+
+	// Unrelated branch `other` that should NOT be cloned by --single-branch --branch main.
+	gitExec(t, srcGit, nil, "checkout", "-b", "other")
+	writeTestFile(t, srcGit, "other-only.txt", []byte("only on other\n"), 0o644)
+	gitExec(t, srcGit, nil, "add", ".")
+	gitExec(t, srcGit, envAt(1700010050), "commit", "-m", "other branch commit")
+	gitExec(t, srcGit, nil, "tag", "other-tag")
+	gitExec(t, srcGit, nil, "checkout", "main")
+
+	// Commit 2: file -> directory swap ("swap" -> "swap/nested.txt"), mode flip 0644 -> 0755
+	if err := os.Remove(filepath.Join(srcGit, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, srcGit, "swap/nested.txt", []byte("now a dir\n"), 0o644)
+	if err := os.Chmod(filepath.Join(srcGit, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, srcGit, nil, "add", "-A")
+	gitExec(t, srcGit, envAt(1700010100), "commit", "-m", "c2: file->dir + chmod +x")
+
+	// Commit 3: empty commit (reuses exact tree OID via treeCache)
+	gitExec(t, srcGit, envAt(1700010200), "commit", "--allow-empty", "-m", "c3: empty tree reuse")
+
+	// Commit 4: directory -> symlink swap ("swap/nested.txt" -> symlink "swap")
+	if err := os.RemoveAll(filepath.Join(srcGit, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a/b/c.txt", filepath.Join(srcGit, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, srcGit, nil, "add", "-A")
+	gitExec(t, srcGit, envAt(1700010300), "commit", "-m", "c4: dir->symlink")
+
+	// Commit 5: symlink -> regular file + delete nested dir a/b
+	if err := os.Remove(filepath.Join(srcGit, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, srcGit, "swap", []byte("back to file\n"), 0o644)
+	if err := os.RemoveAll(filepath.Join(srcGit, "a")); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, srcGit, nil, "add", "-A")
+	gitExec(t, srcGit, envAt(1700010400), "commit", "-m", "c5: symlink->file + rm tree")
+	gitExec(t, srcGit, envAt(1700010400), "tag", "-a", "v2.0.0", "-m", "release 2")
+
+	// Clone using the exact single-branch bare command used in furl-mirror.yml
+	// (via file:// so Git exercises real transport tag-following instead of local
+	// hardlink copy-all-refs mode).
+	bareGit := filepath.Join(t.TempDir(), "mirror.git")
+	gitExec(t, "", nil, "clone", "--bare", "--single-branch", "--branch", "main", "file://"+srcGit, bareGit)
+
+	furlDir := t.TempDir()
+	remoteDir := t.TempDir()
+	r, err := repo.Init(furlDir, "file://"+remoteDir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var seenPhases []string
+	var lastCommitsDone int
+	rep, err := Import(ctx, r, ImportOptions{
+		GitDir:         bareGit,
+		Branches:       []string{"main"},
+		IncludeTags:    true,
+		Incremental:    true,
+		SkipSubmodules: true,
+		Materialize:    false,
+		Progress: func(p ImportProgress) {
+			if len(seenPhases) == 0 || seenPhases[len(seenPhases)-1] != p.Phase {
+				seenPhases = append(seenPhases, p.Phase)
+			}
+			if p.Phase == "commits" {
+				if p.Done < lastCommitsDone {
+					t.Errorf("non-monotonic commit progress: %d < %d", p.Done, lastCommitsDone)
+				}
+				lastCommitsDone = p.Done
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("bare Import: %v", err)
+	}
+	if rep.CommitsImported != 5 {
+		t.Fatalf("CommitsImported=%d, want 5", rep.CommitsImported)
+	}
+	if _, hasOther := rep.Branches["other"]; hasOther {
+		t.Fatalf("single-branch bare clone unexpectedly imported branch 'other': %+v", rep.Branches)
+	}
+	if _, ok := rep.Tags["v1.0.0"]; !ok {
+		t.Fatalf("missing reachable lightweight tag v1.0.0: %+v", rep.Tags)
+	}
+	if _, ok := rep.Tags["v2.0.0"]; !ok {
+		t.Fatalf("missing reachable annotated tag v2.0.0: %+v", rep.Tags)
+	}
+	if _, hasOtherTag := rep.Tags["other-tag"]; hasOtherTag {
+		t.Fatalf("unexpectedly imported unreachable tag other-tag: %+v", rep.Tags)
+	}
+	if strings.Join(seenPhases, ",") != "commits,packs,snapshots" {
+		t.Fatalf("progress phases = %v, want [commits packs snapshots]", seenPhases)
+	}
+
+	// Export back to Git and prove 100% cryptographic ^{tree} Merkle equality on every commit!
+	expGit := filepath.Join(t.TempDir(), "exported")
+	if _, err := Export(ctx, r, ExportOptions{OutDir: expGit, IncludeTags: true}); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	srcTrees := strings.Fields(gitExec(t, srcGit, nil, "rev-list", "--reverse", "--format=%T", "refs/heads/main"))
+	expTrees := strings.Fields(gitExec(t, expGit, nil, "rev-list", "--reverse", "--format=%T", "refs/heads/main"))
+	// rev-list --format=%T prints "commit <sha>\n<tree>\n", extract every 3rd token (tree OID).
+	extractTrees := func(toks []string) []string {
+		var out []string
+		for i := 0; i+2 < len(toks); i += 3 {
+			out = append(out, toks[i+2])
+		}
+		return out
+	}
+	wantTrees := extractTrees(srcTrees)
+	gotTrees := extractTrees(expTrees)
+	if len(wantTrees) != 5 || len(gotTrees) != 5 {
+		t.Fatalf("tree count mismatch: want=%d got=%d", len(wantTrees), len(gotTrees))
+	}
+	for i := range wantTrees {
+		if wantTrees[i] != gotTrees[i] {
+			t.Fatalf("commit %d tree mismatch after diffGitTrees round-trip: want %s got %s", i+1, wantTrees[i], gotTrees[i])
+		}
+	}
+}

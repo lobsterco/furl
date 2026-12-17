@@ -56,6 +56,14 @@ func cmdImportGit(args []string) error {
 	}
 	defer r.Close()
 
+	var impProg *importProgress
+	var progressFn func(gitbridge.ImportProgress)
+	if !*asJSON && os.Getenv("FURL_NO_PROGRESS") == "" {
+		impProg = newImportProgress(os.Stderr, isTerminal(os.Stderr))
+		progressFn = impProg.update
+		defer impProg.clear()
+	}
+
 	rep, err := gitbridge.Import(context.Background(), r, gitbridge.ImportOptions{
 		GitDir:         pos[0],
 		Branches:       branches,
@@ -64,7 +72,11 @@ func cmdImportGit(args []string) error {
 		ResolveLFS:     *resolveLFS,
 		SkipSubmodules: true,
 		Materialize:    !*noCheckout,
+		Progress:       progressFn,
 	})
+	if impProg != nil {
+		impProg.clear()
+	}
 	if err != nil {
 		return err
 	}

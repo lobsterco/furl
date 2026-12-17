@@ -76,13 +76,16 @@ type Manifest struct {
 type Leaf struct {
 	Hash     string
 	Manifest Manifest
+	plain    []byte
 }
 
 // Built is the result of building a manifest from entries.
 type Built struct {
-	Root     Manifest
-	RootHash string
-	Leaves   []Leaf
+	Root      Manifest
+	RootHash  string
+	Leaves    []Leaf
+	rootPlain []byte
+	cipher    *furlcrypto.Cipher
 }
 
 // ValidateEntryPath rejects repo-relative paths that would escape the
@@ -93,34 +96,49 @@ func ValidateEntryPath(p string) error {
 	if p == "" {
 		return fmt.Errorf("manifest: invalid entry path %q: empty path", p)
 	}
-	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+	if p[0] == '/' || p[len(p)-1] == '/' {
 		return fmt.Errorf("manifest: invalid entry path %q: leading or trailing slash", p)
 	}
-	if strings.ContainsRune(p, '\\') || strings.ContainsRune(p, 0) {
-		return fmt.Errorf("manifest: invalid entry path %q: forbidden character", p)
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' || p[i] == 0 {
+			return fmt.Errorf("manifest: invalid entry path %q: forbidden character", p)
+		}
 	}
-	segments := strings.Split(p, "/")
-	for _, seg := range segments {
+	segCount := 0
+	var first, second string
+	for start := 0; start < len(p); {
+		end := strings.IndexByte(p[start:], '/')
+		if end < 0 {
+			end = len(p)
+		} else {
+			end += start
+		}
+		seg := p[start:end]
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("manifest: invalid entry path %q: invalid path segment", p)
 		}
+		if segCount == 0 {
+			first = seg
+		} else if segCount == 1 {
+			second = seg
+		}
+		segCount++
+		start = end + 1
 	}
-	first := strings.ToLower(segments[0])
-	if first == ".git" {
+	if strings.EqualFold(first, ".git") {
 		return fmt.Errorf("manifest: invalid entry path %q: .git is reserved", p)
 	}
-	if first == ".furl" {
-		if len(segments) == 1 {
+	if strings.EqualFold(first, ".furl") {
+		if segCount == 1 {
 			return fmt.Errorf("manifest: invalid entry path %q: .furl is reserved", p)
 		}
-		rel := strings.Join(segments[1:], "/")
 		switch {
-		case len(segments) == 2 && (segments[1] == "diff.toml" || segments[1] == "allowed_signers"):
+		case segCount == 2 && (second == "diff.toml" || second == "allowed_signers"):
 			return nil
-		case len(segments) >= 3 && strings.EqualFold(segments[1], "views"):
+		case segCount >= 3 && strings.EqualFold(second, "views"):
 			return nil
 		default:
-			return fmt.Errorf("manifest: invalid entry path %q: .furl/%s is not tracked", p, rel)
+			return fmt.Errorf("manifest: invalid entry path %q: .furl/%s is not tracked", p, p[len(first)+1:])
 		}
 	}
 	return nil
@@ -189,9 +207,18 @@ func Build(entries []Entry) (*Built, error) {
 
 // BuildWithCipher builds a manifest whose hashes use cipher's keyed BLAKE3 when non-nil.
 func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error) {
+	return BuildIncrementalWithCipher(entries, nil, cipher)
+}
+
+// BuildIncrementalWithCipher builds a manifest identical to BuildWithCipher,
+// reusing leaf hashes (and skipping redundant JSON encoding + BLAKE3 hashing)
+// for any Prolly leaf page whose entries exactly match a leaf in prev.
+func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto.Cipher) (*Built, error) {
 	sorted := make([]Entry, len(entries))
 	copy(sorted, entries)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	if !entriesAlreadySorted(sorted) {
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	}
 
 	var totalBytes int64
 	for i, e := range sorted {
@@ -212,11 +239,22 @@ func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error)
 			TotalBytes: totalBytes,
 			Entries:    sorted,
 		}
-		hash, err := hashOf(root, cipher)
+		plain, hash, err := encodeAndHash(root, cipher)
 		if err != nil {
 			return nil, err
 		}
-		return &Built{Root: root, RootHash: hash}, nil
+		return &Built{Root: root, RootHash: hash, rootPlain: plain, cipher: cipher}, nil
+	}
+
+	// Index prev leaves by FirstPath for O(1) exact-match reuse on unchanged Prolly pages.
+	var prevByFirst map[string]Leaf
+	if prev != nil && prev.cipher == cipher && len(prev.Leaves) > 0 {
+		prevByFirst = make(map[string]Leaf, len(prev.Leaves))
+		for _, pl := range prev.Leaves {
+			if len(pl.Manifest.Entries) > 0 {
+				prevByFirst[pl.Manifest.Entries[0].Path] = pl
+			}
+		}
 	}
 
 	var leaves []Leaf
@@ -230,12 +268,26 @@ func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error)
 			continue
 		}
 		pageEntries := sorted[start : i+1]
-		leaf := Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
-		hash, err := hashOf(leaf, cipher)
-		if err != nil {
-			return nil, err
+		var (
+			hash  string
+			plain []byte
+			leaf  Manifest
+		)
+		if prevLeaf, ok := prevByFirst[pageEntries[0].Path]; ok && entriesEqual(pageEntries, prevLeaf.Manifest.Entries) {
+			hash = prevLeaf.Hash
+			plain = prevLeaf.plain
+			// Bind the leaf to the current commit's sorted slice so prior
+			// commits' backing arrays become immediately GC-eligible.
+			leaf = Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
+		} else {
+			leaf = Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
+			var err error
+			plain, hash, err = encodeAndHash(leaf, cipher)
+			if err != nil {
+				return nil, err
+			}
 		}
-		leaves = append(leaves, Leaf{Hash: hash, Manifest: leaf})
+		leaves = append(leaves, Leaf{Hash: hash, Manifest: leaf, plain: plain})
 		pages = append(pages, PageRef{
 			FirstPath:  pageEntries[0].Path,
 			LastPath:   pageEntries[len(pageEntries)-1].Path,
@@ -253,11 +305,51 @@ func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error)
 		TotalBytes: totalBytes,
 		Pages:      pages,
 	}
-	hash, err := hashOf(root, cipher)
+	rootPlain, hash, err := encodeAndHash(root, cipher)
 	if err != nil {
 		return nil, err
 	}
-	return &Built{Root: root, RootHash: hash, Leaves: leaves}, nil
+	return &Built{Root: root, RootHash: hash, Leaves: leaves, rootPlain: rootPlain, cipher: cipher}, nil
+}
+
+func entriesAlreadySorted(entries []Entry) bool {
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].Path >= entries[i].Path {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeAndHash(m Manifest, cipher *furlcrypto.Cipher) ([]byte, string, error) {
+	plain, err := Encode(m)
+	if err != nil {
+		return nil, "", err
+	}
+	return plain, chunk.Hex(cipher.ChunkID(plain)), nil
+}
+
+func entriesEqual(a, b []Entry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path ||
+			a[i].Kind != b[i].Kind ||
+			a[i].Mode != b[i].Mode ||
+			a[i].Size != b[i].Size ||
+			a[i].FileHash != b[i].FileHash ||
+			a[i].LinkTarget != b[i].LinkTarget ||
+			len(a[i].Chunks) != len(b[i].Chunks) {
+			return false
+		}
+		for j := range a[i].Chunks {
+			if a[i].Chunks[j] != b[i].Chunks[j] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func sumSizes(entries []Entry) int64 {
@@ -268,12 +360,26 @@ func sumSizes(entries []Entry) int64 {
 	return n
 }
 
+var zstdEncoderPool = sync.Pool{
+	New: func() any {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil
+		}
+		return enc
+	},
+}
+
 func compress(data []byte) ([]byte, error) {
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return nil, err
+	enc, _ := zstdEncoderPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		var err error
+		enc, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil, err
+		}
 	}
-	defer enc.Close()
+	defer zstdEncoderPool.Put(enc)
 	return enc.EncodeAll(data, nil), nil
 }
 
@@ -305,13 +411,7 @@ func Write(ctx context.Context, st store.Store, m Manifest) (string, error) {
 	return WriteSealed(ctx, st, m, nil)
 }
 
-// WriteSealed persists and optionally encrypts a manifest object.
-func WriteSealed(ctx context.Context, st store.Store, m Manifest, cipher *furlcrypto.Cipher) (string, error) {
-	plain, err := Encode(m)
-	if err != nil {
-		return "", err
-	}
-	hash := chunk.Hex(cipher.ChunkID(plain))
+func writeEncodedSealed(ctx context.Context, st store.Store, plain []byte, hash string, cipher *furlcrypto.Cipher) (string, error) {
 	blob, err := compress(plain)
 	if err != nil {
 		return "", err
@@ -329,19 +429,77 @@ func WriteSealed(ctx context.Context, st store.Store, m Manifest, cipher *furlcr
 	return hash, nil
 }
 
+// WriteSealed persists and optionally encrypts a manifest object.
+func WriteSealed(ctx context.Context, st store.Store, m Manifest, cipher *furlcrypto.Cipher) (string, error) {
+	plain, err := Encode(m)
+	if err != nil {
+		return "", err
+	}
+	hash := chunk.Hex(cipher.ChunkID(plain))
+	return writeEncodedSealed(ctx, st, plain, hash, cipher)
+}
+
 // PersistAll writes every leaf plus the root, returning the root hash.
 func PersistAll(ctx context.Context, st store.Store, b *Built) (string, error) {
-	return PersistAllSealed(ctx, st, b, nil)
+	return PersistAllSealedKnown(ctx, st, b, nil, nil)
 }
 
 // PersistAllSealed writes and optionally encrypts every leaf plus the root.
 func PersistAllSealed(ctx context.Context, st store.Store, b *Built, cipher *furlcrypto.Cipher) (string, error) {
+	return PersistAllSealedKnown(ctx, st, b, cipher, nil)
+}
+
+// PersistAllSealedKnown persists leaves and root, skipping any hash already
+// present in written (when non-nil) and recording each newly persisted hash in
+// written. Uses pre-encoded bytes from Build* to avoid double JSON encoding.
+func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher *furlcrypto.Cipher, written map[string]struct{}) (string, error) {
+	cipherMatches := b.cipher == cipher
+	if !cipherMatches && len(b.Leaves) > 0 {
+		return "", fmt.Errorf("manifest: Built cipher does not match PersistAllSealedKnown cipher for multi-leaf manifest")
+	}
 	for _, l := range b.Leaves {
-		if _, err := WriteSealed(ctx, st, l.Manifest, cipher); err != nil {
+		if cipherMatches && written != nil && l.Hash != "" {
+			if _, ok := written[l.Hash]; ok {
+				continue
+			}
+		}
+		var (
+			hash string
+			err  error
+		)
+		if cipherMatches && len(l.plain) > 0 && l.Hash != "" {
+			hash, err = writeEncodedSealed(ctx, st, l.plain, l.Hash, cipher)
+		} else {
+			hash, err = WriteSealed(ctx, st, l.Manifest, cipher)
+		}
+		if err != nil {
 			return "", err
 		}
+		if written != nil {
+			written[hash] = struct{}{}
+		}
 	}
-	return WriteSealed(ctx, st, b.Root, cipher)
+	if cipherMatches && written != nil && b.RootHash != "" {
+		if _, ok := written[b.RootHash]; ok {
+			return b.RootHash, nil
+		}
+	}
+	var (
+		rootHash string
+		err      error
+	)
+	if cipherMatches && len(b.rootPlain) > 0 && b.RootHash != "" {
+		rootHash, err = writeEncodedSealed(ctx, st, b.rootPlain, b.RootHash, cipher)
+	} else {
+		rootHash, err = WriteSealed(ctx, st, b.Root, cipher)
+	}
+	if err != nil {
+		return "", err
+	}
+	if written != nil {
+		written[rootHash] = struct{}{}
+	}
+	return rootHash, nil
 }
 
 // Load reads an unencrypted manifest by hash.

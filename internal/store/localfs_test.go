@@ -103,3 +103,32 @@ func TestLocalFSConcurrentCASAcrossInstances(t *testing.T) {
 		t.Fatalf("want exactly 1 winner and 15 losers, got %d/%d", wins, losers)
 	}
 }
+
+func TestLocalFSWithoutSyncPreservesSemantics(t *testing.T) {
+	ctx := context.Background()
+	lf, err := NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bulk := lf.WithoutSync()
+	if lf.noSync || !bulk.noSync {
+		t.Fatalf("WithoutSync mutated parent or failed to set noSync: parent=%v bulk=%v", lf.noSync, bulk.noSync)
+	}
+	if lf.mu != bulk.mu {
+		t.Fatal("WithoutSync must share the parent mutex")
+	}
+
+	etag, err := bulk.PutIfAbsent(ctx, "manifests/m1.zst", strings.NewReader("payload-1"))
+	if err != nil {
+		t.Fatalf("bulk.PutIfAbsent: %v", err)
+	}
+	if _, err := lf.PutIfAbsent(ctx, "manifests/m1.zst", strings.NewReader("payload-2")); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("parent PutIfAbsent after bulk = %v, want ErrAlreadyExists", err)
+	}
+	if _, err := bulk.CompareAndSwap(ctx, "manifests/m1.zst", "wrong", strings.NewReader("payload-3")); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("bulk CAS mismatch = %v, want ErrPreconditionFailed", err)
+	}
+	if _, err := bulk.CompareAndSwap(ctx, "manifests/m1.zst", etag, strings.NewReader("payload-3")); err != nil {
+		t.Fatalf("bulk CAS valid = %v", err)
+	}
+}

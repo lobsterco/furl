@@ -239,8 +239,15 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	uploadGroup, uploadCtx := errgroup.WithContext(ctx)
 	for i, prefix := range prefixes {
 		i, prefix := i, prefix
+		prefixConc := conc
+		// Tiny immutable metadata objects (manifests ~2KB, snapshots ~500B) are
+		// latency-bound rather than bandwidth-bound; scale concurrency higher
+		// than large 32 MiB pack uploads so initial monorepo pushes fly.
+		if (prefix == "manifests/" || prefix == "snapshots/") && prefixConc < 64 {
+			prefixConc = 64
+		}
 		uploadGroup.Go(func() error {
-			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, conc, "push")
+			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, prefixConc, "push")
 			if err != nil {
 				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 			}
