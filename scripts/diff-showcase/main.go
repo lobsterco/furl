@@ -28,8 +28,8 @@ import (
 	"github.com/parquet-go/parquet-go"
 	_ "modernc.org/sqlite"
 
-	"github.com/lobsterco/furl/internal/diff"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/diff"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func main() {

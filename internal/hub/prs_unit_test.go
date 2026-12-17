@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/pkg/manifest"
 )
 
 func TestFindPathCollisions(t *testing.T) {

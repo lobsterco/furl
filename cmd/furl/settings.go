@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
-	"github.com/lobsterco/furl/internal/repo"
 	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func resolveConfigTargetPath(global bool, repoRoot string) (string, string, error) {

@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
+	"github.com/lobsterco/furl/pkg/manifest"
 )
 
 // --- Public PR OpenGraph PNG Cards (/og/r/{owner}/{repo}/pull/{number}.png) ---

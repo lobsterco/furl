@@ -5,7 +5,7 @@
 //
 // Boundary contract (docs/07-hub-and-store-boundary.md): RepoBuilder writes
 // genuine furl packs, indexes, Prolly manifests, snapshots, and refs using
-// internal/chunk and internal/manifest so every seeded repository is 100%
+// pkg/chunk and pkg/manifest so every seeded repository is 100%
 // compatible with both Hub web features and `furl clone`/`furl pull`.
 package seed
 
@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 // DefaultDevPassword is the shared local dev password assigned to newly seeded

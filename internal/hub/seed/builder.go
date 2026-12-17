@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
 	"github.com/lobsterco/furl/internal/hub"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 // FileTree is an in-memory map of POSIX slash paths to raw file bytes.
@@ -226,7 +226,7 @@ func (e *Env) RecreateRepo(ctx context.Context, owner *db.User, name, descriptio
 		return nil, fmt.Errorf("substore %q: %w", rp.StoragePrefix, err)
 	}
 
-	// Write canonical format v1 config.json matching internal/repo/repo.go.
+	// Write canonical format v1 config.json matching pkg/repo/repo.go.
 	cfg := map[string]any{
 		"format_version": 1,
 		"hash":           "blake3",

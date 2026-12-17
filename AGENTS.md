@@ -7,9 +7,9 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
 1. **Follow [`ROADMAP.md`](ROADMAP.md) sequentially.** Do not jump ahead to later steps before the current step's acceptance tests pass.
 2. **Read the linked spec doc in `docs/` before writing any package.** Treat the exact byte layouts, JSON field names, SQLite DDL, and error sentinels in `docs/` as binding contracts—do not invent alternative formats or field names.
 3. **Keep packages decoupled:**
-   - `internal/store` has zero imports from other `internal/` packages.
-   - `internal/chunk`, `internal/manifest`, `internal/view`, and `internal/workspace` do not import `internal/repo` or `cmd/furl`.
-   - `internal/diff` talks only to materialized file paths, `internal/manifest`, and a minimal chunk/file fetcher interface.
+   - `pkg/store` has zero imports from other `internal/` packages.
+   - `pkg/chunk`, `pkg/manifest`, `pkg/view`, and `internal/workspace` do not import `pkg/repo` or `cmd/furl`.
+   - `pkg/diff` talks only to materialized file paths, `pkg/manifest`, and a minimal chunk/file fetcher interface.
 
 ## Go Toolchain & Dependency Rules
 
@@ -33,7 +33,7 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
 - **SQLite concurrency:** Always open `state.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
 - **No mutable hardlinks:** Use OS CoW reflinks (`clonefile` / `FICLONE`) with buffered copy fallback—never `os.Link` for writable checkout files.
 - **Sparse-snapshot safety:** Files absent on disk outside a checkout's materialized view are carried forward untouched from the parent manifest—never treated as deletions.
-- **Hub / Store / CLI boundary:** `internal/repo` talks only to `store.Store` (never a second Hub-only VCS protocol), `internal/store/hub.go` owns the presigned data-plane vs. ref control-plane split, and `internal/hub` MUST reuse `internal/manifest`, `internal/chunk`, and `internal/diff` instead of re-implementing VCS logic. See [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md).
+- **Hub / Store / CLI boundary:** `pkg/repo` talks only to `store.Store` (never a second Hub-only VCS protocol), `pkg/store/hub.go` owns the presigned data-plane vs. ref control-plane split, and `internal/hub` MUST reuse `pkg/manifest`, `pkg/chunk`, and `pkg/diff` instead of re-implementing VCS logic. See [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md).
 - **Zero secrets committed:** Never commit AWS credentials, bucket names with private data, or API keys.
 
 ## Required Checks

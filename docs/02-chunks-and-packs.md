@@ -1,6 +1,6 @@
-# 02 — Chunking, Packs, and Pack Indexes (`internal/chunk`)
+# 02 — Chunking, Packs, and Pack Indexes (`pkg/chunk`)
 
-`internal/chunk` splits files into content-addressed chunks, compresses them with zstd, bundles chunks into immutable `.pack` files, and maintains `.idx` files for O(1) chunk lookup and range-read extraction.
+`pkg/chunk` splits files into content-addressed chunks, compresses them with zstd, bundles chunks into immutable `.pack` files, and maintains `.idx` files for O(1) chunk lookup and range-read extraction.
 
 ---
 

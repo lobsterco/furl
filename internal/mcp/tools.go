@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lobsterco/furl/internal/diff"
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/diff"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 // Content is one MCP tool result content block.

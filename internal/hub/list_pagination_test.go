@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 type listObjectsPage struct {

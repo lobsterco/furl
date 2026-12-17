@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/store"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 const (

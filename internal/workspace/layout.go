@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lobsterco/furl/internal/view"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 // Sentinel errors.

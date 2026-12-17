@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
+	"github.com/lobsterco/furl/pkg/chunk"
 	_ "modernc.org/sqlite"
 )
 

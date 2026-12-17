@@ -4,7 +4,7 @@ import (
 	"html"
 	"html/template"
 
-	"github.com/lobsterco/furl/internal/diff"
+	"github.com/lobsterco/furl/pkg/diff"
 )
 
 const (

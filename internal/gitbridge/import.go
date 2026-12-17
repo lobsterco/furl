@@ -21,11 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lobsterco/furl/internal/chunk"
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
-	"github.com/lobsterco/furl/internal/manifest"
-	"github.com/lobsterco/furl/internal/repo"
-	"github.com/lobsterco/furl/internal/store"
+	"github.com/lobsterco/furl/pkg/chunk"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/repo"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 // ImportProgress describes live progress during `Import`.

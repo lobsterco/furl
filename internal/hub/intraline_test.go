@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/internal/diff"
 	"github.com/lobsterco/furl/internal/hub/db"
+	"github.com/lobsterco/furl/pkg/diff"
 )
 
 func TestInlineAnnotateOneToOne(t *testing.T) {

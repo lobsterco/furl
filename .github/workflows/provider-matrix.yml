@@ -4,11 +4,11 @@ on:
   push:
     branches: [main]
     paths:
-      - "internal/store/**"
-      - "internal/repo/**"
-      - "internal/chunk/**"
-      - "internal/manifest/**"
-      - "internal/crypto/**"
+      - "pkg/store/**"
+      - "pkg/repo/**"
+      - "pkg/chunk/**"
+      - "pkg/manifest/**"
+      - "pkg/crypto/**"
       - "scripts/test-provider.sh"
       - "scripts/test-all-providers.sh"
       - ".github/workflows/provider-matrix.yml"

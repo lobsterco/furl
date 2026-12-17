@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lobsterco/furl/internal/repo"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 // humanBytes formats byte sizes compactly for `furl ls` and `furl tree`.

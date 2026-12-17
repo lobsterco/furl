@@ -178,10 +178,10 @@ gofmt -l .
 
 # Run the exact same suite against a real cloud bucket (prefix-isolated, cleaned up on teardown)
 FURL_TEST_STORE_URI=r2://my-test-bucket R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
-  mise exec -- go test -race -count=1 ./internal/store/ ./internal/repo/
+  mise exec -- go test -race -count=1 ./pkg/store/ ./pkg/repo/
 
 FURL_TEST_STORE_URI=gs://my-test-bucket \
-  mise exec -- go test -race -count=1 ./internal/store/ ./internal/repo/
+  mise exec -- go test -race -count=1 ./pkg/store/ ./pkg/repo/
 ```
 
 ---

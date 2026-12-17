@@ -11,9 +11,9 @@ import (
 	"net/url"
 	"strings"
 
-	furlcrypto "github.com/lobsterco/furl/internal/crypto"
 	"github.com/lobsterco/furl/internal/hub/db"
-	"github.com/lobsterco/furl/internal/manifest"
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/manifest"
 	"golang.org/x/crypto/ssh"
 )
 
