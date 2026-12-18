@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // Snapshot is an immutable commit record.
@@ -222,23 +225,50 @@ func WriteRef(ctx context.Context, st store.Store, branch string, r Ref, expecte
 	return st.CompareAndSwap(ctx, refKey("branches", branch), expectedETag, bytes.NewReader(plain))
 }
 
-// ListBranches returns every branch ref in the store.
+// ListBranchNames returns the sorted names of every branch ref in the store
+// from a single List call, without fetching any ref bodies.
+func ListBranchNames(ctx context.Context, st store.Store) ([]string, error) {
+	infos, err := st.List(ctx, "refs/branches/")
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(infos))
+	for _, info := range infos {
+		names = append(names, info.Key[len("refs/branches/"):])
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// ListBranches returns every branch ref in the store, fetching ref bodies
+// concurrently from the object-store keys returned by a single List call.
 func ListBranches(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	infos, err := st.List(ctx, "refs/branches/")
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]Ref, len(infos))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
 	for _, info := range infos {
 		name := info.Key[len("refs/branches/"):]
-		ref, _, err := ReadRef(ctx, st, name)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
+		g.Go(func() error {
+			ref, _, err := ReadRef(gctx, st, name)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil
+				}
+				return err
 			}
-			return nil, err
-		}
-		out[name] = *ref
+			mu.Lock()
+			out[name] = *ref
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -276,23 +306,50 @@ func WriteTag(ctx context.Context, st store.Store, tag string, r Ref, expectedET
 	return st.CompareAndSwap(ctx, refKey("tags", tag), expectedETag, bytes.NewReader(plain))
 }
 
-// ListTags returns every tag ref in the store.
+// ListTagNames returns the sorted names of every tag ref in the store from a
+// single List call, without fetching any ref bodies.
+func ListTagNames(ctx context.Context, st store.Store) ([]string, error) {
+	infos, err := st.List(ctx, "refs/tags/")
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(infos))
+	for _, info := range infos {
+		names = append(names, info.Key[len("refs/tags/"):])
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// ListTags returns every tag ref in the store, fetching ref bodies
+// concurrently from the object-store keys returned by a single List call.
 func ListTags(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	infos, err := st.List(ctx, "refs/tags/")
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]Ref, len(infos))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
 	for _, info := range infos {
 		name := info.Key[len("refs/tags/"):]
-		ref, _, err := ReadTag(ctx, st, name)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
+		g.Go(func() error {
+			ref, _, err := ReadTag(gctx, st, name)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil
+				}
+				return err
 			}
-			return nil, err
-		}
-		out[name] = *ref
+			mu.Lock()
+			out[name] = *ref
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

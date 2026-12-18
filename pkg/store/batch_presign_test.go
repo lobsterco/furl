@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -93,6 +94,191 @@ func TestHubPrefetchPutURLsDegradesOnOldHubAndChunksBatches(t *testing.T) {
 	}
 	if signPutCalls.Load() != 0 {
 		t.Fatalf("sign-put calls = %d, want 0", signPutCalls.Load())
+	}
+}
+
+func TestHubPrefetchGetURLsAndGetRangeReuse(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	var (
+		signBatchCalls atomic.Int64
+		signGetCalls   atomic.Int64
+		failNextBlob   atomic.Bool
+		mu             sync.Mutex
+		lastBatchKeys  []string
+		lastBatchOp    string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/objects/sign-batch"):
+			signBatchCalls.Add(1)
+			var body struct {
+				Op   string   `json:"op"`
+				Keys []string `json:"keys"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "bad batch", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			lastBatchOp = body.Op
+			lastBatchKeys = append([]string(nil), body.Keys...)
+			mu.Unlock()
+			if body.Op != "get" {
+				http.Error(w, "wrong op", http.StatusBadRequest)
+				return
+			}
+			urls := make(map[string]PresignedRequest, len(body.Keys))
+			for _, key := range body.Keys {
+				urls[key] = PresignedRequest{URL: "/blob/" + key, Method: http.MethodGet}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"urls": urls})
+		case strings.HasSuffix(r.URL.Path, "/objects/sign-get"):
+			signGetCalls.Add(1)
+			var body struct {
+				Key string `json:"key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "bad sign-get", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(PresignedRequest{URL: "/blob/" + body.Key, Method: http.MethodGet})
+		case strings.HasPrefix(r.URL.Path, "/blob/"):
+			if failNextBlob.CompareAndSwap(true, false) {
+				http.Error(w, "expired", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("ETag", `"etag-a"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
+	if err != nil {
+		t.Fatalf("NewHub: %v", err)
+	}
+	const key = "packs/aaa.pack"
+	// Duplicate and ref keys are skipped before the batch request.
+	if err := h.PrefetchGetURLs(ctx, []string{key, key, "refs/branches/main"}); err != nil {
+		t.Fatalf("PrefetchGetURLs: %v", err)
+	}
+	if got := signBatchCalls.Load(); got != 1 {
+		t.Fatalf("sign-batch calls = %d, want 1", got)
+	}
+	mu.Lock()
+	op, batchKeys := lastBatchOp, append([]string(nil), lastBatchKeys...)
+	mu.Unlock()
+	if op != "get" {
+		t.Fatalf("batch op = %q, want get", op)
+	}
+	if len(batchKeys) != 1 || batchKeys[0] != key {
+		t.Fatalf("batch keys = %v, want [%s]", batchKeys, key)
+	}
+
+	rc, etag, err := h.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get after prefetch: %v", err)
+	}
+	gotBody, rerr := io.ReadAll(rc)
+	_ = rc.Close()
+	if rerr != nil {
+		t.Fatalf("read Get body: %v", rerr)
+	}
+	if string(gotBody) != string(payload) || etag != "etag-a" {
+		t.Fatalf("Get body/etag = %q/%q, want %q/etag-a", gotBody, etag, payload)
+	}
+	if got := signGetCalls.Load(); got != 0 {
+		t.Fatalf("sign-get calls after cached Get = %d, want 0", got)
+	}
+
+	for i := 0; i < 5; i++ {
+		off := int64(i)
+		length := int64(4)
+		rrc, gerr := h.GetRange(ctx, key, off, length)
+		if gerr != nil {
+			t.Fatalf("GetRange %d: %v", i, gerr)
+		}
+		data, rerr := io.ReadAll(rrc)
+		_ = rrc.Close()
+		if rerr != nil {
+			t.Fatalf("read GetRange %d: %v", i, rerr)
+		}
+		if string(data) != string(payload[off:off+length]) {
+			t.Fatalf("GetRange %d = %q, want %q", i, data, payload[off:off+length])
+		}
+	}
+	if got := signGetCalls.Load(); got != 0 {
+		t.Fatalf("sign-get calls after 5 cached GetRange calls = %d, want 0", got)
+	}
+
+	// A 403 on a cached presigned GET URL must evict, re-sign once, and retry.
+	failNextBlob.Store(true)
+	rc, _, err = h.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get after 403 on cached URL: %v", err)
+	}
+	gotBody, rerr = io.ReadAll(rc)
+	_ = rc.Close()
+	if rerr != nil {
+		t.Fatalf("read retried Get body: %v", rerr)
+	}
+	if string(gotBody) != string(payload) {
+		t.Fatalf("retried Get body = %q, want %q", gotBody, payload)
+	}
+	if got := signGetCalls.Load(); got != 1 {
+		t.Fatalf("sign-get calls after cached 403 retry = %d, want 1", got)
+	}
+
+	// Same 403 eviction + single re-sign retry path on GetRange.
+	failNextBlob.Store(true)
+	rr, err := h.GetRange(ctx, key, 6, 5)
+	if err != nil {
+		t.Fatalf("GetRange after 403 on cached URL: %v", err)
+	}
+	gotRange, rerr := io.ReadAll(rr)
+	_ = rr.Close()
+	if rerr != nil {
+		t.Fatalf("read retried GetRange body: %v", rerr)
+	}
+	if string(gotRange) != string(payload[6:11]) {
+		t.Fatalf("retried GetRange = %q, want %q", gotRange, payload[6:11])
+	}
+	if got := signGetCalls.Load(); got != 2 {
+		t.Fatalf("sign-get calls after GetRange 403 retry = %d, want 2", got)
+	}
+	if got := signBatchCalls.Load(); got != 1 {
+		t.Fatalf("sign-batch calls = %d, want still 1", got)
+	}
+}
+
+func TestHubPrefetchGetURLsDegradesOnOldHub(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(status)
+		}))
+		h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
+		if err != nil {
+			srv.Close()
+			t.Fatalf("NewHub: %v", err)
+		}
+		if err := h.PrefetchGetURLs(ctx, []string{"packs/a.pack"}); err != nil {
+			srv.Close()
+			t.Fatalf("status %d: expected nil degrade, got %v", status, err)
+		}
+		if calls.Load() != 1 {
+			srv.Close()
+			t.Fatalf("status %d: calls = %d, want 1", status, calls.Load())
+		}
+		srv.Close()
 	}
 }
 

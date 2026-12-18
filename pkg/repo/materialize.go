@@ -127,7 +127,23 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 	var ranges []sourcedRange
 	for src, srcLocs := range bySource {
 		st := r.storeForSource(ctx, src)
-		for _, rg := range chunk.Coalesce(srcLocs) {
+		coalesced := chunk.Coalesce(srcLocs)
+		if src != "local" {
+			if pf := store.AsGetPrefetcher(st); pf != nil && len(coalesced) > 0 {
+				seenPacks := make(map[string]struct{}, len(coalesced))
+				packKeys := make([]string, 0, len(coalesced))
+				for _, rg := range coalesced {
+					key := "packs/" + rg.PackHash + ".pack"
+					if _, ok := seenPacks[key]; ok {
+						continue
+					}
+					seenPacks[key] = struct{}{}
+					packKeys = append(packKeys, key)
+				}
+				_ = pf.PrefetchGetURLs(ctx, packKeys)
+			}
+		}
+		for _, rg := range coalesced {
 			ranges = append(ranges, sourcedRange{st: st, rg: rg})
 		}
 	}

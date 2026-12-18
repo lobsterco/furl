@@ -100,6 +100,16 @@ type bytesReadSeekCloser struct {
 
 func (bytesReadSeekCloser) Close() error { return nil }
 
+// Has reports whether key currently exists on local disk without reading its
+// contents.
+func (s *LocalFS) Has(key string) bool {
+	if err := ValidateKey(key); err != nil {
+		return false
+	}
+	info, err := os.Stat(s.path(key))
+	return err == nil && !info.IsDir()
+}
+
 func (s *LocalFS) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, "", err
