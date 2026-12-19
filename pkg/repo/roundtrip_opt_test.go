@@ -3,6 +3,7 @@ package repo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -746,5 +747,89 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 	all, err := r.Log(ctx, 0)
 	if err != nil || len(all) != commits {
 		t.Fatalf("Log(0) = %d entries err=%v, want %d", len(all), err, commits)
+	}
+}
+
+func TestBackfillRepairsCorruptLogChunk(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	hashes := makeSnapshotChain(t, r, 12)
+	tip := hashes[len(hashes)-1]
+	if err := manifest.WriteCommitLogChunkSealed(ctx, r.Local, &manifest.CommitLogChunk{Anchor: tip, Entries: []manifest.CommitLogEntry{{Hash: tip}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt it on disk.
+	if err := r.Local.Delete(ctx, manifest.CommitLogChunkKey(tip)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Local.PutIfAbsent(ctx, manifest.CommitLogChunkKey(tip), strings.NewReader("corrupt-log-chunk")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := r.Backfill(ctx, BackfillOptions{Objects: []string{"logs"}})
+	if err != nil {
+		t.Fatalf("Backfill repair logs: %v", err)
+	}
+	if len(rep.Errors) != 0 || rep.LogsWritten == 0 {
+		t.Fatalf("repair report = %+v", rep)
+	}
+	chunk, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, tip, nil)
+	if err != nil || len(chunk.Entries) != 12 {
+		t.Fatalf("repaired chunk = %+v err=%v", chunk, err)
+	}
+}
+
+func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "a.txt", []byte("live\n"))
+	snap := mustSnap(t, r, "c1")
+	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan := strings.Repeat("f", 64)
+	orphanKeys := []string{
+		manifest.DirIndexKey(orphan),
+		manifest.ChunkLocsKey(orphan),
+		manifest.AncestorsKey(orphan),
+		manifest.CommitLogChunkKey(orphan),
+	}
+	for _, k := range orphanKeys {
+		if _, err := r.Local.PutIfAbsent(ctx, k, strings.NewReader("orphan-sidecar")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ensure live sidecars exist and must be preserved.
+	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+		if _, perr := r.Local.PutIfAbsent(ctx, k, strings.NewReader("live-sidecar")); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+			t.Fatal(perr)
+		}
+	}
+	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatalf("Clean: %v", err)
+	}
+	if rep.DeletedObjects == 0 {
+		t.Fatal("expected clean to delete orphaned sidecars")
+	}
+	for _, k := range orphanKeys {
+		if _, _, gerr := r.Local.Get(ctx, k); !errors.Is(gerr, store.ErrNotFound) {
+			t.Fatalf("orphan sidecar %s not deleted: %v", k, gerr)
+		}
+	}
+	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+		if _, _, gerr := r.Local.Get(ctx, k); gerr != nil {
+			t.Fatalf("live sidecar %s was deleted: %v", k, gerr)
+		}
 	}
 }

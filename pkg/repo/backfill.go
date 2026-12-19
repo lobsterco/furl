@@ -511,13 +511,35 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 				seenAnchor[anchor] = true
 				key := manifest.CommitLogChunkKey(anchor)
 				if hasKey(existingLogs, key) {
-					rep.LogsPresent++
 					chunk, rerr := manifest.ReadCommitLogChunkSealed(ctx, target, anchor, r.Cipher)
-					if rerr != nil {
-						addErr("read log chunk %s: %v", anchor, rerr)
+					if rerr == nil {
+						rep.LogsPresent++
+						anchor = chunk.Next
+						continue
+					}
+					// Corrupt/incompatible derived sidecar: rebuild and replace it.
+					repaired, berr := BuildCommitLogChunk(ctx, target, anchor, r.Cipher)
+					if berr != nil {
+						addErr("repair log chunk %s (read error %v): %v", anchor, rerr, berr)
 						break
 					}
-					anchor = chunk.Next
+					if opts.DryRun {
+						rep.LogsWritten++
+						existingLogs[key] = struct{}{}
+						anchor = repaired.Next
+						continue
+					}
+					if derr := target.Delete(ctx, key); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+						addErr("delete corrupt log chunk %s: %v", anchor, derr)
+						break
+					}
+					if werr := manifest.WriteCommitLogChunkSealed(ctx, target, repaired, r.Cipher); werr != nil && !isAlreadyExists(werr) {
+						addErr("rewrite log chunk %s: %v", anchor, werr)
+						break
+					}
+					rep.LogsWritten++
+					existingLogs[key] = struct{}{}
+					anchor = repaired.Next
 					continue
 				}
 				chunk, berr := BuildCommitLogChunk(ctx, target, anchor, r.Cipher)

@@ -540,6 +540,7 @@ func gitTagNames(t *testing.T, dir string) []string {
 func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	ctx := context.Background()
 	srcGit, _ := makeLinearGitHistory(t, 4)
+	gitExec(t, srcGit, nil, "tag", "v1")
 	remoteDir := filepath.Join(t.TempDir(), "remote")
 	remoteURI := "file://" + remoteDir
 	r, err := repo.Init(t.TempDir(), remoteURI, "", false)
@@ -547,7 +548,7 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, err := Import(ctx, r, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, SkipSubmodules: true}); err != nil {
+	if _, err := Import(ctx, r, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, SkipSubmodules: true}); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
 	ref, _, err := manifest.ReadRef(ctx, r.Local, "main")
@@ -568,5 +569,12 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	remoteChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, ref.Snapshot, nil)
 	if err != nil || len(remoteChunk.Entries) != 4 {
 		t.Fatalf("remote log chunk after push = %+v err=%v", remoteChunk, err)
+	}
+	tagRef, _, err := manifest.ReadTag(ctx, r.Local, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Snapshot, nil); terr != nil || len(tagChunk.Entries) != 4 {
+		t.Fatalf("remote tag log chunk = %+v err=%v", tagChunk, terr)
 	}
 }
