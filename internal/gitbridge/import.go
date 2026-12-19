@@ -662,7 +662,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 
 	// 5d. Write compact commit-log window chunks for branch and newly-local
 	// tag tips so Hub can render commit history pages from one sidecar read.
-	// Remote-only pre-existing tag tips are left to `furl backfill --only logs`.
 	var logTipHashes []string
 	logTipSeen := map[string]bool{}
 	addLogTip := func(snapHash string) {
@@ -678,11 +677,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		addLogTip(gitToFurl[selectedTags[tg]])
 	}
 	for _, snapHash := range logTipHashes {
-		if rc, _, gerr := r.Local.Get(ctx, "snapshots/"+snapHash+".json"); gerr == nil {
-			_ = rc.Close()
-		} else {
-			continue
-		}
 		if err := repo.WriteCommitLogChunkForTip(ctx, r.Content, bulkLocal, snapHash, r.Cipher); err != nil {
 			return nil, fmt.Errorf("gitbridge: write log chunk for %s: %w", snapHash, err)
 		}

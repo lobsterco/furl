@@ -815,6 +815,19 @@ func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
 			t.Fatal(perr)
 		}
 	}
+	graceRep, err := r.Clean(ctx, CleanOptions{OlderThan: time.Hour})
+	if err != nil || graceRep.DeletedObjects != 0 || graceRep.SkippedGrace == 0 {
+		t.Fatalf("grace clean should skip fresh sidecars: %+v err=%v", graceRep, err)
+	}
+	dryRep, err := r.Clean(ctx, CleanOptions{OlderThan: 0, DryRun: true})
+	if err != nil || dryRep.DeletedObjects == 0 {
+		t.Fatalf("dry-run clean should report sidecars: %+v err=%v", dryRep, err)
+	}
+	for _, k := range orphanKeys {
+		if _, _, gerr := r.Local.Get(ctx, k); gerr != nil {
+			t.Fatalf("dry-run deleted orphan sidecar %s: %v", k, gerr)
+		}
+	}
 	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
 		t.Fatalf("Clean: %v", err)

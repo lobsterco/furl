@@ -11,6 +11,9 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
+// ErrUnsupportedCommitLogChunkVersion indicates a chunk written by a newer format version.
+var ErrUnsupportedCommitLogChunkVersion = errors.New("manifest: unsupported commit log chunk version")
+
 const (
 	// CommitLogChunkVersion is the current commit-log chunk sidecar format version.
 	CommitLogChunkVersion = 1
@@ -91,7 +94,7 @@ func ReadCommitLogChunkSealed(ctx context.Context, st store.Store, anchor string
 		return nil, fmt.Errorf("manifest: decode commit log %s: %w", anchor, err)
 	}
 	if chunk.Version != CommitLogChunkVersion {
-		return nil, fmt.Errorf("manifest: commit log %s unsupported version %d", anchor, chunk.Version)
+		return nil, fmt.Errorf("%w: %s version %d", ErrUnsupportedCommitLogChunkVersion, anchor, chunk.Version)
 	}
 	if chunk.Anchor != anchor {
 		return nil, fmt.Errorf("manifest: commit log %s anchor mismatch %q", anchor, chunk.Anchor)

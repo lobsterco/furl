@@ -540,7 +540,7 @@ func gitTagNames(t *testing.T, dir string) []string {
 func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	ctx := context.Background()
 	srcGit, _ := makeLinearGitHistory(t, 4)
-	gitExec(t, srcGit, nil, "tag", "v1")
+	gitExec(t, srcGit, nil, "tag", "v1", "HEAD~2")
 	remoteDir := filepath.Join(t.TempDir(), "remote")
 	remoteURI := "file://" + remoteDir
 	r, err := repo.Init(t.TempDir(), remoteURI, "", false)
@@ -574,7 +574,10 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Snapshot, nil); terr != nil || len(tagChunk.Entries) != 4 {
+	if tagRef.Snapshot == ref.Snapshot {
+		t.Fatal("tag fixture must point at a non-tip commit to exercise tag-tip log chunks")
+	}
+	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Snapshot, nil); terr != nil || len(tagChunk.Entries) != 2 {
 		t.Fatalf("remote tag log chunk = %+v err=%v", tagChunk, terr)
 	}
 }

@@ -517,6 +517,10 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 						anchor = chunk.Next
 						continue
 					}
+					if errors.Is(rerr, manifest.ErrUnsupportedCommitLogChunkVersion) {
+						addErr("read log chunk %s: %v (leaving newer format untouched)", anchor, rerr)
+						break
+					}
 					// Corrupt/incompatible derived sidecar: rebuild and replace it.
 					repaired, berr := BuildCommitLogChunk(ctx, target, anchor, r.Cipher)
 					if berr != nil {
