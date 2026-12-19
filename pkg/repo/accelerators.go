@@ -17,30 +17,42 @@ func (r *Repo) lookupChunk(hash string) (chunk.Location, bool) {
 	return loc, ok
 }
 
-// writeManifestAccelerators persists the immutable dirs/ and locs/ sidecars
-// for built using lookup to resolve each entry chunk's pack location.
-func writeManifestAccelerators(ctx context.Context, st store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
+// writeManifestAccelerators persists the immutable dirs/ and dual-write leaf
+// accelerator/locs sidecars for built using lookup to resolve chunk locations.
+func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
 	if built == nil {
 		return nil
 	}
+	if entries == nil && len(built.Root.Entries) > 0 {
+		entries = built.Root.Entries
+	}
 	idx := manifest.BuildDirIndex(built.RootHash, entries)
 	idx.SetReadmeLeafFromPages(built.Root.Pages)
-	if err := manifest.WriteDirIndexSealed(ctx, st, idx, cipher); err != nil {
+	if err := manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher); err != nil {
 		return err
 	}
-	if len(built.Leaves) == 0 {
-		if locs := manifest.BuildLeafChunkLocs(built.RootHash, entries, lookup); locs != nil {
-			if err := manifest.WriteLeafChunkLocsSealed(ctx, st, locs, cipher); err != nil {
-				return err
-			}
+	writeLeaf := func(hash string, entries []manifest.Entry) error {
+		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
+		if acc == nil {
+			return nil
 		}
-		return nil
+		if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
+			return err
+		}
+		locs := &manifest.LeafChunkLocs{
+			Version: manifest.ChunkLocsVersion,
+			Hash:    hash,
+			Packs:   acc.Packs,
+			Chunks:  acc.Chunks,
+		}
+		return manifest.WriteLeafChunkLocsSealed(ctx, writeSt, locs, cipher)
+	}
+	if len(built.Leaves) == 0 {
+		return writeLeaf(built.RootHash, built.Root.Entries)
 	}
 	for _, leaf := range built.Leaves {
-		if locs := manifest.BuildLeafChunkLocs(leaf.Hash, leaf.Manifest.Entries, lookup); locs != nil {
-			if err := manifest.WriteLeafChunkLocsSealed(ctx, st, locs, cipher); err != nil {
-				return err
-			}
+		if err := writeLeaf(leaf.Hash, leaf.Manifest.Entries); err != nil {
+			return err
 		}
 	}
 	return nil

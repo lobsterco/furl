@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
@@ -30,20 +31,29 @@ func mkEntries(n int) []Entry {
 
 type countingStore struct {
 	store.Store
+	mu   sync.Mutex
 	gets map[string]int
 }
 
 func (c *countingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	c.mu.Lock()
 	if c.gets == nil {
 		c.gets = map[string]int{}
 	}
 	c.gets[key]++
+	c.mu.Unlock()
 	return c.Store.Get(ctx, key)
 }
 
-func (c *countingStore) reset() { c.gets = map[string]int{} }
+func (c *countingStore) reset() {
+	c.mu.Lock()
+	c.gets = map[string]int{}
+	c.mu.Unlock()
+}
 
 func (c *countingStore) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	n := 0
 	for _, v := range c.gets {
 		n += v

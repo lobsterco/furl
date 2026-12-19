@@ -617,6 +617,58 @@ func FindEntrySealed(ctx context.Context, st store.Store, m *Manifest, filePath 
 	return nil, page.Hash, store.ErrNotFound
 }
 
+// FindEntryAcceleratedSealed locates a path and returns its leaf hash plus
+// any chunk-location map available from a v2 leaf accelerator (one GET),
+// falling back to separate leaf + locs sidecar reads on miss. Missing locs
+// sidecars are reported as nil (not an error) so callers can fall back to
+// indexes/.
+func FindEntryAcceleratedSealed(ctx context.Context, st store.Store, m *Manifest, rootHash, filePath string, cipher *furlcrypto.Cipher) (*Entry, string, map[string]chunk.Location, error) {
+	if len(m.Pages) == 0 {
+		i := sort.Search(len(m.Entries), func(i int) bool { return m.Entries[i].Path >= filePath })
+		if i >= len(m.Entries) || m.Entries[i].Path != filePath {
+			return nil, "", nil, store.ErrNotFound
+		}
+		e := m.Entries[i]
+		if acc, err := ReadLeafAcceleratorSealed(ctx, st, rootHash, cipher); err == nil {
+			return &e, "", acc.locations(), nil
+		}
+		if locs, err := ReadLeafChunkLocsSealed(ctx, st, rootHash, cipher); err == nil {
+			return &e, "", locs, nil
+		}
+		return &e, "", nil, nil
+	}
+	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].FirstPath > filePath }) - 1
+	if idx < 0 || idx >= len(m.Pages) {
+		return nil, "", nil, store.ErrNotFound
+	}
+	page := m.Pages[idx]
+	if filePath < page.FirstPath || filePath > page.LastPath {
+		return nil, page.Hash, nil, store.ErrNotFound
+	}
+	if acc, err := ReadLeafAcceleratorSealed(ctx, st, page.Hash, cipher); err == nil {
+		i := sort.Search(len(acc.Entries), func(i int) bool { return acc.Entries[i].Path >= filePath })
+		if i < len(acc.Entries) && acc.Entries[i].Path == filePath {
+			e := acc.Entries[i]
+			return &e, page.Hash, acc.locations(), nil
+		}
+		return nil, page.Hash, acc.locations(), store.ErrNotFound
+	}
+	leaf, err := LoadSealed(ctx, st, page.Hash, cipher)
+	if err != nil {
+		return nil, page.Hash, nil, err
+	}
+	i := sort.Search(len(leaf.Entries), func(i int) bool { return leaf.Entries[i].Path >= filePath })
+	if i >= len(leaf.Entries) || leaf.Entries[i].Path != filePath {
+		return nil, page.Hash, nil, store.ErrNotFound
+	}
+	var locs map[string]chunk.Location
+	if l, lerr := ReadLeafChunkLocsSealed(ctx, st, page.Hash, cipher); lerr == nil {
+		locs = l
+	}
+	e := leaf.Entries[i]
+	return &e, page.Hash, locs, nil
+}
+
 // WalkPrefix returns the entries whose path begins with prefix.
 func WalkPrefix(ctx context.Context, st store.Store, m *Manifest, prefix string) ([]Entry, error) {
 	return WalkPrefixSealed(ctx, st, m, prefix, nil)

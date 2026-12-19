@@ -158,6 +158,24 @@ func copyPrefixConcurrent(ctx context.Context, src, dst store.Store, prefix stri
 	return copied, err
 }
 
+const (
+	smallMetaDirectLimit = 2048
+	smallMetaMaxBytes    = 32 << 20
+)
+
+// useDirectMetaUpload reports whether metadata prefixes should upload directly
+// via idempotent PutIfAbsent instead of paging the entire remote prefix to
+// compute a missing set. keys/ is not content-addressed but PutIfAbsent still
+// makes direct upload safe.
+func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
+	switch prefix {
+	case "manifests/", "snapshots/", "dirs/", "locs/", "ancestors/", "keys/":
+		return count <= smallMetaDirectLimit && totalBytes <= smallMetaMaxBytes
+	default:
+		return false
+	}
+}
+
 // copyPrefixConcurrentListing behaves like copyPrefixConcurrent and also
 // returns the destination object list after a successful copy (existing
 // destination objects unioned with newly uploaded source objects) so callers
@@ -184,14 +202,10 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 
 	// Skip remote dst.List when src has nothing to upload (except indexes/,
 	// whose remote listing feeds best-effort remote index compaction) or when
-	// pushing a small batch of tiny immutable metadata objects (manifests/,
-	// snapshots/, keys/), where PutIfAbsent is idempotent and skips
-	// ErrAlreadyExists without paginating 100k+ remote keys.
-	const (
-		smallMetaDirectLimit = 64
-		smallMetaMaxBytes    = 1 << 20
-	)
-	isSmallMetaPrefix := prefix == "manifests/" || prefix == "snapshots/" || prefix == "keys/"
+	// pushing a small/moderate batch of immutable metadata objects, where
+	// PutIfAbsent is idempotent and skips ErrAlreadyExists without paginating
+	// tens of thousands of remote keys. This is critical for ephemeral CI
+	// mirror pushes whose local delta is tiny while remote history is huge.
 	if len(filteredSrc) == 0 && prefix != "indexes/" {
 		return 0, nil, nil
 	}
@@ -201,7 +215,7 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 		missing    []store.ObjectInfo
 		totalBytes int64
 	)
-	if isSmallMetaPrefix && len(filteredSrc) <= smallMetaDirectLimit && totalSrcBytes <= smallMetaMaxBytes {
+	if useDirectMetaUpload(prefix, len(filteredSrc), totalSrcBytes) {
 		missing = filteredSrc
 		totalBytes = totalSrcBytes
 	} else {

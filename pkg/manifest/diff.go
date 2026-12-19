@@ -8,6 +8,7 @@ import (
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // ChangeKind classifies one path between two manifests.
@@ -120,14 +121,67 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 	identicalA = sortSpans(identicalA)
 	identicalB = sortSpans(identicalB)
 
+	// Prefetch + parallel-load every changed leaf once instead of walking them
+	// sequentially (one object-storage round trip per leaf for large diffs).
+	changed := map[string]struct{}{}
+	for i := range av {
+		if _, ok := bHashes[av[i].ref.Hash]; !ok && !av[i].loaded {
+			changed[av[i].ref.Hash] = struct{}{}
+		}
+	}
+	for i := range bv {
+		if _, ok := aHashes[bv[i].ref.Hash]; !ok && !bv[i].loaded {
+			changed[bv[i].ref.Hash] = struct{}{}
+		}
+	}
+	preloaded := make(map[string][]Entry, len(changed))
+	if len(changed) > 0 {
+		hashes := make([]string, 0, len(changed))
+		for h := range changed {
+			hashes = append(hashes, h)
+		}
+		sort.Strings(hashes)
+		if pf := store.AsGetPrefetcher(st); pf != nil && len(hashes) > 1 {
+			keys := make([]string, len(hashes))
+			for i, h := range hashes {
+				keys[i] = "manifests/" + h + ".zst"
+			}
+			_ = pf.PrefetchGetURLs(ctx, keys)
+		}
+		loaded := make([][]Entry, len(hashes))
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(16)
+		for i, h := range hashes {
+			i, h := i, h
+			g.Go(func() error {
+				leaf, err := LoadSealed(gctx, st, h, cipher)
+				if err != nil {
+					return err
+				}
+				loaded[i] = leaf.Entries
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		for i, h := range hashes {
+			preloaded[h] = loaded[i]
+		}
+	}
+
 	oldByPath := make(map[string]Entry)
 	for i := range av {
 		if _, ok := bHashes[av[i].ref.Hash]; ok {
 			continue
 		}
-		entries, err := av[i].load(ctx, st, cipher)
-		if err != nil {
-			return nil, err
+		entries, ok := preloaded[av[i].ref.Hash]
+		if !ok {
+			var err error
+			entries, err = av[i].load(ctx, st, cipher)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, e := range entries {
 			if within(identicalB, e.Path) {
@@ -142,9 +196,13 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 		if _, ok := aHashes[bv[i].ref.Hash]; ok {
 			continue
 		}
-		entries, err := bv[i].load(ctx, st, cipher)
-		if err != nil {
-			return nil, err
+		entries, ok := preloaded[bv[i].ref.Hash]
+		if !ok {
+			var err error
+			entries, err = bv[i].load(ctx, st, cipher)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, e := range entries {
 			if within(identicalA, e.Path) {
