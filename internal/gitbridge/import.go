@@ -26,6 +26,7 @@ import (
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/repo"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // ImportProgress describes live progress during `Import`.
@@ -151,10 +152,17 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	// Pick default branch (source HEAD branch if selected, else main/master/first sorted).
 	defaultBranch := detectGitDefaultBranch(ctx, gitDir, selectedBranches)
 
-	// 2. Build gitSHA -> furlSnapshotHash map from existing snapshots when incremental.
+	// 2. Build gitSHA -> furlSnapshotHash maps from existing snapshots when incremental.
+	// Seed only from existing ref tips (one snapshot read per tip) and resolve
+	// older parent/merge-base commits lazily instead of walking the entire
+	// snapshot history on every mirror run.
 	gitToFurl := map[string]string{}
+	furlAncestors := map[string][]string{} // gitSHA -> furl ancestor hint chain
+	manifestByGit := map[string]string{}   // gitSHA -> furl manifest hash
+	var existing *existingGitIndex
 	if opts.Incremental {
-		if err := loadExistingGitMap(ctx, r, gitToFurl); err != nil {
+		existing, err = loadExistingGitIndex(ctx, r, gitDir, gitToFurl, furlAncestors, manifestByGit)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -182,6 +190,24 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	commitSHAs, err := revListTopoReverse(ctx, gitDir, tips)
 	if err != nil {
 		return nil, err
+	}
+
+	// Determine which selected commits are genuinely new using the local Git
+	// graph. Commits reachable from already-imported ref tips are skipped
+	// without reading or even listing their snapshots over the network.
+	var newCommits map[string]struct{}
+	if opts.Incremental && existing != nil && len(existing.seedGitSHAs) > 0 {
+		excludes := filterExistingGitCommits(ctx, gitDir, existing.seedGitSHAs)
+		if len(excludes) > 0 {
+			newList, err := revListTopoReverse(ctx, gitDir, tips, excludes...)
+			if err != nil {
+				return nil, err
+			}
+			newCommits = make(map[string]struct{}, len(newList))
+			for _, sha := range newList {
+				newCommits[sha] = struct{}{}
+			}
+		}
 	}
 
 	// 4. Open a single streaming `git cat-file --batch` reader + PackWriter.
@@ -219,8 +245,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	treeSubmodules := map[string]map[string]string{} // gitTreeOID -> submodule path -> commit OID
 	rawTreeCache := map[string][]rawTreeEntry{}      // gitTreeOID -> direct (unflattened) child entries only
 	writtenManifests := map[string]struct{}{}        // manifest hashes already persisted in r.Local
-	furlAncestors := map[string][]string{}           // gitSHA -> furl ancestor hint chain
-	manifestByGit := map[string]string{}             // gitSHA -> furl manifest hash
 
 	// Incremental tree & Prolly manifest state carried across commits in
 	// topological order: diffing prevTreeOID -> gc.Tree skips unchanged Git
@@ -355,13 +379,13 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if _, already := gitToFurl[sha]; already {
-			if _, ok := furlAncestors[sha]; !ok {
-				if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, gitToFurl[sha], r.Cipher); serr == nil {
-					furlAncestors[sha] = snap.Ancestors
-					manifestByGit[sha] = snap.Manifest
-				}
+		if newCommits != nil {
+			if _, isNew := newCommits[sha]; !isNew {
+				rep.CommitsSkipped++
+				emitProgress("commits", idx+1, totalCommits, false)
+				continue
 			}
+		} else if _, already := gitToFurl[sha]; already {
 			rep.CommitsSkipped++
 			emitProgress("commits", idx+1, totalCommits, false)
 			continue
@@ -515,6 +539,13 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		var parents []string
 		for _, pSHA := range ps.parentGitSHA {
 			pFurl, ok := gitToFurl[pSHA]
+			if !ok && existing != nil {
+				var rerr error
+				pFurl, ok, rerr = existing.resolveGitSHA(pSHA)
+				if rerr != nil {
+					return nil, rerr
+				}
+			}
 			if !ok {
 				return nil, fmt.Errorf("gitbridge: internal error: parent %s of %s not imported yet", pSHA, ps.gitSHA)
 			}
@@ -568,21 +599,31 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 		return loc, ok
 	}
+	ensureTipMapping := func(kind, name, gitSHA string) error {
+		if gitToFurl[gitSHA] != "" {
+			return nil
+		}
+		if existing != nil {
+			if _, ok, rerr := existing.resolveGitSHA(gitSHA); rerr != nil {
+				return rerr
+			} else if ok {
+				return nil
+			}
+		}
+		return fmt.Errorf("gitbridge: %s %q tip %s not found in existing snapshots", kind, name, gitSHA)
+	}
+	for _, b := range branchNames {
+		if err := ensureTipMapping("branch", b, selectedBranches[b]); err != nil {
+			return nil, err
+		}
+	}
+	for _, tg := range tagNames {
+		if err := ensureTipMapping("tag", tg, selectedTags[tg]); err != nil {
+			return nil, err
+		}
+	}
 	tipManifest := func(gitSHA string) string {
-		if mh := manifestByGit[gitSHA]; mh != "" {
-			return mh
-		}
-		furlHash, ok := gitToFurl[gitSHA]
-		if !ok || furlHash == "" {
-			return ""
-		}
-		snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, furlHash, r.Cipher)
-		if serr != nil {
-			return ""
-		}
-		manifestByGit[gitSHA] = snap.Manifest
-		furlAncestors[gitSHA] = snap.Ancestors
-		return snap.Manifest
+		return manifestByGit[gitSHA]
 	}
 	uniqueTipManifests := map[string]struct{}{}
 	uniqueTipAncestors := map[string][]string{}
@@ -719,76 +760,354 @@ func upsertLocalTagRef(ctx context.Context, st store.Store, tag, snap, manifestH
 	return err
 }
 
-// loadExistingGitMap walks snapshots reachable from existing local refs,
-// remote refs (when a remote is configured), and HEAD via r.Content (local +
-// remote read-through), mapping Meta["git_sha"] -> furlSnapshotHash so
-// --incremental works on cloned repos AND freshly-initialized ephemeral CI
-// mirror runners while ignoring any unreachable/dangling snapshots.
-func loadExistingGitMap(ctx context.Context, r *repo.Repo, out map[string]string) error {
-	var queue []string
-	if branches, err := manifest.ListBranches(ctx, r.Local); err == nil {
-		for _, ref := range branches {
-			if ref.Snapshot != "" {
-				queue = append(queue, ref.Snapshot)
-			}
+const (
+	existingSnapshotFetchConcurrency = 32
+	existingSnapshotWalkBatch        = 64
+)
+
+// existingGitIndex seeds incremental import state from existing ref tips and
+// lazily resolves older Git commits (for example a merge base) by walking only
+// the relevant snapshot ancestry instead of fetching every historical snapshot.
+type gitIndexSources struct {
+	local   store.Store
+	remote  store.Store
+	content store.Store
+	head    string
+	cipher  *furlcrypto.Cipher
+}
+
+type existingGitIndex struct {
+	ctx           context.Context
+	content       store.Store
+	cipher        *furlcrypto.Cipher
+	gitDir        string
+	gitToFurl     map[string]string
+	furlAncestors map[string][]string
+	manifestByGit map[string]string
+	snapshots     map[string]*manifest.Snapshot
+	rootHashes    []string
+	seedGitSHAs   []string
+}
+
+// loadExistingGitIndex reads one snapshot per existing local/remote ref tip
+// (plus HEAD) and records its Git SHA metadata. Ephemeral mirror runners have
+// no local refs, so this is O(number of refs) object reads instead of
+// O(full commit history).
+func loadExistingGitIndex(ctx context.Context, r *repo.Repo, gitDir string, gitToFurl map[string]string, furlAncestors map[string][]string, manifestByGit map[string]string) (*existingGitIndex, error) {
+	return newExistingGitIndex(ctx, gitIndexSources{
+		local:   r.Local,
+		remote:  r.Remote,
+		content: r.Content,
+		head:    r.Info.Head,
+		cipher:  r.Cipher,
+	}, gitDir, gitToFurl, furlAncestors, manifestByGit)
+}
+
+func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string, gitToFurl map[string]string, furlAncestors map[string][]string, manifestByGit map[string]string) (*existingGitIndex, error) {
+	var rootHashes []string
+	seenHash := map[string]bool{}
+	addHash := func(hash string) {
+		if hash == "" || seenHash[hash] {
+			return
 		}
-	} else {
-		return err
+		seenHash[hash] = true
+		rootHashes = append(rootHashes, hash)
 	}
-	if tags, err := manifest.ListTags(ctx, r.Local); err == nil {
-		for _, ref := range tags {
-			if ref.Snapshot != "" {
-				queue = append(queue, ref.Snapshot)
-			}
-		}
-	} else {
-		return err
+	branches, err := manifest.ListBranches(ctx, src.local)
+	if err != nil {
+		return nil, err
 	}
-	if r.Remote != nil {
+	for _, ref := range branches {
+		addHash(ref.Snapshot)
+	}
+	tags, err := manifest.ListTags(ctx, src.local)
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range tags {
+		addHash(ref.Snapshot)
+	}
+	if src.remote != nil {
 		// Best-effort remote ref discovery so fresh `furl init <remote>` +
 		// `furl import git --incremental` (e.g. GitHub Actions mirror runners)
 		// sees previously pushed commits without re-importing full history.
-		if branches, err := manifest.ListBranches(ctx, r.Remote); err == nil {
-			for _, ref := range branches {
-				if ref.Snapshot != "" {
-					queue = append(queue, ref.Snapshot)
-				}
+		if rb, err := manifest.ListBranches(ctx, src.remote); err == nil {
+			for _, ref := range rb {
+				addHash(ref.Snapshot)
 			}
 		}
-		if tags, err := manifest.ListTags(ctx, r.Remote); err == nil {
-			for _, ref := range tags {
-				if ref.Snapshot != "" {
-					queue = append(queue, ref.Snapshot)
-				}
+		if rt, err := manifest.ListTags(ctx, src.remote); err == nil {
+			for _, ref := range rt {
+				addHash(ref.Snapshot)
 			}
 		}
 	}
-	if r.Info.Head != "" {
-		queue = append(queue, r.Info.Head)
-	}
+	addHash(src.head)
 
+	ix := &existingGitIndex{
+		ctx:           ctx,
+		content:       src.content,
+		cipher:        src.cipher,
+		gitDir:        gitDir,
+		gitToFurl:     gitToFurl,
+		furlAncestors: furlAncestors,
+		manifestByGit: manifestByGit,
+		snapshots:     make(map[string]*manifest.Snapshot, len(rootHashes)),
+		rootHashes:    rootHashes,
+	}
+	ix.fetchSnapshots(rootHashes)
+
+	seedSet := map[string]struct{}{}
+	for _, h := range rootHashes {
+		snap := ix.snapshots[h]
+		if snap == nil {
+			continue
+		}
+		if sha := snap.Meta["git_sha"]; sha != "" {
+			seedSet[sha] = struct{}{}
+		}
+	}
+	ix.seedGitSHAs = make([]string, 0, len(seedSet))
+	for sha := range seedSet {
+		ix.seedGitSHAs = append(ix.seedGitSHAs, sha)
+	}
+	sort.Strings(ix.seedGitSHAs)
+	return ix, nil
+}
+
+func (ix *existingGitIndex) recordSnapshot(hash string, snap *manifest.Snapshot) {
+	if snap == nil {
+		return
+	}
+	if _, ok := ix.snapshots[hash]; !ok {
+		ix.snapshots[hash] = snap
+	}
+	if sha := snap.Meta["git_sha"]; sha != "" {
+		ix.gitToFurl[sha] = hash
+		ix.furlAncestors[sha] = snap.Ancestors
+		ix.manifestByGit[sha] = snap.Manifest
+	}
+}
+
+// fetchSnapshots loads missing snapshots concurrently with batch GET presign
+// (when the store supports it). Read errors are ignored just like dangling
+// snapshot walks historically were.
+func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
+	var missing []string
 	seen := map[string]bool{}
-	for len(queue) > 0 {
-		hash := queue[0]
-		queue = queue[1:]
+	for _, hash := range hashes {
 		if hash == "" || seen[hash] {
 			continue
 		}
 		seen[hash] = true
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, hash, r.Cipher)
-		if err != nil {
+		if _, ok := ix.snapshots[hash]; !ok {
+			missing = append(missing, hash)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	if pf := store.AsGetPrefetcher(ix.content); pf != nil {
+		keys := make([]string, len(missing))
+		for i, hash := range missing {
+			keys[i] = "snapshots/" + hash + ".json"
+		}
+		_ = pf.PrefetchGetURLs(ix.ctx, keys)
+	}
+	loaded := make([]*manifest.Snapshot, len(missing))
+	g, gctx := errgroup.WithContext(ix.ctx)
+	g.SetLimit(existingSnapshotFetchConcurrency)
+	for i, hash := range missing {
+		i, hash := i, hash
+		g.Go(func() error {
+			snap, err := manifest.ReadSnapshotSealed(gctx, ix.content, hash, ix.cipher)
+			if err == nil {
+				loaded[i] = snap
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for i, hash := range missing {
+		if loaded[i] != nil {
+			ix.recordSnapshot(hash, loaded[i])
+		}
+	}
+}
+
+// resolveGitSHA maps an older Git commit SHA to an existing furl snapshot,
+// walking snapshot ancestry from the closest known ref tip only when needed.
+func (ix *existingGitIndex) resolveGitSHA(sha string) (string, bool, error) {
+	if sha == "" {
+		return "", false, nil
+	}
+	if hash := ix.gitToFurl[sha]; hash != "" {
+		return hash, true, nil
+	}
+	if err := ix.ctx.Err(); err != nil {
+		return "", false, err
+	}
+	roots := ix.candidateRootHashes(sha)
+	if len(roots) == 0 {
+		return "", false, nil
+	}
+	found := ix.walkForGitSHA(sha, roots)
+	if err := ix.ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if found == "" {
+		return "", false, nil
+	}
+	return found, true, nil
+}
+
+func gitIsAncestor(ctx context.Context, gitDir, ancestor, descendant string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", gitDir, "merge-base", "--is-ancestor", ancestor, descendant)
+	return cmd.Run() == nil
+}
+
+func gitCommitDistance(ctx context.Context, gitDir, ancestor, descendant string) int {
+	out, err := runGit(ctx, gitDir, "rev-list", "--count", ancestor+".."+descendant)
+	if err != nil {
+		return -1
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return n
+}
+
+// candidateRootHashes picks the closest seeded tip whose Git history contains
+// target. If Git cannot prove ancestry (e.g. missing object), it falls back to
+// walking from every seeded root.
+func (ix *existingGitIndex) candidateRootHashes(target string) []string {
+	type candidate struct {
+		hash string
+		dist int
+	}
+	var cands []candidate
+	seen := map[string]bool{}
+	for _, tipSHA := range ix.seedGitSHAs {
+		hash := ix.gitToFurl[tipSHA]
+		if hash == "" || seen[hash] {
 			continue
 		}
-		if sha := snap.Meta["git_sha"]; sha != "" {
-			out[sha] = hash
+		if !gitIsAncestor(ix.ctx, ix.gitDir, target, tipSHA) {
+			continue
 		}
-		for _, p := range snap.Parents {
-			if !seen[p] {
-				queue = append(queue, p)
+		seen[hash] = true
+		cands = append(cands, candidate{hash: hash, dist: gitCommitDistance(ix.ctx, ix.gitDir, target, tipSHA)})
+	}
+	if len(cands) > 0 {
+		sort.SliceStable(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
+		out := make([]string, len(cands))
+		for i, c := range cands {
+			out[i] = c.hash
+		}
+		return out
+	}
+	for _, tipSHA := range ix.seedGitSHAs {
+		hash := ix.gitToFurl[tipSHA]
+		if hash != "" && !seen[hash] {
+			seen[hash] = true
+			cands = append(cands, candidate{hash: hash})
+		}
+	}
+	for _, hash := range ix.rootHashes {
+		if !seen[hash] {
+			seen[hash] = true
+			cands = append(cands, candidate{hash: hash})
+		}
+	}
+	out := make([]string, len(cands))
+	for i, c := range cands {
+		out[i] = c.hash
+	}
+	return out
+}
+
+// walkForGitSHA breadth-first searches snapshot ancestry from roots. It
+// prefetches bounded batches and enqueues snapshot Ancestors hints so modern
+// snapshots advance ~49 first-parent commits per object-storage round trip.
+func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) string {
+	queue := make([]string, 0, len(roots))
+	queued := map[string]bool{}
+	add := func(hash string) {
+		if hash == "" || queued[hash] {
+			return
+		}
+		queued[hash] = true
+		queue = append(queue, hash)
+	}
+	for _, hash := range roots {
+		if snap := ix.snapshots[hash]; snap != nil && snap.Meta["git_sha"] == target {
+			return hash
+		}
+		add(hash)
+	}
+	for len(queue) > 0 {
+		if ix.ctx.Err() != nil {
+			return ""
+		}
+		n := existingSnapshotWalkBatch
+		if len(queue) < n {
+			n = len(queue)
+		}
+		batch := append([]string(nil), queue[:n]...)
+		queue = queue[n:]
+		ix.fetchSnapshots(batch)
+		for _, hash := range batch {
+			snap := ix.snapshots[hash]
+			if snap != nil && snap.Meta["git_sha"] == target {
+				return hash
+			}
+		}
+		for _, hash := range batch {
+			snap := ix.snapshots[hash]
+			if snap == nil {
+				continue
+			}
+			for _, parent := range snap.Parents {
+				add(parent)
+			}
+			for _, ancestor := range snap.Ancestors {
+				add(ancestor)
 			}
 		}
 	}
-	return nil
+	return ""
+}
+
+// filterExistingGitCommits keeps only SHAs present as commit objects in gitDir
+// so `git rev-list --not` never fails on remote refs absent from the mirror's
+// local Git object database.
+func filterExistingGitCommits(ctx context.Context, gitDir string, shas []string) []string {
+	if len(shas) == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", gitDir, "cat-file", "--batch-check")
+	cmd.Stdin = strings.NewReader(strings.Join(shas, "\n") + "\n")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		var valid []string
+		for _, sha := range shas {
+			if _, rerr := runGit(ctx, gitDir, "rev-parse", "--verify", "--quiet", sha+"^{commit}"); rerr == nil {
+				valid = append(valid, sha)
+			}
+		}
+		return valid
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	valid := make([]string, 0, len(shas))
+	for i, line := range lines {
+		if i >= len(shas) {
+			break
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "commit" {
+			valid = append(valid, shas[i])
+		}
+	}
+	return valid
 }
 
 // --- git plumbing helpers ---
@@ -892,8 +1211,12 @@ func detectGitDefaultBranch(ctx context.Context, gitDir string, branches map[str
 	return ""
 }
 
-func revListTopoReverse(ctx context.Context, gitDir string, tips []string) ([]string, error) {
+func revListTopoReverse(ctx context.Context, gitDir string, tips []string, excludes ...string) ([]string, error) {
 	args := append([]string{"rev-list", "--topo-order", "--reverse"}, tips...)
+	if len(excludes) > 0 {
+		args = append(args, "--not")
+		args = append(args, excludes...)
+	}
 	out, err := runGit(ctx, gitDir, args...)
 	if err != nil {
 		return nil, err
