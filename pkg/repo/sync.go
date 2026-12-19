@@ -228,7 +228,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		}
 	}
 	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
-	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/"} {
+	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/", "logs/"} {
 		if infos, lerr := src.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
 			prefixes = append(prefixes, sidecarPrefix)
 		}
@@ -251,7 +251,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		// sidecars) are latency-bound rather than bandwidth-bound; scale
 		// concurrency higher than large 32 MiB pack uploads so initial monorepo
 		// pushes fly.
-		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/") && prefixConc < 64 {
+		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/" || prefix == "logs/") && prefixConc < 64 {
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {

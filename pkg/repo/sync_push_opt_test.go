@@ -103,7 +103,7 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 	if len(dst.prefetchBatches) != 3 || dst.prefetchBatches[0] != 400 || dst.prefetchBatches[1] != 400 || dst.prefetchBatches[2] != 150 {
 		t.Fatalf("prefetchBatches = %v, want [400 400 150]", dst.prefetchBatches)
 	}
-	if !useDirectMetaUpload("dirs/", 1, 1) || !useDirectMetaUpload("locs/", 1, 1) || !useDirectMetaUpload("ancestors/", 1, 1) {
+	if !useDirectMetaUpload("dirs/", 1, 1) || !useDirectMetaUpload("locs/", 1, 1) || !useDirectMetaUpload("ancestors/", 1, 1) || !useDirectMetaUpload("logs/", 1, 1) {
 		t.Fatal("expected sidecar prefixes to use direct upload")
 	}
 	if useDirectMetaUpload("snapshots/", smallMetaDirectLimit+1, 1) || useDirectMetaUpload("packs/", 1, 1) {

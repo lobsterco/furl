@@ -3,6 +3,7 @@ package repo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -68,14 +69,13 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Backfill dry-run: %v", err)
 	}
-	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 {
+	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 || dry.LogsWritten == 0 {
 		t.Fatalf("dry-run report = %+v", dry)
 	}
-	if infos, err := raw.List(ctx, "dirs/"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote dirs keys: %d err=%v", len(infos), err)
-	}
-	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote locs keys: %d err=%v", len(infos), err)
+	for _, prefix := range []string{"dirs/", "locs/", "logs/"} {
+		if infos, err := raw.List(ctx, prefix); err != nil || len(infos) != 0 {
+			t.Fatalf("dry-run wrote %s keys: %d err=%v", prefix, len(infos), err)
+		}
 	}
 
 	// Real run writes dirs v1 + dual-write v1/v2 leaf accelerators.
@@ -86,8 +86,12 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if len(rep.Errors) != 0 {
 		t.Fatalf("Backfill errors: %v", rep.Errors)
 	}
-	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 {
+	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("backfill report = %+v", rep)
+	}
+	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, raw, snap2, nil)
+	if err != nil || len(logChunk.Entries) != 3 || logChunk.Anchor != snap2 {
+		t.Fatalf("backfilled log chunk = %+v err=%v", logChunk, err)
 	}
 	if _, _, err := raw.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
 		t.Fatalf("expected dirs sidecar on remote: %v", err)
@@ -129,7 +133,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Backfill: %v", err)
 	}
-	if len(rep2.Errors) != 0 || rep2.DirsWritten != 0 || rep2.LocsWritten != 0 || rep2.DirsPresent == 0 || rep2.LocsPresent == 0 {
+	if len(rep2.Errors) != 0 || rep2.DirsWritten != 0 || rep2.LocsWritten != 0 || rep2.LogsWritten != 0 || rep2.DirsPresent == 0 || rep2.LocsPresent == 0 || rep2.LogsPresent == 0 {
 		t.Fatalf("idempotent backfill report = %+v", rep2)
 	}
 
@@ -146,8 +150,21 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		t.Fatalf("dirs-only wrote locs keys: %d err=%v", len(infos), err)
 	}
 	onlyLocs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"locs"}})
-	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 {
+	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 || onlyLocs.LogsWritten != 0 {
 		t.Fatalf("locs-only Backfill = %+v err=%v", onlyLocs, err)
+	}
+	if infos, lerr := raw.List(ctx, "logs/"); lerr != nil {
+		t.Fatal(lerr)
+	} else {
+		for _, info := range infos {
+			if derr := raw.Delete(ctx, info.Key); derr != nil {
+				t.Fatal(derr)
+			}
+		}
+	}
+	onlyLogs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"logs"}, DryRun: true})
+	if err != nil || onlyLogs.LogsWritten == 0 || onlyLogs.DirsWritten != 0 || onlyLogs.LocsWritten != 0 {
+		t.Fatalf("logs-only dry-run Backfill = %+v err=%v", onlyLogs, err)
 	}
 	if err := ValidateBackfillObjects([]string{"bogus"}); err == nil {
 		t.Fatal("expected unknown backfill target error")
@@ -441,7 +458,7 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypted Backfill: %v", err)
 	}
-	if len(rep.Errors) != 0 || rep.DirsWritten == 0 || rep.LocsWritten == 0 {
+	if len(rep.Errors) != 0 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("encrypted backfill report = %+v", rep)
 	}
 	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
@@ -460,6 +477,12 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	}
 	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
 		t.Fatalf("encrypted v1 locs read: %v", err)
+	}
+	if _, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, nil); err == nil {
+		t.Fatal("encrypted log chunk readable without cipher")
+	}
+	if lc, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, r.Cipher); err != nil || len(lc.Entries) == 0 {
+		t.Fatalf("encrypted log chunk read = %+v err=%v", lc, err)
 	}
 }
 
@@ -724,5 +747,102 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 	all, err := r.Log(ctx, 0)
 	if err != nil || len(all) != commits {
 		t.Fatalf("Log(0) = %d entries err=%v, want %d", len(all), err, commits)
+	}
+}
+
+func TestBackfillRepairsCorruptLogChunk(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	hashes := makeSnapshotChain(t, r, 12)
+	tip := hashes[len(hashes)-1]
+	if err := manifest.WriteCommitLogChunkSealed(ctx, r.Local, &manifest.CommitLogChunk{Anchor: tip, Entries: []manifest.CommitLogEntry{{Hash: tip}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt it on disk.
+	if err := r.Local.Delete(ctx, manifest.CommitLogChunkKey(tip)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Local.PutIfAbsent(ctx, manifest.CommitLogChunkKey(tip), strings.NewReader("corrupt-log-chunk")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := r.Backfill(ctx, BackfillOptions{Objects: []string{"logs"}})
+	if err != nil {
+		t.Fatalf("Backfill repair logs: %v", err)
+	}
+	if len(rep.Errors) != 0 || rep.LogsWritten == 0 {
+		t.Fatalf("repair report = %+v", rep)
+	}
+	chunk, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, tip, nil)
+	if err != nil || len(chunk.Entries) != 12 {
+		t.Fatalf("repaired chunk = %+v err=%v", chunk, err)
+	}
+}
+
+func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "a.txt", []byte("live\n"))
+	snap := mustSnap(t, r, "c1")
+	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan := strings.Repeat("f", 64)
+	orphanKeys := []string{
+		manifest.DirIndexKey(orphan),
+		manifest.ChunkLocsKey(orphan),
+		manifest.AncestorsKey(orphan),
+		manifest.CommitLogChunkKey(orphan),
+	}
+	for _, k := range orphanKeys {
+		if _, err := r.Local.PutIfAbsent(ctx, k, strings.NewReader("orphan-sidecar")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ensure live sidecars exist and must be preserved.
+	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+		if _, perr := r.Local.PutIfAbsent(ctx, k, strings.NewReader("live-sidecar")); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+			t.Fatal(perr)
+		}
+	}
+	graceRep, err := r.Clean(ctx, CleanOptions{OlderThan: time.Hour})
+	if err != nil || graceRep.DeletedObjects != 0 || graceRep.SkippedGrace == 0 {
+		t.Fatalf("grace clean should skip fresh sidecars: %+v err=%v", graceRep, err)
+	}
+	dryRep, err := r.Clean(ctx, CleanOptions{OlderThan: 0, DryRun: true})
+	if err != nil || dryRep.DeletedObjects == 0 {
+		t.Fatalf("dry-run clean should report sidecars: %+v err=%v", dryRep, err)
+	}
+	for _, k := range orphanKeys {
+		if _, _, gerr := r.Local.Get(ctx, k); gerr != nil {
+			t.Fatalf("dry-run deleted orphan sidecar %s: %v", k, gerr)
+		}
+	}
+	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatalf("Clean: %v", err)
+	}
+	if rep.DeletedObjects == 0 {
+		t.Fatal("expected clean to delete orphaned sidecars")
+	}
+	for _, k := range orphanKeys {
+		if _, _, gerr := r.Local.Get(ctx, k); !errors.Is(gerr, store.ErrNotFound) {
+			t.Fatalf("orphan sidecar %s not deleted: %v", k, gerr)
+		}
+	}
+	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+		if _, _, gerr := r.Local.Get(ctx, k); gerr != nil {
+			t.Fatalf("live sidecar %s was deleted: %v", k, gerr)
+		}
 	}
 }
