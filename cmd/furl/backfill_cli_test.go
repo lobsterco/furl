@@ -18,12 +18,12 @@ func TestBackfillCLIJSONDryRunIdempotentAndHelp(t *testing.T) {
 	writeDemoFile(t, dir, "src/a.txt", "hello\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	// Remove v2 sidecars from the local store to simulate a pre-upgrade repo.
+	// Remove accelerator sidecars from the local store to simulate a pre-upgrade repo.
 	localStore := filepath.Join(dir, ".furl", "local-store")
 	for _, sub := range []string{"dirs", "locs"} {
 		root := filepath.Join(localStore, sub)
 		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && strings.HasPrefix(d.Name(), "v2-") {
+			if err == nil && !d.IsDir() {
 				_ = os.Remove(path)
 			}
 			return nil

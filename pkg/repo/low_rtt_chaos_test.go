@@ -125,7 +125,7 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	foundDir := false
-	wantDirKey := manifest.DirIndexV2Key(snap2Obj.Manifest)
+	wantDirKey := manifest.DirIndexKey(snap2Obj.Manifest)
 	for _, info := range dirInfos {
 		if info.Key == wantDirKey {
 			foundDir = true

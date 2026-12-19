@@ -66,7 +66,7 @@ func cmdBackfill(args []string) error {
 			verb = "would write"
 		}
 		fmt.Printf("backfill %s: %d snapshot(s), %d manifest(s)\n", rep.Target, rep.Snapshots, rep.Manifests)
-		fmt.Printf("  dirs/v2:      %s %d, present %d\n", verb, rep.DirsWritten, rep.DirsPresent)
+		fmt.Printf("  dirs:         %s %d, present %d\n", verb, rep.DirsWritten, rep.DirsPresent)
 		fmt.Printf("  locs/v2 leaf: %s %d, present %d\n", verb, rep.LocsWritten, rep.LocsPresent)
 		fmt.Printf("  ancestors:    %s %d, present %d\n", verb, rep.AncestorsWritten, rep.AncestorsPresent)
 		for _, e := range rep.Errors {

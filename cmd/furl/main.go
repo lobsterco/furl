@@ -214,7 +214,7 @@ Identity, Security & Maintenance:
   verify [ref]                       verify SSH commit signature against allowed_signers
   check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
-  backfill [remote] [--all-snapshots] upgrade accelerator sidecars (dirs v2, leaf locs v2, ancestors)
+  backfill [remote] [--all-snapshots] upgrade accelerator sidecars (dirs, leaf locs v1/v2, ancestors)
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
   update [--check] [--version TAG] [--force] [--json]  self-update the furl binary from GitHub Releases
 

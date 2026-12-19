@@ -151,14 +151,13 @@ Walk `Parents` breadth-first from `descendant` to verify whether `ancestor` is r
 ## 5. Accelerator Sidecars (Derived, Additive)
 
 Accelerators are immutable, content-addressed sidecars that never participate in
-manifest/snapshot hashes. Readers prefer v2 and fall back to v1 or canonical
-manifest/index traversal when absent or corrupt.
+manifest/snapshot hashes. Readers prefer new formats where applicable and fall
+back to legacy sidecars or canonical manifest/index traversal when absent or
+corrupt.
 
-- **`dirs/<manifestHash>.zst` (v1) / `dirs/v2-<manifestHash>.zst` (v2):**
-  directory summary (`DirIndex`) for zero-manifest-walk tree browsing. v2 adds
-  optional `readme_content` (<=128 KiB UTF-8 preview) so root pages avoid
-  separate `locs/` + pack range round trips. AAD is `dirs:<hash>` for v1 and
-  `dirs:v2:<hash>` for v2.
+- **`dirs/<manifestHash>.zst`:** directory summary (`DirIndex`) for
+  zero-manifest-walk tree browsing. Contains only directory tree metadata and
+  README entry/leaf pointers (never file bytes).
 - **`locs/<leafHash>.zst` (v1) / `locs/v2-<leafHash>.zst` (v2 leaf accelerator):**
   chunk locations for a manifest leaf (or inline root). v2 additionally embeds
   the leaf `entries`, allowing entry lookup + chunk locations in one GET.
@@ -166,7 +165,7 @@ manifest/index traversal when absent or corrupt.
 - **`ancestors/<snapHash>.zst`:** legacy first-parent ancestor hint list for
   snapshots that predate embedded `Snapshot.Ancestors`.
 
-Compatibility: writers **dual-write** v1 and v2 dirs/locs sidecars so older
+Compatibility: writers dual-write v1 and v2 leaf-locs sidecars so older
 clients/Hub deployments can still read newly committed manifests. New readers
 prefer v2 (fewer round trips) and fall back to v1. Encrypted repos seal each
 sidecar under the repository cipher with the AAD above.

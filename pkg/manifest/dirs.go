@@ -13,13 +13,8 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-// DirIndexVersion is the legacy v1 directory index sidecar format version.
-// DirIndexV2Version adds optional README preview content cached inside the
-// sidecar so repo root pages avoid separate locs/ + pack range round trips.
-const (
-	DirIndexVersion   = 1
-	DirIndexV2Version = 2
-)
+// DirIndexVersion is the current directory index sidecar format version.
+const DirIndexVersion = 1
 
 // DirChild is one immediate child of a directory in a DirIndex.
 type DirChild struct {
@@ -41,12 +36,11 @@ type DirIndex struct {
 	ReadmePath     string                `json:"readme_path,omitempty"`
 	ReadmeLeafHash string                `json:"readme_leaf_hash,omitempty"`
 	ReadmeEntry    *Entry                `json:"readme_entry,omitempty"`
-	ReadmeContent  string                `json:"readme_content,omitempty"`
 	Dirs           map[string][]DirChild `json:"dirs"`
 }
 
 // SetReadmeLeafFromPages records the Prolly leaf hash containing ReadmePath (if
-// any) so repo-root README previews can read the leaf accelerator directly
+// any) so repo-root README previews can read locs/<ReadmeLeafHash>.zst directly
 // without touching manifests/ or indexes/.
 func (d *DirIndex) SetReadmeLeafFromPages(pages []PageRef) {
 	if d == nil || d.ReadmePath == "" || len(pages) == 0 {
@@ -196,52 +190,17 @@ func dedupeSorted(in []string) []string {
 	return out
 }
 
-// DirIndexKey returns the content-addressed v1 store key for a manifest's dir index.
+// DirIndexKey returns the content-addressed store key for a manifest's dir index.
 func DirIndexKey(manifestHash string) string { return "dirs/" + manifestHash + ".zst" }
-
-// DirIndexV2Key returns the namespace key for the v2 directory index sidecar.
-func DirIndexV2Key(manifestHash string) string { return "dirs/v2-" + manifestHash + ".zst" }
-
-// WriteDirIndexV2Sealed persists a v2 directory summary sidecar (optionally
-// including a README preview).
-func WriteDirIndexV2Sealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
-	if idx == nil {
-		return nil
-	}
-	v2 := *idx
-	v2.Version = DirIndexV2Version
-	plain, err := json.Marshal(v2)
-	if err != nil {
-		return err
-	}
-	blob, err := compress(plain)
-	if err != nil {
-		return err
-	}
-	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:v2:"+v2.ManifestHash, blob)
-		if err != nil {
-			return err
-		}
-	}
-	if _, err := st.PutIfAbsent(ctx, DirIndexV2Key(v2.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return err
-	}
-	return nil
-}
 
 // WriteDirIndex persists an unencrypted directory summary sidecar.
 func WriteDirIndex(ctx context.Context, st store.Store, idx *DirIndex) error {
 	return WriteDirIndexSealed(ctx, st, idx, nil)
 }
 
-// WriteDirIndexSealed persists an optionally encrypted v1 directory summary
-// sidecar (README content is v2-only and stripped here).
+// WriteDirIndexSealed persists an optionally encrypted directory summary sidecar.
 func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
-	v1 := *idx
-	v1.Version = DirIndexVersion
-	v1.ReadmeContent = ""
-	plain, err := json.Marshal(v1)
+	plain, err := json.Marshal(idx)
 	if err != nil {
 		return err
 	}
@@ -250,12 +209,12 @@ func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cip
 		return err
 	}
 	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+v1.ManifestHash, blob)
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+idx.ManifestHash, blob)
 		if err != nil {
 			return err
 		}
 	}
-	if _, err := st.PutIfAbsent(ctx, DirIndexKey(v1.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+	if _, err := st.PutIfAbsent(ctx, DirIndexKey(idx.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return err
 	}
 	return nil
@@ -266,25 +225,9 @@ func ReadDirIndex(ctx context.Context, st store.Store, manifestHash string) (*Di
 	return ReadDirIndexSealed(ctx, st, manifestHash, nil)
 }
 
-// ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar,
-// preferring v2 when present and falling back to legacy v1.
+// ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar.
 func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
-	idx, v2Err := readDirIndexAt(ctx, st, DirIndexV2Key(manifestHash), manifestHash, "dirs:v2:"+manifestHash, DirIndexV2Version, cipher)
-	if v2Err == nil {
-		return idx, nil
-	}
-	idx, v1Err := readDirIndexAt(ctx, st, DirIndexKey(manifestHash), manifestHash, "dirs:"+manifestHash, DirIndexVersion, cipher)
-	if v1Err == nil {
-		return idx, nil
-	}
-	if !errors.Is(v2Err, store.ErrNotFound) {
-		return nil, v2Err
-	}
-	return nil, v1Err
-}
-
-func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash, aad string, wantVersion int, cipher *furlcrypto.Cipher) (*DirIndex, error) {
-	rc, _, err := st.Get(ctx, key)
+	rc, _, err := st.Get(ctx, DirIndexKey(manifestHash))
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +236,7 @@ func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash, aad 
 	if err != nil {
 		return nil, err
 	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, aad, blob)
+	blob, err = cipher.Open(furlcrypto.DomainMeta, "dirs:"+manifestHash, blob)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decrypt dirs %s: %w", manifestHash, err)
 	}
@@ -305,8 +248,8 @@ func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash, aad 
 	if err := json.Unmarshal(plain, &idx); err != nil {
 		return nil, fmt.Errorf("manifest: decode dirs %s: %w", manifestHash, err)
 	}
-	if idx.Version != wantVersion {
-		return nil, fmt.Errorf("manifest: dirs %s unsupported version %d (want %d)", manifestHash, idx.Version, wantVersion)
+	if idx.Version != DirIndexVersion {
+		return nil, fmt.Errorf("manifest: dirs %s unsupported version %d", manifestHash, idx.Version)
 	}
 	if idx.ManifestHash != manifestHash {
 		return nil, fmt.Errorf("manifest: dirs %s manifest hash mismatch %q", manifestHash, idx.ManifestHash)

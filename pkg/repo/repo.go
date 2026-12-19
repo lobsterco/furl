@@ -468,7 +468,7 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, r.Content, built, nil, r.Cipher, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, nil, r.Cipher, r.lookupChunk); err != nil {
 		return "", err
 	}
 	cfg := r.Config()
@@ -831,7 +831,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, r.Content, built, res.entries, r.Cipher, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.lookupChunk); err != nil {
 		return "", err
 	}
 

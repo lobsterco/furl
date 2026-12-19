@@ -18,9 +18,9 @@ import (
 	"github.com/lobsterco/furl/pkg/view"
 )
 
-func deleteV2Sidecars(t *testing.T, ctx context.Context, st store.Store) {
+func deleteAccelerators(t *testing.T, ctx context.Context, st store.Store) {
 	t.Helper()
-	for _, prefix := range []string{"dirs/v2-", "locs/v2-"} {
+	for _, prefix := range []string{"dirs/", "locs/"} {
 		infos, err := st.List(ctx, prefix)
 		if err != nil {
 			t.Fatalf("list %s: %v", prefix, err)
@@ -33,7 +33,7 @@ func deleteV2Sidecars(t *testing.T, ctx context.Context, st store.Store) {
 	}
 }
 
-func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
+func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	ctx := context.Background()
 	p := storetest.AcquireOrLocal(t)
 	raw := storetest.Open(t, ctx, p)
@@ -59,8 +59,8 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	}
 	_ = snap1
 
-	// Simulate a pre-upgrade bucket with no v2 accelerators.
-	deleteV2Sidecars(t, ctx, raw)
+	// Simulate a pre-upgrade bucket with no accelerator sidecars.
+	deleteAccelerators(t, ctx, raw)
 
 	// Dry run must report work without writing anything.
 	dry, err := alice.Backfill(ctx, BackfillOptions{Remote: true, DryRun: true})
@@ -70,14 +70,14 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 {
 		t.Fatalf("dry-run report = %+v", dry)
 	}
-	if infos, err := raw.List(ctx, "dirs/v2-"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote dirs/v2 keys: %d err=%v", len(infos), err)
+	if infos, err := raw.List(ctx, "dirs/"); err != nil || len(infos) != 0 {
+		t.Fatalf("dry-run wrote dirs keys: %d err=%v", len(infos), err)
 	}
-	if infos, err := raw.List(ctx, "locs/v2-"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote locs/v2 keys: %d err=%v", len(infos), err)
+	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) != 0 {
+		t.Fatalf("dry-run wrote locs keys: %d err=%v", len(infos), err)
 	}
 
-	// Real run writes v2 dirs (with README preview) + leaf accelerators.
+	// Real run writes dirs v1 + dual-write v1/v2 leaf accelerators.
 	rep, err := alice.Backfill(ctx, BackfillOptions{Remote: true})
 	if err != nil {
 		t.Fatalf("Backfill: %v", err)
@@ -88,15 +88,15 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 {
 		t.Fatalf("backfill report = %+v", rep)
 	}
-	if _, _, err := raw.Get(ctx, manifest.DirIndexV2Key(snap2Obj.Manifest)); err != nil {
-		t.Fatalf("expected dirs v2 sidecar on remote: %v", err)
+	if _, _, err := raw.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
+		t.Fatalf("expected dirs sidecar on remote: %v", err)
 	}
 	idx, err := manifest.ReadDirIndexSealed(ctx, raw, snap2Obj.Manifest, nil)
 	if err != nil {
 		t.Fatalf("ReadDirIndexSealed after backfill: %v", err)
 	}
-	if idx.ReadmeContent != readme {
-		t.Fatalf("backfilled README content = %q, want %q", idx.ReadmeContent, readme)
+	if idx.ReadmeEntry == nil || idx.ReadmeEntry.Path != "README.md" {
+		t.Fatalf("backfilled dir index missing README entry: %+v", idx.ReadmeEntry)
 	}
 	// All leaf accelerators for the tip manifest should exist and be readable.
 	root, err := manifest.LoadSealed(ctx, raw, snap2Obj.Manifest, nil)
@@ -118,6 +118,9 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		if acc == nil || len(acc.Entries) == 0 {
 			t.Fatalf("empty leaf accelerator %s", lh)
 		}
+		if _, _, err := raw.Get(ctx, manifest.ChunkLocsKey(lh)); err != nil {
+			t.Fatalf("v1 locs sidecar for %s: %v", lh, err)
+		}
 	}
 
 	// Idempotent second run: nothing written, everything reported present.
@@ -130,7 +133,7 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	}
 
 	// Selective --only: delete locs and confirm dirs-only does not recreate them.
-	deleteV2Sidecars(t, ctx, raw)
+	deleteAccelerators(t, ctx, raw)
 	onlyDirs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"dirs"}})
 	if err != nil {
 		t.Fatalf("dirs-only Backfill: %v", err)
@@ -138,8 +141,8 @@ func TestBackfillV2AcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if onlyDirs.DirsWritten == 0 || onlyDirs.LocsWritten != 0 {
 		t.Fatalf("dirs-only report = %+v", onlyDirs)
 	}
-	if infos, err := raw.List(ctx, "locs/v2-"); err != nil || len(infos) != 0 {
-		t.Fatalf("dirs-only wrote locs/v2 keys: %d err=%v", len(infos), err)
+	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) != 0 {
+		t.Fatalf("dirs-only wrote locs keys: %d err=%v", len(infos), err)
 	}
 	onlyLocs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"locs"}})
 	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 {
@@ -216,7 +219,7 @@ func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	deleteV2Sidecars(t, ctx, raw)
+	deleteAccelerators(t, ctx, raw)
 
 	bob, err := Open(aliceDir)
 	if err != nil {
@@ -249,11 +252,11 @@ func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
 		t.Fatalf("concurrent Backfill: %v", err)
 	}
 	// The result must be readable after racing PutIfAbsent writers.
-	if infos, err := raw.List(ctx, "dirs/v2-"); err != nil || len(infos) == 0 {
-		t.Fatalf("dirs/v2 after concurrent backfill = %d err=%v", len(infos), err)
+	if infos, err := raw.List(ctx, "dirs/"); err != nil || len(infos) == 0 {
+		t.Fatalf("dirs after concurrent backfill = %d err=%v", len(infos), err)
 	}
-	if infos, err := raw.List(ctx, "locs/v2-"); err != nil || len(infos) == 0 {
-		t.Fatalf("locs/v2 after concurrent backfill = %d err=%v", len(infos), err)
+	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) == 0 {
+		t.Fatalf("locs after concurrent backfill = %d err=%v", len(infos), err)
 	}
 }
 
@@ -432,7 +435,7 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	writeFile(t, dir, "README.md", []byte("encrypted readme\n"))
 	writeFile(t, dir, "data.bin", deterministicNoise(33, 100<<10))
 	mustSnap(t, r, "c1")
-	deleteV2Sidecars(t, ctx, r.Local)
+	deleteAccelerators(t, ctx, r.Local)
 	rep, err := r.Backfill(ctx, BackfillOptions{})
 	if err != nil {
 		t.Fatalf("encrypted Backfill: %v", err)
@@ -446,13 +449,16 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	}
 	// Reading without cipher must fail; with cipher succeeds.
 	if _, err := manifest.ReadDirIndexSealed(ctx, r.Local, snapObj.Manifest, nil); err == nil {
-		t.Fatal("encrypted dirs v2 readable without cipher")
+		t.Fatal("encrypted dirs readable without cipher")
 	}
-	if idx, err := manifest.ReadDirIndexSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil || idx.ReadmeContent != "encrypted readme\n" {
-		t.Fatalf("encrypted dirs v2 read = %+v err=%v", idx, err)
+	if idx, err := manifest.ReadDirIndexSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil || idx == nil {
+		t.Fatalf("encrypted dirs read = %+v err=%v", idx, err)
 	}
 	if _, err := manifest.ReadLeafAcceleratorSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
 		t.Fatalf("encrypted leaf accelerator read: %v", err)
+	}
+	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
+		t.Fatalf("encrypted v1 locs read: %v", err)
 	}
 }
 
@@ -499,8 +505,8 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = snapHash
-	// Remove any v2 sidecars written by Init, then backfill only new manifest.
-	deleteV2Sidecars(t, ctx, r.Local)
+	// Remove any accelerator sidecars, then backfill only new manifest.
+	deleteAccelerators(t, ctx, r.Local)
 	rep, err := r.Backfill(ctx, BackfillOptions{AllSnapshots: true, Objects: []string{"dirs", "locs"}})
 	if err != nil {
 		t.Fatalf("Backfill multi-leaf: %v", err)
@@ -509,7 +515,7 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 		t.Fatalf("Backfill errors: %v", rep.Errors)
 	}
 	if _, err := manifest.ReadDirIndexSealed(ctx, r.Local, mh, nil); err != nil {
-		t.Fatalf("dirs v2 for multi-leaf manifest: %v", err)
+		t.Fatalf("dirs for multi-leaf manifest: %v", err)
 	}
 	for _, leaf := range built.Leaves {
 		acc, err := manifest.ReadLeafAcceleratorSealed(ctx, r.Local, leaf.Hash, nil)
@@ -549,15 +555,14 @@ func TestCommitDualWritesV1AndV2Accelerators(t *testing.T) {
 	for _, key := range []string{
 		manifest.DirIndexKey(snapObj.Manifest),
 		manifest.ChunkLocsKey(snapObj.Manifest),
-		manifest.DirIndexV2Key(snapObj.Manifest),
 		manifest.LeafAcceleratorKey(snapObj.Manifest),
 	} {
 		if _, _, err := raw.Get(ctx, key); err != nil {
 			t.Fatalf("expected %s on remote after commit, got %v", key, err)
 		}
 	}
-	if idx, err := manifest.ReadDirIndexSealed(ctx, raw, snapObj.Manifest, nil); err != nil || idx.ReadmeContent != "# Dual write\n" {
-		t.Fatalf("new reader dirs v2 = %+v err=%v", idx, err)
+	if idx, err := manifest.ReadDirIndexSealed(ctx, raw, snapObj.Manifest, nil); err != nil || idx == nil {
+		t.Fatalf("new reader dirs = %+v err=%v", idx, err)
 	}
 }
 
@@ -607,7 +612,7 @@ func TestCatFallsBackAfterCoalescedWindowFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, r.Content, built, entries, nil, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, entries, nil, r.lookupChunk); err != nil {
 		t.Fatal(err)
 	}
 	snapHash, err := manifest.WriteSnapshot(ctx, r.Content, manifest.Snapshot{

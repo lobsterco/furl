@@ -3,7 +3,6 @@ package manifest
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -67,95 +66,6 @@ func (s *accelCountingStore) get(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gets[key]
-}
-
-func TestDirIndexV2ReadmeAndFallback(t *testing.T) {
-	ctx := context.Background()
-	cipher := testCipher(t)
-	entries := []Entry{
-		{Path: "README.md", Kind: "file", Mode: 0o644, Size: 12, FileHash: strings.Repeat("a", 64)},
-		{Path: "docs/a.txt", Kind: "file", Mode: 0o644, Size: 5, FileHash: strings.Repeat("b", 64)},
-	}
-	idx := BuildDirIndex("mh", entries)
-	idx.SetReadmeLeafFromPages(nil)
-	idx.ReadmeContent = "# Hello v2\n"
-
-	// Write v2 plain and sealed; reader prefers it and preserves README content.
-	for _, tc := range []struct {
-		name   string
-		cipher *furlcrypto.Cipher
-	}{
-		{"plain", nil},
-		{"sealed", cipher},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st, err := store.NewLocalFS(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteDirIndexV2Sealed(ctx, st, idx, tc.cipher); err != nil {
-				t.Fatal(err)
-			}
-			got, err := ReadDirIndexSealed(ctx, st, "mh", tc.cipher)
-			if err != nil {
-				t.Fatalf("ReadDirIndexSealed v2: %v", err)
-			}
-			if got.Version != DirIndexV2Version || got.ReadmeContent != idx.ReadmeContent || len(got.Dirs) != len(idx.Dirs) {
-				t.Fatalf("v2 dir index mismatch: %+v", got)
-			}
-			if _, _, err := st.Get(ctx, DirIndexKey("mh")); !errors.Is(err, store.ErrNotFound) {
-				t.Fatalf("v2 write unexpectedly created v1 key: %v", err)
-			}
-		})
-	}
-
-	// Legacy v1 sidecar remains readable when v2 is absent.
-	stV1, _ := store.NewLocalFS(t.TempDir())
-	if err := WriteDirIndexSealed(ctx, stV1, idx, nil); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadDirIndexSealed(ctx, stV1, "mh", nil)
-	if err != nil {
-		t.Fatalf("ReadDirIndexSealed v1 fallback: %v", err)
-	}
-	if got.Version != DirIndexVersion || got.ReadmeContent != "" {
-		t.Fatalf("v1 fallback = version %d content %q", got.Version, got.ReadmeContent)
-	}
-
-	// Corrupt v2 with no v1 must be rejected (caller falls back to manifests).
-	stBad, _ := store.NewLocalFS(t.TempDir())
-	if _, err := stBad.PutIfAbsent(ctx, DirIndexV2Key("mh"), strings.NewReader("garbage")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadDirIndexSealed(ctx, stBad, "mh", nil); err == nil {
-		t.Fatal("expected corrupt v2 dir index error when v1 is absent")
-	}
-	// Corrupt v2 with a valid v1 must degrade to v1 (availability).
-	if err := WriteDirIndexSealed(ctx, stBad, idx, nil); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := ReadDirIndexSealed(ctx, stBad, "mh", nil); err != nil || got == nil || got.Version != DirIndexVersion {
-		t.Fatalf("corrupt v2 fallback to v1 = (%+v, %v)", got, err)
-	}
-
-	// Concurrent writers racing on the same v2 key must both succeed idempotently.
-	stRace, _ := store.NewLocalFS(t.TempDir())
-	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := WriteDirIndexV2Sealed(ctx, stRace, idx, nil); err != nil {
-				errCh <- err
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("concurrent WriteDirIndexV2Sealed: %v", err)
-	}
 }
 
 func TestLeafAcceleratorV2RoundTripAndEntryLookup(t *testing.T) {
