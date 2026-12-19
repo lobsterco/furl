@@ -200,21 +200,25 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			locsKey := manifest.LeafAcceleratorKey(snapObj.Manifest)
-			if _, _, err := raw.Get(ctx, locsKey); err != nil {
-				t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
+			locsKeys := []string{manifest.LeafAcceleratorKey(snapObj.Manifest), manifest.ChunkLocsKey(snapObj.Manifest)}
+			for _, locsKey := range locsKeys {
+				if _, _, err := raw.Get(ctx, locsKey); err != nil {
+					t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
+				}
 			}
-			switch mode {
-			case "corrupt":
-				if err := raw.Delete(ctx, locsKey); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := raw.PutIfAbsent(ctx, locsKey, bytes.NewReader([]byte("not-a-valid-locs-sidecar"))); err != nil {
-					t.Fatal(err)
-				}
-			case "delete":
-				if err := raw.Delete(ctx, locsKey); err != nil {
-					t.Fatal(err)
+			for _, locsKey := range locsKeys {
+				switch mode {
+				case "corrupt":
+					if err := raw.Delete(ctx, locsKey); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := raw.PutIfAbsent(ctx, locsKey, bytes.NewReader([]byte("not-a-valid-locs-sidecar"))); err != nil {
+						t.Fatal(err)
+					}
+				case "delete":
+					if err := raw.Delete(ctx, locsKey); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 

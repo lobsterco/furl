@@ -465,14 +465,21 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 	}
 	defer r.Close()
 	entries := make([]manifest.Entry, 5000)
+	packEntries := make([]chunk.PackEntry, 5000)
 	for i := range entries {
+		ch := fmt.Sprintf("%064x", i+1)
 		entries[i] = manifest.Entry{
 			Path:     fmt.Sprintf("pkg%02d/file%05d.txt", i/100, i),
 			Kind:     "file",
 			Mode:     0o644,
 			Size:     int64(i + 1),
 			FileHash: fmt.Sprintf("%064x", i+1),
+			Chunks:   []string{ch},
 		}
+		packEntries[i] = chunk.PackEntry{Hash: ch, Offset: int64(i * 10), StoredLen: 5, RawLen: 4, Compression: 0}
+	}
+	if _, err := chunk.WriteIndex(ctx, r.Local, []chunk.PackInfo{{PackHash: strings.Repeat("f", 64), PackSize: 100000, Entries: packEntries}}); err != nil {
+		t.Fatal(err)
 	}
 	built, err := manifest.Build(entries)
 	if err != nil {
@@ -511,6 +518,9 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 		}
 		if len(acc.Entries) != len(leaf.Manifest.Entries) {
 			t.Fatalf("leaf accelerator entries = %d, want %d", len(acc.Entries), len(leaf.Manifest.Entries))
+		}
+		if _, _, err := r.Local.Get(ctx, manifest.ChunkLocsKey(leaf.Hash)); err != nil {
+			t.Fatalf("v1 locs sidecar for leaf %s: %v", leaf.Hash, err)
 		}
 	}
 }

@@ -58,19 +58,16 @@ type LeafAccelerator struct {
 // (or inline root). Returns nil when there are no entries and no resolved chunks.
 func BuildLeafAccelerator(hash string, entries []Entry, lookup func(chunkHash string) (chunk.Location, bool)) *LeafAccelerator {
 	locs := BuildLeafChunkLocs(hash, entries, lookup)
-	if locs == nil && len(entries) == 0 {
+	if locs == nil {
 		return nil
 	}
-	acc := &LeafAccelerator{
+	return &LeafAccelerator{
 		Version: LeafAcceleratorVersion,
 		Hash:    hash,
+		Packs:   locs.Packs,
+		Chunks:  locs.Chunks,
 		Entries: append([]Entry(nil), entries...),
 	}
-	if locs != nil {
-		acc.Packs = locs.Packs
-		acc.Chunks = locs.Chunks
-	}
-	return acc
 }
 
 // WriteLeafAcceleratorSealed persists a v2 combined leaf accelerator sidecar.
