@@ -106,3 +106,40 @@ func TestCommitLogChunksPaginationAndBackfillIdempotent(t *testing.T) {
 		t.Fatalf("BuildCommitLogChunk = len %d next %q err=%v", len(chunk.Entries), chunk.Next, err)
 	}
 }
+
+func TestBuildCommitLogChunkLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	base, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	prev := r.Info.Head
+	hashes = append(hashes, prev)
+	for i := 1; i < 5; i++ {
+		snap := manifest.Snapshot{Version: 1, Parents: []string{prev}, Manifest: base.Manifest, Author: "Legacy <l@example.com>", Message: fmt.Sprintf("legacy %d", i)}
+		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		hashes = append(hashes, h)
+		prev = h
+	}
+	tip := hashes[len(hashes)-1]
+	// No embedded Ancestors and no sidecar -> sequential fallback.
+	chunk, err := BuildCommitLogChunk(ctx, r.Content, tip, r.Cipher)
+	if err != nil || len(chunk.Entries) != len(hashes) || chunk.Next != "" {
+		t.Fatalf("legacy build = entries %d next %q err=%v", len(chunk.Entries), chunk.Next, err)
+	}
+	for i, e := range chunk.Entries {
+		if e.Hash != hashes[len(hashes)-1-i] {
+			t.Fatalf("legacy entry %d = %s, want %s", i, e.Hash, hashes[len(hashes)-1-i])
+		}
+	}
+}

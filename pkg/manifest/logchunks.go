@@ -15,7 +15,9 @@ const (
 	// CommitLogChunkVersion is the current commit-log chunk sidecar format version.
 	CommitLogChunkVersion = 1
 	// CommitLogPageSize is the number of first-parent commit summaries per chunk.
-	CommitLogPageSize = 50
+	// Kept equal to MaxSnapshotAncestors+1 so anchor + one embedded Ancestors
+	// window fills a page in a single parallel snapshot wave.
+	CommitLogPageSize = MaxSnapshotAncestors + 1
 )
 
 // CommitLogEntry is one compact commit summary inside a commit-log chunk.

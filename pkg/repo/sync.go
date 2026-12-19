@@ -251,7 +251,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		// sidecars) are latency-bound rather than bandwidth-bound; scale
 		// concurrency higher than large 32 MiB pack uploads so initial monorepo
 		// pushes fly.
-		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/") && prefixConc < 64 {
+		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "ancestors/" || prefix == "logs/") && prefixConc < 64 {
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {
