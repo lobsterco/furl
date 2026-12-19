@@ -536,3 +536,37 @@ func gitTagNames(t *testing.T, dir string) []string {
 	}
 	return strings.Split(strings.TrimSpace(out), "\n")
 }
+
+func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
+	ctx := context.Background()
+	srcGit, _ := makeLinearGitHistory(t, 4)
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+	r, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := Import(ctx, r, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, SkipSubmodules: true}); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	ref, _, err := manifest.ReadRef(ctx, r.Local, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localChunk, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, ref.Snapshot, nil)
+	if err != nil || len(localChunk.Entries) != 4 || localChunk.Next != "" {
+		t.Fatalf("local log chunk = %+v err=%v", localChunk, err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	remoteStore, err := store.NewLocalFS(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, ref.Snapshot, nil)
+	if err != nil || len(remoteChunk.Entries) != 4 {
+		t.Fatalf("remote log chunk after push = %+v err=%v", remoteChunk, err)
+	}
+}

@@ -68,14 +68,13 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Backfill dry-run: %v", err)
 	}
-	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 {
+	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 || dry.LogsWritten == 0 {
 		t.Fatalf("dry-run report = %+v", dry)
 	}
-	if infos, err := raw.List(ctx, "dirs/"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote dirs keys: %d err=%v", len(infos), err)
-	}
-	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) != 0 {
-		t.Fatalf("dry-run wrote locs keys: %d err=%v", len(infos), err)
+	for _, prefix := range []string{"dirs/", "locs/", "logs/"} {
+		if infos, err := raw.List(ctx, prefix); err != nil || len(infos) != 0 {
+			t.Fatalf("dry-run wrote %s keys: %d err=%v", prefix, len(infos), err)
+		}
 	}
 
 	// Real run writes dirs v1 + dual-write v1/v2 leaf accelerators.
@@ -86,8 +85,12 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if len(rep.Errors) != 0 {
 		t.Fatalf("Backfill errors: %v", rep.Errors)
 	}
-	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 {
+	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("backfill report = %+v", rep)
+	}
+	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, raw, snap2, nil)
+	if err != nil || len(logChunk.Entries) != 3 || logChunk.Anchor != snap2 {
+		t.Fatalf("backfilled log chunk = %+v err=%v", logChunk, err)
 	}
 	if _, _, err := raw.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
 		t.Fatalf("expected dirs sidecar on remote: %v", err)
@@ -129,7 +132,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Backfill: %v", err)
 	}
-	if len(rep2.Errors) != 0 || rep2.DirsWritten != 0 || rep2.LocsWritten != 0 || rep2.DirsPresent == 0 || rep2.LocsPresent == 0 {
+	if len(rep2.Errors) != 0 || rep2.DirsWritten != 0 || rep2.LocsWritten != 0 || rep2.LogsWritten != 0 || rep2.DirsPresent == 0 || rep2.LocsPresent == 0 || rep2.LogsPresent == 0 {
 		t.Fatalf("idempotent backfill report = %+v", rep2)
 	}
 
@@ -146,8 +149,21 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		t.Fatalf("dirs-only wrote locs keys: %d err=%v", len(infos), err)
 	}
 	onlyLocs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"locs"}})
-	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 {
+	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 || onlyLocs.LogsWritten != 0 {
 		t.Fatalf("locs-only Backfill = %+v err=%v", onlyLocs, err)
+	}
+	if infos, lerr := raw.List(ctx, "logs/"); lerr != nil {
+		t.Fatal(lerr)
+	} else {
+		for _, info := range infos {
+			if derr := raw.Delete(ctx, info.Key); derr != nil {
+				t.Fatal(derr)
+			}
+		}
+	}
+	onlyLogs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"logs"}, DryRun: true})
+	if err != nil || onlyLogs.LogsWritten == 0 || onlyLogs.DirsWritten != 0 || onlyLogs.LocsWritten != 0 {
+		t.Fatalf("logs-only dry-run Backfill = %+v err=%v", onlyLogs, err)
 	}
 	if err := ValidateBackfillObjects([]string{"bogus"}); err == nil {
 		t.Fatal("expected unknown backfill target error")
@@ -441,7 +457,7 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypted Backfill: %v", err)
 	}
-	if len(rep.Errors) != 0 || rep.DirsWritten == 0 || rep.LocsWritten == 0 {
+	if len(rep.Errors) != 0 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("encrypted backfill report = %+v", rep)
 	}
 	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
@@ -460,6 +476,12 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	}
 	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
 		t.Fatalf("encrypted v1 locs read: %v", err)
+	}
+	if _, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, nil); err == nil {
+		t.Fatal("encrypted log chunk readable without cipher")
+	}
+	if lc, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, r.Cipher); err != nil || len(lc.Entries) == 0 {
+		t.Fatalf("encrypted log chunk read = %+v err=%v", lc, err)
 	}
 }
 
