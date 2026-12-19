@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
@@ -512,4 +513,136 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 			t.Fatalf("leaf accelerator entries = %d, want %d", len(acc.Entries), len(leaf.Manifest.Entries))
 		}
 	}
+}
+
+func TestCommitDualWritesV1AndV2Accelerators(t *testing.T) {
+	ctx := context.Background()
+	p := storetest.AcquireOrLocal(t)
+	raw := storetest.Open(t, ctx, p)
+	dir := t.TempDir()
+	r, err := Init(dir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "README.md", []byte("# Dual write\n"))
+	writeFile(t, dir, "a.txt", []byte("alpha\n"))
+	snap := mustSnap(t, r, "c1")
+	if err := r.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Old readers (furl <=0.6.2 / current deployed Hub) read only v1 keys.
+	for _, key := range []string{
+		manifest.DirIndexKey(snapObj.Manifest),
+		manifest.ChunkLocsKey(snapObj.Manifest),
+		manifest.DirIndexV2Key(snapObj.Manifest),
+		manifest.LeafAcceleratorKey(snapObj.Manifest),
+	} {
+		if _, _, err := raw.Get(ctx, key); err != nil {
+			t.Fatalf("expected %s on remote after commit, got %v", key, err)
+		}
+	}
+	if idx, err := manifest.ReadDirIndexSealed(ctx, raw, snapObj.Manifest, nil); err != nil || idx.ReadmeContent != "# Dual write\n" {
+		t.Fatalf("new reader dirs v2 = %+v err=%v", idx, err)
+	}
+}
+
+func TestCatFallsBackAfterCoalescedWindowFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	const nChunks = 129 // forces two windows (> maxWindowChunks=128)
+	w, err := chunk.NewPackWriter(r.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	var wantBytes bytes.Buffer
+	for i := 0; i < nChunks; i++ {
+		raw := []byte(fmt.Sprintf("chunk-%03d-data\n", i))
+		h := chunk.HashBytes(raw)
+		if err := w.Add(h, raw); err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, chunk.Hex(h))
+		wantBytes.Write(raw)
+	}
+	if err := w.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chunk.WriteIndex(ctx, r.Local, w.Packs()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SyncLocalIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entries := []manifest.Entry{{
+		Path: "many.bin", Kind: "file", Mode: 0o644, Size: int64(wantBytes.Len()),
+		FileHash: strings.Repeat("e", 64), Chunks: hashes,
+	}}
+	built, err := manifest.Build(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mh, err := manifest.PersistAllSealed(ctx, r.Content, built, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManifestAccelerators(ctx, r.Content, r.Content, built, entries, nil, r.lookupChunk); err != nil {
+		t.Fatal(err)
+	}
+	snapHash, err := manifest.WriteSnapshot(ctx, r.Content, manifest.Snapshot{
+		Version: 1, Manifest: mh, Author: "Test <t@example.com>", Message: "many chunks",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Point main at the new snapshot.
+	existing, etag, rerr := manifest.ReadRef(ctx, r.Local, "main")
+	if rerr == nil {
+		existing.Snapshot = snapHash
+		existing.Manifest = mh
+		if _, err := manifest.WriteRef(ctx, r.Local, "main", *existing, etag); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if _, err := manifest.WriteRef(ctx, r.Local, "main", manifest.Ref{Snapshot: snapHash, Manifest: mh}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fail only the second coalesced range GET once, forcing the second window
+	// onto the per-chunk dead-pack recovery path.
+	failSecond := &failNthRangeStore{Store: r.Local, failAt: 2}
+	r.Content.local = failSecond
+	var buf bytes.Buffer
+	if err := r.Cat(ctx, "main", "many.bin", &buf); err != nil {
+		t.Fatalf("Cat many chunks: %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), wantBytes.Bytes()) {
+		t.Fatalf("Cat output mismatch len=%d want=%d", buf.Len(), wantBytes.Len())
+	}
+}
+
+type failNthRangeStore struct {
+	store.Store
+	failAt int
+	n      int
+}
+
+func (s *failNthRangeStore) GetRange(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
+	s.n++
+	if s.n == s.failAt {
+		return nil, fmt.Errorf("injected range failure")
+	}
+	return s.Store.GetRange(ctx, key, off, length)
 }

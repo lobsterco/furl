@@ -163,9 +163,10 @@ const (
 	smallMetaMaxBytes    = 32 << 20
 )
 
-// useDirectMetaUpload reports whether immutable metadata prefixes should upload
-// directly via idempotent PutIfAbsent instead of paging the entire remote
-// prefix to compute a missing set.
+// useDirectMetaUpload reports whether metadata prefixes should upload directly
+// via idempotent PutIfAbsent instead of paging the entire remote prefix to
+// compute a missing set. keys/ is not content-addressed but PutIfAbsent still
+// makes direct upload safe.
 func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
 	switch prefix {
 	case "manifests/", "snapshots/", "dirs/", "locs/", "ancestors/", "keys/":

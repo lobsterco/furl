@@ -148,7 +148,37 @@ Walk `Parents` breadth-first from `descendant` to verify whether `ancestor` is r
 
 ---
 
-## 5. Acceptance Tests
+## 5. Accelerator Sidecars (Derived, Additive)
+
+Accelerators are immutable, content-addressed sidecars that never participate in
+manifest/snapshot hashes. Readers prefer v2 and fall back to v1 or canonical
+manifest/index traversal when absent or corrupt.
+
+- **`dirs/<manifestHash>.zst` (v1) / `dirs/v2-<manifestHash>.zst` (v2):**
+  directory summary (`DirIndex`) for zero-manifest-walk tree browsing. v2 adds
+  optional `readme_content` (<=128 KiB UTF-8 preview) so root pages avoid
+  separate `locs/` + pack range round trips. AAD is `dirs:<hash>` for v1 and
+  `dirs:v2:<hash>` for v2.
+- **`locs/<leafHash>.zst` (v1) / `locs/v2-<leafHash>.zst` (v2 leaf accelerator):**
+  chunk locations for a manifest leaf (or inline root). v2 additionally embeds
+  the leaf `entries`, allowing entry lookup + chunk locations in one GET.
+  AAD is `locs:<hash>` for v1 and `locs:v2:<hash>` for v2.
+- **`ancestors/<snapHash>.zst`:** legacy first-parent ancestor hint list for
+  snapshots that predate embedded `Snapshot.Ancestors`.
+
+Compatibility: writers **dual-write** v1 and v2 dirs/locs sidecars so older
+clients/Hub deployments can still read newly committed manifests. New readers
+prefer v2 (fewer round trips) and fall back to v1. Encrypted repos seal each
+sidecar under the repository cipher with the AAD above.
+
+`furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,ancestors] [--dry-run] [--jobs N] [--json]`
+batch-adds or upgrades these sidecars for an existing repo/bucket. It is
+idempotent/resumable, writes only missing keys via `PutIfAbsent` with batch PUT
+presigning, never rewrites canonical VCS objects, and skips existing tags/keys.
+By default it targets branch/tag tip snapshots; `--all-snapshots` walks every
+`snapshots/` object.
+
+## 6. Acceptance Tests
 
 1. **Inline fast path:** Repo with 500 files produces 1 root object and 0 leaf objects.
 2. **Prolly stability:** Build manifest for 10,000 files; insert 1 file near the start (`a_new_file.txt`); rebuild; assert at most 2 leaf hashes changed and all other leaf hashes are identical.

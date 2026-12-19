@@ -122,13 +122,20 @@ func TestDirIndexV2ReadmeAndFallback(t *testing.T) {
 		t.Fatalf("v1 fallback = version %d content %q", got.Version, got.ReadmeContent)
 	}
 
-	// Corrupt v2 must be rejected (caller falls back to manifests).
+	// Corrupt v2 with no v1 must be rejected (caller falls back to manifests).
 	stBad, _ := store.NewLocalFS(t.TempDir())
 	if _, err := stBad.PutIfAbsent(ctx, DirIndexV2Key("mh"), strings.NewReader("garbage")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ReadDirIndexSealed(ctx, stBad, "mh", nil); err == nil {
-		t.Fatal("expected corrupt v2 dir index error")
+		t.Fatal("expected corrupt v2 dir index error when v1 is absent")
+	}
+	// Corrupt v2 with a valid v1 must degrade to v1 (availability).
+	if err := WriteDirIndexSealed(ctx, stBad, idx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadDirIndexSealed(ctx, stBad, "mh", nil); err != nil || got == nil || got.Version != DirIndexVersion {
+		t.Fatalf("corrupt v2 fallback to v1 = (%+v, %v)", got, err)
 	}
 
 	// Concurrent writers racing on the same v2 key must both succeed idempotently.

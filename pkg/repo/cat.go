@@ -67,7 +67,7 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	// Fast path: coalesce the file's chunk range reads in bounded windows using
 	// the leaf accelerator/locs sidecar (one range GET per contiguous group).
 	if len(accelLocs) > 0 && len(entry.Chunks) > 0 {
-		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, accelLocs)
+		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, accelLocs, locHash)
 		if werr == nil {
 			return nil
 		}
@@ -89,7 +89,7 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	return nil
 }
 
-func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes []string, locs map[string]chunk.Location) (wrote bool, err error) {
+func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes []string, locs map[string]chunk.Location, locHash string) (wrote bool, err error) {
 	const (
 		maxWindowChunks = 128
 		maxWindowRaw    = 32 << 20
@@ -109,9 +109,24 @@ func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes 
 			end++
 		}
 		window := hashes[start:end]
-		chunks, err := chunk.ReadChunksCoalesced(ctx, r.Content, locs, window, r.Cipher, 8)
-		if err != nil {
-			return wrote, err
+		chunks, coalesceErr := chunk.ReadChunksCoalesced(ctx, r.Content, locs, window, r.Cipher, 8)
+		if coalesceErr != nil {
+			// Recover this window (and all later chunks) through the
+			// dead-pack-aware per-chunk path; never replay already-written windows.
+			var sidecarLocs map[string]chunk.Location
+			sidecarLoaded := false
+			for _, h := range window {
+				data, ferr := r.fetchChunkForLeaf(ctx, h, locHash, &sidecarLocs, &sidecarLoaded)
+				if ferr != nil {
+					return wrote, ferr
+				}
+				if _, werr := w.Write(data); werr != nil {
+					return wrote, werr
+				}
+				wrote = true
+			}
+			start = end
+			continue
 		}
 		for _, h := range window {
 			data, ok := chunks[h]

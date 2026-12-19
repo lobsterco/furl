@@ -246,7 +246,11 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			addErr("read manifest %s: %v", mh, rerr)
 			continue
 		}
-		needDirs := want["dirs"] && !hasKey(existingDirs, manifest.DirIndexV2Key(mh))
+		dirV2Key := manifest.DirIndexV2Key(mh)
+		dirV1Key := manifest.DirIndexKey(mh)
+		needDirV2 := !hasKey(existingDirs, dirV2Key)
+		needDirV1 := !hasKey(existingDirs, dirV1Key)
+		needDirs := want["dirs"] && (needDirV2 || needDirV1)
 		leafHashes := make([]string, 0, len(root.Pages))
 		if len(root.Pages) == 0 {
 			leafHashes = append(leafHashes, mh)
@@ -258,18 +262,18 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		missingLeaf := make([]string, 0, len(leafHashes))
 		if want["locs"] {
 			for _, lh := range leafHashes {
-				if !hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) {
+				if !hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) || !hasKey(existingLocs, manifest.ChunkLocsKey(lh)) {
 					missingLeaf = append(missingLeaf, lh)
 				}
 			}
 		}
 		if !needDirs && len(missingLeaf) == 0 {
-			if want["dirs"] && hasKey(existingDirs, manifest.DirIndexV2Key(mh)) {
+			if want["dirs"] && !needDirV2 && !needDirV1 {
 				rep.DirsPresent++
 			}
 			if want["locs"] {
 				for _, lh := range leafHashes {
-					if hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) {
+					if hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) && hasKey(existingLocs, manifest.ChunkLocsKey(lh)) {
 						rep.LocsPresent++
 					}
 				}
@@ -306,7 +310,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			}
 			loaded := make([]*manifest.Manifest, len(needHashes))
 			g, gctx := errgroup.WithContext(ctx)
-			g.SetLimit(16)
+			g.SetLimit(opts.Concurrency)
 			for i, h := range needHashes {
 				i, h := i, h
 				g.Go(func() error {
@@ -348,7 +352,11 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		var putKeys []string
 		if want["locs"] {
 			for _, lh := range leafHashes {
-				if hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) {
+				locV2Key := manifest.LeafAcceleratorKey(lh)
+				locV1Key := manifest.ChunkLocsKey(lh)
+				needV2 := !hasKey(existingLocs, locV2Key)
+				needV1 := !hasKey(existingLocs, locV1Key)
+				if !needV2 && !needV1 {
 					rep.LocsPresent++
 					continue
 				}
@@ -362,40 +370,64 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 				if acc == nil {
 					continue
 				}
-				key := manifest.LeafAcceleratorKey(lh)
 				if opts.DryRun {
 					rep.LocsWritten++
-					existingLocs[key] = struct{}{}
+					existingLocs[locV2Key] = struct{}{}
+					existingLocs[locV1Key] = struct{}{}
 					continue
 				}
-				putKeys = append(putKeys, key)
-				tasks = append(tasks, writeTask{kind: "locs", key: key, run: func() error {
-					err := manifest.WriteLeafAcceleratorSealed(ctx, target, acc, r.Cipher)
-					if err != nil && !isAlreadyExists(err) {
-						return err
+				if needV2 {
+					putKeys = append(putKeys, locV2Key)
+				}
+				if needV1 {
+					putKeys = append(putKeys, locV1Key)
+				}
+				lhKey := locV2Key
+				tasks = append(tasks, writeTask{kind: "locs", key: lhKey, run: func() error {
+					if needV2 {
+						if err := manifest.WriteLeafAcceleratorSealed(ctx, target, acc, r.Cipher); err != nil && !isAlreadyExists(err) {
+							return err
+						}
+					}
+					if needV1 {
+						locs := &manifest.LeafChunkLocs{Version: manifest.ChunkLocsVersion, Hash: acc.Hash, Packs: acc.Packs, Chunks: acc.Chunks}
+						if err := manifest.WriteLeafChunkLocsSealed(ctx, target, locs, r.Cipher); err != nil && !isAlreadyExists(err) {
+							return err
+						}
 					}
 					repMu.Lock()
 					rep.LocsWritten++
 					repMu.Unlock()
 					return nil
 				}})
-				existingLocs[key] = struct{}{}
+				existingLocs[locV2Key] = struct{}{}
+				existingLocs[locV1Key] = struct{}{}
 			}
 		}
 		if needDirs {
 			idx := manifest.BuildDirIndex(mh, allEntries)
 			idx.SetReadmeLeafFromPages(root.Pages)
 			attachReadmePreview(ctx, target, idx, r.Cipher, chunkLookup)
-			key := manifest.DirIndexV2Key(mh)
 			if opts.DryRun {
 				rep.DirsWritten++
 			} else {
-				putKeys = append(putKeys, key)
+				if needDirV2 {
+					putKeys = append(putKeys, dirV2Key)
+				}
+				if needDirV1 {
+					putKeys = append(putKeys, dirV1Key)
+				}
 				idx := idx
-				tasks = append(tasks, writeTask{kind: "dirs", key: key, run: func() error {
-					err := manifest.WriteDirIndexV2Sealed(ctx, target, idx, r.Cipher)
-					if err != nil && !isAlreadyExists(err) {
-						return err
+				tasks = append(tasks, writeTask{kind: "dirs", key: dirV2Key, run: func() error {
+					if needDirV2 {
+						if err := manifest.WriteDirIndexV2Sealed(ctx, target, idx, r.Cipher); err != nil && !isAlreadyExists(err) {
+							return err
+						}
+					}
+					if needDirV1 {
+						if err := manifest.WriteDirIndexSealed(ctx, target, idx, r.Cipher); err != nil && !isAlreadyExists(err) {
+							return err
+						}
 					}
 					repMu.Lock()
 					rep.DirsWritten++
@@ -403,7 +435,8 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 					return nil
 				}})
 			}
-			existingDirs[key] = struct{}{}
+			existingDirs[dirV2Key] = struct{}{}
+			existingDirs[dirV1Key] = struct{}{}
 		}
 		if want["dirs"] && !needDirs {
 			rep.DirsPresent++

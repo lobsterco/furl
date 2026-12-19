@@ -77,19 +77,33 @@ func writeManifestAccelerators(ctx context.Context, readSt, writeSt store.Store,
 	if err := manifest.WriteDirIndexV2Sealed(ctx, writeSt, idx, cipher); err != nil {
 		return err
 	}
-	if len(built.Leaves) == 0 {
-		if acc := manifest.BuildLeafAccelerator(built.RootHash, built.Root.Entries, lookup); acc != nil {
-			if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
-				return err
-			}
+	// Dual-write the v1 sidecar for backwards compatibility with older Hub/CLI
+	// readers; new readers prefer v2 (one GET) and old readers stay functional.
+	if err := manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher); err != nil {
+		return err
+	}
+	writeLeaf := func(hash string, entries []manifest.Entry) error {
+		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
+		if acc == nil {
+			return nil
 		}
-		return nil
+		if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
+			return err
+		}
+		locs := &manifest.LeafChunkLocs{
+			Version: manifest.ChunkLocsVersion,
+			Hash:    hash,
+			Packs:   acc.Packs,
+			Chunks:  acc.Chunks,
+		}
+		return manifest.WriteLeafChunkLocsSealed(ctx, writeSt, locs, cipher)
+	}
+	if len(built.Leaves) == 0 {
+		return writeLeaf(built.RootHash, built.Root.Entries)
 	}
 	for _, leaf := range built.Leaves {
-		if acc := manifest.BuildLeafAccelerator(leaf.Hash, leaf.Manifest.Entries, lookup); acc != nil {
-			if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
-				return err
-			}
+		if err := writeLeaf(leaf.Hash, leaf.Manifest.Entries); err != nil {
+			return err
 		}
 	}
 	return nil

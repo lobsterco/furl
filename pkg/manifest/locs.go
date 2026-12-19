@@ -89,7 +89,7 @@ func WriteLeafAcceleratorSealed(ctx context.Context, st store.Store, acc *LeafAc
 		return err
 	}
 	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "locs:"+v2.Hash, blob)
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, "locs:v2:"+v2.Hash, blob)
 		if err != nil {
 			return err
 		}
@@ -111,7 +111,7 @@ func ReadLeafAcceleratorSealed(ctx context.Context, st store.Store, hash string,
 	if err != nil {
 		return nil, err
 	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "locs:"+hash, blob)
+	blob, err = cipher.Open(furlcrypto.DomainMeta, "locs:v2:"+hash, blob)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decrypt leaf accelerator %s: %w", hash, err)
 	}
@@ -257,8 +257,12 @@ func ReadLeafChunkLocsSealed(ctx context.Context, st store.Store, hash string, c
 	rc, _, err := st.Get(ctx, ChunkLocsKey(hash))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			if acc, aerr := ReadLeafAcceleratorSealed(ctx, st, hash, cipher); aerr == nil {
+			acc, aerr := ReadLeafAcceleratorSealed(ctx, st, hash, cipher)
+			if aerr == nil {
 				return acc.locations(), nil
+			}
+			if !errors.Is(aerr, store.ErrNotFound) {
+				return nil, aerr
 			}
 		}
 		return nil, err

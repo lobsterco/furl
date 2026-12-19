@@ -46,7 +46,7 @@ type DirIndex struct {
 }
 
 // SetReadmeLeafFromPages records the Prolly leaf hash containing ReadmePath (if
-// any) so repo-root README previews can read locs/<ReadmeLeafHash>.zst directly
+// any) so repo-root README previews can read the leaf accelerator directly
 // without touching manifests/ or indexes/.
 func (d *DirIndex) SetReadmeLeafFromPages(pages []PageRef) {
 	if d == nil || d.ReadmePath == "" || len(pages) == 0 {
@@ -219,7 +219,7 @@ func WriteDirIndexV2Sealed(ctx context.Context, st store.Store, idx *DirIndex, c
 		return err
 	}
 	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+v2.ManifestHash, blob)
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:v2:"+v2.ManifestHash, blob)
 		if err != nil {
 			return err
 		}
@@ -269,17 +269,21 @@ func ReadDirIndex(ctx context.Context, st store.Store, manifestHash string) (*Di
 // ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar,
 // preferring v2 when present and falling back to legacy v1.
 func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
-	idx, err := readDirIndexAt(ctx, st, DirIndexV2Key(manifestHash), manifestHash, cipher)
-	if err == nil {
+	idx, v2Err := readDirIndexAt(ctx, st, DirIndexV2Key(manifestHash), manifestHash, "dirs:v2:"+manifestHash, DirIndexV2Version, cipher)
+	if v2Err == nil {
 		return idx, nil
 	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return nil, err
+	idx, v1Err := readDirIndexAt(ctx, st, DirIndexKey(manifestHash), manifestHash, "dirs:"+manifestHash, DirIndexVersion, cipher)
+	if v1Err == nil {
+		return idx, nil
 	}
-	return readDirIndexAt(ctx, st, DirIndexKey(manifestHash), manifestHash, cipher)
+	if !errors.Is(v2Err, store.ErrNotFound) {
+		return nil, v2Err
+	}
+	return nil, v1Err
 }
 
-func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
+func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash, aad string, wantVersion int, cipher *furlcrypto.Cipher) (*DirIndex, error) {
 	rc, _, err := st.Get(ctx, key)
 	if err != nil {
 		return nil, err
@@ -289,7 +293,7 @@ func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash strin
 	if err != nil {
 		return nil, err
 	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "dirs:"+manifestHash, blob)
+	blob, err = cipher.Open(furlcrypto.DomainMeta, aad, blob)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decrypt dirs %s: %w", manifestHash, err)
 	}
@@ -301,8 +305,8 @@ func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash strin
 	if err := json.Unmarshal(plain, &idx); err != nil {
 		return nil, fmt.Errorf("manifest: decode dirs %s: %w", manifestHash, err)
 	}
-	if idx.Version != DirIndexVersion && idx.Version != DirIndexV2Version {
-		return nil, fmt.Errorf("manifest: dirs %s unsupported version %d", manifestHash, idx.Version)
+	if idx.Version != wantVersion {
+		return nil, fmt.Errorf("manifest: dirs %s unsupported version %d (want %d)", manifestHash, idx.Version, wantVersion)
 	}
 	if idx.ManifestHash != manifestHash {
 		return nil, fmt.Errorf("manifest: dirs %s manifest hash mismatch %q", manifestHash, idx.ManifestHash)
