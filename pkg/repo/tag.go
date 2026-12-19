@@ -10,6 +10,7 @@ import (
 
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrTagExists signals that a tag ref already exists locally.
@@ -150,19 +151,38 @@ func syncMissingTags(ctx context.Context, src, dst store.Store) error {
 	if err != nil {
 		return err
 	}
+	dstNames, err := manifest.ListTagNames(ctx, dst)
+	if err != nil {
+		return err
+	}
+	have := make(map[string]struct{}, len(dstNames))
+	for _, name := range dstNames {
+		have[name] = struct{}{}
+	}
 	names := make([]string, 0, len(refs))
 	for name := range refs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		ref := refs[name]
-		if _, err := manifest.WriteTag(ctx, dst, name, ref, ""); err != nil {
-			if errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrPreconditionFailed) {
-				continue
-			}
-			return err
+		if _, exists := have[name]; !exists {
+			names = append(names, name)
 		}
 	}
-	return nil
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+	for _, name := range names {
+		name := name
+		ref := refs[name]
+		g.Go(func() error {
+			if _, err := manifest.WriteTag(gctx, dst, name, ref, ""); err != nil {
+				if errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrPreconditionFailed) {
+					return nil
+				}
+				return err
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }

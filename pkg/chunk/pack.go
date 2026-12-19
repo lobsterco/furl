@@ -14,6 +14,7 @@ import (
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/zeebo/blake3"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -333,6 +334,91 @@ func DecodeChunkBytesWithCipher(raw []byte, e PackEntry, cipher *furlcrypto.Ciph
 	sum := cipher.ChunkID(out)
 	if fmt.Sprintf("%x", sum[:]) != e.Hash {
 		return nil, fmt.Errorf("%w: hash mismatch", ErrCorruptChunk)
+	}
+	return out, nil
+}
+
+// ReadChunksCoalesced fetches, decompresses, and verifies a set of chunks
+// using coalesced pack range reads in parallel. It issues at most one range
+// GET per contiguous group of chunks (and one parallel wave across packs)
+// instead of one sequential GET per chunk.
+func ReadChunksCoalesced(ctx context.Context, st store.Store, locs map[string]Location, hashes []string, cipher *furlcrypto.Cipher, concurrency int) (map[string][]byte, error) {
+	if len(hashes) == 0 {
+		return map[string][]byte{}, nil
+	}
+	needed := make(map[string]Location, len(hashes))
+	for _, h := range hashes {
+		if _, ok := needed[h]; ok {
+			continue
+		}
+		loc, ok := locs[h]
+		if !ok {
+			return nil, fmt.Errorf("chunk: missing location for %s", h)
+		}
+		needed[h] = loc
+	}
+	if concurrency <= 0 {
+		concurrency = 8
+	}
+	ranges := Coalesce(needed)
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(ranges) > 0 {
+		seen := make(map[string]struct{}, len(ranges))
+		keys := make([]string, 0, len(ranges))
+		for _, rg := range ranges {
+			key := "packs/" + rg.PackHash + ".pack"
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
+	out := make(map[string][]byte, len(needed))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, rg := range ranges {
+		rg := rg
+		g.Go(func() error {
+			rc, err := st.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
+			if err != nil {
+				return err
+			}
+			buf, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil {
+				return readErr
+			}
+			local := make(map[string][]byte, len(rg.Hashes))
+			for _, h := range rg.Hashes {
+				loc := needed[h]
+				rel := loc.Offset - rg.Offset
+				if rel < 0 || rel+loc.StoredLen > int64(len(buf)) {
+					return fmt.Errorf("chunk: coalesced range out of bounds for chunk %s", h)
+				}
+				plain, derr := DecodeChunkBytesWithCipher(buf[rel:rel+loc.StoredLen], PackEntry{
+					Hash:        h,
+					Offset:      loc.Offset,
+					StoredLen:   loc.StoredLen,
+					RawLen:      loc.RawLen,
+					Compression: loc.Compression,
+				}, cipher)
+				if derr != nil {
+					return derr
+				}
+				local[h] = plain
+			}
+			mu.Lock()
+			for h, b := range local {
+				out[h] = b
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

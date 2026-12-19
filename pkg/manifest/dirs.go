@@ -13,8 +13,13 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-// DirIndexVersion is the current directory index sidecar format version.
-const DirIndexVersion = 1
+// DirIndexVersion is the legacy v1 directory index sidecar format version.
+// DirIndexV2Version adds optional README preview content cached inside the
+// sidecar so repo root pages avoid separate locs/ + pack range round trips.
+const (
+	DirIndexVersion   = 1
+	DirIndexV2Version = 2
+)
 
 // DirChild is one immediate child of a directory in a DirIndex.
 type DirChild struct {
@@ -36,6 +41,7 @@ type DirIndex struct {
 	ReadmePath     string                `json:"readme_path,omitempty"`
 	ReadmeLeafHash string                `json:"readme_leaf_hash,omitempty"`
 	ReadmeEntry    *Entry                `json:"readme_entry,omitempty"`
+	ReadmeContent  string                `json:"readme_content,omitempty"`
 	Dirs           map[string][]DirChild `json:"dirs"`
 }
 
@@ -190,17 +196,21 @@ func dedupeSorted(in []string) []string {
 	return out
 }
 
-// DirIndexKey returns the content-addressed store key for a manifest's dir index.
+// DirIndexKey returns the content-addressed v1 store key for a manifest's dir index.
 func DirIndexKey(manifestHash string) string { return "dirs/" + manifestHash + ".zst" }
 
-// WriteDirIndex persists an unencrypted directory summary sidecar.
-func WriteDirIndex(ctx context.Context, st store.Store, idx *DirIndex) error {
-	return WriteDirIndexSealed(ctx, st, idx, nil)
-}
+// DirIndexV2Key returns the namespace key for the v2 directory index sidecar.
+func DirIndexV2Key(manifestHash string) string { return "dirs/v2-" + manifestHash + ".zst" }
 
-// WriteDirIndexSealed persists an optionally encrypted directory summary sidecar.
-func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
-	plain, err := json.Marshal(idx)
+// WriteDirIndexV2Sealed persists a v2 directory summary sidecar (optionally
+// including a README preview).
+func WriteDirIndexV2Sealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
+	if idx == nil {
+		return nil
+	}
+	v2 := *idx
+	v2.Version = DirIndexV2Version
+	plain, err := json.Marshal(v2)
 	if err != nil {
 		return err
 	}
@@ -209,12 +219,43 @@ func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cip
 		return err
 	}
 	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+idx.ManifestHash, blob)
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+v2.ManifestHash, blob)
 		if err != nil {
 			return err
 		}
 	}
-	if _, err := st.PutIfAbsent(ctx, DirIndexKey(idx.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+	if _, err := st.PutIfAbsent(ctx, DirIndexV2Key(v2.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		return err
+	}
+	return nil
+}
+
+// WriteDirIndex persists an unencrypted directory summary sidecar.
+func WriteDirIndex(ctx context.Context, st store.Store, idx *DirIndex) error {
+	return WriteDirIndexSealed(ctx, st, idx, nil)
+}
+
+// WriteDirIndexSealed persists an optionally encrypted v1 directory summary
+// sidecar (README content is v2-only and stripped here).
+func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
+	v1 := *idx
+	v1.Version = DirIndexVersion
+	v1.ReadmeContent = ""
+	plain, err := json.Marshal(v1)
+	if err != nil {
+		return err
+	}
+	blob, err := compress(plain)
+	if err != nil {
+		return err
+	}
+	if cipher != nil {
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+v1.ManifestHash, blob)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := st.PutIfAbsent(ctx, DirIndexKey(v1.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return err
 	}
 	return nil
@@ -225,9 +266,21 @@ func ReadDirIndex(ctx context.Context, st store.Store, manifestHash string) (*Di
 	return ReadDirIndexSealed(ctx, st, manifestHash, nil)
 }
 
-// ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar.
+// ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar,
+// preferring v2 when present and falling back to legacy v1.
 func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
-	rc, _, err := st.Get(ctx, DirIndexKey(manifestHash))
+	idx, err := readDirIndexAt(ctx, st, DirIndexV2Key(manifestHash), manifestHash, cipher)
+	if err == nil {
+		return idx, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	return readDirIndexAt(ctx, st, DirIndexKey(manifestHash), manifestHash, cipher)
+}
+
+func readDirIndexAt(ctx context.Context, st store.Store, key, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
+	rc, _, err := st.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +301,7 @@ func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string
 	if err := json.Unmarshal(plain, &idx); err != nil {
 		return nil, fmt.Errorf("manifest: decode dirs %s: %w", manifestHash, err)
 	}
-	if idx.Version != DirIndexVersion {
+	if idx.Version != DirIndexVersion && idx.Version != DirIndexV2Version {
 		return nil, fmt.Errorf("manifest: dirs %s unsupported version %d", manifestHash, idx.Version)
 	}
 	if idx.ManifestHash != manifestHash {

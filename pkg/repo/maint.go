@@ -17,6 +17,7 @@ import (
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // DefaultCleanGrace is the minimum age an unreachable object must reach before
@@ -76,21 +77,51 @@ func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto
 	if err != nil {
 		return chunks, indexes, []string{fmt.Sprintf("list indexes: %v", err)}
 	}
-	for _, info := range infos {
-		rc, _, err := st.Get(ctx, info.Key)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("read %s: %v", info.Key, err))
+	if len(infos) == 0 {
+		return chunks, indexes, errs
+	}
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(infos) > 1 {
+		keys := make([]string, len(infos))
+		for i, info := range infos {
+			keys[i] = info.Key
+		}
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
+	parsed := make([]*chunk.Index, len(infos))
+	parseErrs := make([]string, len(infos))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, info := range infos {
+		i, info := i, info
+		g.Go(func() error {
+			rc, _, err := st.Get(gctx, info.Key)
+			if err != nil {
+				parseErrs[i] = fmt.Sprintf("read %s: %v", info.Key, err)
+				return nil
+			}
+			data, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil {
+				parseErrs[i] = fmt.Sprintf("read %s: %v", info.Key, readErr)
+				return nil
+			}
+			idx, err := chunk.ParseIndexWithCipher(data, cipher)
+			if err != nil {
+				parseErrs[i] = fmt.Sprintf("parse %s: %v", info.Key, err)
+				return nil
+			}
+			parsed[i] = idx
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for i, info := range infos {
+		if parseErrs[i] != "" {
+			errs = append(errs, parseErrs[i])
 			continue
 		}
-		data, readErr := io.ReadAll(rc)
-		_ = rc.Close()
-		if readErr != nil {
-			errs = append(errs, fmt.Sprintf("read %s: %v", info.Key, readErr))
-			continue
-		}
-		idx, err := chunk.ParseIndexWithCipher(data, cipher)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("parse %s: %v", info.Key, err))
+		idx := parsed[i]
+		if idx == nil {
 			continue
 		}
 		indexes[info.Key] = idx

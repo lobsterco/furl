@@ -247,6 +247,13 @@ func ListBranches(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(infos) > 1 {
+		keys := make([]string, len(infos))
+		for i, info := range infos {
+			keys[i] = info.Key
+		}
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
 	out := make(map[string]Ref, len(infos))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
@@ -328,6 +335,13 @@ func ListTags(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(infos) > 1 {
+		keys := make([]string, len(infos))
+		for i, info := range infos {
+			keys[i] = info.Key
+		}
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
 	out := make(map[string]Ref, len(infos))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
@@ -376,6 +390,11 @@ func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant 
 		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
 		if err != nil {
 			return false, err
+		}
+		for _, a := range snap.Ancestors {
+			if a == ancestor {
+				return true, nil
+			}
 		}
 		for _, p := range snap.Parents {
 			if p == ancestor {

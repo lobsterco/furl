@@ -593,14 +593,6 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if err := r.syncIndexesFromRemote(ctx, src, srcName); err != nil {
-		return "", err
-	}
-	if src != r.Remote {
-		if err := r.cacheRemoteMetadata(ctx, src, ref.Snapshot); err != nil {
-			return "", err
-		}
-	}
 	if ref.Snapshot == r.Info.Head {
 		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 			return "", err
@@ -609,6 +601,14 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 			return "", fmt.Errorf("repo: fetch tags: %w", err)
 		}
 		return "already up to date", nil
+	}
+	if src != r.Remote {
+		if err := r.cacheRemoteMetadata(ctx, src, ref.Snapshot); err != nil {
+			return "", err
+		}
+		if err := r.syncIndexesFromRemote(ctx, src, srcName); err != nil {
+			return "", err
+		}
 	}
 	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Snapshot, r.Cipher)
 	if err != nil {

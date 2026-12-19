@@ -1,7 +1,9 @@
 package repo
 
 import (
+	"bytes"
 	"context"
+	"unicode/utf8"
 
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
@@ -17,28 +19,75 @@ func (r *Repo) lookupChunk(hash string) (chunk.Location, bool) {
 	return loc, ok
 }
 
-// writeManifestAccelerators persists the immutable dirs/ and locs/ sidecars
-// for built using lookup to resolve each entry chunk's pack location.
-func writeManifestAccelerators(ctx context.Context, st store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
+const maxDirIndexReadmePreview = 128 << 10
+
+// attachReadmePreview reads a small README preview from readSt using the
+// already-resolved chunk locations and embeds it in the dirs v2 sidecar.
+func attachReadmePreview(ctx context.Context, readSt store.Store, idx *manifest.DirIndex, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) {
+	if idx == nil || idx.ReadmeEntry == nil || idx.ReadmeEntry.IsSymlink() || lookup == nil {
+		return
+	}
+	e := idx.ReadmeEntry
+	if e.Size <= 0 || e.Size > maxDirIndexReadmePreview || len(e.Chunks) == 0 {
+		return
+	}
+	var buf bytes.Buffer
+	var total int64
+	for _, h := range e.Chunks {
+		loc, ok := lookup(h)
+		if !ok {
+			return
+		}
+		raw, err := chunk.ReadChunkWithCipher(ctx, readSt, loc.PackHash, chunk.PackEntry{
+			Hash:        h,
+			Offset:      loc.Offset,
+			StoredLen:   loc.StoredLen,
+			RawLen:      loc.RawLen,
+			Compression: loc.Compression,
+		}, cipher)
+		if err != nil {
+			return
+		}
+		if total+int64(len(raw)) > maxDirIndexReadmePreview {
+			raw = raw[:maxDirIndexReadmePreview-total]
+		}
+		buf.Write(raw)
+		total += int64(len(raw))
+		if total >= maxDirIndexReadmePreview {
+			break
+		}
+	}
+	if buf.Len() > 0 && utf8.Valid(buf.Bytes()) {
+		idx.ReadmeContent = buf.String()
+	}
+}
+
+// writeManifestAccelerators persists the immutable dirs/ v2 and leaf
+// accelerator v2 sidecars for built using lookup to resolve chunk locations.
+func writeManifestAccelerators(ctx context.Context, readSt, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
 	if built == nil {
 		return nil
 	}
+	if entries == nil && len(built.Root.Entries) > 0 {
+		entries = built.Root.Entries
+	}
 	idx := manifest.BuildDirIndex(built.RootHash, entries)
 	idx.SetReadmeLeafFromPages(built.Root.Pages)
-	if err := manifest.WriteDirIndexSealed(ctx, st, idx, cipher); err != nil {
+	attachReadmePreview(ctx, readSt, idx, cipher, lookup)
+	if err := manifest.WriteDirIndexV2Sealed(ctx, writeSt, idx, cipher); err != nil {
 		return err
 	}
 	if len(built.Leaves) == 0 {
-		if locs := manifest.BuildLeafChunkLocs(built.RootHash, entries, lookup); locs != nil {
-			if err := manifest.WriteLeafChunkLocsSealed(ctx, st, locs, cipher); err != nil {
+		if acc := manifest.BuildLeafAccelerator(built.RootHash, built.Root.Entries, lookup); acc != nil {
+			if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	for _, leaf := range built.Leaves {
-		if locs := manifest.BuildLeafChunkLocs(leaf.Hash, leaf.Manifest.Entries, lookup); locs != nil {
-			if err := manifest.WriteLeafChunkLocsSealed(ctx, st, locs, cipher); err != nil {
+		if acc := manifest.BuildLeafAccelerator(leaf.Hash, leaf.Manifest.Entries, lookup); acc != nil {
+			if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
 				return err
 			}
 		}
@@ -57,7 +106,7 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 	}
 	if len(root.Pages) == 0 {
 		built := &manifest.Built{Root: *root, RootHash: manifestHash}
-		return writeManifestAccelerators(ctx, writeSt, built, root.Entries, cipher, lookup)
+		return writeManifestAccelerators(ctx, readSt, writeSt, built, root.Entries, cipher, lookup)
 	}
 	built := &manifest.Built{Root: *root, RootHash: manifestHash}
 	var all []manifest.Entry
@@ -69,7 +118,7 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 		built.Leaves = append(built.Leaves, manifest.Leaf{Hash: p.Hash, Manifest: *leaf})
 		all = append(all, leaf.Entries...)
 	}
-	return writeManifestAccelerators(ctx, writeSt, built, all, cipher, lookup)
+	return writeManifestAccelerators(ctx, readSt, writeSt, built, all, cipher, lookup)
 }
 
 // writeAncestorsSidecar persists the ancestors/<snapHash>.zst sidecar when the

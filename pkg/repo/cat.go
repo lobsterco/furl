@@ -43,7 +43,7 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	if err != nil {
 		return err
 	}
-	entry, leafHash, err := manifest.FindEntrySealed(ctx, r.Content, m, p, r.Cipher)
+	entry, leafHash, accelLocs, err := manifest.FindEntryAcceleratedSealed(ctx, r.Content, m, snap.Manifest, p, r.Cipher)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -64,6 +64,17 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	if locHash == "" {
 		locHash = snap.Manifest
 	}
+	// Fast path: coalesce the file's chunk range reads in bounded windows using
+	// the leaf accelerator/locs sidecar (one range GET per contiguous group).
+	if len(accelLocs) > 0 && len(entry.Chunks) > 0 {
+		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, accelLocs)
+		if werr == nil {
+			return nil
+		}
+		if wrote {
+			return fmt.Errorf("repo: cat %s: %w", p, werr)
+		}
+	}
 	var sidecarLocs map[string]chunk.Location
 	sidecarLoaded := false
 	for _, h := range entry.Chunks {
@@ -76,6 +87,48 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 		}
 	}
 	return nil
+}
+
+func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes []string, locs map[string]chunk.Location) (wrote bool, err error) {
+	const (
+		maxWindowChunks = 128
+		maxWindowRaw    = 32 << 20
+	)
+	for start := 0; start < len(hashes); {
+		end := start
+		var windowRaw int64
+		for end < len(hashes) && end-start < maxWindowChunks {
+			loc, ok := locs[hashes[end]]
+			if !ok {
+				return wrote, fmt.Errorf("missing location for chunk %s", hashes[end])
+			}
+			if end > start && windowRaw+loc.RawLen > maxWindowRaw {
+				break
+			}
+			windowRaw += loc.RawLen
+			end++
+		}
+		window := hashes[start:end]
+		chunks, err := chunk.ReadChunksCoalesced(ctx, r.Content, locs, window, r.Cipher, 8)
+		if err != nil {
+			return wrote, err
+		}
+		for _, h := range window {
+			data, ok := chunks[h]
+			if !ok {
+				return wrote, fmt.Errorf("chunk %s missing from coalesced read", h)
+			}
+			if err := r.Cache.Put(h, data); err != nil {
+				return wrote, err
+			}
+			if _, err := w.Write(data); err != nil {
+				return wrote, err
+			}
+			wrote = true
+		}
+		start = end
+	}
+	return wrote, nil
 }
 
 // fetchChunkForLeaf resolves one chunk through the cache, local index DB,

@@ -339,6 +339,16 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl clean --older-than 48h",
 		},
 	},
+	"backfill": {
+		Synopsis: "furl backfill [remote] [flags]",
+		Summary:  "Batch-add or upgrade derived immutable accelerator sidecars (dirs v2 with README preview, combined leaf+locs v2 accelerators, legacy ancestor sidecars) for a local repo or remote bucket. Never rewrites canonical VCS objects; safe, idempotent, and resumable.",
+		Examples: []string{
+			"furl backfill --dry-run",
+			"furl backfill --remote",
+			"furl backfill r2 --all-snapshots",
+			"furl backfill --remote --only dirs,locs --jobs 16 --json",
+		},
+	},
 	"branch": {
 		Synopsis: "furl branch [ls|new|fork|cd|switch|rm] [flags]",
 		Summary:  "List branches and active checkout directories, or manage parallel CoW branch checkouts (1 branch = at most 1 directory).",

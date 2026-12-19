@@ -125,7 +125,7 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	foundDir := false
-	wantDirKey := manifest.DirIndexKey(snap2Obj.Manifest)
+	wantDirKey := manifest.DirIndexV2Key(snap2Obj.Manifest)
 	for _, info := range dirInfos {
 		if info.Key == wantDirKey {
 			foundDir = true
@@ -200,7 +200,7 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			locsKey := manifest.ChunkLocsKey(snapObj.Manifest)
+			locsKey := manifest.LeafAcceleratorKey(snapObj.Manifest)
 			if _, _, err := raw.Get(ctx, locsKey); err != nil {
 				t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
 			}
@@ -710,7 +710,7 @@ func TestColdCatWithLocsMakesZeroIndexListCalls(t *testing.T) {
 	if n := counter.indexListCount(); n != 0 {
 		t.Fatalf("cold Cat with locs made %d remote List(indexes/) calls, want 0", n)
 	}
-	locsKey := manifest.ChunkLocsKey(snapObj.Manifest)
+	locsKey := manifest.LeafAcceleratorKey(snapObj.Manifest)
 	if counter.gets[locsKey] == 0 {
 		t.Fatalf("expected Cat to fetch locs sidecar %s, gets=%v", locsKey, counter.gets)
 	}

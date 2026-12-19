@@ -14,6 +14,7 @@ import (
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // RemoteInfo describes one configured remote for display / JSON output.
@@ -466,12 +467,41 @@ func (r *Repo) cacheSnapshotAndManifest(ctx context.Context, st store.Store, sna
 	if err != nil {
 		return err
 	}
-	for _, page := range m.Pages {
-		if err := copyObj("manifests/" + page.Hash + ".zst"); err != nil {
-			return err
-		}
+	if len(m.Pages) == 0 {
+		return nil
 	}
-	return nil
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(m.Pages) > 1 {
+		keys := make([]string, len(m.Pages))
+		for i, page := range m.Pages {
+			keys[i] = "manifests/" + page.Hash + ".zst"
+		}
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for _, page := range m.Pages {
+		page := page
+		g.Go(func() error {
+			if rc, _, err := r.Local.Get(gctx, "manifests/"+page.Hash+".zst"); err == nil {
+				_ = rc.Close()
+				return nil
+			}
+			rc, _, err := st.Get(gctx, "manifests/"+page.Hash+".zst")
+			if err != nil {
+				return err
+			}
+			data, rerr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rerr != nil {
+				return rerr
+			}
+			if _, perr := r.Local.PutIfAbsent(gctx, "manifests/"+page.Hash+".zst", bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+				return perr
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 // cacheRemoteMetadata copies a snapshot's parent chain (stopping at snapshots
