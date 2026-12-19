@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
@@ -660,4 +661,68 @@ func (s *failNthRangeStore) GetRange(ctx context.Context, key string, off, lengt
 		return nil, fmt.Errorf("injected range failure")
 	}
 	return s.Store.GetRange(ctx, key, off, length)
+}
+
+func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const commits = 130
+	hashes := []string{r.Info.Head}
+	prev := r.Info.Head
+	prevSnap := baseSnap
+	now := time.Now().UTC()
+	for i := 1; i < commits; i++ {
+		snap := manifest.Snapshot{
+			Version:   1,
+			Parents:   []string{prev},
+			Manifest:  baseSnap.Manifest,
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+			Author:    "Test <t@example.com>",
+			Message:   fmt.Sprintf("commit %03d", i),
+			Ancestors: manifest.BuildAncestors(prev, prevSnap),
+		}
+		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		hashes = append(hashes, h)
+		prev = h
+		snapCopy := snap
+		prevSnap = &snapCopy
+	}
+	r.Info.Head = prev
+
+	counter := &getPrefetchCountingStore{Store: r.Local, delay: time.Millisecond}
+	r.Content.local = counter
+	entries, err := r.Log(ctx, commits)
+	if err != nil {
+		t.Fatalf("Log(%d): %v", commits, err)
+	}
+	if len(entries) != commits {
+		t.Fatalf("Log returned %d entries, want %d", len(entries), commits)
+	}
+	for i, e := range entries {
+		want := hashes[len(hashes)-1-i]
+		if e.Hash != want {
+			t.Fatalf("Log[%d].Hash = %s, want %s", i, e.Hash, want)
+		}
+	}
+	if got := counter.maxInFlight.Load(); got < 2 {
+		t.Fatalf("Log over %d commits maxInFlight = %d, want >=2 (batched windows)", commits, got)
+	}
+	// Full history (limit 0) must also terminate cleanly at the root.
+	counter.maxInFlight.Store(0)
+	all, err := r.Log(ctx, 0)
+	if err != nil || len(all) != commits {
+		t.Fatalf("Log(0) = %d entries err=%v, want %d", len(all), err, commits)
+	}
 }

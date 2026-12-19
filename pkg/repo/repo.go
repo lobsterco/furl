@@ -1074,12 +1074,21 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 	if limitReached() || len(tipSnap.Parents) == 0 {
 		return out, nil
 	}
+	curHash := cur
+	curSnap := tipSnap
 	next := tipSnap.Parents[0]
 
-	if opts.Limit != 1 {
-		chain := tipSnap.Ancestors
+	// Walk first-parent history in repeated Ancestor-hint windows. Each fetched
+	// window's last snapshot carries the next ~49 first-parent hints, so
+	// arbitrary -n / full-history logs proceed in parallel waves instead of
+	// falling back to one sequential snapshot GET per commit after the first 49.
+	for next != "" && !limitReached() {
+		if _, ok := seen[next]; ok {
+			break
+		}
+		chain := curSnap.Ancestors
 		if len(chain) == 0 {
-			if anc, aerr := manifest.ReadAncestorsSealed(ctx, r.Content, cur, r.Cipher); aerr == nil {
+			if anc, aerr := manifest.ReadAncestorsSealed(ctx, r.Content, curHash, r.Cipher); aerr == nil {
 				chain = anc
 			}
 		}
@@ -1107,17 +1116,16 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 					i := i
 					g.Go(func() error {
 						s, serr := manifest.ReadSnapshotSealed(gctx, r.Content, hashes[i], r.Cipher)
-						if serr != nil {
-							snaps[i] = nil
-							return nil
+						if serr == nil {
+							snaps[i] = s
 						}
-						snaps[i] = s
 						return nil
 					})
 				}
 				if err := g.Wait(); err != nil {
 					return nil, err
 				}
+				progressed := false
 				for i := 0; i < n; i++ {
 					h := hashes[i]
 					if _, dup := seen[h]; dup {
@@ -1130,31 +1138,35 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 					if err := includeSnap(h, snaps[i]); err != nil {
 						return nil, err
 					}
+					progressed = true
+					curHash = h
+					curSnap = snaps[i]
 					if len(snaps[i].Parents) == 0 {
 						next = ""
-					} else {
-						next = snaps[i].Parents[0]
+						break
 					}
+					next = snaps[i].Parents[0]
 					if limitReached() {
 						return out, nil
 					}
 				}
+				if progressed {
+					continue
+				}
 			}
 		}
-	}
-
-	for next != "" && !limitReached() {
-		if _, ok := seen[next]; ok {
-			break
-		}
+		// Legacy snapshots without embedded hints / broken hint fallback.
 		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, next, r.Cipher)
 		if err != nil {
 			return nil, err
 		}
-		seen[next] = struct{}{}
-		if err := includeSnap(next, snap); err != nil {
+		h := next
+		seen[h] = struct{}{}
+		if err := includeSnap(h, snap); err != nil {
 			return nil, err
 		}
+		curHash = h
+		curSnap = snap
 		if len(snap.Parents) == 0 {
 			break
 		}
