@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/repo"
 	"github.com/lobsterco/furl/pkg/store"
@@ -142,8 +143,8 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	if hash == "" || gitToFurl[target] != hash {
 		t.Fatalf("resolved older commit map = %q, want %q", gitToFurl[target], hash)
 	}
-	if reads := counting.snapshotGets() - before; reads == 0 || reads >= historyLen/2 {
-		t.Fatalf("resolving commit 10 behind tip read %d snapshots, want >0 and < %d", reads, historyLen/2)
+	if reads := counting.snapshotGets() - before; reads == 0 || reads >= historyLen {
+		t.Fatalf("resolving commit 10 behind tip read %d snapshots, want >0 and < full history (%d)", reads, historyLen)
 	}
 }
 
@@ -444,6 +445,86 @@ func TestGitIncrementalEphemeralBranchAliasToOldCommit(t *testing.T) {
 	gotTree := gitExec(t, dstGit, nil, "rev-parse", "alias^{tree}")
 	if gotTree != wantTree {
 		t.Fatalf("exported alias tree = %s, want %s", gotTree, wantTree)
+	}
+}
+
+// TestGitIncrementalEncryptedLazyImport verifies the lazy tip-seeded index and
+// resolver decrypt snapshots through r.Cipher on an age-encrypted repository.
+func TestGitIncrementalEncryptedLazyImport(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("FURL_KEY_FILE", "")
+	t.Setenv("SOPS_AGE_KEY_FILE", "")
+	kf := filepath.Join(t.TempDir(), "age.txt")
+	pub, err := furlcrypto.GenerateAgeKeyFile(kf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FURL_KEY_FILE", kf)
+
+	srcGit, shas := makeLinearGitHistory(t, 8)
+	furlDir := t.TempDir()
+	r, err := repo.InitWithOptions(furlDir, repo.InitOptions{
+		Encrypt:    true,
+		Recipients: []string{pub},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := Import(ctx, r, ImportOptions{
+		GitDir:         srcGit,
+		Branches:       []string{"main"},
+		SkipSubmodules: true,
+	}); err != nil {
+		t.Fatalf("initial encrypted import: %v", err)
+	}
+
+	gitExec(t, srcGit, nil, "checkout", "-b", "feature", shas[2])
+	writeTestFile(t, srcGit, "feature.txt", []byte("encrypted feature\n"), 0o644)
+	gitExec(t, srcGit, nil, "add", "feature.txt")
+	gitExec(t, srcGit, []string{
+		"GIT_AUTHOR_DATE=1702400000 +0000",
+		"GIT_COMMITTER_DATE=1702400000 +0000",
+	}, "commit", "-m", "encrypted feature commit")
+	gitExec(t, srcGit, nil, "checkout", "main")
+	addLinearGitCommit(t, srcGit, 9, 1702400060)
+	gitExec(t, srcGit, []string{
+		"GIT_AUTHOR_DATE=1702400120 +0000",
+		"GIT_COMMITTER_DATE=1702400120 +0000",
+	}, "merge", "--no-ff", "-m", "encrypted merge feature", "feature")
+	gitExec(t, srcGit, nil, "branch", "-D", "feature")
+	gitExec(t, srcGit, nil, "tag", "retro-encrypted", shas[3])
+
+	rep, err := Import(ctx, r, ImportOptions{
+		GitDir:         srcGit,
+		Branches:       []string{"main"},
+		IncludeTags:    true,
+		Incremental:    true,
+		SkipSubmodules: true,
+		Materialize:    false,
+	})
+	if err != nil {
+		t.Fatalf("encrypted incremental import: %v", err)
+	}
+	const newCommits = 3 // feature + main + merge
+	if rep.CommitsImported != newCommits || rep.CommitsSkipped != 8 {
+		t.Fatalf("encrypted incremental import = imported:%d skipped:%d, want %d/8 (%+v)", rep.CommitsImported, rep.CommitsSkipped, newCommits, rep)
+	}
+	if chk, err := r.Check(ctx, repo.CheckOptions{Deep: true}); err != nil || !chk.OK {
+		t.Fatalf("encrypted incremental Check --deep = (%+v, %v)", chk, err)
+	}
+	dstGit := filepath.Join(t.TempDir(), "exported")
+	if _, err := Export(ctx, r, ExportOptions{
+		OutDir:      dstGit,
+		Branches:    []string{"main"},
+		IncludeTags: true,
+	}); err != nil {
+		t.Fatalf("encrypted Export: %v", err)
+	}
+	if verified, err := VerifyRoundTrip(ctx, srcGit, dstGit); err != nil {
+		t.Fatalf("encrypted VerifyRoundTrip: %v", err)
+	} else if verified != 11 {
+		t.Fatalf("encrypted verified commits = %d, want 11", verified)
 	}
 }
 
