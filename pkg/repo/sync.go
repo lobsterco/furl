@@ -228,7 +228,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		}
 	}
 	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
-	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/"} {
+	for _, sidecarPrefix := range []string{"dirs/", "locs/", "ancestors/", "logs/"} {
 		if infos, lerr := src.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
 			prefixes = append(prefixes, sidecarPrefix)
 		}

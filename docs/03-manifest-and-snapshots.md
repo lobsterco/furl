@@ -164,6 +164,11 @@ corrupt.
   AAD is `locs:<hash>` for v1 and `locs:v2:<hash>` for v2.
 - **`ancestors/<snapHash>.zst`:** legacy first-parent ancestor hint list for
   snapshots that predate embedded `Snapshot.Ancestors`.
+- **`logs/<anchorSnapshot>.zst`:** compact commit-log window chunk of up to 50
+  first-parent commit summaries starting at `anchorSnapshot` (newest first),
+  plus `next` (anchor of the next older chunk). AAD is `logs:v1:<anchor>`.
+  Generated for branch/tag tip chains by import/backfill; missing chunks fall
+  back to snapshot reads.
 
 Compatibility: writers dual-write v1 and v2 leaf-locs sidecars so older
 clients/Hub deployments can still read newly committed manifests. New readers

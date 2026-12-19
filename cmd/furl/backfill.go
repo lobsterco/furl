@@ -13,7 +13,7 @@ func cmdBackfill(args []string) error {
 	fs := newFlagSet("backfill")
 	remote := fs.Bool("remote", false, "upgrade accelerator sidecars in the remote bucket instead of local storage")
 	allSnapshots := fs.Bool("all-snapshots", false, "upgrade every snapshot object instead of just branch/tag tips")
-	only := fs.String("only", "", "comma-separated accelerators to upgrade: dirs,locs,ancestors")
+	only := fs.String("only", "", "comma-separated accelerators to upgrade: dirs,locs,ancestors,logs")
 	dryRun := fs.Bool("dry-run", false, "report what would be written without writing objects")
 	jobs := fs.Int("jobs", 8, "concurrent sidecar read/write workers")
 	asJSON := fs.Bool("json", false, "emit JSON")
@@ -69,6 +69,7 @@ func cmdBackfill(args []string) error {
 		fmt.Printf("  dirs:         %s %d, present %d\n", verb, rep.DirsWritten, rep.DirsPresent)
 		fmt.Printf("  locs/v2 leaf: %s %d, present %d\n", verb, rep.LocsWritten, rep.LocsPresent)
 		fmt.Printf("  ancestors:    %s %d, present %d\n", verb, rep.AncestorsWritten, rep.AncestorsPresent)
+		fmt.Printf("  logs:         %s %d, present %d\n", verb, rep.LogsWritten, rep.LogsPresent)
 		for _, e := range rep.Errors {
 			fmt.Fprintf(os.Stderr, "  error: %s\n", e)
 		}

@@ -660,6 +660,16 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 
+	// 5d. Write compact commit-log window chunks for branch tips so Hub can
+	// render commit history pages from a single sidecar read.
+	for _, b := range branchNames {
+		if snapHash := gitToFurl[selectedBranches[b]]; snapHash != "" {
+			if err := repo.WriteCommitLogChunkForTip(ctx, r.Content, bulkLocal, snapHash, r.Cipher); err != nil {
+				return nil, fmt.Errorf("gitbridge: write log chunk for branch %q: %w", b, err)
+			}
+		}
+	}
+
 	// 6. Write imported branch and tag refs.
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()

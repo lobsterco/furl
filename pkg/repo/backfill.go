@@ -40,6 +40,8 @@ type BackfillReport struct {
 	LocsPresent      int      `json:"locs_present"`
 	AncestorsWritten int      `json:"ancestors_written"`
 	AncestorsPresent int      `json:"ancestors_present"`
+	LogsWritten      int      `json:"logs_written"`
+	LogsPresent      int      `json:"logs_present"`
 	DurationMS       int64    `json:"duration_ms"`
 	Errors           []string `json:"errors,omitempty"`
 }
@@ -47,8 +49,8 @@ type BackfillReport struct {
 const backfillWorkerConcurrency = 8
 
 // Backfill batch-adds/upgrades accelerator sidecars (dirs v1, combined v2
-// leaf+chunk-location accelerators with v1 dual-write, and ancestors sidecars
-// for legacy snapshots lacking embedded hints). It is idempotent and
+// leaf+chunk-location accelerators with v1 dual-write, ancestors sidecars, and
+// compact commit-log window chunks). It is idempotent and
 // safe to run concurrently or resume after interruption.
 func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillReport, error) {
 	started := time.Now()
@@ -123,6 +125,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 	existingDirs := map[string]struct{}{}
 	existingLocs := map[string]struct{}{}
 	existingAncestors := map[string]struct{}{}
+	existingLogs := map[string]struct{}{}
 	if want["dirs"] {
 		if infos, lerr := target.List(ctx, "dirs/"); lerr != nil {
 			return nil, lerr
@@ -147,6 +150,15 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		} else {
 			for _, info := range infos {
 				existingAncestors[info.Key] = struct{}{}
+			}
+		}
+	}
+	if want["logs"] {
+		if infos, lerr := target.List(ctx, "logs/"); lerr != nil {
+			return nil, lerr
+		} else {
+			for _, info := range infos {
+				existingLogs[info.Key] = struct{}{}
 			}
 		}
 	}
@@ -473,6 +485,63 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 
+	// 7. Optional compact commit-log window chunks for branch/tag tip histories.
+	if want["logs"] {
+		refTipSet := map[string]struct{}{}
+		for _, ref := range refs {
+			if ref.Snapshot != "" {
+				refTipSet[ref.Snapshot] = struct{}{}
+			}
+		}
+		tips := make([]string, 0, len(refTipSet))
+		for h := range refTipSet {
+			tips = append(tips, h)
+		}
+		sort.Strings(tips)
+		seenAnchor := map[string]bool{}
+		for _, tip := range tips {
+			anchor := tip
+			for anchor != "" {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if seenAnchor[anchor] {
+					break
+				}
+				seenAnchor[anchor] = true
+				key := manifest.CommitLogChunkKey(anchor)
+				if hasKey(existingLogs, key) {
+					rep.LogsPresent++
+					chunk, rerr := manifest.ReadCommitLogChunkSealed(ctx, target, anchor, r.Cipher)
+					if rerr != nil {
+						addErr("read log chunk %s: %v", anchor, rerr)
+						break
+					}
+					anchor = chunk.Next
+					continue
+				}
+				chunk, berr := BuildCommitLogChunk(ctx, target, anchor, r.Cipher)
+				if berr != nil {
+					addErr("build log chunk %s: %v", anchor, berr)
+					break
+				}
+				if opts.DryRun {
+					rep.LogsWritten++
+					existingLogs[key] = struct{}{}
+					anchor = chunk.Next
+					continue
+				}
+				if werr := manifest.WriteCommitLogChunkSealed(ctx, target, chunk, r.Cipher); werr != nil && !isAlreadyExists(werr) {
+					addErr("write log chunk %s: %v", anchor, werr)
+					break
+				}
+				rep.LogsWritten++
+				existingLogs[key] = struct{}{}
+				anchor = chunk.Next
+			}
+		}
+	}
+
 	rep.DurationMS = time.Since(started).Milliseconds()
 	return rep, nil
 }
@@ -482,7 +551,7 @@ func normalizeBackfillOptions(opts BackfillOptions) BackfillOptions {
 		opts.Concurrency = backfillWorkerConcurrency
 	}
 	if len(opts.Objects) == 0 {
-		opts.Objects = []string{"dirs", "locs", "ancestors"}
+		opts.Objects = []string{"dirs", "locs", "ancestors", "logs"}
 	}
 	var cleaned []string
 	seen := map[string]bool{}
@@ -503,9 +572,9 @@ func normalizeBackfillOptions(opts BackfillOptions) BackfillOptions {
 func ValidateBackfillObjects(objs []string) error {
 	for _, o := range normalizeBackfillOptions(BackfillOptions{Objects: objs}).Objects {
 		switch o {
-		case "dirs", "locs", "ancestors":
+		case "dirs", "locs", "ancestors", "logs":
 		default:
-			return fmt.Errorf("unknown backfill target %q (allowed: dirs, locs, ancestors)", o)
+			return fmt.Errorf("unknown backfill target %q (allowed: dirs, locs, ancestors, logs)", o)
 		}
 	}
 	return nil

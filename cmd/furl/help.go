@@ -341,7 +341,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"backfill": {
 		Synopsis: "furl backfill [remote] [flags]",
-		Summary:  "Batch-add or upgrade derived immutable accelerator sidecars (dirs, combined leaf+locs v2 accelerators with v1 dual-write, legacy ancestor sidecars) for a local repo or remote bucket. Never rewrites canonical VCS objects; safe, idempotent, and resumable.",
+		Summary:  "Batch-add or upgrade derived immutable accelerator sidecars (dirs, combined leaf+locs v2 accelerators with v1 dual-write, legacy ancestor sidecars, compact commit-log window chunks) for a local repo or remote bucket. Never rewrites canonical VCS objects; safe, idempotent, and resumable.",
 		Examples: []string{
 			"furl backfill --dry-run",
 			"furl backfill --remote",
