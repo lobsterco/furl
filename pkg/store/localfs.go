@@ -228,7 +228,12 @@ func writeAtomic(dst string, b []byte, syncFile bool) error {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
 		return err
@@ -242,7 +247,11 @@ func writeAtomic(dst string, b []byte, syncFile bool) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, dst)
+	if err := os.Rename(name, dst); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 func (s *LocalFS) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {

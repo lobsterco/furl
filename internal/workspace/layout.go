@@ -325,7 +325,12 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -340,6 +345,7 @@ func writeJSON(path string, v any) error {
 	if err := os.Rename(name, path); err != nil {
 		return fmt.Errorf("workspace: write %s: %w", path, err)
 	}
+	renamed = true
 	return nil
 }
 

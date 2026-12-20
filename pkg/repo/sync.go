@@ -126,7 +126,10 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	if err != nil {
 		return nil, err
 	}
-	if err := r.writeEntries(ctx, r.Dir, matcher, entries, ""); err != nil {
+	// Full clone materializes a working copy of every file; avoid duplicating
+	// thousands of chunks into the optional .furl/cache inode tree during the
+	// initial checkout. Later fetch/restore/cat operations cache as needed.
+	if err := r.writeEntriesOpts(ctx, r.Dir, matcher, entries, "", false); err != nil {
 		return nil, err
 	}
 	succeeded = true

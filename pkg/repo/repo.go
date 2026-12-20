@@ -823,11 +823,26 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		return "", err
 	}
 
-	built, err := manifest.BuildWithCipher(res.entries, r.Cipher)
+	var prevBuilt *manifest.Built
+	if headSnap != nil && headSnap.Manifest != "" {
+		prevBuilt, _ = manifest.LoadBuiltSealed(ctx, r.Content, headSnap.Manifest, r.Cipher)
+	}
+	built, err := manifest.BuildIncrementalWithCipher(res.entries, prevBuilt, r.Cipher)
 	if err != nil {
 		return "", err
 	}
-	manifestHash, err := manifest.PersistAllSealed(ctx, r.Content, built, r.Cipher)
+	writtenManifests := make(map[string]struct{})
+	if prevBuilt != nil {
+		for _, leaf := range prevBuilt.Leaves {
+			if leaf.Hash != "" {
+				writtenManifests[leaf.Hash] = struct{}{}
+			}
+		}
+		if prevBuilt.RootHash != "" {
+			writtenManifests[prevBuilt.RootHash] = struct{}{}
+		}
+	}
+	manifestHash, err := manifest.PersistAllSealedKnown(ctx, r.Content, built, r.Cipher, writtenManifests)
 	if err != nil {
 		return "", err
 	}

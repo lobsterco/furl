@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -183,5 +184,37 @@ func TestLoadStatsAndBatchPackIndex(t *testing.T) {
 	loc, ok, err := db.ChunkLocation("ca")
 	if err != nil || !ok || loc.PackHash != "p1" {
 		t.Fatalf("ChunkLocation(ca) = %+v ok=%v err=%v", loc, ok, err)
+	}
+	batchRows := make([]ChunkLocationRow, 0, 405)
+	batchRows = append(batchRows,
+		ChunkLocationRow{Hash: "ca", Location: chunk.Location{PackHash: "p1", Offset: 12, StoredLen: 10, RawLen: 10}, Source: "local"},
+		ChunkLocationRow{Hash: "cb", Location: chunk.Location{PackHash: "p1", Offset: 22, StoredLen: 20, RawLen: 20}, Source: "remote"},
+	)
+	for i := 0; i < 405; i++ {
+		h := fmt.Sprintf("batch-%03d", i)
+		batchRows = append(batchRows, ChunkLocationRow{Hash: h, Location: chunk.Location{PackHash: "p2", Offset: int64(i), StoredLen: 1, RawLen: 1}, Source: "remote"})
+	}
+	if err := db.PutChunkLocations(batchRows); err != nil {
+		t.Fatal(err)
+	}
+	hashes := []string{"ca", "cb", "missing"}
+	for i := 0; i < 405; i++ {
+		hashes = append(hashes, fmt.Sprintf("batch-%03d", i))
+	}
+	located, err := db.ChunkLocationsWithSource(hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(located) != 407 {
+		t.Fatalf("ChunkLocationsWithSource len = %d, want 407", len(located))
+	}
+	if got := located["ca"]; got.Location.PackHash != "p1" || got.Source != "local" {
+		t.Fatalf("located ca = %+v", got)
+	}
+	if got := located["batch-404"]; got.Location.PackHash != "p2" || got.Source != "remote" || got.Location.Offset != 404 {
+		t.Fatalf("located batch-404 = %+v", got)
+	}
+	if _, ok := located["missing"]; ok {
+		t.Fatal("ChunkLocationsWithSource invented a missing hash")
 	}
 }

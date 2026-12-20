@@ -36,7 +36,12 @@ func CopyFile(src, dst string) error {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(name)
+		}
+	}()
 
 	if _, err := io.Copy(tmp, in); err != nil {
 		_ = tmp.Close()
@@ -52,7 +57,11 @@ func CopyFile(src, dst string) error {
 	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
-	return os.Rename(name, dst)
+	if err := os.Rename(name, dst); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 // CloneOrCopy materializes dst from src using a copy-on-write reflink when the

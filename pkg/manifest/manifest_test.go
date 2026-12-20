@@ -630,3 +630,48 @@ func TestBuildIncrementalMatchesFullAndReusesLeaves(t *testing.T) {
 		t.Fatalf("inline PersistAllSealed hash=%s, want keyed %s", sealedHash, wantSealed.RootHash)
 	}
 }
+
+func TestLoadBuiltSealedRoundTripsForIncrementalReuse(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := mkEntries(10000)
+	b1, err := BuildIncrementalWithCipher(base, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := map[string]struct{}{}
+	h1, err := PersistAllSealedKnown(ctx, st, b1, nil, written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadBuiltSealed(ctx, st, h1, nil)
+	if err != nil {
+		t.Fatalf("LoadBuiltSealed: %v", err)
+	}
+	if loaded.RootHash != b1.RootHash || len(loaded.Leaves) != len(b1.Leaves) {
+		t.Fatalf("loaded built root/leaves mismatch: root=%s leaves=%d want root=%s leaves=%d",
+			loaded.RootHash, len(loaded.Leaves), b1.RootHash, len(b1.Leaves))
+	}
+	next := append([]Entry(nil), base...)
+	next[5000].Size++
+	next[5000].FileHash = fmt.Sprintf("%064x", 424242)
+	bFromLoaded, err := BuildIncrementalWithCipher(next, loaded, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bFromOrig, err := BuildIncrementalWithCipher(next, b1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bFromLoaded.RootHash != bFromOrig.RootHash {
+		t.Fatalf("incremental from loaded root=%s want %s", bFromLoaded.RootHash, bFromOrig.RootHash)
+	}
+	for i := range bFromOrig.Leaves {
+		if bFromLoaded.Leaves[i].Hash != bFromOrig.Leaves[i].Hash {
+			t.Fatalf("loaded incremental leaf %d hash mismatch", i)
+		}
+	}
+}
