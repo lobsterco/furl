@@ -210,9 +210,21 @@ func NewMatcher(root string, spec ViewSpec) (*Matcher, error) {
 	return m, nil
 }
 
+// IsViewDefinitionPath reports whether p is one of the tracked view definition
+// files under .furl/views/. View definitions are always materialized so they
+// can be evaluated at any snapshot.
+func IsViewDefinitionPath(p string) bool {
+	return p == ".furl/views" || strings.HasPrefix(p, ".furl/views/")
+}
+
 // Match reports whether path is materialized. The last matching rule wins.
+// Tracked .furl/views/** definitions are always matched regardless of rules,
+// so views never need to self-reference .furl/views/**.
 func (m *Matcher) Match(path string) bool {
 	if m == nil {
+		return true
+	}
+	if IsViewDefinitionPath(path) {
 		return true
 	}
 	if m.full && len(m.rules) == 0 {

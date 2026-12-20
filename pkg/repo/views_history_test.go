@@ -211,3 +211,59 @@ func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
 		t.Fatalf("checkout status after failed Switch = %+v err=%v", st, err)
 	}
 }
+
+func TestSparseCheckoutCanEditAndCommitViewDefinition(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	r, err := Init(root, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, root, ".furl/views/dev.view", []byte("src/**\n"))
+	writeFile(t, root, "src/a.txt", []byte("a\n"))
+	writeFile(t, root, "data/b.txt", []byte("b\n"))
+	if _, err := r.Commit(ctx, "base sparse view", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	forkDir, err := r.Fork(ctx, "sparse-edit", "", "", false, view.ViewSpec{Views: []string{"dev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := Open(forkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fork.Close()
+	if _, err := os.Stat(filepath.Join(forkDir, ".furl", "views", "dev.view")); err != nil {
+		t.Fatalf("view definition should be materialized in sparse checkout: %v", err)
+	}
+
+	// Edit the view file the sparse checkout uses; it must behave like a normal
+	// tracked file (modified, not an unmaterialized collision) and be committable.
+	writeFile(t, forkDir, ".furl/views/dev.view", []byte("src/**\n!src/a.txt\n"))
+	st, err := fork.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Collisions) != 0 {
+		t.Fatalf("editing view definition reported collisions: %v", st.Collisions)
+	}
+	found := false
+	for _, c := range st.Changes {
+		if c.Path == ".furl/views/dev.view" && c.Status == StatusModified {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("view definition edit not reported modified: %+v", st.Changes)
+	}
+	if _, err := fork.Commit(ctx, "narrow dev view", nil, false); err != nil {
+		t.Fatalf("Commit view definition edit: %v", err)
+	}
+	st, err = fork.Status(ctx)
+	if err != nil || len(st.Changes) != 0 || len(st.Collisions) != 0 {
+		t.Fatalf("status after committing view edit = %+v err=%v", st, err)
+	}
+}
