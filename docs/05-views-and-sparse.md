@@ -64,12 +64,13 @@ type ViewSpec struct {
 
 ### Precedence When Evaluating `Match(path)`
 
-1. If `Full == true` and `len(Exclude) == 0`, return `true`.
-2. Start with `included = Full`.
-3. Evaluate all rules from `Views` (in order, expanding `@include`).
-4. Evaluate all `Include` patterns (each sets `included = true`).
-5. Evaluate all `Exclude` patterns (each sets `included = false`).
-6. Special rule: if a path is explicitly passed to `furl unfurl <path>`, remove any exact matching entry from `Exclude` and append `<path>` to `Include` (and vice versa for `furl shed <path>`).
+1. If the path is `.furl/views` or under `.furl/views/`, return `true` (view definitions are always materialized; rules targeting them are ignored).
+2. If `Full == true` and `len(Exclude) == 0`, return `true`.
+3. Start with `included = Full`.
+4. Evaluate all rules from `Views` (in order, expanding `@include`).
+5. Evaluate all `Include` patterns (each sets `included = true`).
+6. Evaluate all `Exclude` patterns (each sets `included = false`).
+7. Special rule: if a path is explicitly passed to `furl unfurl <path>`, remove any exact matching entry from `Exclude` and append `<path>` to `Include` (and vice versa for `furl shed <path>`).
 
 ---
 
