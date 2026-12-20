@@ -7,11 +7,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/storetest"
 	"github.com/lobsterco/furl/pkg/view"
 )
@@ -48,6 +50,52 @@ func loadTestRepoWrite(t *testing.T, path string, data []byte) {
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatalf("WriteFile(%s): %v", path, err)
 	}
+}
+
+func loadTestRepoStorageBreakdown(t *testing.T, ctx context.Context, st store.Store) (int64, map[string]string) {
+	t.Helper()
+	infos, err := st.List(ctx, "")
+	if err != nil {
+		t.Fatalf("storage List: %v", err)
+	}
+	type agg struct {
+		count int
+		bytes int64
+	}
+	byPrefix := map[string]*agg{}
+	var total int64
+	for _, info := range infos {
+		prefix := info.Key
+		if i := strings.IndexByte(prefix, '/'); i >= 0 {
+			prefix = prefix[:i+1]
+		}
+		a := byPrefix[prefix]
+		if a == nil {
+			a = &agg{}
+			byPrefix[prefix] = a
+		}
+		a.count++
+		a.bytes += info.Size
+		total += info.Size
+	}
+	out := make(map[string]string, len(byPrefix))
+	for prefix, a := range byPrefix {
+		out[prefix] = fmt.Sprintf("%d objs / %s", a.count, formatLoadTestBytes(a.bytes))
+	}
+	return total, out
+}
+
+func formatLoadTestBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // TestRepoCoreLoad is an opt-in stress test for the core furl repo engine:
@@ -136,6 +184,21 @@ func TestRepoCoreLoad(t *testing.T) {
 		return nil
 	})
 	stage("push", func() error { return r.Push(ctx) })
+	remoteSt := storetest.Open(t, ctx, prov)
+	reportStorage := func(label string) {
+		total, breakdown := loadTestRepoStorageBreakdown(t, ctx, remoteSt)
+		keys := make([]string, 0, len(breakdown))
+		for k := range breakdown {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+breakdown[k])
+		}
+		t.Logf("storage %-18s total=%s (%s)", label, formatLoadTestBytes(total), strings.Join(parts, " "))
+	}
+	reportStorage("after-initial-push")
 
 	var cloned *Repo
 	stage("clone-full", func() error {
@@ -230,6 +293,7 @@ func TestRepoCoreLoad(t *testing.T) {
 	})
 	_ = beforeSnap
 	stage("push-incremental", func() error { return r.Push(ctx) })
+	reportStorage("after-incremental")
 	stage("pull-incremental", func() error {
 		_, err := cloned.Pull(ctx)
 		return err
