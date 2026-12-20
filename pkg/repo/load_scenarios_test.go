@@ -418,28 +418,27 @@ func TestRepoSmallFileScalingAndCachedStatus(t *testing.T) {
 			cloneDur := time.Since(start)
 			defer func() { _ = cloned.Close() }()
 
-			start = time.Now()
-			st, err := cloned.Status(ctx)
-			if err != nil || len(st.Changes) != 0 {
-				t.Fatalf("cold Status = %+v err=%v", st, err)
-			}
-			coldStatusDur := time.Since(start)
+			// Clone materialization must seed the stat cache so the first status
+			// does not rehash every file on disk.
 			stats, err := cloned.DB.LoadStats(cloned.checkoutID())
 			if err != nil {
 				t.Fatalf("LoadStats: %v", err)
 			}
 			if len(stats) < n {
-				t.Fatalf("cold status populated %d stat rows, want >= %d", len(stats), n)
+				t.Fatalf("clone populated %d stat rows, want >= %d", len(stats), n)
 			}
+			start = time.Now()
+			st, err := cloned.Status(ctx)
+			if err != nil || len(st.Changes) != 0 {
+				t.Fatalf("Status after clone = %+v err=%v", st, err)
+			}
+			firstStatusDur := time.Since(start)
 			start = time.Now()
 			st, err = cloned.Status(ctx)
 			if err != nil || len(st.Changes) != 0 {
 				t.Fatalf("warm Status = %+v err=%v", st, err)
 			}
 			warmStatusDur := time.Since(start)
-			if n >= 5000 && coldStatusDur > 20*time.Millisecond && warmStatusDur >= coldStatusDur {
-				t.Errorf("cached status (%v) was not faster than cold status (%v)", warmStatusDur, coldStatusDur)
-			}
 
 			editRel := filepath.Join("data", "d0000", "file000000.txt")
 			loadTestRepoWrite(t, filepath.Join(cloneDir, editRel), []byte("one-file scaling commit\n"))
@@ -454,12 +453,12 @@ func TestRepoSmallFileScalingAndCachedStatus(t *testing.T) {
 			}
 			onePushDur := time.Since(start)
 
-			t.Logf("scaling n=%d init_commit=%v (%.1f us/file) push=%v clone=%v (%.1f us/file) status_cold=%v status_warm=%v (%.1f us/file) commit_one=%v push_one=%v",
-				n,
+			t.Logf("scaling n=%d stat_rows_after_clone=%d init_commit=%v (%.1f us/file) push=%v clone=%v (%.1f us/file) status_after_clone=%v status_warm=%v (%.1f us/file) commit_one=%v push_one=%v",
+				n, len(stats),
 				initDur.Round(time.Millisecond), float64(initDur.Microseconds())/float64(n),
 				pushDur.Round(time.Millisecond),
 				cloneDur.Round(time.Millisecond), float64(cloneDur.Microseconds())/float64(n),
-				coldStatusDur.Round(time.Millisecond), warmStatusDur.Round(time.Millisecond), float64(warmStatusDur.Microseconds())/float64(n),
+				firstStatusDur.Round(time.Millisecond), warmStatusDur.Round(time.Millisecond), float64(warmStatusDur.Microseconds())/float64(n),
 				oneCommitDur.Round(time.Millisecond), onePushDur.Round(time.Millisecond),
 			)
 		})

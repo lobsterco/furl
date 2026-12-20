@@ -233,7 +233,7 @@ func (r *Repo) hydrateViewDefs(ctx context.Context, entries []manifest.Entry) er
 	if len(views) == 0 {
 		return nil
 	}
-	return r.writeEntries(ctx, r.RepoRoot, nil, views, "")
+	return r.writeEntriesOpts(ctx, r.RepoRoot, nil, views, "", true, false)
 }
 
 // resolveCheckoutView picks the effective view when the user did not specify

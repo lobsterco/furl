@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -259,10 +260,10 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 // When srcDir is set and already holds a regular file at the same path, the
 // file is cloned with a copy-on-write reflink instead of being re-downloaded.
 func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string) error {
-	return r.writeEntriesOpts(ctx, dir, matcher, entries, srcDir, true)
+	return r.writeEntriesOpts(ctx, dir, matcher, entries, srcDir, true, true)
 }
 
-func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched bool) error {
+func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
 		srcStats, _ = r.DB.LoadStats(r.checkoutID())
@@ -359,6 +360,39 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 	if len(targets) < 2 {
 		conc = 1
 	}
+	var (
+		statsMu sync.Mutex
+		stats   []workspace.StatRow
+	)
+	recordStat := func(e manifest.Entry, abs string) {
+		if r.DB == nil || !recordStats {
+			return
+		}
+		fi, err := os.Lstat(abs)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return
+		}
+		mode := uint32(0o644)
+		if fi.Mode()&0o111 != 0 {
+			mode = 0o755
+		}
+		chunksJSON, err := json.Marshal(e.Chunks)
+		if err != nil {
+			return
+		}
+		statsMu.Lock()
+		stats = append(stats, workspace.StatRow{
+			CheckoutID: r.checkoutID(),
+			Path:       e.Path,
+			MtimeNS:    fi.ModTime().UnixNano(),
+			Size:       fi.Size(),
+			Inode:      workspace.FileInode(fi),
+			Mode:       mode,
+			FileHash:   e.FileHash,
+			ChunksJSON: string(chunksJSON),
+		})
+		statsMu.Unlock()
+	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(conc)
 	for _, target := range targets {
@@ -380,14 +414,27 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 			if srcDir != "" {
 				if srcAbs, err := safeJoinRepo(srcDir, e.Path); err == nil && canReflink(srcAbs, e) {
 					if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
+						recordStat(e, abs)
 						return nil
 					}
 				}
 			}
-			return r.writeBlobWithMem(gctx, abs, e, prefetched)
+			if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
+				return err
+			}
+			recordStat(e, abs)
+			return nil
 		})
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if len(stats) > 0 {
+		if err := r.DB.FlushStats(stats); err != nil {
+			return fmt.Errorf("flush materialized stats (%d rows, checkout %q): %w", len(stats), r.checkoutID(), err)
+		}
+	}
+	return nil
 }
 
 func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) error {
