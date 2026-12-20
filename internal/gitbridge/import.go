@@ -625,9 +625,23 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	tipManifest := func(gitSHA string) string {
 		return manifestByGit[gitSHA]
 	}
+	// Sidecars (dirs/locs/ancestors and commit-log chunks) only need rebuilding
+	// for refs whose tip is new or changed. Rebuilding them for every unchanged
+	// tag on incremental mirror runs caused hundreds of serial remote snapshot
+	// sign-get round trips per import.
+	needTipSidecars := func(kind, name, gitSHA string) bool {
+		snapHash := gitToFurl[gitSHA]
+		if snapHash == "" {
+			return false
+		}
+		return !existing.refTipAlreadyPresent(kind, name, snapHash)
+	}
 	uniqueTipManifests := map[string]struct{}{}
 	uniqueTipAncestors := map[string][]string{}
 	for _, b := range branchNames {
+		if !needTipSidecars("branch", b, selectedBranches[b]) {
+			continue
+		}
 		sha := selectedBranches[b]
 		if mh := tipManifest(sha); mh != "" {
 			uniqueTipManifests[mh] = struct{}{}
@@ -637,6 +651,9 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 	for _, tg := range tagNames {
+		if !needTipSidecars("tag", tg, selectedTags[tg]) {
+			continue
+		}
 		sha := selectedTags[tg]
 		if mh := tipManifest(sha); mh != "" {
 			uniqueTipManifests[mh] = struct{}{}
@@ -671,10 +688,14 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 	for _, b := range branchNames {
-		addLogTip(gitToFurl[selectedBranches[b]])
+		if needTipSidecars("branch", b, selectedBranches[b]) {
+			addLogTip(gitToFurl[selectedBranches[b]])
+		}
 	}
 	for _, tg := range tagNames {
-		addLogTip(gitToFurl[selectedTags[tg]])
+		if needTipSidecars("tag", tg, selectedTags[tg]) {
+			addLogTip(gitToFurl[selectedTags[tg]])
+		}
 	}
 	for _, snapHash := range logTipHashes {
 		if err := repo.WriteCommitLogChunkForTip(ctx, r.Content, bulkLocal, snapHash, r.Cipher); err != nil {
@@ -809,6 +830,10 @@ type existingGitIndex struct {
 	snapshots     map[string]*manifest.Snapshot
 	rootHashes    []string
 	seedGitSHAs   []string
+	// existingRefTips maps "<kind>\x00<name>" to all snapshot hashes already
+	// observed for that local/remote ref. It lets incremental imports avoid
+	// rebuilding sidecars/log chunks for unchanged branch and tag tips.
+	existingRefTips map[string]map[string]struct{}
 }
 
 // loadExistingGitIndex reads one snapshot per existing local/remote ref tip
@@ -835,47 +860,60 @@ func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string
 		seenHash[hash] = true
 		rootHashes = append(rootHashes, hash)
 	}
+	existingRefTips := map[string]map[string]struct{}{}
+	addRefTip := func(kind, name, snap string) {
+		if name == "" || snap == "" {
+			return
+		}
+		key := kind + "\x00" + name
+		if existingRefTips[key] == nil {
+			existingRefTips[key] = map[string]struct{}{}
+		}
+		existingRefTips[key][snap] = struct{}{}
+		addHash(snap)
+	}
 	branches, err := manifest.ListBranches(ctx, src.local)
 	if err != nil {
 		return nil, err
 	}
-	for _, ref := range branches {
-		addHash(ref.Snapshot)
+	for name, ref := range branches {
+		addRefTip("branch", name, ref.Snapshot)
 	}
 	tags, err := manifest.ListTags(ctx, src.local)
 	if err != nil {
 		return nil, err
 	}
-	for _, ref := range tags {
-		addHash(ref.Snapshot)
+	for name, ref := range tags {
+		addRefTip("tag", name, ref.Snapshot)
 	}
 	if src.remote != nil {
 		// Best-effort remote ref discovery so fresh `furl init <remote>` +
 		// `furl import git --incremental` (e.g. GitHub Actions mirror runners)
 		// sees previously pushed commits without re-importing full history.
 		if rb, err := manifest.ListBranches(ctx, src.remote); err == nil {
-			for _, ref := range rb {
-				addHash(ref.Snapshot)
+			for name, ref := range rb {
+				addRefTip("branch", name, ref.Snapshot)
 			}
 		}
 		if rt, err := manifest.ListTags(ctx, src.remote); err == nil {
-			for _, ref := range rt {
-				addHash(ref.Snapshot)
+			for name, ref := range rt {
+				addRefTip("tag", name, ref.Snapshot)
 			}
 		}
 	}
 	addHash(src.head)
 
 	ix := &existingGitIndex{
-		ctx:           ctx,
-		content:       src.content,
-		cipher:        src.cipher,
-		gitDir:        gitDir,
-		gitToFurl:     gitToFurl,
-		furlAncestors: furlAncestors,
-		manifestByGit: manifestByGit,
-		snapshots:     make(map[string]*manifest.Snapshot, len(rootHashes)),
-		rootHashes:    rootHashes,
+		ctx:             ctx,
+		content:         src.content,
+		cipher:          src.cipher,
+		gitDir:          gitDir,
+		gitToFurl:       gitToFurl,
+		furlAncestors:   furlAncestors,
+		manifestByGit:   manifestByGit,
+		snapshots:       make(map[string]*manifest.Snapshot, len(rootHashes)),
+		rootHashes:      rootHashes,
+		existingRefTips: existingRefTips,
 	}
 	ix.fetchSnapshots(rootHashes)
 
@@ -895,6 +933,14 @@ func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string
 	}
 	sort.Strings(ix.seedGitSHAs)
 	return ix, nil
+}
+
+func (ix *existingGitIndex) refTipAlreadyPresent(kind, name, snap string) bool {
+	if ix == nil || snap == "" {
+		return false
+	}
+	_, ok := ix.existingRefTips[kind+"\x00"+name][snap]
+	return ok
 }
 
 func (ix *existingGitIndex) recordSnapshot(hash string, snap *manifest.Snapshot) {

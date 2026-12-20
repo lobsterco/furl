@@ -2,6 +2,7 @@ package gitbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -579,5 +580,184 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	}
 	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Snapshot, nil); terr != nil || len(tagChunk.Entries) != 2 {
 		t.Fatalf("remote tag log chunk = %+v err=%v", tagChunk, terr)
+	}
+}
+
+func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
+	ctx := context.Background()
+	srcGit, _ := makeLinearGitHistory(t, 4)
+	gitExec(t, srcGit, nil, "tag", "v1", "HEAD~2")
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+
+	seed, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, seed, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, SkipSubmodules: true}); err != nil {
+		seed.Close()
+		t.Fatalf("seed Import: %v", err)
+	}
+	if err := seed.Push(ctx); err != nil {
+		seed.Close()
+		t.Fatalf("seed Push: %v", err)
+	}
+	seed.Close()
+
+	remoteStore, err := store.NewLocalFS(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMain, _, err := manifest.ReadRef(ctx, remoteStore, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteTag, _, err := manifest.ReadTag(ctx, remoteStore, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, snap := range map[string]string{"main": remoteMain.Snapshot, "tag": remoteTag.Snapshot} {
+		if _, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, snap, nil); err != nil {
+			t.Fatalf("seed remote %s log chunk: %v", label, err)
+		}
+	}
+
+	// Fresh mirror runner re-imports an unchanged remote: existing branch and tag
+	// tips must not rebuild local sidecars/log chunks (which would trigger serial
+	// remote snapshot reads).
+	fresh, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Import(ctx, fresh, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, Incremental: true, SkipSubmodules: true})
+	if err != nil {
+		fresh.Close()
+		t.Fatalf("fresh incremental Import: %v", err)
+	}
+	if report.CommitsImported != 0 || report.CommitsSkipped == 0 {
+		fresh.Close()
+		t.Fatalf("unchanged incremental import = imported %d skipped %d, want 0 imported", report.CommitsImported, report.CommitsSkipped)
+	}
+	for label, tip := range map[string]struct{ snap, manifest string }{
+		"main": {remoteMain.Snapshot, remoteMain.Manifest},
+		"tag":  {remoteTag.Snapshot, remoteTag.Manifest},
+	} {
+		for _, key := range []string{
+			manifest.CommitLogChunkKey(tip.snap),
+			manifest.DirIndexKey(tip.manifest),
+			manifest.AncestorsKey(tip.snap),
+		} {
+			if rc, _, err := fresh.Local.Get(ctx, key); err == nil {
+				_ = rc.Close()
+				fresh.Close()
+				t.Fatalf("unchanged incremental import rebuilt %s sidecar %s", label, key)
+			}
+		}
+	}
+	if infos, lerr := fresh.Local.List(ctx, "locs/"); lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+		fresh.Close()
+		t.Fatalf("list locs/: %v", lerr)
+	} else if len(infos) != 0 {
+		fresh.Close()
+		t.Fatalf("unchanged incremental import rebuilt %d locs/ sidecar(s)", len(infos))
+	}
+	fresh.Close()
+
+	// Advance main: only the new branch tip should get a local log chunk; the
+	// unchanged tag tip must still be skipped.
+	addLinearGitCommit(t, srcGit, 5, 1702000999)
+	fresh2, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh2.Close()
+	report2, err := Import(ctx, fresh2, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, Incremental: true, SkipSubmodules: true})
+	if err != nil {
+		t.Fatalf("advanced incremental Import: %v", err)
+	}
+	if report2.CommitsImported != 1 {
+		t.Fatalf("advanced incremental imported %d commits, want 1", report2.CommitsImported)
+	}
+	newMain, _, err := manifest.ReadRef(ctx, fresh2.Local, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh2.Local, newMain.Snapshot, nil); err != nil {
+		t.Fatalf("new branch tip missing local log chunk: %v", err)
+	}
+	newMainSnap, err := manifest.ReadSnapshot(ctx, fresh2.Content, newMain.Snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(newMainSnap.Manifest)); err != nil {
+		t.Fatalf("new branch tip missing local dirs sidecar: %v", err)
+	} else {
+		_ = rc.Close()
+	}
+	tagSnap, err := manifest.ReadSnapshot(ctx, remoteStore, remoteTag.Snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(tagSnap.Manifest)); err == nil {
+		_ = rc.Close()
+		t.Fatalf("advanced incremental import rebuilt unchanged tag dirs sidecar %s", tagSnap.Manifest)
+	}
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.CommitLogChunkKey(remoteTag.Snapshot)); err == nil {
+		_ = rc.Close()
+		t.Fatalf("advanced incremental import rebuilt unchanged tag log chunk %s", remoteTag.Snapshot)
+	}
+}
+
+func TestIncrementalImportRebuildsSidecarsForMovedAndNewTagsOnOldCommits(t *testing.T) {
+	ctx := context.Background()
+	srcGit, _ := makeLinearGitHistory(t, 4)
+	gitExec(t, srcGit, nil, "tag", "v1", "HEAD~2")
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+	seed, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, seed, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, SkipSubmodules: true}); err != nil {
+		seed.Close()
+		t.Fatalf("seed Import: %v", err)
+	}
+	if err := seed.Push(ctx); err != nil {
+		seed.Close()
+		t.Fatalf("seed Push: %v", err)
+	}
+	seed.Close()
+
+	// Force v1 onto an existing intermediate commit and add a brand-new tag
+	// pointing at an older commit. Both refs are "existing old commit, changed/
+	// new ref" cases and must rebuild their tag-tip sidecars/log chunks.
+	gitExec(t, srcGit, nil, "tag", "-f", "v1", "HEAD~1")
+	gitExec(t, srcGit, nil, "tag", "v2", "HEAD~2")
+
+	fresh, err := repo.Init(t.TempDir(), remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if _, err := Import(ctx, fresh, ImportOptions{GitDir: srcGit, Branches: []string{"main"}, IncludeTags: true, Incremental: true, SkipSubmodules: true}); err != nil {
+		t.Fatalf("incremental Import: %v", err)
+	}
+	for _, name := range []string{"v1", "v2"} {
+		ref, _, err := manifest.ReadTag(ctx, fresh.Local, name)
+		if err != nil {
+			t.Fatalf("ReadTag(%s): %v", name, err)
+		}
+		snap, err := manifest.ReadSnapshot(ctx, fresh.Content, ref.Snapshot)
+		if err != nil {
+			t.Fatalf("ReadSnapshot(%s): %v", name, snap)
+		}
+		if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh.Local, ref.Snapshot, nil); err != nil {
+			t.Fatalf("tag %s missing rebuilt log chunk: %v", name, err)
+		}
+		if rc, _, err := fresh.Local.Get(ctx, manifest.DirIndexKey(snap.Manifest)); err != nil {
+			t.Fatalf("tag %s missing rebuilt dirs sidecar: %v", name, err)
+		} else {
+			_ = rc.Close()
+		}
 	}
 }
