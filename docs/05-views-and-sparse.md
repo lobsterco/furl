@@ -20,6 +20,7 @@ Line-based UTF-8 text:
 - `<pattern>` includes matching paths.
 - **Last matching rule wins** (same precedence mental model as `.gitignore`).
 - A path matches the view iff the last matching rule is an **include** rule.
+- **View definitions are always materialized:** `.furl/views/**` files themselves are always in scope regardless of rules (and rules matching `.furl/views/**` are effectively ignored), so views never need to self-reference `.furl/views/**`.
 
 ### Glob Semantics
 
