@@ -516,11 +516,16 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	if err != nil {
 		return err
 	}
-	if err := r.syncViewDefs(ctx, r.Dir, newViewDefs, oldViewPaths); err != nil {
+	oldViewHashes := viewDefHashes(oldViewDefs)
+	effectiveViews, err := r.effectiveViewDefContents(ctx, r.Dir, newViewDefs, oldViewHashes)
+	if err != nil {
 		return err
 	}
-	newMatcher, err := matcherFor(r.Dir, spec)
+	newMatcher, err := compileViewMatcherFromContents(spec, effectiveViews)
 	if err != nil {
+		return err // validate target view spec before mutating disk
+	}
+	if err := r.syncViewDefs(ctx, r.Dir, newViewDefs, oldViewPaths, oldViewHashes); err != nil {
 		return err
 	}
 
@@ -537,7 +542,7 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	//
 	// The effective scope can change not only when ViewSpec changes but also
 	// when tracked .furl/views definitions differ between snapshots.
-	viewDefsChanged := !reflect.DeepEqual(viewDefHashes(oldViewDefs), viewDefHashes(newViewDefs))
+	viewDefsChanged := !reflect.DeepEqual(oldViewHashes, viewDefHashes(newViewDefs))
 	scopeChanged := !reflect.DeepEqual(r.Info.View, spec) || viewDefsChanged
 	if oldMatcher.IsFull() && newMatcher.IsFull() {
 		scopeChanged = false

@@ -274,21 +274,90 @@ func (r *Repo) viewRoot() string {
 	return r.RepoRoot
 }
 
+// effectiveViewDefContents returns the view-file bytes that will be on disk
+// after syncing target into targetDir. Unchanged tracked view files that have
+// local uncommitted edits are preserved and their on-disk bytes are returned.
+func (r *Repo) effectiveViewDefContents(ctx context.Context, targetDir string, target []manifest.Entry, oldHashes map[string]string) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(target))
+	for _, e := range target {
+		if oldHashes != nil {
+			if oldHash, ok := oldHashes[e.Path]; ok && oldHash == e.FileHash {
+				if abs, err := safeJoinRepo(targetDir, e.Path); err == nil {
+					if fi, statErr := os.Lstat(abs); statErr == nil && fi.Mode().IsRegular() {
+						if data, rerr := os.ReadFile(abs); rerr == nil {
+							out[e.Path] = data
+							continue
+						}
+					}
+				}
+			}
+		}
+		data, err := r.ReadEntry(ctx, e)
+		if err != nil {
+			return nil, fmt.Errorf("read view %s: %w", e.Path, err)
+		}
+		out[e.Path] = data
+	}
+	return out, nil
+}
+
+// compileViewMatcherFromContents compiles spec against view contents without
+// touching the checkout's .furl/views directory.
+func compileViewMatcherFromContents(spec view.ViewSpec, contents map[string][]byte) (*view.Matcher, error) {
+	if len(spec.Views) == 0 {
+		return view.NewMatcher("", spec)
+	}
+	dir, err := os.MkdirTemp("", "furl-views-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	for p, data := range contents {
+		if !strings.HasPrefix(p, ".furl/views/") {
+			continue
+		}
+		abs, err := safeJoinRepo(dir, p)
+		if err != nil {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(abs, data, 0o644); err != nil {
+			return nil, err
+		}
+	}
+	return view.NewMatcher(dir, spec)
+}
+
 // syncViewDefs makes targetDir/.furl/views match target (the tracked view
 // files at the checkout's snapshot), restoring/updating present definitions and
 // deleting previously tracked views that disappeared from the snapshot. View
-// definitions are always materialized regardless of the active sparse view.
-func (r *Repo) syncViewDefs(ctx context.Context, targetDir string, target []manifest.Entry, oldPaths map[string]struct{}) error {
+// files unchanged since oldHashes are left alone so uncommitted local edits
+// survive pull; missing files are still materialized. View definitions are
+// always synced regardless of the active sparse view.
+func (r *Repo) syncViewDefs(ctx context.Context, targetDir string, target []manifest.Entry, oldPaths map[string]struct{}, oldHashes map[string]string) error {
 	viewsDir := view.ViewsDir(targetDir)
 	if err := os.MkdirAll(viewsDir, 0o755); err != nil {
 		return err
 	}
 	targetSet := make(map[string]struct{}, len(target))
+	toWrite := make([]manifest.Entry, 0, len(target))
 	for _, e := range target {
 		targetSet[e.Path] = struct{}{}
+		if oldHashes != nil {
+			if oldHash, ok := oldHashes[e.Path]; ok && oldHash == e.FileHash {
+				if abs, err := safeJoinRepo(targetDir, e.Path); err == nil {
+					if fi, statErr := os.Lstat(abs); statErr == nil && fi.Mode().IsRegular() {
+						continue
+					}
+				}
+			}
+		}
+		toWrite = append(toWrite, e)
 	}
-	if len(target) > 0 {
-		if err := r.writeEntriesOpts(ctx, targetDir, nil, target, "", true, false); err != nil {
+	if len(toWrite) > 0 {
+		if err := r.writeEntriesOpts(ctx, targetDir, nil, toWrite, "", true, false); err != nil {
 			return err
 		}
 	}
@@ -315,7 +384,7 @@ func (r *Repo) syncViewDefs(ctx context.Context, targetDir string, target []mani
 // hydrateViewDefsAt writes tracked .furl/views/** files for entries into dir.
 func (r *Repo) hydrateViewDefsAt(ctx context.Context, dir string, entries []manifest.Entry, oldPaths map[string]struct{}) error {
 	views, _ := viewDefEntriesFrom(entries)
-	return r.syncViewDefs(ctx, dir, views, oldPaths)
+	return r.syncViewDefs(ctx, dir, views, oldPaths, nil)
 }
 
 func hasDefaultViewEntry(entries []manifest.Entry) bool {

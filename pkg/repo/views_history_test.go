@@ -98,3 +98,116 @@ func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
 		t.Fatalf("primary legacy.view should remain absent: %v", err)
 	}
 }
+
+func TestPullPreservesUncommittedViewEditWhenViewUnchanged(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+	producerDir := t.TempDir()
+	producer, err := Init(producerDir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+
+	writeFile(t, producerDir, ".furl/views/dev.view", []byte("src/**\n"))
+	writeFile(t, producerDir, "src/a.txt", []byte("a1\n"))
+	writeFile(t, producerDir, "README.md", []byte("base\n"))
+	if _, err := producer.Commit(ctx, "base", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := producer.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	consumerDir := t.TempDir()
+	consumer, err := Clone(ctx, remoteURI, consumerDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	// Uncommitted local view edit that remote does not touch.
+	writeFile(t, consumerDir, ".furl/views/dev.view", []byte("data/**\n"))
+
+	writeFile(t, producerDir, "README.md", []byte("updated remotely\n"))
+	if _, err := producer.Commit(ctx, "unrelated remote change", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := producer.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := consumer.Pull(ctx); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(consumerDir, ".furl/views/dev.view")); err != nil || string(got) != "data/**\n" {
+		t.Fatalf("uncommitted dev.view edit was clobbered by Pull: %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(consumerDir, "README.md")); err != nil || string(got) != "updated remotely\n" {
+		t.Fatalf("pulled README = %q err=%v", got, err)
+	}
+	st, err := consumer.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDirtyView := false
+	for _, c := range st.Changes {
+		if c.Path == ".furl/views/dev.view" && c.Status == StatusModified {
+			foundDirtyView = true
+		}
+	}
+	if !foundDirtyView {
+		t.Fatalf("expected local view edit to remain reported modified; changes=%+v", st.Changes)
+	}
+}
+
+func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	r, err := Init(root, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, root, "README.md", []byte("base without views\n"))
+	baseSnap, err := r.Commit(ctx, "base without views", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, root, ".furl/views/dev.view", []byte("src/**\n"))
+	writeFile(t, root, "src/a.txt", []byte("a\n"))
+	if _, err := r.Commit(ctx, "add dev view", nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	forkDir, err := r.Fork(ctx, "dev-checkout", "", "", false, view.ViewSpec{Views: []string{"dev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := Open(forkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fork.Close()
+	headBefore := fork.Info.Head
+	viewPath := filepath.Join(forkDir, ".furl", "views", "dev.view")
+	before, err := os.ReadFile(viewPath)
+	if err != nil || string(before) != "src/**\n" {
+		t.Fatalf("fork dev.view before switch = %q err=%v", before, err)
+	}
+
+	if err := fork.Switch(ctx, baseSnap, view.ViewSpec{}); err == nil {
+		t.Fatal("Switch to snapshot lacking referenced dev view should fail")
+	}
+	if got, err := os.ReadFile(viewPath); err != nil || string(got) != "src/**\n" {
+		t.Fatalf("failed Switch mutated dev.view on disk: %q err=%v", got, err)
+	}
+	if fork.Info.Head != headBefore {
+		t.Fatalf("failed Switch changed HEAD to %q, want %q", fork.Info.Head, headBefore)
+	}
+	if st, err := fork.Status(ctx); err != nil || len(st.Changes) != 0 {
+		t.Fatalf("checkout status after failed Switch = %+v err=%v", st, err)
+	}
+}
