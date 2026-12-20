@@ -396,10 +396,10 @@ func (r *Repo) register() error {
 
 func (r *Repo) checkoutID() string { return r.Info.CheckoutID }
 
-// Matcher compiles the checkout's sparse scope against the shared repo root,
-// where view files live.
+// Matcher compiles the checkout's sparse scope against its own view definitions
+// (falling back to the shared repo root only for legacy forks without views).
 func (r *Repo) Matcher() (*view.Matcher, error) {
-	return matcherFor(r.RepoRoot, r.Info.View)
+	return matcherFor(r.viewRoot(), r.Info.View)
 }
 
 func (r *Repo) ensureLocalRepoConfig(ctx context.Context) ([]byte, error) {
