@@ -29,6 +29,8 @@ func loadScenarioEnabled(t *testing.T) {
 type loadStoreCounts struct {
 	Gets, Ranges, Puts, Lists, Other int
 	MaxInFlight                      int
+	PutPrefixes                      map[string]int
+	GetPrefixes                      map[string]int
 }
 
 type loadLatencyStore struct {
@@ -88,13 +90,45 @@ func (s *loadLatencyStore) Reset() {
 	s.mu.Unlock()
 }
 
+func (s *loadLatencyStore) notePrefix(kind, key string) {
+	prefix := key
+	if i := strings.IndexByte(prefix, '/'); i >= 0 {
+		prefix = prefix[:i+1]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var m map[string]int
+	if kind == "put" {
+		if s.counts.PutPrefixes == nil {
+			s.counts.PutPrefixes = map[string]int{}
+		}
+		m = s.counts.PutPrefixes
+	} else {
+		if s.counts.GetPrefixes == nil {
+			s.counts.GetPrefixes = map[string]int{}
+		}
+		m = s.counts.GetPrefixes
+	}
+	m[prefix]++
+}
+
 func (s *loadLatencyStore) Snapshot() loadStoreCounts {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.counts
+	cp := s.counts
+	cp.PutPrefixes = make(map[string]int, len(s.counts.PutPrefixes))
+	for k, v := range s.counts.PutPrefixes {
+		cp.PutPrefixes[k] = v
+	}
+	cp.GetPrefixes = make(map[string]int, len(s.counts.GetPrefixes))
+	for k, v := range s.counts.GetPrefixes {
+		cp.GetPrefixes[k] = v
+	}
+	return cp
 }
 
 func (s *loadLatencyStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	s.notePrefix("get", key)
 	finish, err := s.begin(ctx, "get")
 	if err != nil {
 		return nil, "", err
@@ -104,6 +138,7 @@ func (s *loadLatencyStore) Get(ctx context.Context, key string) (io.ReadCloser, 
 }
 
 func (s *loadLatencyStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	s.notePrefix("get", key)
 	finish, err := s.begin(ctx, "range")
 	if err != nil {
 		return nil, err
@@ -113,6 +148,7 @@ func (s *loadLatencyStore) GetRange(ctx context.Context, key string, offset, len
 }
 
 func (s *loadLatencyStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
+	s.notePrefix("put", key)
 	finish, err := s.begin(ctx, "put")
 	if err != nil {
 		return "", err
@@ -158,8 +194,23 @@ func (s *loadLatencyStore) Delete(ctx context.Context, key string) error {
 }
 
 func (s loadStoreCounts) String() string {
-	return fmt.Sprintf("gets=%d ranges=%d puts=%d lists=%d other=%d max_inflight=%d",
-		s.Gets, s.Ranges, s.Puts, s.Lists, s.Other, s.MaxInFlight)
+	formatMap := func(m map[string]int) string {
+		if len(m) == 0 {
+			return "{}"
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	}
+	return fmt.Sprintf("gets=%d ranges=%d puts=%d lists=%d other=%d max_inflight=%d put_keys=%s get_keys=%s",
+		s.Gets, s.Ranges, s.Puts, s.Lists, s.Other, s.MaxInFlight, formatMap(s.PutPrefixes), formatMap(s.GetPrefixes))
 }
 
 func loadScenarioParseSizes(def string) []int {
@@ -238,7 +289,7 @@ func TestRepoLatencyRoundTripBudgets(t *testing.T) {
 	pushDur := time.Since(start)
 	pushCounts := srcSlow.Snapshot()
 	t.Logf("latency=%v incremental-push %v %s", delay, pushDur.Round(time.Millisecond), pushCounts)
-	if pushCounts.Puts > 40 || pushCounts.Gets > 40 || pushCounts.Gets+pushCounts.Ranges > 60 {
+	if pushCounts.Puts > 16 || pushCounts.Gets > 10 || pushCounts.Gets+pushCounts.Ranges > 20 {
 		t.Fatalf("incremental push round trips grew with file count: %s", pushCounts)
 	}
 

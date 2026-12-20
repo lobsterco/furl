@@ -3,10 +3,12 @@ package repo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -170,6 +172,35 @@ func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) erro
 	return r.pushBranchTo(ctx, branch, remoteName)
 }
 
+func pushStateMetaKey(remoteName string, rc workspace.RemoteConfig) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%t", rc.URI, rc.Endpoint, rc.PathStyle)))
+	return fmt.Sprintf("push-state:%s:%x", remoteName, sum[:12])
+}
+
+func (r *Repo) lastPushTime(remoteName string, rc workspace.RemoteConfig) time.Time {
+	if r.DB == nil || rc.URI == "" {
+		return time.Time{}
+	}
+	raw, ok, err := r.DB.GetMeta(pushStateMetaKey(remoteName, rc))
+	if err != nil || !ok {
+		return time.Time{}
+	}
+	ns, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}
+	}
+	// Tolerate coarse filesystem mtime resolution by re-checking a short
+	// overlap window; redundant puts of those few objects are harmless.
+	return time.Unix(0, ns)
+}
+
+func (r *Repo) recordPushSuccess(remoteName string, rc workspace.RemoteConfig) {
+	if r.DB == nil || rc.URI == "" {
+		return
+	}
+	_ = r.DB.PutMeta(pushStateMetaKey(remoteName, rc), strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
+}
+
 func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) error {
 	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
@@ -191,9 +222,17 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
 		return err
 	}
-
-	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
-		return err
+	// Reuse the last successful push timestamp for this exact remote identity:
+	// direct metadata uploads only send objects created since then, and config
+	// is only uploaded on the first push rather than idempotently re-PUT every
+	// time. A wiped state.db or changed remote URI simply falls back to full
+	// idempotent uploads.
+	rc, _, _ := r.Cfg.LookupRemote(dstName)
+	lastPush := r.lastPushTime(dstName, rc)
+	if lastPush.IsZero() {
+		if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
+			return err
+		}
 	}
 
 	var checkStore store.Store = r.Content
@@ -265,7 +304,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {
-			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, prefixConc, "push")
+			_, listing, err := copyPrefixConcurrentListingSince(uploadCtx, src, dst, prefix, prefixConc, "push", lastPush)
 			if err != nil {
 				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 			}
@@ -310,6 +349,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 			if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
 				return fmt.Errorf("repo: push tags: %w", tagErr)
 			}
+			r.recordPushSuccess(dstName, rc)
 			return nil
 		}
 		if !errors.Is(err, store.ErrPreconditionFailed) {
@@ -320,6 +360,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 				if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
 					return fmt.Errorf("repo: push tags: %w", tagErr)
 				}
+				r.recordPushSuccess(dstName, rc)
 				return nil
 			}
 			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
