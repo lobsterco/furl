@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
@@ -453,4 +455,79 @@ func BenchmarkIncrementalCompaction200HistoryIndexes(b *testing.B) {
 		totalGets += remote.getCnt.Load()
 	}
 	b.ReportMetric(float64(totalGets)/float64(b.N), "remote_gets/op")
+}
+
+type syntheticIndexListStore struct {
+	store.Store
+	infos   []store.ObjectInfo
+	mu      sync.Mutex
+	getKeys []string
+}
+
+func (s *syntheticIndexListStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	if prefix == "indexes/" {
+		return s.infos, nil
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func (s *syntheticIndexListStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	s.mu.Lock()
+	s.getKeys = append(s.getKeys, key)
+	s.mu.Unlock()
+	return s.Store.Get(ctx, key)
+}
+
+func TestSyncIndexesSkipsSupersededCompactedIndexes(t *testing.T) {
+	ctx := context.Background()
+	base, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, expected := seedSyntheticIndexHistory(t, ctx, base, 10, 2, 5)
+	synthetic := &syntheticIndexListStore{Store: base, infos: infos}
+	repoRoot := t.TempDir()
+	db, err := workspace.OpenState(repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := &Repo{DB: db}
+	if err := r.syncIndexesFrom(ctx, synthetic, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	// Only newest compacted + uncompacted inside the overlap window are read:
+	// never old compacted snapshots or uncompacted indexes folded into them.
+	if len(synthetic.getKeys) != 3 {
+		t.Fatalf("index GETs = %d (%v), want 3 (newest compacted + 2 fresh uncompacted)", len(synthetic.getKeys), synthetic.getKeys)
+	}
+	var compactedInfos []store.ObjectInfo
+	for _, info := range infos {
+		if strings.HasPrefix(info.Key, "indexes/c-") {
+			compactedInfos = append(compactedInfos, info)
+		}
+	}
+	if len(compactedInfos) != 2 {
+		t.Fatalf("compacted infos = %d, want 2", len(compactedInfos))
+	}
+	oldCompactedKey := compactedInfos[0].Key
+	if compactedInfos[1].LastModified.Before(compactedInfos[0].LastModified) {
+		oldCompactedKey = compactedInfos[1].Key
+	}
+	for _, key := range synthetic.getKeys {
+		if key == oldCompactedKey {
+			t.Fatalf("syncIndexesFrom fetched superseded compacted index %q", key)
+		}
+	}
+	hashes := make([]string, 0, len(expected))
+	for h := range expected {
+		hashes = append(hashes, h)
+	}
+	got, err := db.ChunkLocationsWithSource(hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(expected) {
+		t.Fatalf("ingested chunk locations = %d, want %d", len(got), len(expected))
+	}
 }

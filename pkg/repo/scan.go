@@ -86,8 +86,17 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		return nil, err
 	}
 	parentByPath := make(map[string]manifest.Entry, len(parentEntries))
+	parentDirSet := make(map[string]struct{})
 	for _, e := range parentEntries {
 		parentByPath[e.Path] = e
+		for dir := e.Path; ; {
+			i := strings.LastIndexByte(dir, '/')
+			if i < 0 {
+				break
+			}
+			dir = dir[:i]
+			parentDirSet[dir] = struct{}{}
+		}
 	}
 
 	matcher, err := r.Matcher()
@@ -260,13 +269,22 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 							continue
 						}
 						if scope.MayPrune(rel) {
-							continue
+							// Tracked files override ignore rules (as in git): keep
+							// descending when an ignored directory holds tracked paths.
+							if _, tracked := parentDirSet[rel]; !tracked {
+								continue
+							}
 						}
 						childDirs = append(childDirs, dirJob{rel: rel, abs: abs, scope: scope})
 						continue
 					}
-					if scope.MatchFile(rel) || !matchesFilter(rel) {
+					if !matchesFilter(rel) {
 						continue
+					}
+					if scope.MatchFile(rel) {
+						if _, tracked := parentByPath[rel]; !tracked {
+							continue
+						}
 					}
 
 					entry, staged, ferr := r.fastEntryForFile(ctx, rel, abs, de, w != nil, cachedStats, knownChunks, &out.stats)

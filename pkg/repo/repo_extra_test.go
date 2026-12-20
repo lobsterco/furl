@@ -385,3 +385,40 @@ func TestDiffReportLabels(t *testing.T) {
 		t.Fatalf("two-ref labels = %q -> %q", report.From, report.To)
 	}
 }
+func TestTrackedFilesOverrideIgnoreRulesInStatus(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "debug.log", []byte("tracked before ignore\n"))
+	mustSnap(t, r, "track log")
+	// A later ignore rule must not make an already-tracked file look deleted.
+	writeFile(t, dir, ".furlignore", []byte("*.log\n"))
+	st, err := r.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range st.Changes {
+		if c.Path == "debug.log" {
+			t.Fatalf("tracked ignored file produced status change: %+v", st.Changes)
+		}
+	}
+	writeFile(t, dir, "debug.log", []byte("edited tracked log\n"))
+	st, err = r.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundModified := false
+	for _, c := range st.Changes {
+		if c.Path == "debug.log" && c.Status == StatusModified {
+			foundModified = true
+		}
+	}
+	if !foundModified {
+		t.Fatalf("edited tracked ignored file status = %+v, want modified debug.log", st.Changes)
+	}
+}
