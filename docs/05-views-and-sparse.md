@@ -8,7 +8,7 @@
 
 View files live inside the repository at `.furl/views/<name>.view` so they are versioned alongside code and data. (Exception to the `.furl/` ignore rule: **`.furl/views/**` and `.furl/diff.toml` ARE tracked in manifests**, while `.furl/state.db`, `.furl/cache/`, `.furl/local-store/`, `.furl/work/`, `.furl/repo.json`, and `.furl/checkout.json` are NEVER tracked.)
 
-> **v0 note:** views are resolved from the *shared repo root*, not from each forked checkout, so one definition serves every fork. A fork contains only `.furl/checkout.json`.
+> **Snapshot-tracked metadata:** view files are part of the snapshot manifest and are always synced into each checkout's own `.furl/views/` directory when cloning, forking, switching, pulling, or merging. Historical snapshots therefore evaluate the view definitions that existed at that commit, even when the active view does not explicitly include `.furl/views/**`. Legacy forked checkouts that predate per-checkout view hydration fall back to the shared repo root until their next checkout operation refreshes them.
 
 ### Grammar
 

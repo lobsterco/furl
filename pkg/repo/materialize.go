@@ -502,11 +502,24 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 		return err
 	}
 
-	oldMatcher, err := matcherFor(r.RepoRoot, r.Info.View)
+	// Compile the old matcher against the checkout's current (old snapshot)
+	// view definitions before syncing the target snapshot's view files.
+	oldMatcher, err := matcherFor(r.viewRoot(), r.Info.View)
 	if err != nil {
 		return err
 	}
-	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	oldViewDefs, oldViewPaths, err := r.viewDefsFromManifest(ctx, oldManifest)
+	if err != nil {
+		return err
+	}
+	newViewDefs, _, err := r.viewDefsFromManifest(ctx, newManifest)
+	if err != nil {
+		return err
+	}
+	if err := r.syncViewDefs(ctx, r.Dir, newViewDefs, oldViewPaths); err != nil {
+		return err
+	}
+	newMatcher, err := matcherFor(r.Dir, spec)
 	if err != nil {
 		return err
 	}
@@ -522,17 +535,23 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	// rename clobbering (e.g. readme.md -> README.md) on case-insensitive
 	// filesystems like macOS APFS.
 	//
-	// Same-view moves need no full manifest walk: every old path absent from
-	// the target snapshot is already reported as a deletion change.
+	// The effective scope can change not only when ViewSpec changes but also
+	// when tracked .furl/views definitions differ between snapshots.
+	viewDefsChanged := !reflect.DeepEqual(viewDefHashes(oldViewDefs), viewDefHashes(newViewDefs))
+	scopeChanged := !reflect.DeepEqual(r.Info.View, spec) || viewDefsChanged
+	if oldMatcher.IsFull() && newMatcher.IsFull() {
+		scopeChanged = false
+	}
 	var prune []string
-	if !reflect.DeepEqual(r.Info.View, spec) {
+	var newlyIncluded []manifest.Entry
+	if scopeChanged {
 		newEntries, err := manifest.EntriesSealed(ctx, r.Content, newManifest, r.Cipher)
 		if err != nil {
 			return err
 		}
 		keepSet := make(map[string]struct{}, len(newEntries))
 		for _, e := range newEntries {
-			if newMatcher.Match(e.Path) {
+			if newMatcher.Match(e.Path) || isViewDefPath(e.Path) {
 				keepSet[e.Path] = struct{}{}
 			}
 		}
@@ -544,13 +563,27 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 			if _, ok := keepSet[e.Path]; ok {
 				continue
 			}
+			if isViewDefPath(e.Path) {
+				continue
+			}
 			if oldMatcher.Match(e.Path) {
 				prune = append(prune, e.Path)
+			}
+		}
+		for _, e := range newEntries {
+			if isViewDefPath(e.Path) {
+				continue
+			}
+			if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
+				newlyIncluded = append(newlyIncluded, e)
 			}
 		}
 	}
 	for _, c := range changes {
 		if c.Kind == manifest.ChangeDeleted {
+			if isViewDefPath(c.Path) {
+				continue // reconciled by syncViewDefs
+			}
 			abs, err := safeJoinRepo(r.Dir, c.Path)
 			if err != nil {
 				return err
@@ -567,11 +600,27 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	}
 
 	var toWrite []manifest.Entry
+	queued := make(map[string]struct{}, len(changes)+len(newlyIncluded))
+	addWrite := func(e manifest.Entry) {
+		if isViewDefPath(e.Path) {
+			return // already synced as checkout metadata
+		}
+		if _, dup := queued[e.Path]; dup {
+			return
+		}
+		queued[e.Path] = struct{}{}
+		toWrite = append(toWrite, e)
+	}
 	for _, c := range changes {
 		switch c.Kind {
 		case manifest.ChangeAdded, manifest.ChangeModified:
-			toWrite = append(toWrite, *c.New)
+			if newMatcher.Match(c.New.Path) {
+				addWrite(*c.New)
+			}
 		}
+	}
+	for _, e := range newlyIncluded {
+		addWrite(e)
 	}
 	if len(toWrite) > 0 {
 		if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, srcDir); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -32,13 +33,13 @@ func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, erro
 	}
 
 	spec := r.Info.View
-	if asView || viewExists(r.RepoRoot, target) {
+	if asView || viewExists(r.viewRoot(), target) {
 		spec.Views = appendUnique(spec.Views, target)
 	} else {
 		spec.ExpandInclude(target)
 	}
 
-	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	newMatcher, err := matcherFor(r.viewRoot(), spec)
 	if err != nil {
 		return 0, err
 	}
@@ -94,7 +95,7 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 	spec := r.Info.View
 	spec.Shrink(target)
 
-	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	newMatcher, err := matcherFor(r.viewRoot(), spec)
 	if err != nil {
 		return 0, err
 	}
@@ -221,29 +222,119 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 	return removed, nil
 }
 
-// hydrateViewDefs writes tracked .furl/views/** files into RepoRoot so named
-// views (including default.view) can be evaluated before full materialization.
-func (r *Repo) hydrateViewDefs(ctx context.Context, entries []manifest.Entry) error {
+func isViewDefPath(p string) bool {
+	return strings.HasPrefix(p, ".furl/views/")
+}
+
+func viewDefEntriesFrom(entries []manifest.Entry) ([]manifest.Entry, map[string]struct{}) {
 	var views []manifest.Entry
+	paths := map[string]struct{}{}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Path, ".furl/views/") && !e.IsSymlink() {
+		if isViewDefPath(e.Path) && !e.IsSymlink() {
 			views = append(views, e)
+			paths[e.Path] = struct{}{}
 		}
 	}
-	if len(views) == 0 {
-		return nil
+	return views, paths
+}
+
+func viewDefHashes(views []manifest.Entry) map[string]string {
+	out := make(map[string]string, len(views))
+	for _, e := range views {
+		out[e.Path] = e.FileHash
 	}
-	return r.writeEntriesOpts(ctx, r.RepoRoot, nil, views, "", true, false)
+	return out
+}
+
+func (r *Repo) viewDefsFromManifest(ctx context.Context, m *manifest.Manifest) ([]manifest.Entry, map[string]struct{}, error) {
+	entries, err := manifest.WalkPrefixSealed(ctx, r.Content, m, ".furl/views/", r.Cipher)
+	if err != nil {
+		return nil, nil, err
+	}
+	views, paths := viewDefEntriesFrom(entries)
+	return views, paths, nil
+}
+
+// viewRoot returns the checkout directory whose .furl/views definitions should
+// be used. Each checkout keeps its own historical view files; legacy forks
+// without a hydrated .furl/views directory fall back to the shared repo root.
+func (r *Repo) viewRoot() string {
+	if r.Dir != "" {
+		if r.Dir == r.RepoRoot {
+			return r.Dir
+		}
+		if fi, err := os.Stat(view.ViewsDir(r.Dir)); err == nil && fi.IsDir() {
+			return r.Dir
+		}
+		if r.RepoRoot != "" {
+			return r.RepoRoot
+		}
+		return r.Dir
+	}
+	return r.RepoRoot
+}
+
+// syncViewDefs makes targetDir/.furl/views match target (the tracked view
+// files at the checkout's snapshot), restoring/updating present definitions and
+// deleting previously tracked views that disappeared from the snapshot. View
+// definitions are always materialized regardless of the active sparse view.
+func (r *Repo) syncViewDefs(ctx context.Context, targetDir string, target []manifest.Entry, oldPaths map[string]struct{}) error {
+	viewsDir := view.ViewsDir(targetDir)
+	if err := os.MkdirAll(viewsDir, 0o755); err != nil {
+		return err
+	}
+	targetSet := make(map[string]struct{}, len(target))
+	for _, e := range target {
+		targetSet[e.Path] = struct{}{}
+	}
+	if len(target) > 0 {
+		if err := r.writeEntriesOpts(ctx, targetDir, nil, target, "", true, false); err != nil {
+			return err
+		}
+	}
+	for p := range oldPaths {
+		if _, keep := targetSet[p]; keep {
+			continue
+		}
+		abs, err := safeJoinRepo(targetDir, p)
+		if err != nil {
+			continue
+		}
+		_ = os.Remove(abs)
+		parent := filepath.Dir(abs)
+		for parent != viewsDir && strings.HasPrefix(parent, viewsDir+string(filepath.Separator)) {
+			if err := os.Remove(parent); err != nil {
+				break
+			}
+			parent = filepath.Dir(parent)
+		}
+	}
+	return nil
+}
+
+// hydrateViewDefsAt writes tracked .furl/views/** files for entries into dir.
+func (r *Repo) hydrateViewDefsAt(ctx context.Context, dir string, entries []manifest.Entry, oldPaths map[string]struct{}) error {
+	views, _ := viewDefEntriesFrom(entries)
+	return r.syncViewDefs(ctx, dir, views, oldPaths)
+}
+
+func hasDefaultViewEntry(entries []manifest.Entry) bool {
+	for _, e := range entries {
+		if e.Path == ".furl/views/"+view.DefaultViewName+".view" && !e.IsSymlink() {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveCheckoutView picks the effective view when the user did not specify
-// --view, --only, or --full: prefer .furl/views/default.view when present,
-// otherwise fall back to fallback.
-func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec) view.ViewSpec {
+// --view, --only, or --full: prefer .furl/views/default.view from the target
+// snapshot when present, otherwise fall back to fallback.
+func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec, entries []manifest.Entry) view.ViewSpec {
 	if !spec.IsUnspecified() {
 		return spec
 	}
-	if view.HasDefaultView(r.RepoRoot) {
+	if hasDefaultViewEntry(entries) {
 		return view.ViewSpec{Views: []string{view.DefaultViewName}}
 	}
 	if !fallback.IsUnspecified() {
@@ -260,7 +351,7 @@ func (r *Repo) FetchFull(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	spec := view.FullSpec()
-	newMatcher, err := matcherFor(r.RepoRoot, spec)
+	newMatcher, err := matcherFor(r.viewRoot(), spec)
 	if err != nil {
 		return 0, err
 	}

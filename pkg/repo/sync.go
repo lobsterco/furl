@@ -111,10 +111,10 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err != nil {
 		return err
 	}
-	if err := r.hydrateViewDefs(ctx, entries); err != nil {
+	if err := r.hydrateViewDefsAt(ctx, r.Dir, entries, nil); err != nil {
 		return err
 	}
-	spec = r.resolveCheckoutView(spec, view.FullSpec())
+	spec = r.resolveCheckoutView(spec, view.FullSpec(), entries)
 
 	r.Info.Branch = branch
 	r.Info.Head = ref.Snapshot
@@ -132,7 +132,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		return fmt.Errorf("repo: fetch tags: %w", err)
 	}
 
-	matcher, err := matcherFor(r.RepoRoot, spec)
+	matcher, err := matcherFor(r.Dir, spec)
 	if err != nil {
 		return err
 	}
