@@ -196,7 +196,7 @@ func TestRepoCoreLoad(t *testing.T) {
 		for _, k := range keys {
 			parts = append(parts, k+"="+breakdown[k])
 		}
-		t.Logf("storage %-18s total=%s (%s)", label, formatLoadTestBytes(total), strings.Join(parts, " "))
+		t.Logf("storage %-18s total=%s (%s)", label, formatLoadTestBytes(total), strings.Join(parts, ", "))
 	}
 	reportStorage("after-initial-push")
 

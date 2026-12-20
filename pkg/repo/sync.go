@@ -33,13 +33,21 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 			rollback()
 		}
 	}()
+	if err := cloneFromRemote(ctx, r, branch, spec, verifyConditional); err != nil {
+		return nil, err
+	}
+	succeeded = true
+	return r, nil
+}
+
+func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.ViewSpec, verifyConditional bool) error {
 	if r.Remote == nil {
-		return nil, fmt.Errorf("repo: clone requires a remote")
+		return fmt.Errorf("repo: clone requires a remote")
 	}
 	if verifyConditional {
 		if prober, ok := r.Remote.(store.ConditionalProber); ok {
 			if err := prober.ProbeConditionalWrites(ctx); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -47,62 +55,62 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	// Copy config.json and keys/ from remote into local-store so encrypted
 	// repos unlock cleanly and remain openable offline.
 	if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
-		return nil, fmt.Errorf("repo: fetch keys: %w", err)
+		return fmt.Errorf("repo: fetch keys: %w", err)
 	}
 	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
 		cfgBytes, readErr := io.ReadAll(rc)
 		_ = rc.Close()
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-			return nil, putErr
+			return putErr
 		}
 		var remoteCfg struct {
 			RequireSigned bool `json:"require_signed"`
 		}
 		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
-			return nil, fmt.Errorf("repo: decode config.json: %w", err)
+			return fmt.Errorf("repo: decode config.json: %w", err)
 		}
 		if remoteCfg.RequireSigned {
 			r.Cfg.RequireSigned = true
 			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	} else if !errors.Is(cerr, store.ErrNotFound) {
-		return nil, cerr
+		return cerr
 	}
 	cipher, err := loadRepoCipher(ctx, r.Content, "")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.Cipher = cipher
 
 	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("repo: remote has no branch %q", branch)
+			return fmt.Errorf("repo: remote has no branch %q", branch)
 		}
-		return nil, err
+		return err
 	}
 	if err := r.SyncIndexes(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
-		return nil, err
+		return err
 	}
 
 	m, _, err := r.manifestAndHash(ctx, ref.Snapshot)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.hydrateViewDefs(ctx, entries); err != nil {
-		return nil, err
+		return err
 	}
 	spec = r.resolveCheckoutView(spec, view.FullSpec())
 
@@ -110,30 +118,29 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	r.Info.Head = ref.Snapshot
 	r.Info.View = spec
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.register(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
-		return nil, err
+		return err
 	}
 	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
-		return nil, fmt.Errorf("repo: fetch tags: %w", err)
+		return fmt.Errorf("repo: fetch tags: %w", err)
 	}
 
 	matcher, err := matcherFor(r.RepoRoot, spec)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Full clone materializes a working copy of every file; avoid duplicating
 	// thousands of chunks into the optional .furl/cache inode tree during the
 	// initial checkout. Later fetch/restore/cat operations cache as needed.
 	if err := r.writeEntriesOpts(ctx, r.Dir, matcher, entries, "", false); err != nil {
-		return nil, err
+		return err
 	}
-	succeeded = true
-	return r, nil
+	return nil
 }
 
 // Push copies local objects to the default remote and fast-forwards the remote branch.
