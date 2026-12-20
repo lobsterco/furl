@@ -2,12 +2,14 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,9 +25,9 @@ import (
 
 // prepareTargetPath clears file<->directory collisions along the path from
 // root to abs before writing a regular file or symlink at abs.
-func prepareTargetPath(root, abs string) error {
+func prepareTargetParent(root, parent string) error {
 	if root != "" {
-		rel, err := filepath.Rel(root, filepath.Dir(abs))
+		rel, err := filepath.Rel(root, parent)
 		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 			cur := root
 			for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
@@ -39,12 +41,16 @@ func prepareTargetPath(root, abs string) error {
 			}
 		}
 	}
+	return os.MkdirAll(parent, 0o755)
+}
+
+func prepareTargetPath(root, abs string) error {
 	if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
 		if err := os.RemoveAll(abs); err != nil {
 			return err
 		}
 	}
-	return os.MkdirAll(filepath.Dir(abs), 0o755)
+	return prepareTargetParent(root, filepath.Dir(abs))
 }
 
 // removeFileAndEmptyParents removes abs and prunes any empty parent
@@ -69,42 +75,61 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 	const maxPrefetchBytes = 128 << 20
 	locs := make(map[string]chunk.Location)
 	sources := make(map[string]string)
-	var plannedBytes int64
-	syncedOnce := false
+	seenHashes := make(map[string]struct{})
+	var pendingHashes []string
 	for _, e := range entries {
 		if e.IsSymlink() {
 			continue
 		}
 		for _, h := range e.Chunks {
-			if _, ok := locs[h]; ok {
+			if _, ok := seenHashes[h]; ok {
 				continue
 			}
+			seenHashes[h] = struct{}{}
 			if _, ok := r.getVerifiedCachedChunk(h); ok {
 				continue
 			}
-			loc, source, ok, err := r.DB.ChunkLocationWithSource(h)
-			if err != nil {
-				return nil, err
-			}
-			if !ok && r.Remote != nil && !syncedOnce {
-				syncedOnce = true
-				if syncErr := r.SyncIndexes(ctx); syncErr == nil {
-					loc, source, ok, err = r.DB.ChunkLocationWithSource(h)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-			if !ok {
-				continue
-			}
-			if plannedBytes+loc.RawLen > maxPrefetchBytes {
-				break
-			}
-			locs[h] = loc
-			sources[h] = source
-			plannedBytes += loc.RawLen
+			pendingHashes = append(pendingHashes, h)
 		}
+	}
+	if len(pendingHashes) == 0 {
+		return nil, nil
+	}
+	located, err := r.DB.ChunkLocationsWithSource(pendingHashes)
+	if err != nil {
+		return nil, err
+	}
+	// If any chunk is absent from the local index, sync remote indexes once and
+	// re-resolve only the still-missing hashes.
+	var missing []string
+	for _, h := range pendingHashes {
+		if _, ok := located[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+	if len(missing) > 0 && r.Remote != nil {
+		if syncErr := r.SyncIndexes(ctx); syncErr == nil {
+			more, merr := r.DB.ChunkLocationsWithSource(missing)
+			if merr != nil {
+				return nil, merr
+			}
+			for h, rec := range more {
+				located[h] = rec
+			}
+		}
+	}
+	var plannedBytes int64
+	for _, h := range pendingHashes {
+		rec, ok := located[h]
+		if !ok {
+			continue
+		}
+		if plannedBytes+rec.Location.RawLen > maxPrefetchBytes {
+			continue
+		}
+		locs[h] = rec.Location
+		sources[h] = rec.Source
+		plannedBytes += rec.Location.RawLen
 	}
 	if len(locs) == 0 {
 		return nil, nil
@@ -199,7 +224,6 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 				}
 				local[h] = plain
 				rangeRaw += loc.RawLen
-				_ = r.Cache.Put(h, plain)
 			}
 			mu.Lock()
 			for k, v := range local {
@@ -236,6 +260,10 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 // When srcDir is set and already holds a regular file at the same path, the
 // file is cloned with a copy-on-write reflink instead of being re-downloaded.
 func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string) error {
+	return r.writeEntriesOpts(ctx, dir, matcher, entries, srcDir, true, true)
+}
+
+func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
 		srcStats, _ = r.DB.LoadStats(r.checkoutID())
@@ -293,48 +321,143 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 		if err != nil {
 			return err
 		}
-	}
-
-	for _, target := range targets {
-		e, abs := target.entry, target.abs
-		if err := prepareTargetPath(dir, abs); err != nil {
-			return err
-		}
-		if e.IsSymlink() {
-			_ = os.Remove(abs)
-			if err := os.Symlink(e.LinkTarget, abs); err != nil {
+		if cachePrefetched && len(prefetched) > 0 {
+			if err := r.Cache.PutBatch(prefetched); err != nil {
 				return err
 			}
-			continue
 		}
-		if srcDir != "" {
-			if srcAbs, err := safeJoinRepo(srcDir, e.Path); err == nil && canReflink(srcAbs, e) {
-				if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
-					continue
+	}
+
+	// Prepare unique parent directories once instead of issuing per-file
+	// Lstat/MkdirAll chains for every entry in a huge tree.
+	parentDirs := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		parentDirs[filepath.Dir(target.abs)] = struct{}{}
+	}
+	parents := make([]string, 0, len(parentDirs))
+	for parent := range parentDirs {
+		parents = append(parents, parent)
+	}
+	sort.Slice(parents, func(i, j int) bool {
+		if len(parents[i]) != len(parents[j]) {
+			return len(parents[i]) < len(parents[j])
+		}
+		return parents[i] < parents[j]
+	})
+	for _, parent := range parents {
+		if err := prepareTargetParent(dir, parent); err != nil {
+			return err
+		}
+	}
+
+	conc := r.Cfg.Concurrency
+	if conc <= 0 {
+		conc = workspace.DefaultConcurrency
+	}
+	if conc > 16 {
+		conc = 16
+	}
+	if len(targets) < 2 {
+		conc = 1
+	}
+	var (
+		statsMu sync.Mutex
+		stats   []workspace.StatRow
+	)
+	recordStat := func(e manifest.Entry, abs string) {
+		if r.DB == nil || !recordStats {
+			return
+		}
+		fi, err := os.Lstat(abs)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return
+		}
+		mode := uint32(0o644)
+		if fi.Mode()&0o111 != 0 {
+			mode = 0o755
+		}
+		chunksJSON, err := json.Marshal(e.Chunks)
+		if err != nil {
+			return
+		}
+		statsMu.Lock()
+		stats = append(stats, workspace.StatRow{
+			CheckoutID: r.checkoutID(),
+			Path:       e.Path,
+			MtimeNS:    fi.ModTime().UnixNano(),
+			Size:       fi.Size(),
+			Inode:      workspace.FileInode(fi),
+			Mode:       mode,
+			FileHash:   e.FileHash,
+			ChunksJSON: string(chunksJSON),
+		})
+		statsMu.Unlock()
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(conc)
+	for _, target := range targets {
+		target := target
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			e, abs := target.entry, target.abs
+			if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
+				if err := os.RemoveAll(abs); err != nil {
+					return err
 				}
 			}
-		}
-		if err := r.writeBlobWithMem(ctx, abs, e, prefetched); err != nil {
-			return err
+			if e.IsSymlink() {
+				_ = os.Remove(abs)
+				return os.Symlink(e.LinkTarget, abs)
+			}
+			if srcDir != "" {
+				if srcAbs, err := safeJoinRepo(srcDir, e.Path); err == nil && canReflink(srcAbs, e) {
+					if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
+						recordStat(e, abs)
+						return nil
+					}
+				}
+			}
+			if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
+				return err
+			}
+			recordStat(e, abs)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if len(stats) > 0 {
+		if err := r.DB.FlushStats(stats); err != nil {
+			return fmt.Errorf("flush materialized stats (%d rows, checkout %q): %w", len(stats), r.checkoutID(), err)
 		}
 	}
 	return nil
 }
 
 func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) error {
-	return r.writeBlobWithMem(ctx, abs, e, nil)
-}
-
-func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte) error {
 	if err := prepareTargetPath("", abs); err != nil {
 		return err
 	}
+	return r.writeBlobWithMem(ctx, abs, e, nil)
+}
+
+// writeBlobWithMem writes a file whose parent directory and target path have
+// already been prepared by the caller.
+func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(abs), ".tmp-*")
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(name)
+		}
+	}()
 
 	for _, hash := range e.Chunks {
 		data, ok := mem[hash]
@@ -360,7 +483,11 @@ func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entr
 	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
-	return os.Rename(name, abs)
+	if err := os.Rename(name, abs); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 // applySnapshot moves the current checkout to target, writing only the files

@@ -128,6 +128,39 @@ func TestChunkCacheLRUEviction(t *testing.T) {
 	}
 }
 
+func TestChunkCachePutBatch(t *testing.T) {
+	root := t.TempDir()
+	db, err := OpenState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cache, err := NewCache(root, db, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := make(map[string][]byte)
+	for i := 0; i < 32; i++ {
+		data := bytes.Repeat([]byte{byte(i)}, 128)
+		items[chunk.Hex(chunk.HashBytes(data))] = data
+	}
+	if err := cache.PutBatch(items); err != nil {
+		t.Fatalf("PutBatch: %v", err)
+	}
+	for hash := range items {
+		if _, ok := cache.Get(hash); !ok {
+			t.Fatalf("PutBatch missing %s", hash)
+		}
+	}
+	total, err := cache.Total()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != int64(len(items)*128) {
+		t.Fatalf("cache total = %d, want %d", total, len(items)*128)
+	}
+}
+
 func TestReflinkMutationIsolation(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "main", "data.bin")

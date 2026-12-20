@@ -181,6 +181,10 @@ func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
 // destination objects unioned with newly uploaded source objects) so callers
 // can inspect it without an extra remote List round-trip.
 func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string) (int, []store.ObjectInfo, error) {
+	return copyPrefixConcurrentListingSince(ctx, src, dst, prefix, concurrency, phase, time.Time{})
+}
+
+func copyPrefixConcurrentListingSince(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string, directSince time.Time) (int, []store.ObjectInfo, error) {
 	if concurrency <= 0 {
 		concurrency = workspace.DefaultConcurrency
 	}
@@ -217,7 +221,19 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 	)
 	if useDirectMetaUpload(prefix, len(filteredSrc), totalSrcBytes) {
 		missing = filteredSrc
-		totalBytes = totalSrcBytes
+		if !directSince.IsZero() {
+			filtered := make([]store.ObjectInfo, 0, len(missing))
+			for _, info := range missing {
+				if info.LastModified.IsZero() || info.LastModified.After(directSince) {
+					filtered = append(filtered, info)
+				}
+			}
+			missing = filtered
+		}
+		totalBytes = 0
+		for _, info := range missing {
+			totalBytes += info.Size
+		}
 	} else {
 		dstInfos, err = dst.List(ctx, prefix)
 		if err != nil {

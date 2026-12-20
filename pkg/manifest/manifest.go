@@ -503,6 +503,37 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 	return rootHash, nil
 }
 
+// LoadBuiltSealed reconstructs a Built (root + leaves with their canonical
+// plaintext bytes) from persisted manifest objects so incremental builders can
+// reuse unchanged Prolly leaf pages across commits.
+func LoadBuiltSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Built, error) {
+	root, err := LoadSealed(ctx, st, hash, cipher)
+	if err != nil {
+		return nil, err
+	}
+	rootPlain, err := Encode(*root)
+	if err != nil {
+		return nil, err
+	}
+	built := &Built{Root: *root, RootHash: hash, rootPlain: rootPlain, cipher: cipher}
+	if len(root.Pages) == 0 {
+		return built, nil
+	}
+	built.Leaves = make([]Leaf, 0, len(root.Pages))
+	for _, p := range root.Pages {
+		leaf, lerr := LoadSealed(ctx, st, p.Hash, cipher)
+		if lerr != nil {
+			return nil, lerr
+		}
+		plain, perr := Encode(*leaf)
+		if perr != nil {
+			return nil, perr
+		}
+		built.Leaves = append(built.Leaves, Leaf{Hash: p.Hash, Manifest: *leaf, plain: plain})
+	}
+	return built, nil
+}
+
 // Load reads an unencrypted manifest by hash.
 func Load(ctx context.Context, st store.Store, hash string) (*Manifest, error) {
 	return LoadSealed(ctx, st, hash, nil)

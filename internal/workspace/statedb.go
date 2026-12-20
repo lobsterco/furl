@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
@@ -289,6 +290,59 @@ func (d *DB) ChunkLocationWithSource(hash string) (chunk.Location, string, bool,
 	return l, source, true, nil
 }
 
+// LocatedChunk is one batched chunk-location lookup result.
+type LocatedChunk struct {
+	Location chunk.Location
+	Source   string
+}
+
+// ChunkLocationsWithSource resolves many chunk hashes in a few batched SELECTs
+// instead of one SQLite query per chunk on large checkouts.
+func (d *DB) ChunkLocationsWithSource(hashes []string) (map[string]LocatedChunk, error) {
+	out := make(map[string]LocatedChunk, len(hashes))
+	const batchSize = 400
+	for start := 0; start < len(hashes); start += batchSize {
+		end := start + batchSize
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		batch := hashes[start:end]
+		if len(batch) == 0 {
+			continue
+		}
+		placeholders := strings.Repeat("?,", len(batch)-1) + "?"
+		args := make([]any, len(batch))
+		for i, h := range batch {
+			args[i] = h
+		}
+		rows, err := d.sql.Query(
+			`SELECT chunk_hash, pack_hash, offset, stored_len, raw_len, compression, source FROM pack_index WHERE chunk_hash IN (`+placeholders+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var (
+				hash string
+				loc  chunk.Location
+				src  string
+			)
+			if err := rows.Scan(&hash, &loc.PackHash, &loc.Offset, &loc.StoredLen, &loc.RawLen, &loc.Compression, &src); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[hash] = LocatedChunk{Location: loc, Source: src}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 const packIndexInsert = `
 INSERT INTO pack_index (chunk_hash, pack_hash, offset, stored_len, raw_len, compression, source)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -396,6 +450,39 @@ INSERT INTO chunk_cache (chunk_hash, size, last_used) VALUES (?, ?, ?)
 ON CONFLICT(chunk_hash) DO UPDATE SET last_used=excluded.last_used`,
 		hash, size, time.Now().UnixNano())
 	return err
+}
+
+const cacheTouchInsert = `
+INSERT INTO chunk_cache (chunk_hash, size, last_used) VALUES (?, ?, ?)
+ON CONFLICT(chunk_hash) DO UPDATE SET last_used=excluded.last_used`
+
+// CacheTouchMany records many cache writes in one transaction.
+func (d *DB) CacheTouchMany(sizes map[string]int64) error {
+	if len(sizes) == 0 {
+		return nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(cacheTouchInsert)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	now := time.Now().UnixNano()
+	for hash, size := range sizes {
+		if _, err := stmt.Exec(hash, size, now); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // CacheTotal returns the number of cached bytes.

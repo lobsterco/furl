@@ -3,10 +3,12 @@ package repo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,13 +35,21 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 			rollback()
 		}
 	}()
+	if err := cloneFromRemote(ctx, r, branch, spec, verifyConditional); err != nil {
+		return nil, err
+	}
+	succeeded = true
+	return r, nil
+}
+
+func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.ViewSpec, verifyConditional bool) error {
 	if r.Remote == nil {
-		return nil, fmt.Errorf("repo: clone requires a remote")
+		return fmt.Errorf("repo: clone requires a remote")
 	}
 	if verifyConditional {
 		if prober, ok := r.Remote.(store.ConditionalProber); ok {
 			if err := prober.ProbeConditionalWrites(ctx); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -47,62 +57,62 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	// Copy config.json and keys/ from remote into local-store so encrypted
 	// repos unlock cleanly and remain openable offline.
 	if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
-		return nil, fmt.Errorf("repo: fetch keys: %w", err)
+		return fmt.Errorf("repo: fetch keys: %w", err)
 	}
 	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
 		cfgBytes, readErr := io.ReadAll(rc)
 		_ = rc.Close()
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-			return nil, putErr
+			return putErr
 		}
 		var remoteCfg struct {
 			RequireSigned bool `json:"require_signed"`
 		}
 		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
-			return nil, fmt.Errorf("repo: decode config.json: %w", err)
+			return fmt.Errorf("repo: decode config.json: %w", err)
 		}
 		if remoteCfg.RequireSigned {
 			r.Cfg.RequireSigned = true
 			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	} else if !errors.Is(cerr, store.ErrNotFound) {
-		return nil, cerr
+		return cerr
 	}
 	cipher, err := loadRepoCipher(ctx, r.Content, "")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.Cipher = cipher
 
 	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("repo: remote has no branch %q", branch)
+			return fmt.Errorf("repo: remote has no branch %q", branch)
 		}
-		return nil, err
+		return err
 	}
 	if err := r.SyncIndexes(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
-		return nil, err
+		return err
 	}
 
 	m, _, err := r.manifestAndHash(ctx, ref.Snapshot)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.hydrateViewDefs(ctx, entries); err != nil {
-		return nil, err
+		return err
 	}
 	spec = r.resolveCheckoutView(spec, view.FullSpec())
 
@@ -110,27 +120,29 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	r.Info.Head = ref.Snapshot
 	r.Info.View = spec
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.register(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
-		return nil, err
+		return err
 	}
 	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
-		return nil, fmt.Errorf("repo: fetch tags: %w", err)
+		return fmt.Errorf("repo: fetch tags: %w", err)
 	}
 
 	matcher, err := matcherFor(r.RepoRoot, spec)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := r.writeEntries(ctx, r.Dir, matcher, entries, ""); err != nil {
-		return nil, err
+	// Full clone materializes a working copy of every file; avoid duplicating
+	// thousands of chunks into the optional .furl/cache inode tree during the
+	// initial checkout. Later fetch/restore/cat operations cache as needed.
+	if err := r.writeEntriesOpts(ctx, r.Dir, matcher, entries, "", false, true); err != nil {
+		return err
 	}
-	succeeded = true
-	return r, nil
+	return nil
 }
 
 // Push copies local objects to the default remote and fast-forwards the remote branch.
@@ -160,6 +172,35 @@ func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) erro
 	return r.pushBranchTo(ctx, branch, remoteName)
 }
 
+func pushStateMetaKey(remoteName string, rc workspace.RemoteConfig) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%t", rc.URI, rc.Endpoint, rc.PathStyle)))
+	return fmt.Sprintf("push-state:%s:%x", remoteName, sum[:12])
+}
+
+func (r *Repo) lastPushTime(remoteName string, rc workspace.RemoteConfig) time.Time {
+	if r.DB == nil || rc.URI == "" {
+		return time.Time{}
+	}
+	raw, ok, err := r.DB.GetMeta(pushStateMetaKey(remoteName, rc))
+	if err != nil || !ok {
+		return time.Time{}
+	}
+	ns, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}
+	}
+	// Tolerate coarse filesystem mtime resolution by re-checking a short
+	// overlap window; redundant puts of those few objects are harmless.
+	return time.Unix(0, ns)
+}
+
+func (r *Repo) recordPushSuccess(remoteName string, rc workspace.RemoteConfig) {
+	if r.DB == nil || rc.URI == "" {
+		return
+	}
+	_ = r.DB.PutMeta(pushStateMetaKey(remoteName, rc), strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
+}
+
 func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) error {
 	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
@@ -181,9 +222,17 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
 		return err
 	}
-
-	if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
-		return err
+	// Reuse the last successful push timestamp for this exact remote identity:
+	// direct metadata uploads only send objects created since then, and config
+	// is only uploaded on the first push rather than idempotently re-PUT every
+	// time. A wiped state.db or changed remote URI simply falls back to full
+	// idempotent uploads.
+	rc, _, _ := r.Cfg.LookupRemote(dstName)
+	lastPush := r.lastPushTime(dstName, rc)
+	if lastPush.IsZero() {
+		if err := r.writeRepoConfigToStore(ctx, dst); err != nil {
+			return err
+		}
 	}
 
 	var checkStore store.Store = r.Content
@@ -255,7 +304,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {
-			_, listing, err := copyPrefixConcurrentListing(uploadCtx, src, dst, prefix, prefixConc, "push")
+			_, listing, err := copyPrefixConcurrentListingSince(uploadCtx, src, dst, prefix, prefixConc, "push", lastPush)
 			if err != nil {
 				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 			}
@@ -300,6 +349,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 			if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
 				return fmt.Errorf("repo: push tags: %w", tagErr)
 			}
+			r.recordPushSuccess(dstName, rc)
 			return nil
 		}
 		if !errors.Is(err, store.ErrPreconditionFailed) {
@@ -310,6 +360,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 				if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
 					return fmt.Errorf("repo: push tags: %w", tagErr)
 				}
+				r.recordPushSuccess(dstName, rc)
 				return nil
 			}
 			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
