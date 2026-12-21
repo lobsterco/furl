@@ -66,15 +66,61 @@ func removeFileAndEmptyParents(root, abs string) {
 	}
 }
 
-// prefetchChunks resolves and downloads all chunks needed for a batch of
-// entries using coalesced pack range reads across a bounded worker pool.
-// Returns a map of chunk hash -> verified uncompressed bytes (capped to avoid
-// unbounded RAM on multi-GB checkouts; any uncached tail falls back to
-// streaming fetchChunk).
-func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (map[string][]byte, error) {
-	const maxPrefetchBytes = 128 << 20
-	locs := make(map[string]chunk.Location)
-	sources := make(map[string]string)
+const (
+	maxPrefetchBytes         = 128 << 20
+	materializeBatchBytes    = 64 << 20
+	smallRangeThreshold      = 256 << 10
+	maxSmallRangeConcurrency = 128
+)
+
+type chunkFetchPlan struct {
+	locs       map[string]chunk.Location
+	sources    map[string]string
+	totalItems int64
+	totalBytes int64
+}
+
+type chunkFetchProgress struct {
+	ctx       context.Context
+	plan      *chunkFetchPlan
+	doneItems atomic.Int64
+	doneBytes atomic.Int64
+	mu        sync.Mutex
+	counted   map[string]struct{}
+}
+
+func (p *chunkFetchProgress) markDone(hashes []string) {
+	var items, bytes int64
+	p.mu.Lock()
+	for _, h := range hashes {
+		if _, ok := p.counted[h]; ok {
+			continue
+		}
+		p.counted[h] = struct{}{}
+		items++
+		bytes += p.plan.locs[h].RawLen
+	}
+	p.mu.Unlock()
+	if items == 0 {
+		return
+	}
+	reportProgress(p.ctx, ProgressEvent{
+		Phase:      "fetch",
+		Label:      "chunks",
+		DoneItems:  p.doneItems.Add(items),
+		TotalItems: p.plan.totalItems,
+		DoneBytes:  p.doneBytes.Add(bytes),
+		TotalBytes: p.plan.totalBytes,
+	})
+}
+
+// planChunkFetch resolves locations for every uncached chunk referenced by
+// entries, syncing remote indexes once if any locations are still unknown.
+func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*chunkFetchPlan, error) {
+	plan := &chunkFetchPlan{
+		locs:    map[string]chunk.Location{},
+		sources: map[string]string{},
+	}
 	seenHashes := make(map[string]struct{})
 	var pendingHashes []string
 	for _, e := range entries {
@@ -93,7 +139,7 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 		}
 	}
 	if len(pendingHashes) == 0 {
-		return nil, nil
+		return plan, nil
 	}
 	located, err := r.DB.ChunkLocationsWithSource(pendingHashes)
 	if err != nil {
@@ -118,36 +164,60 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 			}
 		}
 	}
-	var plannedBytes int64
 	for _, h := range pendingHashes {
 		rec, ok := located[h]
 		if !ok {
 			continue
 		}
-		if plannedBytes+rec.Location.RawLen > maxPrefetchBytes {
+		plan.locs[h] = rec.Location
+		plan.sources[h] = rec.Source
+		plan.totalItems++
+		plan.totalBytes += rec.Location.RawLen
+	}
+	return plan, nil
+}
+
+// fetchChunksBatch resolves and downloads the requested chunks from plan using
+// coalesced pack range reads. Callers bound memory by grouping entries into
+// batches; a single giant file is additionally capped at maxPrefetchBytes with
+// any tail falling back to streaming fetchChunk.
+func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashes []string, progress *chunkFetchProgress) (map[string][]byte, error) {
+	if plan == nil || len(hashes) == 0 {
+		return nil, nil
+	}
+	selected := make([]string, 0, len(hashes))
+	selectedSet := make(map[string]struct{}, len(hashes))
+	var planned int64
+	for _, h := range hashes {
+		if _, dup := selectedSet[h]; dup {
 			continue
 		}
-		locs[h] = rec.Location
-		sources[h] = rec.Source
-		plannedBytes += rec.Location.RawLen
+		loc, ok := plan.locs[h]
+		if !ok {
+			continue
+		}
+		if planned+loc.RawLen > maxPrefetchBytes && len(selected) > 0 {
+			continue
+		}
+		selected = append(selected, h)
+		selectedSet[h] = struct{}{}
+		planned += loc.RawLen
 	}
-	if len(locs) == 0 {
+	if len(selected) == 0 {
 		return nil, nil
 	}
 
-	// Group locations by source store and pre-resolve each source store BEFORE
-	// launching worker goroutines (avoids redundant lookups and concurrent config access).
 	type sourcedRange struct {
 		st store.Store
 		rg chunk.Range
 	}
 	bySource := map[string]map[string]chunk.Location{}
-	for h, loc := range locs {
-		src := sources[h]
+	for _, h := range selected {
+		src := plan.sources[h]
 		if bySource[src] == nil {
 			bySource[src] = map[string]chunk.Location{}
 		}
-		bySource[src][h] = loc
+		bySource[src][h] = plan.locs[h]
 	}
 	var ranges []sourcedRange
 	for src, srcLocs := range bySource {
@@ -172,87 +242,95 @@ func (r *Repo) prefetchChunks(ctx context.Context, entries []manifest.Entry) (ma
 			ranges = append(ranges, sourcedRange{st: st, rg: rg})
 		}
 	}
+
 	conc := r.Cfg.Concurrency
 	if conc <= 0 {
 		conc = workspace.DefaultConcurrency
 	}
-
-	out := make(map[string][]byte, len(locs))
-	var mu sync.Mutex
-	var doneBytes atomic.Int64
-	var doneChunks atomic.Int64
-	totalChunks := int64(len(locs))
-	reportProgress(ctx, ProgressEvent{
-		Phase:      "fetch",
-		Label:      "chunks",
-		TotalItems: totalChunks,
-		TotalBytes: plannedBytes,
-	})
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(conc)
-
+	// Tiny pack ranges are RTT-bound; fan them out wider than the configured
+	// worker count while capping in-flight range memory (<=256 KiB * 128).
+	smallConc := conc
+	if conc > 1 {
+		smallConc = conc * 8
+		if smallConc < 32 {
+			smallConc = 32
+		}
+		if smallConc > maxSmallRangeConcurrency {
+			smallConc = maxSmallRangeConcurrency
+		}
+	}
+	var small, large []sourcedRange
 	for _, sr := range ranges {
-		sr := sr
-		rg := sr.rg
-		g.Go(func() error {
-			rc, err := sr.st.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
-			if err != nil {
-				return err
-			}
-			buf, readErr := io.ReadAll(rc)
-			_ = rc.Close()
-			if readErr != nil {
-				return readErr
-			}
-			local := make(map[string][]byte, len(rg.Hashes))
-			var rangeRaw int64
-			for _, h := range rg.Hashes {
-				loc := locs[h]
-				relOff := loc.Offset - rg.Offset
-				if relOff < 0 || relOff+loc.StoredLen > int64(len(buf)) {
-					return fmt.Errorf("repo: coalesced range out of bounds for chunk %s", h)
-				}
-				plain, err := chunk.DecodeChunkBytesWithCipher(buf[relOff:relOff+loc.StoredLen], chunk.PackEntry{
-					Hash:        h,
-					Offset:      loc.Offset,
-					StoredLen:   loc.StoredLen,
-					RawLen:      loc.RawLen,
-					Compression: loc.Compression,
-				}, r.Cipher)
+		if sr.rg.Length <= smallRangeThreshold {
+			small = append(small, sr)
+		} else {
+			large = append(large, sr)
+		}
+	}
+
+	out := make(map[string][]byte, len(selected))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	fetchGroup := func(group []sourcedRange, limit int) error {
+		if len(group) == 0 {
+			return nil
+		}
+		wg, wctx := errgroup.WithContext(gctx)
+		wg.SetLimit(limit)
+		for _, sr := range group {
+			sr := sr
+			rg := sr.rg
+			wg.Go(func() error {
+				rc, err := sr.st.GetRange(wctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
 				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						// Stale locs/index entry pointing at a pruned pack: leave
+						// these chunks out of the batch and let writeBlobWithMem's
+						// per-chunk fetch recover the live location via indexes.
+						return nil
+					}
 					return err
 				}
-				local[h] = plain
-				rangeRaw += loc.RawLen
-			}
-			mu.Lock()
-			for k, v := range local {
-				out[k] = v
-			}
-			mu.Unlock()
-			reportProgress(ctx, ProgressEvent{
-				Phase:      "fetch",
-				Label:      "chunks",
-				DoneItems:  doneChunks.Add(int64(len(rg.Hashes))),
-				TotalItems: totalChunks,
-				DoneBytes:  doneBytes.Add(rangeRaw),
-				TotalBytes: plannedBytes,
+				buf, readErr := io.ReadAll(rc)
+				_ = rc.Close()
+				if readErr != nil {
+					return readErr
+				}
+				local := make(map[string][]byte, len(rg.Hashes))
+				for _, h := range rg.Hashes {
+					loc := plan.locs[h]
+					relOff := loc.Offset - rg.Offset
+					if relOff < 0 || relOff+loc.StoredLen > int64(len(buf)) {
+						return fmt.Errorf("repo: coalesced range out of bounds for chunk %s", h)
+					}
+					plain, err := chunk.DecodeChunkBytesWithCipher(buf[relOff:relOff+loc.StoredLen], chunk.PackEntry{
+						Hash:        h,
+						Offset:      loc.Offset,
+						StoredLen:   loc.StoredLen,
+						RawLen:      loc.RawLen,
+						Compression: loc.Compression,
+					}, r.Cipher)
+					if err != nil {
+						return err
+					}
+					local[h] = plain
+				}
+				mu.Lock()
+				for k, v := range local {
+					out[k] = v
+				}
+				mu.Unlock()
+				progress.markDone(rg.Hashes)
+				return nil
 			})
-			return nil
-		})
+		}
+		return wg.Wait()
 	}
+	g.Go(func() error { return fetchGroup(large, conc) })
+	g.Go(func() error { return fetchGroup(small, smallConc) })
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	reportProgress(ctx, ProgressEvent{
-		Phase:      "fetch",
-		Label:      "chunks",
-		DoneItems:  totalChunks,
-		TotalItems: totalChunks,
-		DoneBytes:  plannedBytes,
-		TotalBytes: plannedBytes,
-		Done:       true,
-	})
 	return out, nil
 }
 
@@ -287,8 +365,9 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 	}
 
 	type materializeTarget struct {
-		entry manifest.Entry
-		abs   string
+		entry      manifest.Entry
+		abs        string
+		reflinkSrc string
 	}
 	var toFetch []manifest.Entry
 	var targets []materializeTarget
@@ -300,31 +379,36 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 		if err != nil {
 			return err
 		}
-		targets = append(targets, materializeTarget{entry: e, abs: abs})
+		target := materializeTarget{entry: e, abs: abs}
 		if !e.IsSymlink() {
-			canClone := false
 			if srcDir != "" {
-				if srcAbs, jerr := safeJoinRepo(srcDir, e.Path); jerr == nil {
-					canClone = canReflink(srcAbs, e)
+				if srcAbs, jerr := safeJoinRepo(srcDir, e.Path); jerr == nil && canReflink(srcAbs, e) {
+					target.reflinkSrc = srcAbs
 				}
 			}
-			if !canClone {
+			if target.reflinkSrc == "" {
 				toFetch = append(toFetch, e)
 			}
 		}
+		targets = append(targets, target)
 	}
 
-	var prefetched map[string][]byte
+	var plan *chunkFetchPlan
+	var progress *chunkFetchProgress
 	if len(toFetch) > 1 || (len(toFetch) == 1 && len(toFetch[0].Chunks) > 1) {
 		var err error
-		prefetched, err = r.prefetchChunks(ctx, toFetch)
+		plan, err = r.planChunkFetch(ctx, toFetch)
 		if err != nil {
 			return err
 		}
-		if cachePrefetched && len(prefetched) > 0 {
-			if err := r.Cache.PutBatch(prefetched); err != nil {
-				return err
-			}
+		if plan.totalItems > 0 {
+			progress = &chunkFetchProgress{ctx: ctx, plan: plan, counted: map[string]struct{}{}}
+			reportProgress(ctx, ProgressEvent{
+				Phase:      "fetch",
+				Label:      "chunks",
+				TotalItems: plan.totalItems,
+				TotalBytes: plan.totalBytes,
+			})
 		}
 	}
 
@@ -393,41 +477,104 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 		})
 		statsMu.Unlock()
 	}
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(conc)
-	for _, target := range targets {
-		target := target
-		g.Go(func() error {
-			if err := gctx.Err(); err != nil {
-				return err
+
+	// Materialize in bounded-memory batches so a huge checkout does not hit a
+	// single prefetch cap that pushes the tail into uncoalesced per-chunk reads.
+	for start := 0; start < len(targets); {
+		end := start
+		var batchBytes int64
+		for end < len(targets) {
+			sz := targets[end].entry.Size
+			if sz < 0 {
+				sz = 0
 			}
-			e, abs := target.entry, target.abs
-			if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
-				if err := os.RemoveAll(abs); err != nil {
+			if end > start && batchBytes+sz > materializeBatchBytes {
+				break
+			}
+			batchBytes += sz
+			end++
+		}
+		batch := targets[start:end]
+		start = end
+
+		var prefetched map[string][]byte
+		if progress != nil {
+			var hashes []string
+			seen := make(map[string]struct{})
+			for _, target := range batch {
+				if target.reflinkSrc != "" || target.entry.IsSymlink() {
+					continue
+				}
+				for _, h := range target.entry.Chunks {
+					if _, ok := plan.locs[h]; !ok {
+						continue
+					}
+					if _, ok := seen[h]; ok {
+						continue
+					}
+					seen[h] = struct{}{}
+					hashes = append(hashes, h)
+				}
+			}
+			if len(hashes) > 0 {
+				var err error
+				prefetched, err = r.fetchChunksBatch(ctx, plan, hashes, progress)
+				if err != nil {
 					return err
 				}
 			}
-			if e.IsSymlink() {
-				_ = os.Remove(abs)
-				return os.Symlink(e.LinkTarget, abs)
+		}
+		if cachePrefetched && len(prefetched) > 0 {
+			if err := r.Cache.PutBatch(prefetched); err != nil {
+				return err
 			}
-			if srcDir != "" {
-				if srcAbs, err := safeJoinRepo(srcDir, e.Path); err == nil && canReflink(srcAbs, e) {
-					if err := workspace.CloneOrCopy(srcAbs, abs); err == nil {
+		}
+
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(conc)
+		for _, target := range batch {
+			target := target
+			g.Go(func() error {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				e, abs := target.entry, target.abs
+				if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
+					if err := os.RemoveAll(abs); err != nil {
+						return err
+					}
+				}
+				if e.IsSymlink() {
+					_ = os.Remove(abs)
+					return os.Symlink(e.LinkTarget, abs)
+				}
+				if target.reflinkSrc != "" {
+					if err := workspace.CloneOrCopy(target.reflinkSrc, abs); err == nil {
 						recordStat(e, abs)
 						return nil
 					}
 				}
-			}
-			if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
-				return err
-			}
-			recordStat(e, abs)
-			return nil
-		})
+				if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
+					return err
+				}
+				recordStat(e, abs)
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
 	}
-	if err := g.Wait(); err != nil {
-		return err
+	if progress != nil {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "fetch",
+			Label:      "chunks",
+			DoneItems:  plan.totalItems,
+			TotalItems: plan.totalItems,
+			DoneBytes:  plan.totalBytes,
+			TotalBytes: plan.totalBytes,
+			Done:       true,
+		})
 	}
 	if len(stats) > 0 {
 		if err := r.DB.FlushStats(stats); err != nil {

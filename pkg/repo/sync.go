@@ -96,20 +96,38 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		}
 		return err
 	}
-	if err := r.SyncIndexes(ctx); err != nil {
-		return err
-	}
 	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
 		return err
 	}
 
-	m, _, err := r.manifestAndHash(ctx, ref.Snapshot)
+	m, manifestHash, err := r.manifestAndHash(ctx, ref.Snapshot)
 	if err != nil {
 		return err
 	}
-	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	// Prefer leaf chunk-location sidecars (a handful of small objects) over
+	// listing/downloading every historical indexes/* object just to locate the
+	// current snapshot's chunks. Missing locations still fall back to
+	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
+	entries, locs, err := manifest.EntriesAndChunkLocsSealed(ctx, r.Content, m, manifestHash, r.Cipher)
 	if err != nil {
 		return err
+	}
+	if len(locs) > 0 {
+		source := r.Cfg.DefaultRemote
+		if source == "" {
+			source = workspace.DefaultRemoteName
+		}
+		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
+		for h, loc := range locs {
+			rows = append(rows, workspace.ChunkLocationRow{
+				Hash:     h,
+				Location: loc,
+				Source:   source,
+			})
+		}
+		if err := r.DB.PutChunkLocations(rows); err != nil {
+			return fmt.Errorf("repo: cache clone chunk locations: %w", err)
+		}
 	}
 	if err := r.hydrateViewDefsAt(ctx, r.Dir, entries, nil); err != nil {
 		return err

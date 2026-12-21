@@ -611,6 +611,82 @@ func EntriesSealed(ctx context.Context, st store.Store, m *Manifest, cipher *fur
 	return out, nil
 }
 
+// EntriesAndChunkLocsSealed loads all entries plus any leaf chunk-location
+// sidecars in parallel. Missing or corrupt sidecars are tolerated: the returned
+// locations map contains whatever resolved locations were available, and
+// callers can fall back to indexes/ for missing chunks. rootHash is the root
+// manifest hash used to locate the sidecar for single-page (inline) manifests.
+func EntriesAndChunkLocsSealed(ctx context.Context, st store.Store, m *Manifest, rootHash string, cipher *furlcrypto.Cipher) ([]Entry, map[string]chunk.Location, error) {
+	if len(m.Pages) == 0 {
+		locs, err := ReadLeafChunkLocsSealed(ctx, st, rootHash, cipher)
+		if err != nil && ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return m.Entries, locs, nil
+	}
+	pageEntries := make([][]Entry, len(m.Pages))
+	pageLocs := make([]map[string]chunk.Location, len(m.Pages))
+	if len(m.Pages) > 1 {
+		if pf := store.AsGetPrefetcher(st); pf != nil {
+			leafKeys := make([]string, len(m.Pages))
+			locsKeys := make([]string, 0, len(m.Pages)*2)
+			for i, p := range m.Pages {
+				leafKeys[i] = "manifests/" + p.Hash + ".zst"
+				locsKeys = append(locsKeys, ChunkLocsKey(p.Hash), LeafAcceleratorKey(p.Hash))
+			}
+			_ = pf.PrefetchGetURLs(ctx, leafKeys)
+			_ = pf.PrefetchGetURLs(ctx, locsKeys)
+		}
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+	for i, p := range m.Pages {
+		i, p := i, p
+		g.Go(func() error {
+			leaf, err := LoadSealed(gctx, st, p.Hash, cipher)
+			if err != nil {
+				return err
+			}
+			pageEntries[i] = leaf.Entries
+			if locs, lerr := ReadLeafChunkLocsSealed(gctx, st, p.Hash, cipher); lerr == nil {
+				pageLocs[i] = locs
+			} else if gctx.Err() != nil {
+				return gctx.Err()
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, nil, err
+	}
+	total := 0
+	for _, pe := range pageEntries {
+		total += len(pe)
+	}
+	var out []Entry
+	if total > 0 {
+		out = make([]Entry, 0, total)
+		for _, pe := range pageEntries {
+			out = append(out, pe...)
+		}
+	}
+	var locs map[string]chunk.Location
+	for _, pl := range pageLocs {
+		if len(pl) == 0 {
+			continue
+		}
+		if locs == nil {
+			locs = make(map[string]chunk.Location, len(pl))
+		}
+		for h, loc := range pl {
+			if _, exists := locs[h]; !exists {
+				locs[h] = loc
+			}
+		}
+	}
+	return out, locs, nil
+}
+
 // FindEntry returns the tracked entry for filePath along with the hash of the
 // leaf page that holds it (empty when the manifest is inlined).
 func FindEntry(ctx context.Context, st store.Store, m *Manifest, filePath string) (*Entry, string, error) {

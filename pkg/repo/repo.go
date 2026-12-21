@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
@@ -535,13 +536,54 @@ func (r *Repo) SyncIndexes(ctx context.Context) error {
 	return r.syncIndexesFromRemote(ctx, r.Remote, r.Cfg.DefaultRemote)
 }
 
+func isCompactedIndexKey(key string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(key, "indexes/"), "c-")
+}
+
+func newerIndexInfo(a, b store.ObjectInfo) bool {
+	if !a.LastModified.Equal(b.LastModified) {
+		return a.LastModified.After(b.LastModified)
+	}
+	if a.Size != b.Size {
+		return a.Size > b.Size
+	}
+	return a.Key < b.Key
+}
+
 func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source string) error {
 	infos, err := st.List(ctx, "indexes/")
 	if err != nil {
 		return err
 	}
-	pending := make([]string, 0, len(infos))
+	// Compacted indexes are incremental supersets: each new c-* merges the
+	// previous newest compacted index plus recent uncompacted indexes. Older
+	// compacted objects are therefore redundant for locating chunks; ingesting
+	// only the newest one avoids downloading hundreds of MiB of historical
+	// index snapshots on clone/open.
+	var newestCompacted *store.ObjectInfo
+	for i := range infos {
+		if !isCompactedIndexKey(infos[i].Key) {
+			continue
+		}
+		if newestCompacted == nil || newerIndexInfo(infos[i], *newestCompacted) {
+			cp := infos[i]
+			newestCompacted = &cp
+		}
+	}
+	pending := make([]store.ObjectInfo, 0, len(infos))
 	for _, info := range infos {
+		if isCompactedIndexKey(info.Key) {
+			if newestCompacted == nil || info.Key != newestCompacted.Key {
+				continue
+			}
+		} else if newestCompacted != nil && !newestCompacted.LastModified.IsZero() && !info.LastModified.IsZero() {
+			// Uncompacted indexes older than the newest compacted index's
+			// overlap window are already folded into it.
+			cutoff := newestCompacted.LastModified.Add(-compactOverlapWindow)
+			if info.LastModified.Before(cutoff) {
+				continue
+			}
+		}
 		done, err := r.DB.IndexIngested(info.Key)
 		if err != nil {
 			return err
@@ -549,30 +591,46 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 		if done {
 			continue
 		}
-		pending = append(pending, info.Key)
+		pending = append(pending, info)
 	}
 	if len(pending) == 0 {
 		return nil
 	}
-	// Ingest compacted multi-pack indexes first, then remaining keys
+	// Ingest the compacted multi-pack index first, then remaining keys
 	// lexicographically, so deterministic first-wins chunk locations match
 	// scanIndexesForChunk's preference for c-* indexes.
 	sort.SliceStable(pending, func(i, j int) bool {
-		ci := strings.HasPrefix(strings.TrimPrefix(pending[i], "indexes/"), "c-")
-		cj := strings.HasPrefix(strings.TrimPrefix(pending[j], "indexes/"), "c-")
+		ci := isCompactedIndexKey(pending[i].Key)
+		cj := isCompactedIndexKey(pending[j].Key)
 		if ci != cj {
 			return ci
 		}
-		return pending[i] < pending[j]
+		return pending[i].Key < pending[j].Key
 	})
-	if pf := store.AsGetPrefetcher(st); pf != nil {
-		_ = pf.PrefetchGetURLs(ctx, pending)
+	keys := make([]string, len(pending))
+	var totalBytes int64
+	for i, info := range pending {
+		keys[i] = info.Key
+		totalBytes += info.Size
 	}
-	parsed := make([]*chunk.Index, len(pending))
+	if pf := store.AsGetPrefetcher(st); pf != nil {
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
+	if len(pending) > 1 || totalBytes >= 256<<10 {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "fetch",
+			Label:      "indexes",
+			TotalItems: int64(len(pending)),
+			TotalBytes: totalBytes,
+		})
+	}
+	var doneItems, doneBytes atomic.Int64
+	parsed := make([]*chunk.Index, len(keys))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
-	for i, key := range pending {
-		i, key := i, key
+	for i, info := range pending {
+		i, info := i, info
+		key := info.Key
 		g.Go(func() error {
 			body, _, err := st.Get(gctx, key)
 			if err != nil {
@@ -588,13 +646,30 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 				return fmt.Errorf("repo: parse %s: %w", key, perr)
 			}
 			parsed[i] = idx
+			reportProgress(ctx, ProgressEvent{
+				Phase:      "fetch",
+				Label:      "indexes",
+				DoneItems:  doneItems.Add(1),
+				TotalItems: int64(len(pending)),
+				DoneBytes:  doneBytes.Add(info.Size),
+				TotalBytes: totalBytes,
+			})
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	for i, key := range pending {
+	reportProgress(ctx, ProgressEvent{
+		Phase:      "fetch",
+		Label:      "indexes",
+		DoneItems:  int64(len(pending)),
+		TotalItems: int64(len(pending)),
+		DoneBytes:  totalBytes,
+		TotalBytes: totalBytes,
+		Done:       true,
+	})
+	for i, info := range pending {
 		idx := parsed[i]
 		var rows []workspace.ChunkLocationRow
 		for _, p := range idx.Packs {
@@ -615,7 +690,7 @@ func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source strin
 		if err := r.DB.PutChunkLocations(rows); err != nil {
 			return err
 		}
-		if err := r.DB.MarkIndexIngested(key); err != nil {
+		if err := r.DB.MarkIndexIngested(info.Key); err != nil {
 			return err
 		}
 	}
@@ -682,40 +757,69 @@ func (r *Repo) MaterializeHead(ctx context.Context, branch, snapHash string) err
 	return r.applySnapshot(ctx, snapHash, r.Info.View, r.Dir)
 }
 
-// fetchChunk resolves one chunk through the local cache, then the stores.
+// fetchChunk resolves one chunk through the local cache, then the stores,
+// healing stale pack_index rows that point at pruned packs.
 func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if data, ok := r.getVerifiedCachedChunk(hash); ok {
 		return data, nil
 	}
-	loc, source, ok, err := r.DB.ChunkLocationWithSource(hash)
-	if err != nil {
-		return nil, err
+	deadPacks := map[string]struct{}{}
+	readResolved := func() ([]byte, bool, error) {
+		loc, source, ok, err := r.DB.ChunkLocationWithSource(hash)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		if _, dead := deadPacks[loc.PackHash]; dead {
+			return nil, false, nil
+		}
+		data, rerr := chunk.ReadChunkWithCipher(ctx, r.storeForSource(ctx, source), loc.PackHash, chunk.PackEntry{
+			Hash:        hash,
+			Offset:      loc.Offset,
+			StoredLen:   loc.StoredLen,
+			RawLen:      loc.RawLen,
+			Compression: loc.Compression,
+		}, r.Cipher)
+		if rerr == nil {
+			return data, true, nil
+		}
+		if errors.Is(rerr, store.ErrNotFound) {
+			deadPacks[loc.PackHash] = struct{}{}
+			if derr := r.DB.DeleteChunkLocation(hash); derr != nil {
+				return nil, false, derr
+			}
+			return nil, false, nil
+		}
+		return nil, false, rerr
 	}
-	if !ok && r.Remote != nil {
+	save := func(data []byte) ([]byte, error) {
+		if err := r.Cache.Put(hash, data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	if data, hit, err := readResolved(); err != nil {
+		return nil, err
+	} else if hit {
+		return save(data)
+	}
+	if r.Remote != nil {
 		if syncErr := r.SyncIndexes(ctx); syncErr == nil {
-			loc, source, ok, err = r.DB.ChunkLocationWithSource(hash)
-			if err != nil {
+			if data, hit, err := readResolved(); err != nil {
 				return nil, err
+			} else if hit {
+				return save(data)
 			}
 		}
 	}
-	if !ok {
-		return nil, fmt.Errorf("repo: chunk %s is unknown; run `furl pull`", hash)
-	}
-	data, err := chunk.ReadChunkWithCipher(ctx, r.storeForSource(ctx, source), loc.PackHash, chunk.PackEntry{
-		Hash:        hash,
-		Offset:      loc.Offset,
-		StoredLen:   loc.StoredLen,
-		RawLen:      loc.RawLen,
-		Compression: loc.Compression,
-	}, r.Cipher)
-	if err != nil {
+	if data, ok, err := r.scanIndexesForChunk(ctx, hash, deadPacks); err != nil {
 		return nil, err
+	} else if ok {
+		return save(data)
 	}
-	if err := r.Cache.Put(hash, data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	return nil, fmt.Errorf("repo: chunk %s is unknown; run `furl pull`", hash)
 }
 
 // StatusResult is the exported view of a working-tree check.
