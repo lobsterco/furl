@@ -37,40 +37,42 @@ import (
 )
 
 type config struct {
-	WorkDir      string
-	Keep         bool
-	JSONOut      string
-	FurlBin      string
-	GitBin       string
-	Remote       string
-	Endpoint     string
-	PathStyle    bool
-	Scenarios    []string
-	Quick        bool
-	SkipGit      bool
-	SkipFurl     bool
-	GitFull      bool
-	GitSparse    bool
-	DirectBlob   bool
-	Timeout      time.Duration
-	Seed         int64
-	SmallFiles   int
-	BigSingleMB  int
-	BigMultiN    int
-	BigMultiMB   int
-	MixedSmall   int
-	MixedMedN    int
-	MixedMedMB   int
-	MixedLargeMB int
-	TagCount     int
-	TagBaseFiles int
-	TagBaseMB    int
-	ViewSmall    int
-	ViewMedN     int
-	ViewMedMB    int
-	ViewBigN     int
-	ViewBigMB    int
-	ExtraViews   int
+	WorkDir       string
+	Keep          bool
+	JSONOut       string
+	FurlBin       string
+	GitBin        string
+	Remote        string
+	Endpoint      string
+	PathStyle     bool
+	Scenarios     []string
+	Quick         bool
+	SkipGit       bool
+	SkipFurl      bool
+	GitFull       bool
+	GitSparse     bool
+	DirectBlob    bool
+	CleanupRemote bool
+	MaxTotalMB    int
+	Timeout       time.Duration
+	Seed          int64
+	SmallFiles    int
+	BigSingleMB   int
+	BigMultiN     int
+	BigMultiMB    int
+	MixedSmall    int
+	MixedMedN     int
+	MixedMedMB    int
+	MixedLargeMB  int
+	TagCount      int
+	TagBaseFiles  int
+	TagBaseMB     int
+	ViewSmall     int
+	ViewMedN      int
+	ViewMedMB     int
+	ViewBigN      int
+	ViewBigMB     int
+	ExtraViews    int
 }
 
 const allScenarios = "small-files,big-single,big-multi,mixed,tags,views"
@@ -94,6 +96,8 @@ func parseFlags() (config, error) {
 	fs.BoolVar(&cfg.GitFull, "git-full", false, "also measure full (non-shallow) git clone")
 	fs.BoolVar(&cfg.GitSparse, "git-sparse", true, "for views, also measure git partial + sparse checkout")
 	fs.BoolVar(&cfg.DirectBlob, "direct-blob", true, "for big-single, measure raw blob download via the same remote store")
+	fs.BoolVar(&cfg.CleanupRemote, "cleanup-remote", false, "delete all remote objects under each scenario prefix after measuring (use with -remote)")
+	fs.IntVar(&cfg.MaxTotalMB, "max-total-mb", 2048, "refuse to generate a workload whose fixture exceeds this many MiB (0 disables guard)")
 	fs.DurationVar(&cfg.Timeout, "timeout", 30*time.Minute, "per-command timeout")
 	fs.Int64Var(&cfg.Seed, "seed", 1, "deterministic fixture seed")
 	fs.IntVar(&cfg.SmallFiles, "small-files", 5000, "small-files scenario file count")
@@ -128,6 +132,15 @@ func parseFlags() (config, error) {
 		return cfg, err
 	}
 	cfg.WorkDir = abs
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = os.Getenv("FURL_TEST_STORE_ENDPOINT")
+		if cfg.Endpoint == "" {
+			cfg.Endpoint = os.Getenv("FURL_TEST_S3_ENDPOINT")
+		}
+	}
+	if !cfg.PathStyle && os.Getenv("FURL_TEST_S3_PATH_STYLE") == "1" {
+		cfg.PathStyle = true
+	}
 	if cfg.Quick {
 		cfg.SmallFiles = 100
 		cfg.BigSingleMB = 16

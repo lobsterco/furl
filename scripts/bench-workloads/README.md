@@ -40,9 +40,9 @@ mise exec -- go run ./scripts/bench-workloads -quick
 # pathological 10 GiB single file
 mise exec -- go run ./scripts/bench-workloads -scenarios big-single -big-single-mb 10240
 
-# real object storage (per-scenario prefix via {scenario})
+# real object storage (per-scenario prefix via {scenario}; cleans up each prefix)
 mise exec -- go run ./scripts/bench-workloads \
-  -remote 's3://my-bucket/furl-bench/{scenario}' \
+  -remote 's3://my-bucket/furl-bench/{scenario}' -cleanup-remote \
   -scenarios all -json /tmp/furl-bench.json
 
 # full clone toggle and larger small-file tree
@@ -52,4 +52,8 @@ mise exec -- go run ./scripts/bench-workloads -scenarios small-files -small-file
 Run `go run ./scripts/bench-workloads -h` for all size/count knobs. Local
 `file://` remotes measure client + disk efficiency; pass `-remote` (and
 `-endpoint` / `-path-style` for S3-compatible stores) to include real
-object-store RTT and bandwidth effects.
+object-store RTT and bandwidth effects. `-max-total-mb` (default 2048) guards
+against accidentally generating a huge fixture; pass `0` to disable. Note that
+when furl runs against a remote bucket, the Git comparison still clones from a
+local packed bare repo, so it measures client/Git overhead rather than remote
+object-store access.

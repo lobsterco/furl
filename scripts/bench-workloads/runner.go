@@ -70,6 +70,11 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 		return scenarioResult{}, err
 	}
 	srcDir := filepath.Join(scDir, "src")
+	if cfg.MaxTotalMB > 0 {
+		if est := estimateFixtureBytes(cfg, name); est > int64(cfg.MaxTotalMB)<<20 {
+			return scenarioResult{}, fmt.Errorf("fixture estimate %d MiB exceeds -max-total-mb %d (pass -max-total-mb 0 to override)", est>>20, cfg.MaxTotalMB)
+		}
+	}
 	info, err := buildFixture(cfg, name, srcDir)
 	if err != nil {
 		return scenarioResult{}, fmt.Errorf("build fixture: %w", err)
@@ -119,6 +124,14 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 		res.Rows = append(res.Rows, r)
 		fmt.Printf("    %s: %s %.3fs (%.2f MiB/s, %.1f MiB, %d files)\n",
 			v.name, r.Status, r.Seconds, r.MiBPerSec, r.OutMiB, r.OutFiles)
+	}
+	if cfg.CleanupRemote && cfg.Remote != "" {
+		n, err := cleanupRemote(ctx, srcDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  cleanup %s: %v\n", remoteURI, err)
+		} else {
+			fmt.Printf("  cleaned remote: %d objects\n", n)
+		}
 	}
 	return res, nil
 }
@@ -540,4 +553,46 @@ func maxRSSMiB(ps *os.ProcessState) float64 {
 		return v / (1 << 20)
 	}
 	return v / (1 << 10)
+}
+
+func estimateFixtureBytes(cfg config, scenario string) int64 {
+	mb := int64(1) << 20
+	switch scenario {
+	case "small-files":
+		return int64(cfg.SmallFiles) * 1000
+	case "big-single":
+		return int64(cfg.BigSingleMB) * mb
+	case "big-multi":
+		return int64(cfg.BigMultiN) * int64(cfg.BigMultiMB) * mb
+	case "mixed":
+		return int64(cfg.MixedSmall)*1000 + int64(cfg.MixedMedN)*int64(cfg.MixedMedMB)*mb + int64(cfg.MixedLargeMB)*mb
+	case "tags":
+		return int64(cfg.TagBaseFiles)*1000 + int64(cfg.TagBaseMB)*mb
+	case "views":
+		return int64(cfg.ViewSmall)*1000 + int64(cfg.ViewMedN)*int64(cfg.ViewMedMB)*mb + int64(cfg.ViewBigN)*int64(cfg.ViewBigMB)*mb
+	}
+	return 0
+}
+
+func cleanupRemote(ctx context.Context, srcDir string) (int, error) {
+	r, err := repo.Open(srcDir)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	if r.Remote == nil {
+		return 0, nil
+	}
+	infos, err := r.Remote.List(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, info := range infos {
+		if err := r.Remote.Delete(ctx, info.Key); err != nil {
+			return n, fmt.Errorf("delete %s: %w", info.Key, err)
+		}
+		n++
+	}
+	return n, nil
 }
