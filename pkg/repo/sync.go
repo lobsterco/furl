@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/internal/workspace"
@@ -46,6 +47,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if r.Remote == nil {
 		return fmt.Errorf("repo: clone requires a remote")
 	}
+	reportStage(ctx, "clone", "resolving repository metadata")
 	if verifyConditional {
 		if prober, ok := r.Remote.(store.ConditionalProber); ok {
 			if err := prober.ProbeConditionalWrites(ctx); err != nil {
@@ -55,33 +57,73 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 
 	// Copy config.json and keys/ from remote into local-store so encrypted
-	// repos unlock cleanly and remain openable offline.
-	if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
-		return fmt.Errorf("repo: fetch keys: %w", err)
-	}
-	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
+	// repos unlock cleanly and remain openable offline. The branch ref is
+	// independent of both, so resolve all three in one round-trip wave.
+	var (
+		keysErr       error
+		cfgErr        error
+		cfgRequireSig bool
+		ref           *manifest.Ref
+		refErr        error
+	)
+	var metaWG sync.WaitGroup
+	metaWG.Add(3)
+	go func() {
+		defer metaWG.Done()
+		if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
+			keysErr = fmt.Errorf("repo: fetch keys: %w", err)
+		}
+	}()
+	go func() {
+		defer metaWG.Done()
+		rc, _, cerr := r.Remote.Get(ctx, "config.json")
+		if cerr != nil {
+			if !errors.Is(cerr, store.ErrNotFound) {
+				cfgErr = cerr
+			}
+			return
+		}
 		cfgBytes, readErr := io.ReadAll(rc)
 		_ = rc.Close()
 		if readErr != nil {
-			return readErr
+			cfgErr = readErr
+			return
 		}
 		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-			return putErr
+			cfgErr = putErr
+			return
 		}
 		var remoteCfg struct {
 			RequireSigned bool `json:"require_signed"`
 		}
 		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
-			return fmt.Errorf("repo: decode config.json: %w", err)
+			cfgErr = fmt.Errorf("repo: decode config.json: %w", err)
+			return
 		}
-		if remoteCfg.RequireSigned {
-			r.Cfg.RequireSigned = true
-			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
-				return err
-			}
+		cfgRequireSig = remoteCfg.RequireSigned
+	}()
+	go func() {
+		defer metaWG.Done()
+		ref, _, refErr = manifest.ReadRef(ctx, r.Remote, branch)
+	}()
+	metaWG.Wait()
+	if keysErr != nil {
+		return keysErr
+	}
+	if cfgErr != nil {
+		return cfgErr
+	}
+	if cfgRequireSig {
+		r.Cfg.RequireSigned = true
+		if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
+			return err
 		}
-	} else if !errors.Is(cerr, store.ErrNotFound) {
-		return cerr
+	}
+	if refErr != nil {
+		if errors.Is(refErr, store.ErrNotFound) {
+			return fmt.Errorf("repo: remote has no branch %q", branch)
+		}
+		return refErr
 	}
 	cipher, err := loadRepoCipher(ctx, r.Content, "")
 	if err != nil {
@@ -89,51 +131,21 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	r.Cipher = cipher
 
-	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("repo: remote has no branch %q", branch)
-		}
-		return err
-	}
-	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
-		return err
-	}
-
-	m, manifestHash, err := r.manifestAndHash(ctx, ref.Snapshot)
-	if err != nil {
-		return err
-	}
+	reportStage(ctx, "clone", "loading snapshot manifest")
 	// Prefer leaf chunk-location sidecars (a handful of small objects) over
 	// listing/downloading every historical indexes/* object just to locate the
 	// current snapshot's chunks. Missing locations still fall back to
 	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
-	entries, locs, err := manifest.EntriesAndChunkLocsSealed(ctx, r.Content, m, manifestHash, r.Cipher)
+	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot)
 	if err != nil {
 		return err
-	}
-	if len(locs) > 0 {
-		source := r.Cfg.DefaultRemote
-		if source == "" {
-			source = workspace.DefaultRemoteName
-		}
-		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
-		for h, loc := range locs {
-			rows = append(rows, workspace.ChunkLocationRow{
-				Hash:     h,
-				Location: loc,
-				Source:   source,
-			})
-		}
-		if err := r.DB.PutChunkLocations(rows); err != nil {
-			return fmt.Errorf("repo: cache clone chunk locations: %w", err)
-		}
 	}
 	if err := r.hydrateViewDefsAt(ctx, r.Dir, entries, nil); err != nil {
 		return err
 	}
 	spec = r.resolveCheckoutView(spec, view.FullSpec(), entries)
 
+	reportStage(ctx, "clone", "preparing checkout")
 	r.Info.Branch = branch
 	r.Info.Head = ref.Snapshot
 	r.Info.View = spec
@@ -146,19 +158,60 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return err
 	}
-	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
-		return fmt.Errorf("repo: fetch tags: %w", err)
+
+	source := r.Cfg.DefaultRemote
+	if source == "" {
+		source = workspace.DefaultRemoteName
 	}
+	// Chunk locations are not needed before bytes can start flowing: the
+	// materializer uses the in-memory map directly and the pack_index rows are
+	// inserted asynchronously while files/chunks transfer. Tag refs likewise
+	// are not needed to check out the working tree, so overlap both with
+	// materialization instead of blocking the first progress byte.
+	var bgWG sync.WaitGroup
+	var (
+		locErr  error
+		tagsErr error
+	)
+	if len(locs) > 0 {
+		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
+		for h, loc := range locs {
+			rows = append(rows, workspace.ChunkLocationRow{
+				Hash:     h,
+				Location: loc,
+				Source:   source,
+			})
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			locErr = r.DB.PutChunkLocations(rows)
+		}()
+	}
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		tagsErr = syncMissingTags(ctx, r.Remote, r.Local)
+	}()
 
 	matcher, err := matcherFor(r.Dir, spec)
 	if err != nil {
+		bgWG.Wait()
 		return err
 	}
 	// Full clone materializes a working copy of every file; avoid duplicating
 	// thousands of chunks into the optional .furl/cache inode tree during the
 	// initial checkout. Later fetch/restore/cat operations cache as needed.
-	if err := r.writeEntriesOpts(ctx, r.Dir, matcher, entries, "", false, true); err != nil {
-		return err
+	matErr := r.writeEntriesWithSeed(ctx, r.Dir, matcher, entries, "", false, true, locs, source)
+	bgWG.Wait()
+	if matErr != nil {
+		return matErr
+	}
+	if locErr != nil {
+		return fmt.Errorf("repo: cache clone chunk locations: %w", locErr)
+	}
+	if tagsErr != nil {
+		return fmt.Errorf("repo: fetch tags: %w", tagsErr)
 	}
 	return nil
 }

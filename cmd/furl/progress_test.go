@@ -159,3 +159,31 @@ func TestProgressFormatHelpers(t *testing.T) {
 		t.Fatalf("formatShortDuration(65s) = %q", got)
 	}
 }
+
+func TestTransferProgressIndeterminateStage(t *testing.T) {
+	t.Run("tty", func(t *testing.T) {
+		var buf bytes.Buffer
+		p := newTransferProgress(&buf, true)
+		p.drawInterval = 0
+		p.update(repo.ProgressEvent{Phase: "clone", Label: "resolving repository metadata", Indeterminate: true})
+		if !strings.Contains(buf.String(), "resolving repository metadata") {
+			t.Fatalf("expected indeterminate stage line, got %q", buf.String())
+		}
+		buf.Reset()
+		p.update(repo.ProgressEvent{Phase: "fetch", Label: "chunks", DoneItems: 1, TotalItems: 2, DoneBytes: 512 << 10, TotalBytes: 1 << 20})
+		out := buf.String()
+		if !strings.Contains(out, "fetching chunks") {
+			t.Fatalf("expected transfer bar after metadata stage, got %q", out)
+		}
+	})
+
+	t.Run("non-tty-silent-when-fast", func(t *testing.T) {
+		var buf bytes.Buffer
+		p := newTransferProgress(&buf, false)
+		p.nonTTYInterval = time.Hour
+		p.update(repo.ProgressEvent{Phase: "clone", Label: "resolving repository metadata", Indeterminate: true})
+		if buf.Len() != 0 {
+			t.Fatalf("fast non-TTY metadata stage should emit zero stderr noise, got %q", buf.String())
+		}
+	})
+}

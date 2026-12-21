@@ -12,6 +12,10 @@ type ProgressEvent struct {
 	DoneBytes  int64
 	TotalBytes int64
 	Done       bool
+	// Indeterminate marks an activity stage with no byte/item total yet (for
+	// example resolving a snapshot manifest before the checkout plan is known).
+	// Reporters should show the Label with elapsed time rather than a bar.
+	Indeterminate bool
 }
 
 // ProgressFunc receives live transfer progress updates. Implementations must
@@ -40,4 +44,10 @@ func reportProgress(ctx context.Context, ev ProgressEvent) {
 	if fn := progressFrom(ctx); fn != nil {
 		fn(ev)
 	}
+}
+
+// reportStage emits an indeterminate progress activity (metadata resolution,
+// plan building) so callers never sit silent before transfer totals exist.
+func reportStage(ctx context.Context, phase, label string) {
+	reportProgress(ctx, ProgressEvent{Phase: phase, Label: label, Indeterminate: true})
 }

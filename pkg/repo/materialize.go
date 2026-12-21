@@ -71,6 +71,12 @@ const (
 	materializeBatchBytes    = 64 << 20
 	smallRangeThreshold      = 256 << 10
 	maxSmallRangeConcurrency = 128
+	// Compressed chunks are small and sparsely referenced inside historical
+	// packs; a 64 KiB coalescing gap downloads ~2x the bytes this checkout
+	// actually needs. 16 KiB keeps writes efficient without multiplying range
+	// requests excessively on large multi-pack clones.
+	materializeCoalesceGap     = 16 << 10
+	materializeCoalesceMaxRead = 4 << 20
 )
 
 type chunkFetchPlan struct {
@@ -117,6 +123,14 @@ func (p *chunkFetchProgress) markDone(hashes []string) {
 // planChunkFetch resolves locations for every uncached chunk referenced by
 // entries, syncing remote indexes once if any locations are still unknown.
 func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*chunkFetchPlan, error) {
+	return r.planChunkFetchWithSeed(ctx, entries, nil, "")
+}
+
+// planChunkFetchWithSeed resolves prefetched chunk locations from seed first
+// (clone passes its in-memory leaf locs so materialization never waits on the
+// pack_index SQLite populate), then falls back to the local index/cache as
+// before for any remaining hashes.
+func (r *Repo) planChunkFetchWithSeed(ctx context.Context, entries []manifest.Entry, seed map[string]chunk.Location, seedSource string) (*chunkFetchPlan, error) {
 	plan := &chunkFetchPlan{
 		locs:    map[string]chunk.Location{},
 		sources: map[string]string{},
@@ -132,6 +146,15 @@ func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*c
 				continue
 			}
 			seenHashes[h] = struct{}{}
+			if seed != nil {
+				if loc, ok := seed[h]; ok {
+					plan.locs[h] = loc
+					plan.sources[h] = seedSource
+					plan.totalItems++
+					plan.totalBytes += loc.RawLen
+					continue
+				}
+			}
 			if _, ok := r.getVerifiedCachedChunk(h); ok {
 				continue
 			}
@@ -222,7 +245,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 	var ranges []sourcedRange
 	for src, srcLocs := range bySource {
 		st := r.storeForSource(ctx, src)
-		coalesced := chunk.Coalesce(srcLocs)
+		coalesced := chunk.CoalesceTuned(srcLocs, materializeCoalesceGap, materializeCoalesceMaxRead)
 		if src != "local" {
 			if pf := store.AsGetPrefetcher(st); pf != nil && len(coalesced) > 0 {
 				seenPacks := make(map[string]struct{}, len(coalesced))
@@ -342,6 +365,13 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 }
 
 func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool) error {
+	return r.writeEntriesWithSeed(ctx, dir, matcher, entries, srcDir, cachePrefetched, recordStats, nil, "")
+}
+
+// writeEntriesWithSeed is writeEntriesOpts with an optional pre-resolved chunk
+// location map (clone uses the leaf locs read during metadata resolution so
+// materialization can begin before pack_index is flushed to SQLite).
+func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool, seedLocs map[string]chunk.Location, seededSource string) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
 		srcStats, _ = r.DB.LoadStats(r.checkoutID())
@@ -397,7 +427,7 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 	var progress *chunkFetchProgress
 	if len(toFetch) > 1 || (len(toFetch) == 1 && len(toFetch[0].Chunks) > 1) {
 		var err error
-		plan, err = r.planChunkFetch(ctx, toFetch)
+		plan, err = r.planChunkFetchWithSeed(ctx, toFetch, seedLocs, seededSource)
 		if err != nil {
 			return err
 		}
@@ -410,6 +440,35 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 				TotalBytes: plan.totalBytes,
 			})
 		}
+	}
+
+	// Group targets by pack locality before batching. Path order scatters
+	// chunks from the same pack across every batch, turning a few dozen pack
+	// reads into thousands of tiny range requests; pack order keeps nearby
+	// chunks together and avoids fetching shared chunks in multiple batches.
+	if plan != nil && len(plan.locs) > 0 && len(targets) > 1 {
+		firstLoc := func(e manifest.Entry) (string, int64, bool) {
+			for _, h := range e.Chunks {
+				if loc, ok := plan.locs[h]; ok {
+					return loc.PackHash, loc.Offset, true
+				}
+			}
+			return "", 0, false
+		}
+		sort.SliceStable(targets, func(i, j int) bool {
+			pi, oi, oki := firstLoc(targets[i].entry)
+			pj, oj, okj := firstLoc(targets[j].entry)
+			if oki != okj {
+				return oki
+			}
+			if oki && pi != pj {
+				return pi < pj
+			}
+			if oki && oi != oj {
+				return oi < oj
+			}
+			return targets[i].entry.Path < targets[j].entry.Path
+		})
 	}
 
 	// Prepare unique parent directories once instead of issuing per-file
@@ -478,8 +537,21 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 		statsMu.Unlock()
 	}
 
-	// Materialize in bounded-memory batches so a huge checkout does not hit a
-	// single prefetch cap that pushes the tail into uncoalesced per-chunk reads.
+	type materializeBatch struct {
+		targets     []materializeTarget
+		fetchHashes []string
+	}
+	var (
+		planLocs   map[string]chunk.Location
+		firstBatch = map[string]int{}
+		lastBatch  = map[string]int{}
+	)
+	if plan != nil {
+		planLocs = plan.locs
+	} else {
+		planLocs = map[string]chunk.Location{}
+	}
+	var batches []materializeBatch
 	for start := 0; start < len(targets); {
 		end := start
 		var batchBytes int64
@@ -494,45 +566,94 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 			batchBytes += sz
 			end++
 		}
-		batch := targets[start:end]
-		start = end
-
-		var prefetched map[string][]byte
-		if progress != nil {
-			var hashes []string
-			seen := make(map[string]struct{})
-			for _, target := range batch {
-				if target.reflinkSrc != "" || target.entry.IsSymlink() {
+		batch := materializeBatch{targets: targets[start:end]}
+		idx := len(batches)
+		for _, target := range batch.targets {
+			if target.reflinkSrc != "" || target.entry.IsSymlink() {
+				continue
+			}
+			for _, h := range target.entry.Chunks {
+				if _, ok := planLocs[h]; !ok {
 					continue
 				}
-				for _, h := range target.entry.Chunks {
-					if _, ok := plan.locs[h]; !ok {
-						continue
-					}
-					if _, ok := seen[h]; ok {
-						continue
-					}
-					seen[h] = struct{}{}
-					hashes = append(hashes, h)
+				if _, ok := firstBatch[h]; !ok {
+					firstBatch[h] = idx
+					batch.fetchHashes = append(batch.fetchHashes, h)
 				}
-			}
-			if len(hashes) > 0 {
-				var err error
-				prefetched, err = r.fetchChunksBatch(ctx, plan, hashes, progress)
-				if err != nil {
-					return err
-				}
+				lastBatch[h] = idx
 			}
 		}
+		batches = append(batches, batch)
+		start = end
+	}
+
+	// Fetch the next batch while the current one is being written. The
+	// previous implementation waited for every range in a 64 MiB batch, wrote
+	// all files, and only then started the next fetch, leaving the network
+	// idle for seconds at each batch boundary.
+	type fetchResult struct {
+		prefetched map[string][]byte
+		err        error
+	}
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	fetchCh := make(chan fetchResult)
+	var fetchWG sync.WaitGroup
+	fetchWG.Add(1)
+	go func() {
+		defer fetchWG.Done()
+		defer close(fetchCh)
+		for i := range batches {
+			var (
+				data map[string][]byte
+				ferr error
+			)
+			if hashes := batches[i].fetchHashes; len(hashes) > 0 && progress != nil {
+				data, ferr = r.fetchChunksBatch(fetchCtx, plan, hashes, progress)
+			}
+			select {
+			case fetchCh <- fetchResult{prefetched: data, err: ferr}:
+			case <-fetchCtx.Done():
+				return
+			}
+			if ferr != nil {
+				return
+			}
+		}
+	}()
+	fail := func(err error) error {
+		cancelFetch()
+		fetchWG.Wait()
+		return err
+	}
+
+	var carry map[string][]byte
+	for bi, batch := range batches {
+		res, ok := <-fetchCh
+		if !ok {
+			return fail(fmt.Errorf("repo: materialize %s: fetch pipeline closed early", dir))
+		}
+		if res.err != nil {
+			return fail(res.err)
+		}
+		prefetched := res.prefetched
 		if cachePrefetched && len(prefetched) > 0 {
 			if err := r.Cache.PutBatch(prefetched); err != nil {
-				return err
+				return fail(err)
+			}
+		}
+		if len(carry) > 0 {
+			if prefetched == nil {
+				prefetched = make(map[string][]byte, len(carry))
+			}
+			for h, data := range carry {
+				prefetched[h] = data
 			}
 		}
 
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(conc)
-		for _, target := range batch {
+		for _, target := range batch.targets {
 			target := target
 			g.Go(func() error {
 				if err := gctx.Err(); err != nil {
@@ -562,9 +683,19 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 			})
 		}
 		if err := g.Wait(); err != nil {
-			return err
+			return fail(err)
+		}
+		if len(lastBatch) > 0 {
+			nextCarry := make(map[string][]byte)
+			for h, data := range prefetched {
+				if last, ok := lastBatch[h]; ok && last > bi {
+					nextCarry[h] = data
+				}
+			}
+			carry = nextCarry
 		}
 	}
+	fetchWG.Wait()
 	if progress != nil {
 		reportProgress(ctx, ProgressEvent{
 			Phase:      "fetch",
