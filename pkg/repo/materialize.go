@@ -77,6 +77,9 @@ const (
 	// requests excessively on large multi-pack clones.
 	materializeCoalesceGap     = 16 << 10
 	materializeCoalesceMaxRead = 4 << 20
+	// Large single files use larger streaming windows so one batch spans
+	// multiple range-concurrency waves instead of one wave with a tail barrier.
+	materializeLargeWindowBytes = 128 << 20
 	// maxCarryBytes bounds cross-batch shared-chunk retention. Chunks beyond
 	// this budget are simply fetched again through the per-chunk fallback.
 	maxCarryBytes = maxPrefetchBytes
@@ -719,7 +722,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 	}
 	fetchWG.Wait()
 	for _, target := range largeTargets {
-		if err := r.materializeLargeTarget(ctx, target, plan, progress, conc, cachePrefetched, materializeBatchBytes); err != nil {
+		if err := r.materializeLargeTarget(ctx, target, plan, progress, conc, cachePrefetched, materializeLargeWindowBytes); err != nil {
 			return err
 		}
 		recordStat(target.entry, target.abs)

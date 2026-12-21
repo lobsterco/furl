@@ -48,12 +48,35 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		return fmt.Errorf("repo: clone requires a remote")
 	}
 	reportStage(ctx, "clone", "resolving repository metadata")
-	if verifyConditional {
+	// The conditional-write probe is independent of metadata reads; run it
+	// concurrently and wait before materialization so its round trips overlap
+	// with snapshot/manifest/locs resolution instead of extending startup.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	probeDone := make(chan struct{})
+	var probeErr error
+	skipProbe := false
+	if skipper, ok := r.Remote.(store.ConditionalProbeSkipper); ok {
+		skipProbe = skipper.SkipConditionalWriteProbe()
+	}
+	if verifyConditional && !skipProbe {
 		if prober, ok := r.Remote.(store.ConditionalProber); ok {
-			if err := prober.ProbeConditionalWrites(ctx); err != nil {
-				return err
-			}
+			go func() {
+				defer close(probeDone)
+				probeErr = prober.ProbeConditionalWrites(probeCtx)
+			}()
+		} else {
+			close(probeDone)
 		}
+	} else {
+		close(probeDone)
+	}
+	defer func() {
+		cancelProbe()
+		<-probeDone
+	}()
+	waitProbe := func() error {
+		<-probeDone
+		return probeErr
 	}
 
 	// Copy config.json and keys/ from remote into local-store so encrypted
@@ -131,12 +154,38 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	r.Cipher = cipher
 
+	// Tag refs are independent of the snapshot/manifest reads and of the
+	// working-tree checkout; start syncing them now so their round trips
+	// overlap metadata resolution and the conditional-write probe.
+	tagsCtx, cancelTags := context.WithCancel(ctx)
+	tagsDone := make(chan struct{})
+	var tagsErr error
+	// Tag refs are copied from the remote and are not the source of truth for
+	// an in-progress clone; skip per-tag fsync for bulk copies (atomic temp
+	// rename visibility is preserved, and mutable branch refs still fsync).
+	tagsDst := r.Local
+	if lf, ok := tagsDst.(*store.LocalFS); ok {
+		tagsDst = lf.WithoutSync()
+	}
+	go func() {
+		defer close(tagsDone)
+		tagsErr = syncMissingTags(tagsCtx, r.Remote, tagsDst)
+	}()
+	defer func() {
+		cancelTags()
+		<-tagsDone
+	}()
+	waitTags := func() error {
+		<-tagsDone
+		return tagsErr
+	}
+
 	reportStage(ctx, "clone", "loading snapshot manifest")
 	// Prefer leaf chunk-location sidecars (a handful of small objects) over
 	// listing/downloading every historical indexes/* object just to locate the
 	// current snapshot's chunks. Missing locations still fall back to
 	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
-	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot)
+	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot, ref.Manifest)
 	if err != nil {
 		return err
 	}
@@ -158,6 +207,9 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return err
 	}
+	if err := waitProbe(); err != nil {
+		return err
+	}
 
 	source := r.Cfg.DefaultRemote
 	if source == "" {
@@ -165,14 +217,9 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	// Chunk locations are not needed before bytes can start flowing: the
 	// materializer uses the in-memory map directly and the pack_index rows are
-	// inserted asynchronously while files/chunks transfer. Tag refs likewise
-	// are not needed to check out the working tree, so overlap both with
-	// materialization instead of blocking the first progress byte.
+	// inserted asynchronously while files/chunks transfer.
 	var bgWG sync.WaitGroup
-	var (
-		locErr  error
-		tagsErr error
-	)
+	var locErr error
 	if len(locs) > 0 {
 		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
 		for h, loc := range locs {
@@ -188,11 +235,6 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 			locErr = r.DB.PutChunkLocations(rows)
 		}()
 	}
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
-		tagsErr = syncMissingTags(ctx, r.Remote, r.Local)
-	}()
 
 	matcher, err := matcherFor(r.Dir, spec)
 	if err != nil {
@@ -204,6 +246,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	// initial checkout. Later fetch/restore/cat operations cache as needed.
 	matErr := r.writeEntriesWithSeed(ctx, r.Dir, matcher, entries, "", false, true, locs, source)
 	bgWG.Wait()
+	tagsErr = waitTags()
 	if matErr != nil {
 		return matErr
 	}

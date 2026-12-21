@@ -83,6 +83,15 @@ type ConditionalProber interface {
 	ProbeConditionalWrites(ctx context.Context) error
 }
 
+// ConditionalProbeSkipper reports whether a backend's conditional-write
+// semantics are guaranteed by the provider itself (e.g. AWS S3, R2, native
+// GCS), letting clone skip the probe round trips. Custom S3-compatible
+// endpoints keep probing because emulators/older servers may ignore
+// If-None-Match/If-Match.
+type ConditionalProbeSkipper interface {
+	SkipConditionalWriteProbe() bool
+}
+
 // PushPreflighter is optionally implemented by control-plane remotes (such as
 // furl Hub) to reject disallowed pushes (e.g. protected branches, missing
 // signatures, read-only repos) in a single fast round-trip before uploading

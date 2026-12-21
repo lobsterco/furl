@@ -394,3 +394,11 @@ func (s *RetryStore) ProbeConditionalWrites(ctx context.Context) error {
 	}
 	return nil
 }
+
+// SkipConditionalWriteProbe forwards to the underlying store's provider policy.
+func (s *RetryStore) SkipConditionalWriteProbe() bool {
+	if p, ok := s.base.(ConditionalProbeSkipper); ok {
+		return p.SkipConditionalWriteProbe()
+	}
+	return false
+}

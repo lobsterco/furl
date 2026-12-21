@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -201,7 +202,7 @@ func TestStreamingLargeFileWindowsCarryDuplicates(t *testing.T) {
 		rollback()
 		_ = cloned.Close()
 	}()
-	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap)
+	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,5 +251,98 @@ func TestStreamingLargeFileWindowsCarryDuplicates(t *testing.T) {
 	}
 	if gotItems := progress.doneItems.Load(); gotItems != plan.totalItems {
 		t.Fatalf("progress done items = %d, want %d", gotItems, plan.totalItems)
+	}
+}
+
+type probeCountingStore struct {
+	store.Store
+	skip  bool
+	calls atomic.Int64
+}
+
+func (s *probeCountingStore) ProbeConditionalWrites(ctx context.Context) error {
+	s.calls.Add(1)
+	return nil
+}
+
+func (s *probeCountingStore) SkipConditionalWriteProbe() bool { return s.skip }
+
+func TestCloneHonoursConditionalProbeSkipPolicy(t *testing.T) {
+	for _, skip := range []bool{true, false} {
+		t.Run(fmt.Sprintf("skip=%t", skip), func(t *testing.T) {
+			ctx := context.Background()
+			p := storetest.AcquireOrLocal(t)
+			srcDir := t.TempDir()
+			src, err := Init(srcDir, p.URI, p.Endpoint, p.PathStyle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			writeFile(t, srcDir, "src/a.txt", []byte("a"))
+			if _, err := src.Commit(ctx, "base", nil, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := src.Push(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cloneDir := t.TempDir()
+			cloned, rollback, err := initSkeleton(cloneDir, p.URI, p.Endpoint, p.PathStyle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := &probeCountingStore{Store: cloned.Remote, skip: skip}
+			cloned.Remote = probe
+			cloned.Content.remote = probe
+			if err := cloneFromRemote(ctx, cloned, "main", view.FullSpec(), true); err != nil {
+				rollback()
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = cloned.Close()
+			}()
+			want := int64(1)
+			if skip {
+				want = 0
+			}
+			if got := probe.calls.Load(); got != want {
+				t.Fatalf("probe calls = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestLoadCloneMetadataFallsBackOnStaleRefManifestHint(t *testing.T) {
+	ctx := context.Background()
+	p := storetest.AcquireOrLocal(t)
+	srcDir := t.TempDir()
+	src, err := Init(srcDir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	writeFile(t, srcDir, "src/a.txt", []byte("a"))
+	writeFile(t, srcDir, "src/b.txt", []byte("b"))
+	snap, err := src.Commit(ctx, "base", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cloneDir := t.TempDir()
+	cloned, rollback, err := initSkeleton(cloneDir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rollback()
+		_ = cloned.Close()
+	}()
+	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap, strings.Repeat("0", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || len(locs) == 0 {
+		t.Fatalf("fallback metadata = %d entries, %d locs; want 2 entries and locs", len(entries), len(locs))
 	}
 }

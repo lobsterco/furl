@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -432,10 +433,11 @@ func (r *Repo) syncIndexesFromRemote(ctx context.Context, st store.Store, remote
 // into r.Local so cloned checkouts remain commit- and status-capable offline,
 // and returns the flattened entries plus leaf chunk-location sidecars.
 //
-// Leaf manifests and locs sidecars are fetched concurrently after a single
-// batched presign: multi-page metadata resolves in two round-trip waves
-// instead of downloading every leaf and only then every locs sidecar.
-func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash string) ([]manifest.Entry, map[string]chunk.Location, error) {
+// Modern refs cache the snapshot's manifest hash (ref.Manifest), letting us
+// fetch snapshot, root manifest, and (for inline manifests) the locs sidecar in
+// one parallel wave. Multi-page manifests fetch leaves and locs concurrently
+// after a single batched presign.
+func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, manifestHint string) ([]manifest.Entry, map[string]chunk.Location, error) {
 	if st == nil || snapHash == "" {
 		return nil, nil, nil
 	}
@@ -458,29 +460,112 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash s
 		}
 		return nil
 	}
-	if err := copyObj("snapshots/" + snapHash + ".json"); err != nil {
-		return nil, nil, err
-	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
-		return nil, nil, err
-	}
-	m, err := manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(m.Pages) == 0 {
-		locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, st, snap.Manifest, r.Cipher)
+	readLocsBestEffort := func(ctx context.Context, hash string) (map[string]chunk.Location, error) {
+		locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, st, hash, r.Cipher)
 		if lerr != nil {
 			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
+				return nil, ctx.Err()
 			}
-			locs = nil
+			return nil, nil
 		}
-		return m.Entries, locs, nil
+		return locs, nil
+	}
+	var (
+		snap *manifest.Snapshot
+		m    *manifest.Manifest
+		err  error
+	)
+	if manifestHint != "" {
+		specCtx, cancelSpec := context.WithCancel(ctx)
+		defer cancelSpec()
+		type locResult struct {
+			locs map[string]chunk.Location
+			err  error
+		}
+		specCh := make(chan locResult, 1)
+		go func() {
+			locs, lerr := readLocsBestEffort(specCtx, manifestHint)
+			specCh <- locResult{locs: locs, err: lerr}
+		}()
+		var snapCopyErr, rootCopyErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			snapCopyErr = copyObj("snapshots/" + snapHash + ".json")
+		}()
+		go func() {
+			defer wg.Done()
+			rootCopyErr = copyObj("manifests/" + manifestHint + ".zst")
+		}()
+		wg.Wait()
+		if snapCopyErr != nil {
+			cancelSpec()
+			<-specCh
+			return nil, nil, snapCopyErr
+		}
+		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		if err != nil {
+			cancelSpec()
+			<-specCh
+			return nil, nil, err
+		}
+		if rootCopyErr != nil || snap.Manifest != manifestHint {
+			cancelSpec()
+			<-specCh
+			if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+				return nil, nil, err
+			}
+			m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(m.Pages) == 0 {
+				locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+				if lerr != nil {
+					return nil, nil, lerr
+				}
+				return m.Entries, locs, nil
+			}
+		} else {
+			m, err = manifest.LoadSealed(ctx, r.Local, manifestHint, r.Cipher)
+			if err != nil {
+				cancelSpec()
+				<-specCh
+				return nil, nil, err
+			}
+			if len(m.Pages) == 0 {
+				res := <-specCh
+				if res.err != nil {
+					return nil, nil, res.err
+				}
+				return m.Entries, res.locs, nil
+			}
+			cancelSpec()
+			<-specCh
+		}
+	} else {
+		if err := copyObj("snapshots/" + snapHash + ".json"); err != nil {
+			return nil, nil, err
+		}
+		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+			return nil, nil, err
+		}
+		m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(m.Pages) == 0 {
+			locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+			if lerr != nil {
+				return nil, nil, lerr
+			}
+			return m.Entries, locs, nil
+		}
 	}
 	if pf := store.AsGetPrefetcher(st); pf != nil {
 		keys := make([]string, 0, len(m.Pages)*3)

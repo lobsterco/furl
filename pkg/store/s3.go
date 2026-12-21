@@ -26,6 +26,9 @@ type S3 struct {
 	presign *s3.PresignClient
 	bucket  string
 	prefix  string
+	// knownConditional is true for provider-guaranteed conditional writes
+	// (AWS S3 default endpoint, Cloudflare R2) where clone can skip probing.
+	knownConditional bool
 }
 
 // NewS3 builds an S3 store from a URI of the form s3://bucket/optional/prefix.
@@ -69,7 +72,13 @@ func NewS3(ctx context.Context, uri string, endpoint string, pathStyle bool) (*S
 		}
 		o.UsePathStyle = pathStyle
 	})
-	return &S3{client: client, presign: s3.NewPresignClient(client), bucket: bucket, prefix: prefix}, nil
+	return &S3{
+		client:           client,
+		presign:          s3.NewPresignClient(client),
+		bucket:           bucket,
+		prefix:           prefix,
+		knownConditional: strings.TrimSpace(endpoint) == "",
+	}, nil
 }
 
 // NewR2 builds a Cloudflare R2 store from an r2://bucket/optional/prefix URI.
@@ -120,7 +129,13 @@ func NewR2(ctx context.Context, uri, endpoint string) (*S3, error) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
-	return &S3{client: client, presign: s3.NewPresignClient(client), bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
+	return &S3{
+		client:           client,
+		presign:          s3.NewPresignClient(client),
+		bucket:           u.Host,
+		prefix:           strings.Trim(u.Path, "/"),
+		knownConditional: true,
+	}, nil
 }
 
 // normalizeR2Endpoint trims whitespace/trailing slashes and strips a redundant
@@ -156,6 +171,10 @@ func r2LoadOptions() []func(*config.LoadOptions) error {
 	}
 	return opts
 }
+
+// SkipConditionalWriteProbe reports whether this endpoint is a provider whose
+// conditional-write semantics are guaranteed (AWS S3 default endpoint, R2).
+func (s *S3) SkipConditionalWriteProbe() bool { return s.knownConditional }
 
 func (s *S3) key(k string) string {
 	if s.prefix == "" {
@@ -584,24 +603,87 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 }
 
 // ProbeConditionalWrites verifies the endpoint implements If-None-Match and
-// If-Match. Callers should fail fast during init when it does not.
+// If-Match preconditions. The checks run as parallel waves across independent
+// probe keys to keep clone startup round trips low on high-latency remotes.
 func (s *S3) ProbeConditionalWrites(ctx context.Context) error {
-	probe := fmt.Sprintf(".furl-probe-%d", 1)
+	keys := []string{".furl-probe-1", ".furl-probe-2", ".furl-probe-3"}
 	body := []byte("probe")
-	tag, err := s.PutIfAbsent(ctx, probe, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("store: conditional write probe (if-none-match): %w", err)
+	type putRes struct {
+		tag string
+		err error
 	}
-	if _, err := s.PutIfAbsent(ctx, probe, bytes.NewReader(body)); !errors.Is(err, ErrAlreadyExists) {
-		return fmt.Errorf("store: endpoint does not honour If-None-Match (got %v)", err)
+	putCh := make(chan putRes, len(keys))
+	for _, key := range keys {
+		key := key
+		go func() {
+			tag, err := s.PutIfAbsent(ctx, key, bytes.NewReader(body))
+			putCh <- putRes{tag: tag, err: err}
+		}()
 	}
-	if _, err := s.CompareAndSwap(ctx, probe, "definitely-not-the-etag", bytes.NewReader(body)); !errors.Is(err, ErrPreconditionFailed) {
-		return fmt.Errorf("store: endpoint does not honour If-Match (got %v)", err)
+	tags := make([]string, len(keys))
+	var createErr error
+	for i := range keys {
+		r := <-putCh
+		tags[i] = r.tag
+		if r.err != nil && createErr == nil {
+			createErr = r.err
+		}
 	}
-	if _, err := s.CompareAndSwap(ctx, probe, tag, bytes.NewReader([]byte("probe2"))); err != nil {
-		return fmt.Errorf("store: conditional replace failed: %w", err)
+	cleanup := func() error {
+		delCh := make(chan error, len(keys))
+		for _, key := range keys {
+			key := key
+			go func() { delCh <- s.Delete(ctx, key) }()
+		}
+		var firstErr error
+		for range keys {
+			if err := <-delCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
 	}
-	if err := s.Delete(ctx, probe); err != nil {
+	if createErr != nil {
+		_ = cleanup()
+		return fmt.Errorf("store: conditional write probe (if-none-match): %w", createErr)
+	}
+
+	checkCh := make(chan error, 3)
+	go func() {
+		_, err := s.PutIfAbsent(ctx, keys[0], bytes.NewReader(body))
+		if errors.Is(err, ErrAlreadyExists) {
+			checkCh <- nil
+			return
+		}
+		checkCh <- fmt.Errorf("store: endpoint does not honour If-None-Match (got %v)", err)
+	}()
+	go func() {
+		_, err := s.CompareAndSwap(ctx, keys[1], "definitely-not-the-etag", bytes.NewReader(body))
+		if errors.Is(err, ErrPreconditionFailed) {
+			checkCh <- nil
+			return
+		}
+		checkCh <- fmt.Errorf("store: endpoint does not honour If-Match (got %v)", err)
+	}()
+	go func() {
+		_, err := s.CompareAndSwap(ctx, keys[2], tags[2], bytes.NewReader([]byte("probe2")))
+		if err != nil {
+			checkCh <- fmt.Errorf("store: conditional replace failed: %w", err)
+			return
+		}
+		checkCh <- nil
+	}()
+	var checkErr error
+	for i := 0; i < 3; i++ {
+		if err := <-checkCh; err != nil && checkErr == nil {
+			checkErr = err
+		}
+	}
+	if checkErr != nil {
+		_ = cleanup()
+		return checkErr
+	}
+	if err := cleanup(); err != nil {
 		return err
 	}
 	return nil
