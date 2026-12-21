@@ -498,18 +498,16 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash s
 	pageEntries := make([][]manifest.Entry, len(m.Pages))
 	pageLocs := make([]map[string]chunk.Location, len(m.Pages))
 
-	leafGroup, leafCtx := errgroup.WithContext(ctx)
-	leafGroup.SetLimit(16)
-	locsGroup, locsCtx := errgroup.WithContext(ctx)
-	locsGroup.SetLimit(16)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(32)
 	for i, page := range m.Pages {
 		i, page := i, page
-		leafGroup.Go(func() error {
+		g.Go(func() error {
 			key := "manifests/" + page.Hash + ".zst"
-			if rc, _, err := r.Local.Get(leafCtx, key); err == nil {
+			if rc, _, err := r.Local.Get(gctx, key); err == nil {
 				_ = rc.Close()
 			} else {
-				rc, _, err := st.Get(leafCtx, key)
+				rc, _, err := st.Get(gctx, key)
 				if err != nil {
 					return err
 				}
@@ -518,22 +516,22 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash s
 				if rerr != nil {
 					return rerr
 				}
-				if _, perr := r.Local.PutIfAbsent(leafCtx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+				if _, perr := r.Local.PutIfAbsent(gctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 					return perr
 				}
 			}
-			leaf, err := manifest.LoadSealed(leafCtx, r.Local, page.Hash, r.Cipher)
+			leaf, err := manifest.LoadSealed(gctx, r.Local, page.Hash, r.Cipher)
 			if err != nil {
 				return err
 			}
 			pageEntries[i] = leaf.Entries
 			return nil
 		})
-		locsGroup.Go(func() error {
-			locs, lerr := manifest.ReadLeafChunkLocsSealed(locsCtx, st, page.Hash, r.Cipher)
+		g.Go(func() error {
+			locs, lerr := manifest.ReadLeafChunkLocsSealed(gctx, st, page.Hash, r.Cipher)
 			if lerr != nil {
-				if locsCtx.Err() != nil {
-					return locsCtx.Err()
+				if gctx.Err() != nil {
+					return gctx.Err()
 				}
 				return nil
 			}
@@ -541,10 +539,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash s
 			return nil
 		})
 	}
-	if err := leafGroup.Wait(); err != nil {
-		return nil, nil, err
-	}
-	if err := locsGroup.Wait(); err != nil {
+	if err := g.Wait(); err != nil {
 		return nil, nil, err
 	}
 	total := 0

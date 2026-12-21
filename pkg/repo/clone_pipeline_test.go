@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/storetest"
 	"github.com/lobsterco/furl/pkg/view"
@@ -167,5 +168,87 @@ func TestClonePipelinedMaterializationFetchesSharedChunksOnce(t *testing.T) {
 		if !bytes.Equal(got, data) {
 			t.Fatalf("%s content mismatch: len=%d want=%d", rel, len(got), len(data))
 		}
+	}
+}
+
+func TestStreamingLargeFileWindowsCarryDuplicates(t *testing.T) {
+	ctx := context.Background()
+	p := storetest.AcquireOrLocal(t)
+	srcDir := t.TempDir()
+	src, err := Init(srcDir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	const blockSize = 1 << 20
+	block := deterministicNoise(4242, blockSize)
+	data := bytes.Repeat(block, 3)
+	writeFile(t, srcDir, "weights/big.bin", data)
+	snap, err := src.Commit(ctx, "big repeated", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneDir := t.TempDir()
+	cloned, rollback, err := initSkeleton(cloneDir, p.URI, p.Endpoint, p.PathStyle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rollback()
+		_ = cloned.Close()
+	}()
+	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry manifest.Entry
+	for _, e := range entries {
+		if e.Path == "weights/big.bin" {
+			entry = e
+			break
+		}
+	}
+	if len(entry.Chunks) < 4 {
+		t.Fatalf("expected multi-chunk fixture, got %d chunks", len(entry.Chunks))
+	}
+	source := cloned.Cfg.DefaultRemote
+	if source == "" {
+		t.Fatal("expected default remote in clone config")
+	}
+	plan, err := cloned.planChunkFetchWithSeed(ctx, []manifest.Entry{entry}, locs, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.totalItems == 0 {
+		t.Fatal("expected chunk fetch plan")
+	}
+	rangeStore := &rangeDedupStore{Store: cloned.Remote}
+	cloned.Remote = rangeStore
+	cloned.Content.remote = rangeStore
+	progress := &chunkFetchProgress{ctx: ctx, plan: plan, counted: map[string]struct{}{}}
+	abs := filepath.Join(cloneDir, "weights", "big.bin")
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := materializeTarget{entry: entry, abs: abs}
+	if err := cloned.materializeLargeTarget(ctx, target, plan, progress, 4, false, 256<<10); err != nil {
+		t.Fatal(err)
+	}
+	if rangeStore.repeat {
+		t.Fatal("streaming large-file windows refetched an identical pack range")
+	}
+	got, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("streamed file mismatch: got %d bytes want %d", len(got), len(data))
+	}
+	if gotItems := progress.doneItems.Load(); gotItems != plan.totalItems {
+		t.Fatalf("progress done items = %d, want %d", gotItems, plan.totalItems)
 	}
 }
