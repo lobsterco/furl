@@ -20,7 +20,8 @@
      - `pkg/manifest` (Prolly manifests, snapshots, refs, ancestry, ignore/entries)
      - `pkg/chunk` (pack/index framing, chunk range reads)
      - `pkg/diff` (semantic diff adapters and comparison semantics)
-   - Never re-implement snapshot JSON parsing, Prolly manifest traversal/merging, ancestry walks, or diff algorithms separately inside `furl-hub`. If Hub needs a new VCS capability, add or expose the clean primitive in `pkg/manifest`, `pkg/chunk`, or `pkg/diff` so both CLI and Hub stay 100% identical.
+     - `pkg/view` (versioned `.furl/views/*.view` parsing and matcher semantics)
+   - Never re-implement snapshot JSON parsing, Prolly manifest traversal/merging, ancestry walks, diff algorithms, or sparse-view rule evaluation separately inside `furl-hub`. If Hub needs a new VCS capability, add or expose the clean primitive in `pkg/manifest`, `pkg/chunk`, `pkg/diff`, or `pkg/view` so both CLI and Hub stay 100% identical.
 
 ---
 

@@ -141,3 +141,22 @@ func TestSpecExpandAndShrink(t *testing.T) {
 		t.Fatal("unfurling data/big.bin must not re-include data/other.bin")
 	}
 }
+func TestMatcherAlwaysIncludesViewDefinitionFiles(t *testing.T) {
+	root := t.TempDir()
+	writeView(t, root, "code", "src/**\n!.furl/views/**\n")
+	m, err := NewMatcher(root, ViewSpec{Views: []string{"code"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{".furl/views/code.view", ".furl/views/other.view"} {
+		if !m.Match(p) {
+			t.Fatalf("view definition %q should always be materialized", p)
+		}
+	}
+	if !m.Match("src/a.go") {
+		t.Fatal("src/a.go should match code view")
+	}
+	if m.Match("data/secret/x") {
+		t.Fatal("data/secret/x should be excluded by code view")
+	}
+}

@@ -336,10 +336,7 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	if err != nil {
 		return "", err
 	}
-	if err := r.hydrateViewDefs(ctx, entries); err != nil {
-		return "", err
-	}
-	spec = r.resolveCheckoutView(spec, r.Info.View)
+	spec = r.resolveCheckoutView(spec, r.Info.View, entries)
 
 	if here {
 		if err := r.setLocalRef(ctx, name, target); err != nil {
@@ -375,6 +372,9 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return "", err
 	}
+	if err := r.hydrateViewDefsAt(ctx, abs, entries, nil); err != nil {
+		return "", err
+	}
 
 	info := workspace.CheckoutInfo{
 		CheckoutID:   workspace.NewID("chk"),
@@ -394,7 +394,7 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 		_ = r.SetBranchParent(name, parentBranch)
 	}
 
-	matcher, err := matcherFor(r.RepoRoot, spec)
+	matcher, err := matcherFor(abs, spec)
 	if err != nil {
 		return "", err
 	}
@@ -671,13 +671,13 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 	if err != nil {
 		return "", err
 	}
-	if err := r.hydrateViewDefs(ctx, entries); err != nil {
-		return "", err
-	}
-	spec = r.resolveCheckoutView(spec, view.FullSpec())
+	spec = r.resolveCheckoutView(spec, view.FullSpec(), entries)
 
 	abs := filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(branch))
 	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", err
+	}
+	if err := r.hydrateViewDefsAt(ctx, abs, entries, nil); err != nil {
 		return "", err
 	}
 	info := workspace.CheckoutInfo{
@@ -690,7 +690,7 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 	if err := workspace.SaveCheckout(abs, info); err != nil {
 		return "", err
 	}
-	matcher, err := matcherFor(r.RepoRoot, spec)
+	matcher, err := matcherFor(abs, spec)
 	if err != nil {
 		return "", err
 	}

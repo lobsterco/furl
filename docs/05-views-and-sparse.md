@@ -8,7 +8,7 @@
 
 View files live inside the repository at `.furl/views/<name>.view` so they are versioned alongside code and data. (Exception to the `.furl/` ignore rule: **`.furl/views/**` and `.furl/diff.toml` ARE tracked in manifests**, while `.furl/state.db`, `.furl/cache/`, `.furl/local-store/`, `.furl/work/`, `.furl/repo.json`, and `.furl/checkout.json` are NEVER tracked.)
 
-> **v0 note:** views are resolved from the *shared repo root*, not from each forked checkout, so one definition serves every fork. A fork contains only `.furl/checkout.json`.
+> **Snapshot-tracked metadata:** view files are part of the snapshot manifest and are always synced into each checkout's own `.furl/views/` directory when cloning, forking, switching, pulling, or merging. Historical snapshots therefore evaluate the view definitions that existed at that commit, even when the active view does not explicitly include `.furl/views/**`. Legacy forked checkouts that predate per-checkout view hydration fall back to the shared repo root until their next checkout operation refreshes them.
 
 ### Grammar
 
@@ -20,6 +20,7 @@ Line-based UTF-8 text:
 - `<pattern>` includes matching paths.
 - **Last matching rule wins** (same precedence mental model as `.gitignore`).
 - A path matches the view iff the last matching rule is an **include** rule.
+- **View definitions are always materialized:** `.furl/views/**` files themselves are always in scope regardless of rules (and rules matching `.furl/views/**` are effectively ignored), so views never need to self-reference `.furl/views/**`.
 
 ### Glob Semantics
 
@@ -63,12 +64,13 @@ type ViewSpec struct {
 
 ### Precedence When Evaluating `Match(path)`
 
-1. If `Full == true` and `len(Exclude) == 0`, return `true`.
-2. Start with `included = Full`.
-3. Evaluate all rules from `Views` (in order, expanding `@include`).
-4. Evaluate all `Include` patterns (each sets `included = true`).
-5. Evaluate all `Exclude` patterns (each sets `included = false`).
-6. Special rule: if a path is explicitly passed to `furl unfurl <path>`, remove any exact matching entry from `Exclude` and append `<path>` to `Include` (and vice versa for `furl shed <path>`).
+1. If the path is `.furl/views` or under `.furl/views/`, return `true` (view definitions are always materialized; rules targeting them are ignored).
+2. If `Full == true` and `len(Exclude) == 0`, return `true`.
+3. Start with `included = Full`.
+4. Evaluate all rules from `Views` (in order, expanding `@include`).
+5. Evaluate all `Include` patterns (each sets `included = true`).
+6. Evaluate all `Exclude` patterns (each sets `included = false`).
+7. Special rule: if a path is explicitly passed to `furl unfurl <path>`, remove any exact matching entry from `Exclude` and append `<path>` to `Include` (and vice versa for `furl shed <path>`).
 
 ---
 
