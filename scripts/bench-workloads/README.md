@@ -38,6 +38,9 @@ network story.
   This is the line-rate/disk-rate ceiling for that remote.
 * Both tools run as real subprocesses; timings include process startup, remote
   access, and working-tree writes. Peak RSS comes from child `rusage`.
+* `-ops` reuses the existing clone destination to time `status`, one-file
+  `commit`, and incremental `push` for furl and Git; `-ops-cold` additionally
+  clears furl's stat cache before a second status measurement.
 
 ## Usage
 
@@ -55,6 +58,9 @@ mise exec -- go run ./scripts/bench-workloads \
 
 # full clone toggle and larger small-file tree
 mise exec -- go run ./scripts/bench-workloads -scenarios small-files -small-files 20000 -git-full
+
+# post-clone operations: warm status, cold furl status, one-file commit, push
+mise exec -- go run ./scripts/bench-workloads -scenarios million-files -million-files 100000 -ops -ops-cold
 ```
 
 Run `go run ./scripts/bench-workloads -h` for all size/count knobs. Local

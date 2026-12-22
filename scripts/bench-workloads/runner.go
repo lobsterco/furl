@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lobsterco/furl/internal/workspace"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/repo"
 )
@@ -145,6 +146,11 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 		res.Rows = append(res.Rows, r)
 		fmt.Printf("    %s: %s %.3fs (%.2f MiB/s, %.1f MiB, %d files)\n",
 			v.name, r.Status, r.Seconds, r.MiBPerSec, r.OutMiB, r.OutFiles)
+	}
+	if cfg.Ops {
+		if opsRows := runOpsSuite(ctx, cfg, furlBin, scDir, remoteURI, name, res.Rows); len(opsRows) > 0 {
+			res.Rows = append(res.Rows, opsRows...)
+		}
 	}
 	if cfg.CleanupRemote && cfg.Remote != "" {
 		n, err := cleanupRemote(ctx, srcDir)
@@ -691,4 +697,179 @@ func cleanupRemote(ctx context.Context, srcDir string) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+func opsAllowed(scenario string) bool {
+	switch scenario {
+	case "views", "view-huge", "large-fetch", "encrypted":
+		return false
+	}
+	return true
+}
+
+func findFirstEditableFile(root string) (string, error) {
+	var found string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == ".furl" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if found != "" || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr == nil {
+			found = rel
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if found == "" {
+		return "", fmt.Errorf("no editable file under %s", root)
+	}
+	return found, nil
+}
+
+func appendToFile(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString("\nbench edit\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func runOpsSuite(ctx context.Context, cfg config, furlBin, scDir, remoteURI, scenario string, existingRows []row) []row {
+	if !opsAllowed(scenario) {
+		return nil
+	}
+	bysVariant := map[string]row{}
+	for _, r := range existingRows {
+		bysVariant[r.Variant] = r
+	}
+	var out []row
+	appendRow := func(r row) { out = append(out, r) }
+	runStatus := func(tool, variant, dest string, statusArgs []string, bin string, env []string, setup func()) {
+		r := row{Scenario: scenario, Variant: variant, Tool: tool}
+		if setup != nil {
+			setup()
+		}
+		dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, env, bin, statusArgs...)
+		r.Seconds = dur.Seconds()
+		r.MaxRSSMiB = rss
+		if err != nil {
+			r.Status = errStatus(err, msg)
+		} else {
+			r.Status = "ok"
+		}
+		fillDestStats(&r, dest)
+		appendRow(r)
+	}
+	runMutate := func(tool, variant, dest string, cmds ...[]string) {
+		r := row{Scenario: scenario, Variant: variant, Tool: tool}
+		rel, err := findFirstEditableFile(dest)
+		if err != nil {
+			r.Status = "error: " + err.Error()
+			appendRow(r)
+			return
+		}
+		if err := appendToFile(filepath.Join(dest, rel)); err != nil {
+			r.Status = "error: " + err.Error()
+			appendRow(r)
+			return
+		}
+		var allOut string
+		var allErr error
+		total := time.Duration(0)
+		maxRSS := 0.0
+		for _, args := range cmds {
+			sub := make([]string, len(args))
+			copy(sub, args)
+			if tool == "git" {
+				// no substitutions needed
+			}
+			dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, cmdsEnv(tool), binFor(tool, furlBin, cfg.GitBin), sub...)
+			total += dur
+			if rss > maxRSS {
+				maxRSS = rss
+			}
+			allOut = msg
+			if err != nil {
+				allErr = err
+				break
+			}
+		}
+		r.Seconds = total.Seconds()
+		r.MaxRSSMiB = maxRSS
+		if allErr != nil {
+			r.Status = errStatus(allErr, allOut)
+		} else {
+			r.Status = "ok"
+		}
+		fillDestStats(&r, dest)
+		appendRow(r)
+	}
+	runPush := func(tool, variant, dest string, args []string, bin string, env []string) {
+		r := row{Scenario: scenario, Variant: variant, Tool: tool}
+		dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, env, bin, args...)
+		r.Seconds = dur.Seconds()
+		r.MaxRSSMiB = rss
+		if err != nil {
+			r.Status = errStatus(err, msg)
+		} else {
+			r.Status = "ok"
+		}
+		fillDestStats(&r, dest)
+		appendRow(r)
+	}
+	if !cfg.SkipFurl {
+		if fr, ok := bysVariant["furl"]; ok && fr.Status == "ok" {
+			dest := filepath.Join(scDir, "out", "furl")
+			runStatus("furl", "furl-status", dest, []string{"status"}, furlBin, furlEnv(), nil)
+			if cfg.OpsCold {
+				runStatus("furl", "furl-status-cold", dest, []string{"status"}, furlBin, furlEnv(), func() {
+					if db, derr := workspace.OpenState(dest); derr == nil {
+						_, _ = db.SQL().Exec(`DELETE FROM stat_cache`)
+						_ = db.Close()
+					}
+				})
+			}
+			runMutate("furl", "furl-commit", dest, []string{"commit", "bench edit"})
+			runPush("furl", "furl-push", dest, []string{"push"}, furlBin, furlEnv())
+		}
+	}
+	if !cfg.SkipGit {
+		if gr, ok := bysVariant["git-depth1"]; ok && gr.Status == "ok" {
+			dest := filepath.Join(scDir, "out", "git-depth1")
+			runStatus("git", "git-status", dest, []string{"status", "--porcelain"}, cfg.GitBin, gitEnv(), nil)
+			runMutate("git", "git-commit", dest, []string{"commit", "-aqm", "bench edit"})
+			runPush("git", "git-push", dest, []string{"push", "-q"}, cfg.GitBin, gitEnv())
+		}
+	}
+	return out
+}
+
+func cmdsEnv(tool string) []string {
+	if tool == "git" {
+		return gitEnv()
+	}
+	return furlEnv()
+}
+
+func binFor(tool, furlBin, gitBin string) string {
+	if tool == "git" {
+		return gitBin
+	}
+	return furlBin
 }
