@@ -37,53 +37,63 @@ import (
 )
 
 type config struct {
-	WorkDir         string
-	Keep            bool
-	JSONOut         string
-	FurlBin         string
-	GitBin          string
-	Remote          string
-	Endpoint        string
-	PathStyle       bool
-	Scenarios       []string
-	Quick           bool
-	SkipGit         bool
-	SkipFurl        bool
-	GitFull         bool
-	GitSparse       bool
-	DirectBlob      bool
-	CleanupRemote   bool
-	MaxTotalMB      int
-	Timeout         time.Duration
-	Seed            int64
-	SmallFiles      int
-	BigSingleMB     int
-	BigMultiN       int
-	BigMultiMB      int
-	MixedSmall      int
-	MixedMedN       int
-	MixedMedMB      int
-	MixedLargeMB    int
-	TagCount        int
-	TagBaseFiles    int
-	TagBaseMB       int
-	ViewSmall       int
-	ViewMedN        int
-	ViewMedMB       int
-	ViewBigN        int
-	ViewBigMB       int
-	ExtraViews      int
-	FragFiles       int
-	FragCommits     int
-	DupGroups       int
-	DupCopies       int
-	DupMB           int
-	MillionFiles    int
-	FetchSmallFiles int
-	FetchBigMB      int
+	WorkDir           string
+	Keep              bool
+	JSONOut           string
+	FurlBin           string
+	GitBin            string
+	Remote            string
+	Endpoint          string
+	PathStyle         bool
+	Scenarios         []string
+	Quick             bool
+	SkipGit           bool
+	SkipFurl          bool
+	GitFull           bool
+	GitSparse         bool
+	DirectBlob        bool
+	CleanupRemote     bool
+	MaxTotalMB        int
+	Timeout           time.Duration
+	Seed              int64
+	SmallFiles        int
+	BigSingleMB       int
+	BigMultiN         int
+	BigMultiMB        int
+	MixedSmall        int
+	MixedMedN         int
+	MixedMedMB        int
+	MixedLargeMB      int
+	TagCount          int
+	TagBaseFiles      int
+	TagBaseMB         int
+	ViewSmall         int
+	ViewMedN          int
+	ViewMedMB         int
+	ViewBigN          int
+	ViewBigMB         int
+	ExtraViews        int
+	FragFiles         int
+	FragCommits       int
+	DupGroups         int
+	DupCopies         int
+	DupMB             int
+	MillionFiles      int
+	FetchSmallFiles   int
+	FetchBigMB        int
+	ManyTags          int
+	ManyTagsBaseFiles int
+	ManyTagsBaseMB    int
+	ViewHugeFiles     int
+	ViewHugeBigMB     int
+	OverflowGroups    int
+	OverflowCopies    int
+	OverflowMB        int
+	EncryptSmallFiles int
+	EncryptBigMB      int
 }
 
-const allScenarios = "small-files,big-single,big-multi,mixed,tags,views,fragmented,duplicates,large-fetch,million-files"
+const allScenarios = "small-files,big-single,big-multi,mixed,tags,views,fragmented,duplicates,large-fetch,million-files,many-tags,view-huge,encrypted,duplicate-overflow"
 
 func parseFlags() (config, error) {
 	var cfg config
@@ -133,6 +143,16 @@ func parseFlags() (config, error) {
 	fs.IntVar(&cfg.MillionFiles, "million-files", 200000, "million-files scenario small file count (set 1000000 for true 1M)")
 	fs.IntVar(&cfg.FetchSmallFiles, "fetch-small-files", 1000, "large-fetch scenario small source file count")
 	fs.IntVar(&cfg.FetchBigMB, "fetch-big-mb", 256, "large-fetch scenario excluded big file MiB")
+	fs.IntVar(&cfg.ManyTags, "many-tags", 2000, "many-tags scenario tag count")
+	fs.IntVar(&cfg.ManyTagsBaseFiles, "many-tags-base-files", 200, "many-tags scenario base small file count")
+	fs.IntVar(&cfg.ManyTagsBaseMB, "many-tags-base-mb", 8, "many-tags scenario base binary file MiB")
+	fs.IntVar(&cfg.ViewHugeFiles, "view-huge-files", 50000, "view-huge scenario small source file count")
+	fs.IntVar(&cfg.ViewHugeBigMB, "view-huge-big-mb", 128, "view-huge scenario excluded weights file MiB")
+	fs.IntVar(&cfg.OverflowGroups, "overflow-groups", 2, "duplicate-overflow scenario distinct content groups")
+	fs.IntVar(&cfg.OverflowCopies, "overflow-copies", 2, "duplicate-overflow scenario copies per group")
+	fs.IntVar(&cfg.OverflowMB, "overflow-mb", 80, "duplicate-overflow scenario per-file MiB (unique bytes exceed 128 MiB carry cap at defaults)")
+	fs.IntVar(&cfg.EncryptSmallFiles, "encrypt-small-files", 500, "encrypted scenario small file count")
+	fs.IntVar(&cfg.EncryptBigMB, "encrypt-big-mb", 128, "encrypted scenario large file MiB")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return cfg, err
 	}
@@ -169,6 +189,10 @@ func parseFlags() (config, error) {
 		cfg.DupGroups, cfg.DupCopies, cfg.DupMB = 1, 2, 1
 		cfg.MillionFiles = 1000
 		cfg.FetchSmallFiles, cfg.FetchBigMB = 100, 16
+		cfg.ManyTags, cfg.ManyTagsBaseFiles, cfg.ManyTagsBaseMB = 50, 50, 2
+		cfg.ViewHugeFiles, cfg.ViewHugeBigMB = 1000, 16
+		cfg.OverflowGroups, cfg.OverflowCopies, cfg.OverflowMB = 1, 2, 4
+		cfg.EncryptSmallFiles, cfg.EncryptBigMB = 100, 16
 	}
 	if cfg.Seed == 0 {
 		cfg.Seed = 1
@@ -190,7 +214,7 @@ func parseScenarios(raw string) ([]string, error) {
 			return parseScenarios(raw)
 		}
 		switch name {
-		case "small-files", "big-single", "big-multi", "mixed", "tags", "views", "fragmented", "duplicates", "large-fetch", "million-files":
+		case "small-files", "big-single", "big-multi", "mixed", "tags", "views", "fragmented", "duplicates", "large-fetch", "million-files", "many-tags", "view-huge", "encrypted", "duplicate-overflow":
 		default:
 			return nil, fmt.Errorf("unknown scenario %q (choose from %s, all)", name, allScenarios)
 		}

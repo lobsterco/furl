@@ -8,10 +8,13 @@ import (
 )
 
 type fixtureInfo struct {
-	tags           int
-	directBlobRel  string
-	views          []viewMeta
-	historyCommits int
+	tags             int
+	directBlobRel    string
+	views            []viewMeta
+	historyCommits   int
+	encrypt          bool
+	encryptRecipient string
+	skipGit          bool
 }
 
 type viewMeta struct {
@@ -82,6 +85,43 @@ func buildFixture(cfg config, scenario, srcDir string) (fixtureInfo, error) {
 		}
 	case "million-files":
 		_, _, err = writeSmallTree(srcDir, "src", cfg.MillionFiles, cfg.Seed+60, 100)
+	case "many-tags":
+		info.tags = cfg.ManyTags
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.ManyTagsBaseFiles, cfg.Seed+70, 20); err == nil {
+			if cfg.ManyTagsBaseMB > 0 {
+				err = writeNoiseFile(filepath.Join(srcDir, "weights", "model.bin"), int64(cfg.ManyTagsBaseMB)<<20, cfg.Seed+71)
+			}
+		}
+	case "view-huge":
+		info.views = []viewMeta{
+			{name: "default", dirs: []string{"src"}, furlVariant: true, gitSparse: true},
+			{name: "weights", dirs: []string{"weights"}, furlVariant: true, gitSparse: true},
+		}
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.ViewHugeFiles, cfg.Seed+80, 20); err == nil {
+			if err = writeNoiseFile(filepath.Join(srcDir, "weights", "model.bin"), int64(cfg.ViewHugeBigMB)<<20, cfg.Seed+81); err == nil {
+				err = writeViewsMinimal(srcDir, []string{"src", "weights"})
+			}
+		}
+	case "encrypted":
+		info.encrypt = true
+		info.skipGit = true
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.EncryptSmallFiles, cfg.Seed+90, 20); err == nil {
+			if cfg.EncryptBigMB > 0 {
+				err = writeNoiseFile(filepath.Join(srcDir, "weights", "model.bin"), int64(cfg.EncryptBigMB)<<20, cfg.Seed+91)
+			}
+		}
+	case "duplicate-overflow":
+		for g := 0; g < cfg.OverflowGroups; g++ {
+			for c := 0; c < cfg.OverflowCopies; c++ {
+				rel := filepath.Join("data", fmt.Sprintf("group%02d", g), fmt.Sprintf("copy%02d.bin", c))
+				if err = writeNoiseFile(filepath.Join(srcDir, rel), int64(cfg.OverflowMB)<<20, cfg.Seed+100+int64(g)); err != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
 	case "views":
 		info.views = []viewMeta{
 			{name: "default", dirs: []string{"src", "data"}, furlVariant: true, gitSparse: true},
@@ -212,6 +252,23 @@ func fillNoise(buf []byte, state *uint64) {
 		buf[i] = byte(z)
 	}
 	*state = s
+}
+
+func writeViewsMinimal(root string, dirs []string) error {
+	viewsDir := filepath.Join(root, ".furl", "views")
+	if err := os.MkdirAll(viewsDir, 0o755); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		name := d
+		content := fmt.Sprintf("%s/**\n.furl/views/**\n", d)
+		if err := writeTextFile(filepath.Join(viewsDir, name+".view"), []byte(content)); err != nil {
+			return err
+		}
+	}
+	// default excludes everything except the first selected directory (unless
+	// the caller already wrote it).
+	return writeTextFile(filepath.Join(viewsDir, "default.view"), []byte("src/**\n.furl/views/**\n"))
 }
 
 func writeViews(root string, cfg config) error {

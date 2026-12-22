@@ -20,6 +20,10 @@ network story.
 | `duplicates` | groups of identical large files | cross-batch shared-chunk carry and dedup |
 | `large-fetch` | default view excludes one huge file; then `furl fetch` it | unmaterialized large-file fetch path |
 | `million-files` | huge count of tiny files (`-million-files 1000000` for true 1M) | metadata pages, per-file materialization, cache/stat scaling |
+| `many-tags` | base tree + thousands of tag refs (`-many-tags`) | large ref listings/fetches and local ref writes |
+| `view-huge` | huge small-file tree + excluded weights, default/weights views | sparse-view metadata overhead on very large trees |
+| `encrypted` | encrypted small tree + large binary | cipher/decryption and encrypted streaming overhead |
+| `duplicate-overflow` | shared unique large content above the carry cap | cross-batch carry overflow and fallback behavior |
 
 ## Fair comparisons
 

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/repo"
 )
 
@@ -80,6 +81,25 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 	if err != nil {
 		return scenarioResult{}, fmt.Errorf("build fixture: %w", err)
 	}
+	if info.encrypt {
+		keyPath := filepath.Join(scDir, "bench.age.txt")
+		pub, kerr := furlcrypto.GenerateAgeKeyFile(keyPath)
+		if kerr != nil {
+			return scenarioResult{}, fmt.Errorf("encrypted fixture key: %w", kerr)
+		}
+		info.encryptRecipient = pub
+		oldKey, hadKey := os.LookupEnv("FURL_KEY_FILE")
+		if err := os.Setenv("FURL_KEY_FILE", keyPath); err != nil {
+			return scenarioResult{}, err
+		}
+		defer func() {
+			if hadKey {
+				_ = os.Setenv("FURL_KEY_FILE", oldKey)
+			} else {
+				_ = os.Unsetenv("FURL_KEY_FILE")
+			}
+		}()
+	}
 	fixtureFiles, fixtureBytes := statsDir(srcDir, true)
 	res := scenarioResult{
 		Name:         name,
@@ -101,7 +121,7 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 	}
 
 	bareGit := filepath.Join(scDir, "git-remote.git")
-	if !cfg.SkipGit {
+	if !cfg.SkipGit && !info.skipGit {
 		dur, err := setupGit(ctx, cfg, srcDir, bareGit, info)
 		if err != nil {
 			return scenarioResult{}, fmt.Errorf("setup git: %w", err)
@@ -140,8 +160,8 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 	var out []variantSpec
 	if !cfg.SkipFurl {
-		switch scenario {
-		case "views":
+		switch {
+		case len(info.views) > 0:
 			out = append(out, variantSpec{name: "furl-default", tool: "furl"})
 			out = append(out, variantSpec{name: "furl-full", tool: "furl", furlArgs: []string{"--full"}})
 			for _, vm := range info.views {
@@ -149,19 +169,19 @@ func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 					out = append(out, variantSpec{name: "furl-view-" + vm.name, tool: "furl", furlArgs: []string{"--view", vm.name}})
 				}
 			}
-		case "large-fetch":
+		case scenario == "large-fetch":
 			out = append(out, variantSpec{name: "furl-default", tool: "furl"})
 			out = append(out, variantSpec{name: "furl-fetch", tool: "furl-fetch", furlFetchPath: "weights/model.bin"})
 		default:
 			out = append(out, variantSpec{name: "furl", tool: "furl"})
 		}
 	}
-	if !cfg.SkipGit {
+	if !cfg.SkipGit && !info.skipGit {
 		out = append(out, variantSpec{name: "git-depth1", tool: "git", gitKind: "depth1"})
 		if cfg.GitFull {
 			out = append(out, variantSpec{name: "git-full", tool: "git", gitKind: "full"})
 		}
-		if scenario == "views" && cfg.GitSparse {
+		if len(info.views) > 0 && cfg.GitSparse {
 			for _, vm := range info.views {
 				if vm.gitSparse {
 					out = append(out, variantSpec{
@@ -243,7 +263,21 @@ func setupGit(ctx context.Context, cfg config, srcDir, barePath string, info fix
 }
 
 func setupFurl(ctx context.Context, cfg config, srcDir, remoteURI string, info fixtureInfo) (time.Duration, time.Duration, error) {
-	r, err := repo.Init(srcDir, remoteURI, cfg.Endpoint, cfg.PathStyle)
+	var (
+		r   *repo.Repo
+		err error
+	)
+	if info.encrypt {
+		r, err = repo.InitWithOptions(srcDir, repo.InitOptions{
+			RemoteURI:  remoteURI,
+			Endpoint:   cfg.Endpoint,
+			PathStyle:  cfg.PathStyle,
+			Encrypt:    true,
+			Recipients: []string{info.encryptRecipient},
+		})
+	} else {
+		r, err = repo.Init(srcDir, remoteURI, cfg.Endpoint, cfg.PathStyle)
+	}
 	if err != nil {
 		return 0, 0, err
 	}
@@ -624,6 +658,14 @@ func estimateFixtureBytes(cfg config, scenario string) int64 {
 		return int64(cfg.FetchSmallFiles)*1000 + int64(cfg.FetchBigMB)*mb
 	case "million-files":
 		return int64(cfg.MillionFiles) * 1000
+	case "many-tags":
+		return int64(cfg.ManyTagsBaseFiles)*1000 + int64(cfg.ManyTagsBaseMB)*mb
+	case "view-huge":
+		return int64(cfg.ViewHugeFiles)*1000 + int64(cfg.ViewHugeBigMB)*mb
+	case "encrypted":
+		return int64(cfg.EncryptSmallFiles)*1000 + int64(cfg.EncryptBigMB)*mb
+	case "duplicate-overflow":
+		return int64(cfg.OverflowGroups) * int64(cfg.OverflowCopies) * int64(cfg.OverflowMB) * mb
 	}
 	return 0
 }
