@@ -8,8 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/internal/workspace"
@@ -22,8 +26,18 @@ import (
 
 // Clone initializes a repository from a remote and materializes a branch.
 func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpec, endpoint string, pathStyle bool, verifyConditional bool) (*Repo, error) {
-	if branch == "" {
-		branch = "main"
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	targetExisted := false
+	if entries, rerr := os.ReadDir(absDir); rerr == nil {
+		targetExisted = true
+		if len(entries) > 0 {
+			return nil, fmt.Errorf("repo: destination %q already exists and is not empty", absDir)
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return nil, rerr
 	}
 	r, rollback, err := initSkeleton(dir, remoteURI, endpoint, pathStyle)
 	if err != nil {
@@ -33,6 +47,18 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	defer func() {
 		if !succeeded {
 			rollback()
+			// Clone was allowed only into a nonexistent or empty directory; on
+			// failure clear anything it created so a retry is not blocked by a
+			// half-materialized destination.
+			if targetExisted {
+				if entries, rerr := os.ReadDir(absDir); rerr == nil {
+					for _, entry := range entries {
+						_ = os.RemoveAll(filepath.Join(absDir, entry.Name()))
+					}
+				}
+			} else {
+				_ = os.RemoveAll(absDir)
+			}
 		}
 	}()
 	if err := cloneFromRemote(ctx, r, branch, spec, verifyConditional); err != nil {
@@ -46,42 +72,124 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if r.Remote == nil {
 		return fmt.Errorf("repo: clone requires a remote")
 	}
-	if verifyConditional {
+	reportStage(ctx, "clone", "resolving repository metadata")
+	// The conditional-write probe is independent of metadata reads; run it
+	// concurrently and wait before materialization so its round trips overlap
+	// with snapshot/manifest/locs resolution instead of extending startup.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	probeDone := make(chan struct{})
+	var probeErr error
+	skipProbe := false
+	if skipper, ok := r.Remote.(store.ConditionalProbeSkipper); ok {
+		skipProbe = skipper.SkipConditionalWriteProbe()
+	}
+	if verifyConditional && !skipProbe {
 		if prober, ok := r.Remote.(store.ConditionalProber); ok {
-			if err := prober.ProbeConditionalWrites(ctx); err != nil {
-				return err
-			}
+			go func() {
+				defer close(probeDone)
+				probeErr = prober.ProbeConditionalWrites(probeCtx)
+			}()
+		} else {
+			close(probeDone)
 		}
+	} else {
+		close(probeDone)
+	}
+	defer func() {
+		cancelProbe()
+		<-probeDone
+	}()
+	waitProbe := func() error {
+		<-probeDone
+		return probeErr
 	}
 
 	// Copy config.json and keys/ from remote into local-store so encrypted
-	// repos unlock cleanly and remain openable offline.
-	if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
-		return fmt.Errorf("repo: fetch keys: %w", err)
+	// repos unlock cleanly and remain openable offline. The branch ref is
+	// independent of both, so resolve all three in one round-trip wave.
+	defaultBranch := strings.TrimSpace(branch) == ""
+	if defaultBranch {
+		branch = "main"
 	}
-	if rc, _, cerr := r.Remote.Get(ctx, "config.json"); cerr == nil {
+	var (
+		keysErr       error
+		cfgErr        error
+		cfgRequireSig bool
+		ref           *manifest.Ref
+		refErr        error
+	)
+	var metaWG sync.WaitGroup
+	metaWG.Add(3)
+	go func() {
+		defer metaWG.Done()
+		if _, err := copyPrefix(ctx, r.Remote, r.Local, "keys/"); err != nil {
+			keysErr = fmt.Errorf("repo: fetch keys: %w", err)
+		}
+	}()
+	go func() {
+		defer metaWG.Done()
+		rc, _, cerr := r.Remote.Get(ctx, "config.json")
+		if cerr != nil {
+			if !errors.Is(cerr, store.ErrNotFound) {
+				cfgErr = cerr
+			}
+			return
+		}
 		cfgBytes, readErr := io.ReadAll(rc)
 		_ = rc.Close()
 		if readErr != nil {
-			return readErr
+			cfgErr = readErr
+			return
 		}
 		if _, putErr := r.Local.PutIfAbsent(ctx, "config.json", bytes.NewReader(cfgBytes)); putErr != nil && !errors.Is(putErr, store.ErrAlreadyExists) {
-			return putErr
+			cfgErr = putErr
+			return
 		}
 		var remoteCfg struct {
 			RequireSigned bool `json:"require_signed"`
 		}
 		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
-			return fmt.Errorf("repo: decode config.json: %w", err)
+			cfgErr = fmt.Errorf("repo: decode config.json: %w", err)
+			return
 		}
-		if remoteCfg.RequireSigned {
-			r.Cfg.RequireSigned = true
-			if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
-				return err
+		cfgRequireSig = remoteCfg.RequireSigned
+	}()
+	go func() {
+		defer metaWG.Done()
+		ref, _, refErr = manifest.ReadRef(ctx, r.Remote, branch)
+	}()
+	metaWG.Wait()
+	if keysErr != nil {
+		return keysErr
+	}
+	if cfgErr != nil {
+		return cfgErr
+	}
+	if cfgRequireSig {
+		r.Cfg.RequireSigned = true
+		if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
+			return err
+		}
+	}
+	if refErr != nil {
+		if errors.Is(refErr, store.ErrNotFound) {
+			if names, lerr := manifest.ListBranchNames(ctx, r.Remote); lerr == nil && len(names) > 0 {
+				if defaultBranch && len(names) == 1 {
+					branch = names[0]
+					ref, _, refErr = manifest.ReadRef(ctx, r.Remote, branch)
+				} else {
+					return fmt.Errorf("repo: remote has no branch %q (available: %s)", branch, strings.Join(names, ", "))
+				}
 			}
+			if refErr != nil {
+				if errors.Is(refErr, store.ErrNotFound) {
+					return fmt.Errorf("repo: remote has no branch %q", branch)
+				}
+				return refErr
+			}
+		} else {
+			return refErr
 		}
-	} else if !errors.Is(cerr, store.ErrNotFound) {
-		return cerr
 	}
 	cipher, err := loadRepoCipher(ctx, r.Content, "")
 	if err != nil {
@@ -89,51 +197,47 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	r.Cipher = cipher
 
-	ref, _, err := manifest.ReadRef(ctx, r.Remote, branch)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("repo: remote has no branch %q", branch)
-		}
-		return err
+	// Tag refs are independent of the snapshot/manifest reads and of the
+	// working-tree checkout; start syncing them now so their round trips
+	// overlap metadata resolution and the conditional-write probe.
+	tagsCtx, cancelTags := context.WithCancel(ctx)
+	tagsDone := make(chan struct{})
+	var tagsErr error
+	// Tag refs are copied from the remote and are not the source of truth for
+	// an in-progress clone; skip per-tag fsync for bulk copies (atomic temp
+	// rename visibility is preserved, and mutable branch refs still fsync).
+	tagsDst := r.Local
+	if lf, ok := tagsDst.(*store.LocalFS); ok {
+		tagsDst = lf.WithoutSync()
 	}
-	if err := r.cacheSnapshotAndManifest(ctx, r.Remote, ref.Snapshot); err != nil {
-		return err
+	go func() {
+		defer close(tagsDone)
+		tagsErr = syncMissingTags(tagsCtx, r.Remote, tagsDst)
+	}()
+	defer func() {
+		cancelTags()
+		<-tagsDone
+	}()
+	waitTags := func() error {
+		<-tagsDone
+		return tagsErr
 	}
 
-	m, manifestHash, err := r.manifestAndHash(ctx, ref.Snapshot)
-	if err != nil {
-		return err
-	}
+	reportStage(ctx, "clone", "loading snapshot manifest")
 	// Prefer leaf chunk-location sidecars (a handful of small objects) over
 	// listing/downloading every historical indexes/* object just to locate the
 	// current snapshot's chunks. Missing locations still fall back to
 	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
-	entries, locs, err := manifest.EntriesAndChunkLocsSealed(ctx, r.Content, m, manifestHash, r.Cipher)
+	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot, ref.Manifest)
 	if err != nil {
 		return err
-	}
-	if len(locs) > 0 {
-		source := r.Cfg.DefaultRemote
-		if source == "" {
-			source = workspace.DefaultRemoteName
-		}
-		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
-		for h, loc := range locs {
-			rows = append(rows, workspace.ChunkLocationRow{
-				Hash:     h,
-				Location: loc,
-				Source:   source,
-			})
-		}
-		if err := r.DB.PutChunkLocations(rows); err != nil {
-			return fmt.Errorf("repo: cache clone chunk locations: %w", err)
-		}
 	}
 	if err := r.hydrateViewDefsAt(ctx, r.Dir, entries, nil); err != nil {
 		return err
 	}
 	spec = r.resolveCheckoutView(spec, view.FullSpec(), entries)
 
+	reportStage(ctx, "clone", "preparing checkout")
 	r.Info.Branch = branch
 	r.Info.Head = ref.Snapshot
 	r.Info.View = spec
@@ -146,19 +250,54 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return err
 	}
-	if err := syncMissingTags(ctx, r.Remote, r.Local); err != nil {
-		return fmt.Errorf("repo: fetch tags: %w", err)
+	if err := waitProbe(); err != nil {
+		return err
+	}
+
+	source := r.Cfg.DefaultRemote
+	if source == "" {
+		source = workspace.DefaultRemoteName
+	}
+	// Chunk locations are not needed before bytes can start flowing: the
+	// materializer uses the in-memory map directly and the pack_index rows are
+	// inserted asynchronously while files/chunks transfer.
+	var bgWG sync.WaitGroup
+	var locErr error
+	if len(locs) > 0 {
+		rows := make([]workspace.ChunkLocationRow, 0, len(locs))
+		for h, loc := range locs {
+			rows = append(rows, workspace.ChunkLocationRow{
+				Hash:     h,
+				Location: loc,
+				Source:   source,
+			})
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			locErr = r.DB.PutChunkLocations(rows)
+		}()
 	}
 
 	matcher, err := matcherFor(r.Dir, spec)
 	if err != nil {
+		bgWG.Wait()
 		return err
 	}
 	// Full clone materializes a working copy of every file; avoid duplicating
 	// thousands of chunks into the optional .furl/cache inode tree during the
 	// initial checkout. Later fetch/restore/cat operations cache as needed.
-	if err := r.writeEntriesOpts(ctx, r.Dir, matcher, entries, "", false, true); err != nil {
-		return err
+	matErr := r.writeEntriesWithSeed(ctx, r.Dir, matcher, entries, "", false, true, locs, source)
+	bgWG.Wait()
+	tagsErr = waitTags()
+	if matErr != nil {
+		return matErr
+	}
+	if locErr != nil {
+		return fmt.Errorf("repo: cache clone chunk locations: %w", locErr)
+	}
+	if tagsErr != nil {
+		return fmt.Errorf("repo: fetch tags: %w", tagsErr)
 	}
 	return nil
 }
@@ -177,6 +316,9 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	if r.Info.Branch == "" {
 		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
 	}
+	if err := r.ensureNoPendingMerge("push"); err != nil {
+		return err
+	}
 	return r.pushBranchTo(ctx, r.Info.Branch, remoteName)
 }
 
@@ -186,6 +328,9 @@ func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) erro
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
 		return fmt.Errorf("repo: branch name is required")
+	}
+	if err := r.ensureBranchNotMerging(branch, "push"); err != nil {
+		return err
 	}
 	return r.pushBranchTo(ctx, branch, remoteName)
 }
@@ -653,11 +798,17 @@ func (r *Repo) Pull(ctx context.Context) (string, error) {
 // PullFrom fast-forwards the checkout onto the named remote's branch ("" means
 // the default remote).
 func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) {
+	branch := r.Info.Branch
+	if branch == "" {
+		return "", fmt.Errorf("repo: cannot pull a detached checkout; switch to a branch first")
+	}
+	if err := r.ensureNoPendingMerge("pull"); err != nil {
+		return "", err
+	}
 	src, srcName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
 		return "", err
 	}
-	branch := r.Info.Branch
 	ref, _, err := manifest.ReadRef(ctx, src, branch)
 	if err != nil {
 		return "", err
@@ -690,10 +841,77 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		}
 		return "", fmt.Errorf("repo: local branch and remote %q have diverged; run `furl merge %s` to reconcile", branch, mergeTarget)
 	}
-	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
-		return "", err
+	// Refuse to overwrite uncommitted edits that conflict with incoming files
+	// (matching git's fast-forward safety), while allowing unrelated dirty files.
+	st, serr := r.Status(ctx)
+	if serr != nil {
+		return "", serr
+	}
+	if len(st.Changes) > 0 {
+		oldManifest, oldHash, merr := r.manifestAndHash(ctx, r.Info.Head)
+		if merr != nil {
+			return "", merr
+		}
+		newManifest, newHash, merr := r.manifestAndHash(ctx, ref.Snapshot)
+		if merr != nil {
+			return "", merr
+		}
+		remoteChanges, derr := manifest.DiffManifestsSealed(ctx, r.Content, oldManifest, newManifest, oldHash, newHash, r.Cipher)
+		if derr != nil {
+			return "", derr
+		}
+		localDirty := make(map[string]struct{}, len(st.Changes))
+		localPaths := make([]string, 0, len(st.Changes))
+		for _, c := range st.Changes {
+			localDirty[c.Path] = struct{}{}
+			localPaths = append(localPaths, c.Path)
+		}
+		sort.Strings(localPaths)
+		conflicts := map[string]string{}
+		for _, c := range remoteChanges {
+			if _, dirty := localDirty[c.Path]; dirty {
+				conflicts[c.Path] = c.Path
+				continue
+			}
+			// Local file at an ancestor path (e.g. local "foo" collides with incoming "foo/bar").
+			for p := c.Path; ; {
+				i := strings.LastIndexByte(p, '/')
+				if i < 0 {
+					break
+				}
+				p = p[:i]
+				if _, dirty := localDirty[p]; dirty {
+					conflicts[c.Path] = p
+					break
+				}
+			}
+			// Local path below an incoming file/directory path.
+			prefix := c.Path + "/"
+			if i := sort.SearchStrings(localPaths, prefix); i < len(localPaths) && strings.HasPrefix(localPaths[i], prefix) {
+				conflicts[c.Path] = localPaths[i]
+			}
+		}
+		if len(conflicts) > 0 {
+			keys := make([]string, 0, len(conflicts))
+			for k := range conflicts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				if conflicts[k] == k {
+					parts = append(parts, k)
+				} else {
+					parts = append(parts, fmt.Sprintf("%s (local %s)", k, conflicts[k]))
+				}
+			}
+			return "", fmt.Errorf("repo: uncommitted changes would be overwritten by pull: %s (commit or discard them first)", strings.Join(parts, ", "))
+		}
 	}
 	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
+		return "", err
+	}
+	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return "", err
 	}
 	if err := syncMissingTags(ctx, src, r.Local); err != nil {

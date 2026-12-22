@@ -9,9 +9,11 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
+	"github.com/lobsterco/furl/pkg/chunk"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
@@ -29,6 +31,17 @@ type RemoteInfo struct {
 func resolveRemoteConfig(rc workspace.RemoteConfig) workspace.RemoteConfig {
 	rc.URI = strings.Trim(rc.URI, " \t\r\n\v\f")
 	rc.Endpoint = strings.Trim(rc.Endpoint, " \t\r\n\v\f")
+	if strings.HasPrefix(rc.URI, "s3://") {
+		if rc.Endpoint == "" {
+			rc.Endpoint = strings.Trim(os.Getenv("FURL_S3_ENDPOINT"), " \t\r\n\v\f")
+		}
+		if !rc.PathStyle && os.Getenv("FURL_S3_PATH_STYLE") == "1" {
+			rc.PathStyle = true
+		}
+	}
+	if strings.HasPrefix(rc.URI, "gs://") && rc.Endpoint == "" {
+		rc.Endpoint = strings.Trim(os.Getenv("FURL_GCS_ENDPOINT"), " \t\r\n\v\f")
+	}
 	if strings.HasPrefix(rc.URI, "r2://") && rc.Endpoint == "" {
 		if ep := strings.Trim(os.Getenv("R2_ENDPOINT"), " \t\r\n\v\f"); ep != "" {
 			rc.Endpoint = ep
@@ -45,6 +58,7 @@ func resolveRemoteConfig(rc workspace.RemoteConfig) workspace.RemoteConfig {
 // Boundary contract (docs/07-hub-and-store-boundary.md): Hub remotes plug in
 // here as a standard store.Store so pkg/repo stays blind to Hub HTTP.
 func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Store, error) {
+	rc = resolveRemoteConfig(rc)
 	uri := strings.Trim(rc.URI, " \t\r\n\v\f")
 	if uri == "" {
 		return nil, nil
@@ -427,12 +441,17 @@ func (r *Repo) syncIndexesFromRemote(ctx context.Context, st store.Store, remote
 	return r.syncIndexesFrom(ctx, st, source)
 }
 
-// cacheSnapshotAndManifest copies one snapshot JSON and its manifest root+leaf
-// pages from st into r.Local so cloned/pulled checkouts remain commit- and
-// status-capable even when the remote is temporarily offline.
-func (r *Repo) cacheSnapshotAndManifest(ctx context.Context, st store.Store, snapHash string) error {
+// loadCloneMetadata imports the snapshot JSON and manifest root+leaf pages
+// into r.Local so cloned checkouts remain commit- and status-capable offline,
+// and returns the flattened entries plus leaf chunk-location sidecars.
+//
+// Modern refs cache the snapshot's manifest hash (ref.Manifest), letting us
+// fetch snapshot, root manifest, and (for inline manifests) the locs sidecar in
+// one parallel wave. Multi-page manifests fetch leaves and locs concurrently
+// after a single batched presign.
+func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, manifestHint string) ([]manifest.Entry, map[string]chunk.Location, error) {
 	if st == nil || snapHash == "" {
-		return nil
+		return nil, nil, nil
 	}
 	copyObj := func(key string) error {
 		if rc, _, err := r.Local.Get(ctx, key); err == nil {
@@ -453,55 +472,199 @@ func (r *Repo) cacheSnapshotAndManifest(ctx context.Context, st store.Store, sna
 		}
 		return nil
 	}
-	if err := copyObj("snapshots/" + snapHash + ".json"); err != nil {
-		return err
-	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
-	if err != nil {
-		return err
-	}
-	if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
-		return err
-	}
-	m, err := manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
-	if err != nil {
-		return err
-	}
-	if len(m.Pages) == 0 {
-		return nil
-	}
-	if pf := store.AsGetPrefetcher(st); pf != nil && len(m.Pages) > 1 {
-		keys := make([]string, len(m.Pages))
-		for i, page := range m.Pages {
-			keys[i] = "manifests/" + page.Hash + ".zst"
-		}
-		_ = pf.PrefetchGetURLs(ctx, keys)
-	}
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(16)
-	for _, page := range m.Pages {
-		page := page
-		g.Go(func() error {
-			if rc, _, err := r.Local.Get(gctx, "manifests/"+page.Hash+".zst"); err == nil {
-				_ = rc.Close()
-				return nil
+	readLocsBestEffort := func(ctx context.Context, hash string) (map[string]chunk.Location, error) {
+		locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, st, hash, r.Cipher)
+		if lerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			rc, _, err := st.Get(gctx, "manifests/"+page.Hash+".zst")
+			return nil, nil
+		}
+		return locs, nil
+	}
+	var (
+		snap *manifest.Snapshot
+		m    *manifest.Manifest
+		err  error
+	)
+	if manifestHint != "" {
+		specCtx, cancelSpec := context.WithCancel(ctx)
+		defer cancelSpec()
+		type locResult struct {
+			locs map[string]chunk.Location
+			err  error
+		}
+		specCh := make(chan locResult, 1)
+		go func() {
+			locs, lerr := readLocsBestEffort(specCtx, manifestHint)
+			specCh <- locResult{locs: locs, err: lerr}
+		}()
+		var snapCopyErr, rootCopyErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			snapCopyErr = copyObj("snapshots/" + snapHash + ".json")
+		}()
+		go func() {
+			defer wg.Done()
+			rootCopyErr = copyObj("manifests/" + manifestHint + ".zst")
+		}()
+		wg.Wait()
+		if snapCopyErr != nil {
+			cancelSpec()
+			<-specCh
+			return nil, nil, snapCopyErr
+		}
+		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		if err != nil {
+			cancelSpec()
+			<-specCh
+			return nil, nil, err
+		}
+		if rootCopyErr != nil || snap.Manifest != manifestHint {
+			cancelSpec()
+			<-specCh
+			if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+				return nil, nil, err
+			}
+			m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(m.Pages) == 0 {
+				locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+				if lerr != nil {
+					return nil, nil, lerr
+				}
+				return m.Entries, locs, nil
+			}
+		} else {
+			m, err = manifest.LoadSealed(ctx, r.Local, manifestHint, r.Cipher)
+			if err != nil {
+				cancelSpec()
+				<-specCh
+				return nil, nil, err
+			}
+			if len(m.Pages) == 0 {
+				res := <-specCh
+				if res.err != nil {
+					return nil, nil, res.err
+				}
+				return m.Entries, res.locs, nil
+			}
+			cancelSpec()
+			<-specCh
+		}
+	} else {
+		if err := copyObj("snapshots/" + snapHash + ".json"); err != nil {
+			return nil, nil, err
+		}
+		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+			return nil, nil, err
+		}
+		m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(m.Pages) == 0 {
+			locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+			if lerr != nil {
+				return nil, nil, lerr
+			}
+			return m.Entries, locs, nil
+		}
+	}
+	if pf := store.AsGetPrefetcher(st); pf != nil {
+		keys := make([]string, 0, len(m.Pages)*3)
+		for _, page := range m.Pages {
+			keys = append(keys,
+				"manifests/"+page.Hash+".zst",
+				manifest.ChunkLocsKey(page.Hash),
+				manifest.LeafAcceleratorKey(page.Hash),
+			)
+		}
+		if len(keys) > 0 {
+			_ = pf.PrefetchGetURLs(ctx, keys)
+		}
+	}
+	pageEntries := make([][]manifest.Entry, len(m.Pages))
+	pageLocs := make([]map[string]chunk.Location, len(m.Pages))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(32)
+	for i, page := range m.Pages {
+		i, page := i, page
+		g.Go(func() error {
+			key := "manifests/" + page.Hash + ".zst"
+			if rc, _, err := r.Local.Get(gctx, key); err == nil {
+				_ = rc.Close()
+			} else {
+				rc, _, err := st.Get(gctx, key)
+				if err != nil {
+					return err
+				}
+				data, rerr := io.ReadAll(rc)
+				_ = rc.Close()
+				if rerr != nil {
+					return rerr
+				}
+				if _, perr := r.Local.PutIfAbsent(gctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+					return perr
+				}
+			}
+			leaf, err := manifest.LoadSealed(gctx, r.Local, page.Hash, r.Cipher)
 			if err != nil {
 				return err
 			}
-			data, rerr := io.ReadAll(rc)
-			_ = rc.Close()
-			if rerr != nil {
-				return rerr
+			pageEntries[i] = leaf.Entries
+			return nil
+		})
+		g.Go(func() error {
+			locs, lerr := manifest.ReadLeafChunkLocsSealed(gctx, st, page.Hash, r.Cipher)
+			if lerr != nil {
+				if gctx.Err() != nil {
+					return gctx.Err()
+				}
+				return nil
 			}
-			if _, perr := r.Local.PutIfAbsent(gctx, "manifests/"+page.Hash+".zst", bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
-				return perr
-			}
+			pageLocs[i] = locs
 			return nil
 		})
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return nil, nil, err
+	}
+	total := 0
+	for _, pe := range pageEntries {
+		total += len(pe)
+	}
+	var entries []manifest.Entry
+	if total > 0 {
+		entries = make([]manifest.Entry, 0, total)
+		for _, pe := range pageEntries {
+			entries = append(entries, pe...)
+		}
+	}
+	var locs map[string]chunk.Location
+	for _, pl := range pageLocs {
+		if len(pl) == 0 {
+			continue
+		}
+		if locs == nil {
+			locs = make(map[string]chunk.Location, len(pl))
+		}
+		for h, loc := range pl {
+			if _, exists := locs[h]; !exists {
+				locs[h] = loc
+			}
+		}
+	}
+	return entries, locs, nil
 }
 
 // cacheRemoteMetadata copies a snapshot's parent chain (stopping at snapshots

@@ -223,8 +223,8 @@ func TestRestoreHeadAndFromRef(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "src/train.py")); string(got) != "lr = 3e-4\n" {
 		t.Fatalf("cherry-picked src/train.py = %q, want lr = 3e-4", got)
 	}
-	if len(r.Info.Merging) != 0 {
-		t.Fatalf("restore --from must not record merge links, got %+v", r.Info.Merging)
+	if len(r.Info.Merging) != 0 || r.Info.PendingMerge != nil {
+		t.Fatalf("restore --from must not record merge state, got merging=%+v pending=%+v", r.Info.Merging, r.Info.PendingMerge)
 	}
 }
 

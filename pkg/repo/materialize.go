@@ -71,7 +71,25 @@ const (
 	materializeBatchBytes    = 64 << 20
 	smallRangeThreshold      = 256 << 10
 	maxSmallRangeConcurrency = 128
+	// Compressed chunks are small and sparsely referenced inside historical
+	// packs; a 64 KiB coalescing gap downloads ~2x the bytes this checkout
+	// actually needs. 16 KiB keeps writes efficient without multiplying range
+	// requests excessively on large multi-pack clones.
+	materializeCoalesceGap     = 16 << 10
+	materializeCoalesceMaxRead = 4 << 20
+	// Large single files use larger streaming windows so one batch spans
+	// multiple range-concurrency waves instead of one wave with a tail barrier.
+	materializeLargeWindowBytes = 128 << 20
+	// maxCarryBytes bounds cross-batch shared-chunk retention. Chunks beyond
+	// this budget are simply fetched again through the per-chunk fallback.
+	maxCarryBytes = maxPrefetchBytes
 )
+
+type materializeTarget struct {
+	entry      manifest.Entry
+	abs        string
+	reflinkSrc string
+}
 
 type chunkFetchPlan struct {
 	locs       map[string]chunk.Location
@@ -117,6 +135,14 @@ func (p *chunkFetchProgress) markDone(hashes []string) {
 // planChunkFetch resolves locations for every uncached chunk referenced by
 // entries, syncing remote indexes once if any locations are still unknown.
 func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*chunkFetchPlan, error) {
+	return r.planChunkFetchWithSeed(ctx, entries, nil, "")
+}
+
+// planChunkFetchWithSeed resolves prefetched chunk locations from seed first
+// (clone passes its in-memory leaf locs so materialization never waits on the
+// pack_index SQLite populate), then falls back to the local index/cache as
+// before for any remaining hashes.
+func (r *Repo) planChunkFetchWithSeed(ctx context.Context, entries []manifest.Entry, seed map[string]chunk.Location, seedSource string) (*chunkFetchPlan, error) {
 	plan := &chunkFetchPlan{
 		locs:    map[string]chunk.Location{},
 		sources: map[string]string{},
@@ -132,6 +158,15 @@ func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*c
 				continue
 			}
 			seenHashes[h] = struct{}{}
+			if seed != nil {
+				if loc, ok := seed[h]; ok {
+					plan.locs[h] = loc
+					plan.sources[h] = seedSource
+					plan.totalItems++
+					plan.totalBytes += loc.RawLen
+					continue
+				}
+			}
 			if _, ok := r.getVerifiedCachedChunk(h); ok {
 				continue
 			}
@@ -222,7 +257,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 	var ranges []sourcedRange
 	for src, srcLocs := range bySource {
 		st := r.storeForSource(ctx, src)
-		coalesced := chunk.Coalesce(srcLocs)
+		coalesced := chunk.CoalesceTuned(srcLocs, materializeCoalesceGap, materializeCoalesceMaxRead)
 		if src != "local" {
 			if pf := store.AsGetPrefetcher(st); pf != nil && len(coalesced) > 0 {
 				seenPacks := make(map[string]struct{}, len(coalesced))
@@ -342,6 +377,13 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 }
 
 func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool) error {
+	return r.writeEntriesWithSeed(ctx, dir, matcher, entries, srcDir, cachePrefetched, recordStats, nil, "")
+}
+
+// writeEntriesWithSeed is writeEntriesOpts with an optional pre-resolved chunk
+// location map (clone uses the leaf locs read during metadata resolution so
+// materialization can begin before pack_index is flushed to SQLite).
+func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool, seedLocs map[string]chunk.Location, seededSource string) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
 		srcStats, _ = r.DB.LoadStats(r.checkoutID())
@@ -364,11 +406,6 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 		return false
 	}
 
-	type materializeTarget struct {
-		entry      manifest.Entry
-		abs        string
-		reflinkSrc string
-	}
 	var toFetch []manifest.Entry
 	var targets []materializeTarget
 	for _, e := range entries {
@@ -397,7 +434,7 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 	var progress *chunkFetchProgress
 	if len(toFetch) > 1 || (len(toFetch) == 1 && len(toFetch[0].Chunks) > 1) {
 		var err error
-		plan, err = r.planChunkFetch(ctx, toFetch)
+		plan, err = r.planChunkFetchWithSeed(ctx, toFetch, seedLocs, seededSource)
 		if err != nil {
 			return err
 		}
@@ -410,6 +447,35 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 				TotalBytes: plan.totalBytes,
 			})
 		}
+	}
+
+	// Group targets by pack locality before batching. Path order scatters
+	// chunks from the same pack across every batch, turning a few dozen pack
+	// reads into thousands of tiny range requests; pack order keeps nearby
+	// chunks together and avoids fetching shared chunks in multiple batches.
+	if plan != nil && len(plan.locs) > 0 && len(targets) > 1 {
+		firstLoc := func(e manifest.Entry) (string, int64, bool) {
+			for _, h := range e.Chunks {
+				if loc, ok := plan.locs[h]; ok {
+					return loc.PackHash, loc.Offset, true
+				}
+			}
+			return "", 0, false
+		}
+		sort.SliceStable(targets, func(i, j int) bool {
+			pi, oi, oki := firstLoc(targets[i].entry)
+			pj, oj, okj := firstLoc(targets[j].entry)
+			if oki != okj {
+				return oki
+			}
+			if oki && pi != pj {
+				return pi < pj
+			}
+			if oki && oi != oj {
+				return oi < oj
+			}
+			return targets[i].entry.Path < targets[j].entry.Path
+		})
 	}
 
 	// Prepare unique parent directories once instead of issuing per-file
@@ -478,13 +544,39 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 		statsMu.Unlock()
 	}
 
-	// Materialize in bounded-memory batches so a huge checkout does not hit a
-	// single prefetch cap that pushes the tail into uncoalesced per-chunk reads.
-	for start := 0; start < len(targets); {
+	// A single file larger than a batch is streamed in chunk windows so it
+	// still gets pipelined coalesced range reads instead of falling off the
+	// maxPrefetchBytes cap into serial per-chunk fetches.
+	var normalTargets, largeTargets []materializeTarget
+	for _, target := range targets {
+		if plan != nil && len(plan.locs) > 0 && target.reflinkSrc == "" && !target.entry.IsSymlink() &&
+			target.entry.Size > maxPrefetchBytes && len(target.entry.Chunks) > 1 {
+			largeTargets = append(largeTargets, target)
+		} else {
+			normalTargets = append(normalTargets, target)
+		}
+	}
+
+	type materializeBatch struct {
+		targets     []materializeTarget
+		fetchHashes []string
+	}
+	var (
+		planLocs   map[string]chunk.Location
+		firstBatch = map[string]int{}
+		lastBatch  = map[string]int{}
+	)
+	if plan != nil {
+		planLocs = plan.locs
+	} else {
+		planLocs = map[string]chunk.Location{}
+	}
+	var batches []materializeBatch
+	for start := 0; start < len(normalTargets); {
 		end := start
 		var batchBytes int64
-		for end < len(targets) {
-			sz := targets[end].entry.Size
+		for end < len(normalTargets) {
+			sz := normalTargets[end].entry.Size
 			if sz < 0 {
 				sz = 0
 			}
@@ -494,55 +586,110 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 			batchBytes += sz
 			end++
 		}
-		batch := targets[start:end]
-		start = end
-
-		var prefetched map[string][]byte
-		if progress != nil {
-			var hashes []string
-			seen := make(map[string]struct{})
-			for _, target := range batch {
-				if target.reflinkSrc != "" || target.entry.IsSymlink() {
+		batch := materializeBatch{targets: normalTargets[start:end]}
+		idx := len(batches)
+		for _, target := range batch.targets {
+			if target.reflinkSrc != "" || target.entry.IsSymlink() {
+				continue
+			}
+			for _, h := range target.entry.Chunks {
+				if _, ok := planLocs[h]; !ok {
 					continue
 				}
-				for _, h := range target.entry.Chunks {
-					if _, ok := plan.locs[h]; !ok {
-						continue
-					}
-					if _, ok := seen[h]; ok {
-						continue
-					}
-					seen[h] = struct{}{}
-					hashes = append(hashes, h)
+				if _, ok := firstBatch[h]; !ok {
+					firstBatch[h] = idx
+					batch.fetchHashes = append(batch.fetchHashes, h)
 				}
-			}
-			if len(hashes) > 0 {
-				var err error
-				prefetched, err = r.fetchChunksBatch(ctx, plan, hashes, progress)
-				if err != nil {
-					return err
-				}
+				lastBatch[h] = idx
 			}
 		}
+		batches = append(batches, batch)
+		start = end
+	}
+
+	// Fetch the next batch while the current one is being written. The
+	// previous implementation waited for every range in a 64 MiB batch, wrote
+	// all files, and only then started the next fetch, leaving the network
+	// idle for seconds at each batch boundary.
+	type fetchResult struct {
+		prefetched map[string][]byte
+		err        error
+	}
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	fetchCh := make(chan fetchResult)
+	var fetchWG sync.WaitGroup
+	fetchWG.Add(1)
+	go func() {
+		defer fetchWG.Done()
+		defer close(fetchCh)
+		for i := range batches {
+			var (
+				data map[string][]byte
+				ferr error
+			)
+			if hashes := batches[i].fetchHashes; len(hashes) > 0 && progress != nil {
+				data, ferr = r.fetchChunksBatch(fetchCtx, plan, hashes, progress)
+			}
+			select {
+			case fetchCh <- fetchResult{prefetched: data, err: ferr}:
+			case <-fetchCtx.Done():
+				return
+			}
+			if ferr != nil {
+				return
+			}
+		}
+	}()
+	fail := func(err error) error {
+		cancelFetch()
+		fetchWG.Wait()
+		return err
+	}
+
+	var carry map[string][]byte
+	for bi, batch := range batches {
+		res, ok := <-fetchCh
+		if !ok {
+			return fail(fmt.Errorf("repo: materialize %s: fetch pipeline closed early", dir))
+		}
+		if res.err != nil {
+			return fail(res.err)
+		}
+		prefetched := res.prefetched
 		if cachePrefetched && len(prefetched) > 0 {
 			if err := r.Cache.PutBatch(prefetched); err != nil {
-				return err
+				return fail(err)
+			}
+		}
+		if len(carry) > 0 {
+			if prefetched == nil {
+				prefetched = make(map[string][]byte, len(carry))
+			}
+			for h, data := range carry {
+				prefetched[h] = data
 			}
 		}
 
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(conc)
-		for _, target := range batch {
+		for _, target := range batch.targets {
 			target := target
 			g.Go(func() error {
 				if err := gctx.Err(); err != nil {
 					return err
 				}
 				e, abs := target.entry, target.abs
-				if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
-					if err := os.RemoveAll(abs); err != nil {
-						return err
+				fresh := false
+				if fi, statErr := os.Lstat(abs); statErr == nil {
+					if fi.IsDir() {
+						if err := os.RemoveAll(abs); err != nil {
+							return err
+						}
+						fresh = true
 					}
+				} else if errors.Is(statErr, os.ErrNotExist) {
+					fresh = true
 				}
 				if e.IsSymlink() {
 					_ = os.Remove(abs)
@@ -554,7 +701,7 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 						return nil
 					}
 				}
-				if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
+				if err := r.writeBlobWithMemFresh(gctx, abs, e, prefetched, fresh); err != nil {
 					return err
 				}
 				recordStat(e, abs)
@@ -562,8 +709,29 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 			})
 		}
 		if err := g.Wait(); err != nil {
+			return fail(err)
+		}
+		if len(lastBatch) > 0 {
+			nextCarry := make(map[string][]byte)
+			var carried int64
+			for h, data := range prefetched {
+				if last, ok := lastBatch[h]; ok && last > bi {
+					if carried+int64(len(data)) > maxCarryBytes {
+						continue
+					}
+					nextCarry[h] = data
+					carried += int64(len(data))
+				}
+			}
+			carry = nextCarry
+		}
+	}
+	fetchWG.Wait()
+	for _, target := range largeTargets {
+		if err := r.materializeLargeTarget(ctx, target, plan, progress, conc, cachePrefetched, materializeLargeWindowBytes); err != nil {
 			return err
 		}
+		recordStat(target.entry, target.abs)
 	}
 	if progress != nil {
 		reportProgress(ctx, ProgressEvent{
@@ -584,11 +752,254 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 	return nil
 }
 
+// materializeLargeTarget streams one file larger than a materialize batch in
+// bounded chunk windows, fetching window N+1 while writing window N. Sequential
+// chunks coalesce into large pack ranges, avoiding the serial per-chunk
+// fallback that a single giant file would otherwise hit past maxPrefetchBytes.
+func (r *Repo) materializeLargeTarget(ctx context.Context, target materializeTarget, plan *chunkFetchPlan, progress *chunkFetchProgress, conc int, cachePrefetched bool, windowBytes int64) error {
+	if windowBytes <= 0 {
+		windowBytes = materializeBatchBytes
+	}
+	e, abs := target.entry, target.abs
+	if fi, err := os.Lstat(abs); err == nil && fi.IsDir() {
+		if err := os.RemoveAll(abs); err != nil {
+			return err
+		}
+	}
+	chunks := e.Chunks
+	avg := int64(0)
+	if len(chunks) > 0 && e.Size > 0 {
+		avg = e.Size / int64(len(chunks))
+		if avg <= 0 {
+			avg = 1
+		}
+	}
+	type windowBounds struct {
+		start, end int
+	}
+	var bounds []windowBounds
+	for start := 0; start < len(chunks); {
+		end := start
+		var raw int64
+		for end < len(chunks) {
+			sz := avg
+			if plan != nil {
+				if loc, ok := plan.locs[chunks[end]]; ok && loc.RawLen > 0 {
+					sz = loc.RawLen
+				}
+			}
+			if end > start && raw+sz > windowBytes {
+				break
+			}
+			raw += sz
+			end++
+		}
+		bounds = append(bounds, windowBounds{start: start, end: end})
+		start = end
+	}
+
+	type largeWindow struct {
+		bounds      windowBounds
+		fetchHashes []string
+	}
+	windows := make([]largeWindow, len(bounds))
+	firstWindow := make(map[string]int, len(chunks))
+	lastWindow := make(map[string]int, len(chunks))
+	for wi, b := range bounds {
+		windows[wi].bounds = b
+		for idx := b.start; idx < b.end; idx++ {
+			h := chunks[idx]
+			if plan == nil {
+				continue
+			}
+			if _, ok := plan.locs[h]; !ok {
+				continue
+			}
+			if _, ok := firstWindow[h]; !ok {
+				firstWindow[h] = wi
+				windows[wi].fetchHashes = append(windows[wi].fetchHashes, h)
+			}
+			lastWindow[h] = wi
+		}
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(abs), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmpClosed := false
+	renamed := false
+	defer func() {
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	type fetchResult struct {
+		prefetched map[string][]byte
+		err        error
+	}
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	fetchCh := make(chan fetchResult)
+	var fetchWG sync.WaitGroup
+	fetchWG.Add(1)
+	go func() {
+		defer fetchWG.Done()
+		defer close(fetchCh)
+		for i := range windows {
+			var (
+				data map[string][]byte
+				ferr error
+			)
+			if hashes := windows[i].fetchHashes; len(hashes) > 0 && progress != nil {
+				data, ferr = r.fetchChunksBatch(fetchCtx, plan, hashes, progress)
+			}
+			select {
+			case fetchCh <- fetchResult{prefetched: data, err: ferr}:
+			case <-fetchCtx.Done():
+				return
+			}
+			if ferr != nil {
+				return
+			}
+		}
+	}()
+	fail := func(err error) error {
+		cancelFetch()
+		fetchWG.Wait()
+		return err
+	}
+
+	var carry map[string][]byte
+	for wi, win := range windows {
+		res, ok := <-fetchCh
+		if !ok {
+			return fail(fmt.Errorf("repo: materialize %s: fetch pipeline closed early", e.Path))
+		}
+		if res.err != nil {
+			return fail(res.err)
+		}
+		prefetched := res.prefetched
+		if cachePrefetched && len(prefetched) > 0 {
+			if err := r.Cache.PutBatch(prefetched); err != nil {
+				return fail(err)
+			}
+		}
+		if len(carry) > 0 {
+			if prefetched == nil {
+				prefetched = make(map[string][]byte, len(carry))
+			}
+			for h, data := range carry {
+				prefetched[h] = data
+			}
+		}
+		for idx := win.bounds.start; idx < win.bounds.end; idx++ {
+			h := chunks[idx]
+			data, ok := prefetched[h]
+			if !ok {
+				var ferr error
+				data, ferr = r.fetchChunk(ctx, h)
+				if ferr != nil {
+					return fail(fmt.Errorf("repo: materialize %s: %w", e.Path, ferr))
+				}
+			}
+			if _, err := tmp.Write(data); err != nil {
+				return fail(err)
+			}
+		}
+		if len(lastWindow) > 0 {
+			nextCarry := make(map[string][]byte)
+			var carried int64
+			for h, data := range prefetched {
+				if last, ok := lastWindow[h]; ok && last > wi {
+					if carried+int64(len(data)) > maxCarryBytes {
+						continue
+					}
+					nextCarry[h] = data
+					carried += int64(len(data))
+				}
+			}
+			carry = nextCarry
+		}
+	}
+	fetchWG.Wait()
+	if err := tmp.Close(); err != nil {
+		tmpClosed = true
+		return err
+	}
+	tmpClosed = true
+	mode := os.FileMode(0o644)
+	if e.Mode&0o111 != 0 {
+		mode = 0o755
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, abs); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
+}
+
 func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) error {
 	if err := prepareTargetPath("", abs); err != nil {
 		return err
 	}
 	return r.writeBlobWithMem(ctx, abs, e, nil)
+}
+
+// writeBlobWithMemFresh writes a brand-new regular file directly to its final
+// path when fresh is true (clone/fresh checkout), avoiding temp-file creation
+// and rename syscalls per file. Existing targets still take the atomic
+// temp+rename path. On any error the partially written file is removed.
+func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte, fresh bool) error {
+	if !fresh {
+		return r.writeBlobWithMem(ctx, abs, e, mem)
+	}
+	mode := os.FileMode(0o644)
+	if e.Mode&0o111 != 0 {
+		mode = 0o755
+	}
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return r.writeBlobWithMem(ctx, abs, e, mem)
+		}
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(abs)
+		}
+	}()
+	for _, hash := range e.Chunks {
+		data, exists := mem[hash]
+		if !exists {
+			data, err = r.fetchChunk(ctx, hash)
+			if err != nil {
+				return fmt.Errorf("repo: materialize %s: %w", e.Path, err)
+			}
+		}
+		if _, err := f.Write(data); err != nil {
+			return err
+		}
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // writeBlobWithMem writes a file whose parent directory and target path have

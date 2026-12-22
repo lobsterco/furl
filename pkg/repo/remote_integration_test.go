@@ -184,8 +184,8 @@ func TestProviderSchemes(t *testing.T) {
 // TestRemoteMultiClientSparseAndFullConvergence tests a sparse client (using
 // default.view, never downloading big weights) and a full client collaborating
 // on the same branch over a real remote (RustFS or GCS/S3/R2). Reconciling via
-// `bring remote/main --incoming` must preserve the full client's weights update
-// without the sparse client ever downloading or clobbering it.
+// `merge remote/main` must preserve the full client's weights update without
+// the sparse client ever downloading or clobbering it.
 func TestRemoteMultiClientSparseAndFullConvergence(t *testing.T) {
 	p := storetest.Acquire(t)
 	ctx := context.Background()
@@ -244,17 +244,20 @@ func TestRemoteMultiClientSparseAndFullConvergence(t *testing.T) {
 		t.Fatal("expected non-fast-forward rejection for client A")
 	}
 
-	// Client A reconciles with `bring remote/main --incoming`, snaps, and pushes
+	// Client A reconciles with `merge remote/main` (auto-commit) and pushes
 	// WITHOUT ever downloading weights/model.bin!
-	if _, err := clientA.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
-		t.Fatalf("client A bring: %v", err)
+	rep, err := clientA.Merge(ctx, MergeOptions{Ref: "remote/main"})
+	if err != nil {
+		t.Fatalf("client A merge: %v", err)
+	}
+	if !rep.Committed || rep.Pending {
+		t.Fatalf("sparse merge should be clean and auto-commit: %+v", rep)
 	}
 	if _, err := os.Stat(filepath.Join(sparseDir, "weights/model.bin")); !os.IsNotExist(err) {
-		t.Fatal("sparse bring must not download unmaterialized weights/model.bin")
+		t.Fatal("sparse merge must not download unmaterialized weights/model.bin")
 	}
-	mustSnap(t, clientA, "reconcile remote/main")
 	if err := clientA.Push(ctx); err != nil {
-		t.Fatalf("client A push after bring: %v", err)
+		t.Fatalf("client A push after merge: %v", err)
 	}
 
 	// Client B pulls and MUST see both Client A's train.py AND its own weightsV2!

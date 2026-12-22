@@ -37,6 +37,8 @@ type ttyProgress struct {
 	started        time.Time
 	lastDraw       time.Time
 	visible        bool
+	indeterminate  bool
+	stageLabel     string
 }
 
 func isTerminal(f *os.File) bool {
@@ -74,15 +76,42 @@ func (p *ttyProgress) update(ev repo.ProgressEvent) {
 	defer p.mu.Unlock()
 
 	now := time.Now()
-	if ev.Phase != p.phase {
+	if ev.Phase != p.phase || ev.Indeterminate != p.indeterminate {
 		if p.tty && p.visible {
 			fmt.Fprint(p.w, "\r\033[K")
 			p.visible = false
 		}
 		p.phase = ev.Phase
+		p.indeterminate = ev.Indeterminate
 		p.series = make(map[string]*progressSeries)
 		p.started = now
 		p.lastDraw = time.Time{}
+	}
+	if ev.Indeterminate {
+		if ev.Label != p.stageLabel {
+			p.lastDraw = time.Time{}
+		}
+		p.stageLabel = ev.Label
+		if p.tty {
+			if !p.lastDraw.IsZero() && now.Sub(p.lastDraw) < p.drawInterval {
+				return
+			}
+			p.lastDraw = now
+			fmt.Fprintf(p.w, "\r\033[K%s · %s", p.stageLabel, formatShortDuration(now.Sub(p.started)))
+			p.visible = true
+			return
+		}
+		ref := p.lastDraw
+		if ref.IsZero() {
+			ref = p.started
+		}
+		if now.Sub(ref) < p.nonTTYInterval {
+			return
+		}
+		p.lastDraw = now
+		fmt.Fprintf(p.w, "%s (elapsed %s)\n", p.stageLabel, formatShortDuration(now.Sub(p.started)))
+		p.visible = true
+		return
 	}
 	if p.series == nil {
 		p.series = make(map[string]*progressSeries)

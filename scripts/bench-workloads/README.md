@@ -1,0 +1,73 @@
+# furl workload benchmark harness
+
+`bench-workloads` generates deterministic repository shapes and measures
+end-to-end clone/checkout performance against Git and a direct raw-object
+download. It is intentionally separate from the normal test suite; scale the
+workloads with flags and run it against a real object store when validating the
+network story.
+
+## Workloads
+
+| scenario | shape | what it stresses |
+| --- | --- | --- |
+| `small-files` | thousands of tiny source-like files | per-file materialization, manifest pages, stat cache |
+| `big-single` | one incompressible binary file (256 MiB default) | large-file streaming above prefetch caps, range coalescing |
+| `big-multi` | several large binary files | multi-file large-object transfer + parallel writes |
+| `mixed` | small source + medium data + one large model | realistic ML workspace |
+| `tags` | mixed tree + hundreds of tag refs | tag ref listing/fetching |
+| `views` | mixed tree with default + named sparse views | view resolution + sparse materialization |
+| `fragmented` | many commits each changing one source file | fragmented packs / scattered chunk locations |
+| `duplicates` | groups of identical large files | cross-batch shared-chunk carry and dedup |
+| `large-fetch` | default view excludes one huge file; then `furl fetch` it | unmaterialized large-file fetch path |
+| `million-files` | huge count of tiny files (`-million-files 1000000` for true 1M) | metadata pages, per-file materialization, cache/stat scaling |
+| `many-tags` | base tree + thousands of tag refs (`-many-tags`) | large ref listings/fetches and local ref writes |
+| `view-huge` | huge small-file tree + excluded weights, default/weights views | sparse-view metadata overhead on very large trees |
+| `encrypted` | encrypted small tree + large binary | cipher/decryption and encrypted streaming overhead |
+| `duplicate-overflow` | shared unique large content above the carry cap | cross-batch carry overflow and fallback behavior |
+
+## Fair comparisons
+
+* **Git baseline** is `git clone --depth=1 --single-branch --tags` from a packed
+  bare repo. That is the closest analogue to a snapshot clone; use `-git-full`
+  to also measure a full clone with history.
+* **Views** compare furl's `--full`, `default.view`, and `--view <name>` clones
+  against Git's full depth-1 clone and `--filter=blob:none --sparse` cone-mode
+  checkout of the equivalent directories.
+* **Direct blob** (for `big-single`) uploads the same raw bytes under a
+  `packs/` key on the same remote store and measures a single `Get` stream.
+  This is the line-rate/disk-rate ceiling for that remote.
+* Both tools run as real subprocesses; timings include process startup, remote
+  access, and working-tree writes. Peak RSS comes from child `rusage`.
+* `-ops` reuses the existing clone destination to time `status`, one-file
+  `commit`, and incremental `push` for furl and Git; `-ops-cold` additionally
+  clears furl's stat cache before a second status measurement.
+
+## Usage
+
+```sh
+# fast smoke pass
+mise exec -- go run ./scripts/bench-workloads -quick
+
+# pathological 10 GiB single file
+mise exec -- go run ./scripts/bench-workloads -scenarios big-single -big-single-mb 10240
+
+# real object storage (per-scenario prefix via {scenario}; cleans up each prefix)
+mise exec -- go run ./scripts/bench-workloads \
+  -remote 's3://my-bucket/furl-bench/{scenario}' -cleanup-remote \
+  -scenarios all -json /tmp/furl-bench.json
+
+# full clone toggle and larger small-file tree
+mise exec -- go run ./scripts/bench-workloads -scenarios small-files -small-files 20000 -git-full
+
+# post-clone operations: warm status, cold furl status, one-file commit, push
+mise exec -- go run ./scripts/bench-workloads -scenarios million-files -million-files 100000 -ops -ops-cold
+```
+
+Run `go run ./scripts/bench-workloads -h` for all size/count knobs. Local
+`file://` remotes measure client + disk efficiency; pass `-remote` (and
+`-endpoint` / `-path-style` for S3-compatible stores) to include real
+object-store RTT and bandwidth effects. `-max-total-mb` (default 2048) guards
+against accidentally generating a huge fixture; pass `0` to disable. Note that
+when furl runs against a remote bucket, the Git comparison still clones from a
+local packed bare repo, so it measures client/Git overhead rather than remote
+object-store access.

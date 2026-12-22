@@ -13,13 +13,11 @@ import (
 	"github.com/lobsterco/furl/pkg/manifest"
 )
 
-// MergeOptions controls how `furl merge` inspects or pulls changes from Ref.
+// MergeOptions controls how `furl merge` merges Ref into the current checkout.
 type MergeOptions struct {
-	Ref      string
-	Incoming bool     // copy all non-conflicting incoming changes into working tree
-	All      bool     // make working tree match Ref's exact state (within view)
-	Paths    []string // copy specific paths/globs from Ref into working tree
-	DryRun   bool     // report only: do not write files and do not link Ref
+	Ref     string
+	Message string // optional merge commit message (default "Merge <ref>")
+	DryRun  bool   // report only: do not write files, persist state, or commit
 }
 
 // MergeItem describes one non-conflicting incoming change from Ref.
@@ -37,7 +35,6 @@ type MergeConflict struct {
 	BaseFile     string `json:"base_file,omitempty"`
 	OursFile     string `json:"ours_file,omitempty"`
 	TheirsFile   string `json:"theirs_file,omitempty"`
-	Applied      bool   `json:"applied,omitempty"`
 }
 
 // MergeReport is the structured result of `furl merge`.
@@ -46,10 +43,32 @@ type MergeReport struct {
 	Base      string          `json:"base,omitempty"`
 	Ours      string          `json:"ours"`
 	Theirs    string          `json:"theirs"`
-	Linked    bool            `json:"linked"`
+	Message   string          `json:"message,omitempty"`
+	Committed bool            `json:"committed,omitempty"`
+	Commit    string          `json:"commit,omitempty"`
+	Pending   bool            `json:"pending,omitempty"`
 	OursOnly  int             `json:"ours_only"`
 	Incoming  []MergeItem     `json:"incoming"`
 	Conflicts []MergeConflict `json:"conflicts"`
+}
+
+// ResolveMergeReport is the structured result of `furl merge --resolve`.
+type ResolveMergeReport struct {
+	Ref       string   `json:"ref"`
+	Resolved  []string `json:"resolved"`
+	Remaining []string `json:"remaining"`
+	Committed bool     `json:"committed,omitempty"`
+	Commit    string   `json:"commit,omitempty"`
+	Message   string   `json:"message,omitempty"`
+}
+
+// AbortMergeReport is the structured result of `furl merge --abort`.
+type AbortMergeReport struct {
+	Ref              string   `json:"ref,omitempty"`
+	Restored         []string `json:"restored,omitempty"`
+	Removed          []string `json:"removed,omitempty"`
+	ClearedOverrides int      `json:"cleared_overrides,omitempty"`
+	Legacy           bool     `json:"legacy,omitempty"`
 }
 
 // resolveMergeRef resolves a ref for merge, including `remote/<branch>` and
@@ -72,15 +91,30 @@ func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) 
 	return snap, nil
 }
 
-// Merge compares Ref against HEAD via their lowest common ancestor, optionally
-// copies files into the working tree (never auto-committing, never writing
-// conflict markers), materializes clean base/theirs copies under .furl/merge/,
-// and links Ref as a pending secondary parent unless DryRun is set.
+// Merge merges Ref into HEAD via their lowest common ancestor.
+//
+// A clean merge applies non-conflicting incoming changes and auto-commits a
+// merge commit with parents [HEAD, Ref]. A conflicted merge applies incoming
+// changes, leaves conflict paths at ours on disk (no conflict markers), writes
+// clean base/theirs copies under .furl/merge/<ref>/, persists PendingMerge in
+// checkout.json, and returns a report with Pending=true. Resolution happens via
+// ResolveMerge; AbortMerge rolls the whole merge back.
 func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, error) {
-	if strings.Trim(opts.Ref, " \t\r\n\v\f") == "" {
+	ref := strings.Trim(opts.Ref, " \t\r\n\v\f")
+	if ref == "" {
 		return nil, fmt.Errorf("repo: merge requires a ref")
 	}
-	theirsSnap, err := r.resolveMergeRef(ctx, opts.Ref)
+	if pm := r.Info.PendingMerge; pm != nil {
+		return nil, pendingMergeInProgressError(pm, "merge")
+	}
+	if len(r.Info.Merging) > 0 {
+		return nil, fmt.Errorf("repo: legacy pending merge links exist; run `furl commit` to finalize them or `furl merge --abort` to discard")
+	}
+	if err := r.otherCheckoutMergeError(r.Info.Branch, "merge"); err != nil {
+		return nil, err
+	}
+
+	theirsSnap, err := r.resolveMergeRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -122,11 +156,16 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 		theirsByPath[c.Path] = c
 	}
 
+	message := strings.Trim(opts.Message, " \t\r\n\v\f")
+	if message == "" {
+		message = "Merge " + ref
+	}
 	report := &MergeReport{
-		Ref:    opts.Ref,
-		Base:   baseSnap,
-		Ours:   oursSnap,
-		Theirs: theirsSnap,
+		Ref:     ref,
+		Base:    baseSnap,
+		Ours:    oursSnap,
+		Theirs:  theirsSnap,
+		Message: message,
 	}
 
 	matcher, err := r.Matcher()
@@ -162,21 +201,107 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 	sort.Slice(incomingChanges, func(i, j int) bool { return incomingChanges[i].Path < incomingChanges[j].Path })
 	sort.Slice(conflictPairs, func(i, j int) bool { return conflictPairs[i].theirs.Path < conflictPairs[j].theirs.Path })
 
-	mergeRoot := filepath.Join(workspace.MergeDir(r.Dir), sanitizeDirName(opts.Ref))
+	for _, ic := range incomingChanges {
+		report.Incoming = append(report.Incoming, MergeItem{
+			Path:   ic.Path,
+			Status: string(ic.Kind),
+		})
+	}
 	for _, cp := range conflictPairs {
-		c := MergeConflict{
+		report.Conflicts = append(report.Conflicts, MergeConflict{
 			Path:         cp.theirs.Path,
 			OursStatus:   string(cp.ours.Kind),
 			TheirsStatus: string(cp.theirs.Kind),
+		})
+	}
+
+	// If theirs is already an ancestor of ours (base == theirs), there is
+	// nothing to apply or commit.
+	if baseSnap == theirsSnap {
+		return report, nil
+	}
+	if opts.DryRun {
+		return report, nil
+	}
+
+	if err := r.requireCleanTreeForMerge(ctx); err != nil {
+		return nil, err
+	}
+
+	pending := &workspace.PendingMerge{
+		Ref:      ref,
+		Snapshot: theirsSnap,
+		Base:     baseSnap,
+		Message:  message,
+	}
+	for _, cp := range conflictPairs {
+		pending.Conflicts = append(pending.Conflicts, workspace.MergeConflictState{
+			Path:         cp.theirs.Path,
+			OursStatus:   string(cp.ours.Kind),
+			TheirsStatus: string(cp.theirs.Kind),
+		})
+	}
+	for _, ic := range incomingChanges {
+		pending.Applied = append(pending.Applied, ic.Path)
+	}
+
+	if err := r.beginPendingMerge(pending); err != nil {
+		return nil, err
+	}
+
+	applied := make(map[string]bool, len(incomingChanges))
+	applyOne := func(ic manifest.FileChange) error {
+		if !matcher.Match(ic.Path) {
+			r.setPendingOverrideFromChange(ic)
+			applied[ic.Path] = true
+			return nil
 		}
-		if !opts.DryRun {
+		if err := r.applyChangeToDisk(ctx, ic); err != nil {
+			return fmt.Errorf("repo: apply incoming %s: %w (merge state preserved; run `furl merge --abort`)", ic.Path, err)
+		}
+		applied[ic.Path] = true
+		return nil
+	}
+	// Apply deletions before writes (mirrors applySnapshot) so file<->directory
+	// transitions cannot prune a directory that was just replaced by a file.
+	for _, ic := range incomingChanges {
+		if ic.Kind != manifest.ChangeDeleted {
+			continue
+		}
+		if err := applyOne(ic); err != nil {
+			return nil, err
+		}
+	}
+	for _, ic := range incomingChanges {
+		if ic.Kind == manifest.ChangeDeleted {
+			continue
+		}
+		if err := applyOne(ic); err != nil {
+			return nil, err
+		}
+	}
+	for i := range report.Incoming {
+		if applied[report.Incoming[i].Path] {
+			report.Incoming[i].Applied = true
+		}
+	}
+	// Persist PendingOverrides (and any view state) written while applying
+	// incoming changes before writing conflict copies or awaiting resolution.
+	if err := r.saveMergeState(); err != nil {
+		return nil, err
+	}
+
+	if len(conflictPairs) > 0 {
+		mergeRoot := filepath.Join(workspace.MergeDir(r.Dir), sanitizeDirName(ref))
+		for i, cp := range conflictPairs {
+			c := &report.Conflicts[i]
 			if cp.theirs.Old != nil {
 				dst, err := safeJoinRepo(filepath.Join(mergeRoot, "base"), cp.theirs.Path)
 				if err != nil {
 					return nil, err
 				}
 				if err := r.writeEntryFile(ctx, dst, *cp.theirs.Old); err != nil {
-					return nil, err
+					return nil, fmt.Errorf("repo: write base conflict copy for %s: %w (merge state preserved; run `furl merge --abort`)", cp.theirs.Path, err)
 				}
 				c.BaseFile = dst
 			}
@@ -186,7 +311,7 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 					return nil, err
 				}
 				if err := r.writeEntryFile(ctx, dst, *cp.theirs.New); err != nil {
-					return nil, err
+					return nil, fmt.Errorf("repo: write theirs conflict copy for %s: %w (merge state preserved; run `furl merge --abort`)", cp.theirs.Path, err)
 				}
 				c.TheirsFile = dst
 			}
@@ -198,189 +323,376 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 				c.OursFile = oursDisk
 			}
 		}
-		report.Conflicts = append(report.Conflicts, c)
-	}
-
-	for _, ic := range incomingChanges {
-		report.Incoming = append(report.Incoming, MergeItem{
-			Path:   ic.Path,
-			Status: string(ic.Kind),
-		})
-	}
-
-	if opts.DryRun {
+		report.Pending = true
 		return report, nil
 	}
 
-	// Apply requested file operations into the working tree. For paths outside
-	// the checkout's sparse view, record manifest-level PendingOverrides so the
-	// next `furl commit` preserves incoming updates with zero blob downloads.
-	applied := map[string]bool{}
-	switch {
-	case opts.All:
-		oursToTheirs, err := manifest.DiffManifestsSealed(ctx, r.Content, oursManifest, theirsManifest, oursHash, theirsHash, r.Cipher)
-		if err != nil {
-			return nil, err
+	// Clean merge: finalize immediately with a two-parent merge commit.
+	hash, err := r.commitMerge(ctx, pending)
+	if err != nil {
+		return nil, err
+	}
+	report.Committed = true
+	report.Commit = hash
+	return report, nil
+}
+
+// ResolveMerge accepts the current working-tree contents for unresolved
+// conflict paths matching patterns (paths, globs, or directory prefixes). An
+// empty patterns list accepts all remaining conflicts. Accepting the last
+// unresolved conflict auto-commits the merge.
+func (r *Repo) ResolveMerge(ctx context.Context, patterns []string) (*ResolveMergeReport, error) {
+	pm := r.Info.PendingMerge
+	if pm == nil {
+		if len(r.Info.Merging) > 0 {
+			return nil, fmt.Errorf("repo: legacy pending merge links exist; run `furl commit` to finalize them or `furl merge --abort` to discard")
 		}
-		for _, ch := range oursToTheirs {
-			if !matcher.Match(ch.Path) {
-				r.setPendingOverrideFromChange(ch)
-				applied[ch.Path] = true
-				continue
-			}
-			if err := r.applyChangeToDisk(ctx, ch); err != nil {
-				return nil, err
-			}
-			applied[ch.Path] = true
-		}
-	case opts.Incoming:
-		for _, ic := range incomingChanges {
-			if !matcher.Match(ic.Path) {
-				r.setPendingOverrideFromChange(ic)
-				applied[ic.Path] = true
-				continue
-			}
-			if err := r.applyChangeToDisk(ctx, ic); err != nil {
-				return nil, err
-			}
-			applied[ic.Path] = true
-		}
+		return nil, fmt.Errorf("repo: no merge in progress")
+	}
+	unresolved := pm.UnresolvedPaths()
+	sort.Strings(unresolved)
+	if len(unresolved) == 0 && len(patterns) > 0 {
+		return nil, fmt.Errorf("repo: all conflicts are already resolved; run `furl merge --resolve .` to finalize the merge")
 	}
 
-	if len(opts.Paths) > 0 {
-		theirsEntries, err := manifest.EntriesSealed(ctx, r.Content, theirsManifest, r.Cipher)
-		if err != nil {
-			return nil, err
+	matchedSet := make(map[string]struct{})
+	var matched []string
+	if len(patterns) == 0 {
+		for _, p := range unresolved {
+			matchedSet[p] = struct{}{}
+			matched = append(matched, p)
 		}
-		theirsMap := make(map[string]manifest.Entry, len(theirsEntries))
-		for _, e := range theirsEntries {
-			theirsMap[e.Path] = e
-		}
-		oursEntries, err := manifest.EntriesSealed(ctx, r.Content, oursManifest, r.Cipher)
-		if err != nil {
-			return nil, err
-		}
-		oursMap := make(map[string]manifest.Entry, len(oursEntries))
-		for _, e := range oursEntries {
-			oursMap[e.Path] = e
-		}
-
-		viewChanged := false
-		for _, rawPattern := range opts.Paths {
-			matchedAny := false
-			for _, e := range theirsEntries {
-				if !pathMatchesArg(rawPattern, e.Path) {
-					continue
-				}
-				matchedAny = true
-				dst, err := safeJoinRepo(r.Dir, e.Path)
-				if err != nil {
-					return nil, err
-				}
-				if err := r.writeEntryFile(ctx, dst, e); err != nil {
-					return nil, err
-				}
-				if !matcher.Match(e.Path) {
-					r.Info.View.ExpandInclude(e.Path)
-					viewChanged = true
-				}
-				applied[e.Path] = true
-			}
-			for p := range oursMap {
-				if !pathMatchesArg(rawPattern, p) {
-					continue
-				}
-				if _, stillThere := theirsMap[p]; !stillThere {
-					matchedAny = true
-					abs, err := safeJoinRepo(r.Dir, p)
-					if err != nil {
-						return nil, err
+	} else {
+		for _, pat := range patterns {
+			found := false
+			for _, p := range unresolved {
+				if pathMatchesArg(pat, p) {
+					found = true
+					if _, seen := matchedSet[p]; !seen {
+						matchedSet[p] = struct{}{}
+						matched = append(matched, p)
 					}
-					removeFileAndEmptyParents(r.Dir, abs)
-					applied[p] = true
 				}
 			}
-			if !matchedAny {
-				return nil, fmt.Errorf("repo: path %q not found in %q", rawPattern, opts.Ref)
-			}
-		}
-		if viewChanged {
-			if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-				return nil, err
+			if !found {
+				return nil, fmt.Errorf("repo: no unresolved conflict matches %q", pat)
 			}
 		}
 	}
+	sort.Strings(matched)
 
-	for i := range report.Incoming {
-		if applied[report.Incoming[i].Path] {
-			report.Incoming[i].Applied = true
+	for i := range pm.Conflicts {
+		if _, ok := matchedSet[pm.Conflicts[i].Path]; ok {
+			pm.Conflicts[i].Resolved = true
 		}
 	}
-	for i := range report.Conflicts {
-		if applied[report.Conflicts[i].Path] {
-			report.Conflicts[i].Applied = true
-		}
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return nil, err
+	}
+	if err := r.register(); err != nil {
+		return nil, err
 	}
 
-	if theirsSnap != oursSnap {
-		r.addMergeLink(workspace.MergeRef{Ref: opts.Ref, Snapshot: theirsSnap})
+	remaining := pm.UnresolvedPaths()
+	sort.Strings(remaining)
+	report := &ResolveMergeReport{
+		Ref:       pm.Ref,
+		Resolved:  matched,
+		Remaining: remaining,
+		Message:   pm.Message,
+	}
+	if len(remaining) == 0 {
+		hash, err := r.commitMerge(ctx, pm)
+		if err != nil {
+			return nil, err
+		}
+		report.Committed = true
+		report.Commit = hash
+	}
+	return report, nil
+}
+
+func (r *Repo) commitMerge(ctx context.Context, pm *workspace.PendingMerge) (string, error) {
+	if pm == nil {
+		return "", fmt.Errorf("repo: no merge in progress")
+	}
+	if unresolved := pm.UnresolvedPaths(); len(unresolved) > 0 {
+		sort.Strings(unresolved)
+		return "", fmt.Errorf("repo: cannot finalize merge: %d unresolved conflict(s): %s", len(unresolved), strings.Join(unresolved, ", "))
+	}
+	message := strings.Trim(pm.Message, " \t\r\n\v\f")
+	if message == "" {
+		message = "Merge " + pm.Ref
+	}
+	hash, err := r.CommitWithOptions(ctx, CommitOptions{
+		Message:                 message,
+		OverwriteUnmaterialized: true,
+		finalizeMerge:           true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("repo: merge commit failed: %w (merge state preserved; retry with `furl merge --resolve .` or `furl merge --abort`)", err)
+	}
+	return hash, nil
+}
+
+// AbortMerge rolls back an in-progress merge to the pre-merge HEAD state:
+// merge-touched paths are restored (or removed if incoming-added), merge-added
+// manifest overrides are cleared, .furl/merge is deleted, and pending state is
+// cleared. Legacy pending merge links from older versions are discarded.
+func (r *Repo) AbortMerge(ctx context.Context) (*AbortMergeReport, error) {
+	pm := r.Info.PendingMerge
+	if pm == nil {
+		if len(r.Info.Merging) == 0 {
+			return nil, fmt.Errorf("repo: no merge in progress")
+		}
+		report := &AbortMergeReport{Legacy: true}
+		if len(r.Info.Merging) > 0 {
+			report.Ref = r.Info.Merging[0].Ref
+		}
+		r.Info.Merging = nil
+		r.Info.PendingOverrides = nil
+		_ = os.RemoveAll(workspace.MergeDir(r.Dir))
 		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 			return nil, err
 		}
 		if err := r.register(); err != nil {
 			return nil, err
 		}
-		report.Linked = true
+		return report, nil
+	}
+
+	report := &AbortMergeReport{Ref: pm.Ref}
+	matcher, err := r.Matcher()
+	if err != nil {
+		return nil, err
+	}
+	headEntries, err := r.headEntryMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	touched := pm.TouchedPaths()
+	sort.Strings(touched)
+	touchedSet := make(map[string]struct{}, len(touched))
+	for _, p := range touched {
+		touchedSet[p] = struct{}{}
+		abs, jerr := safeJoinRepo(r.Dir, p)
+		if jerr != nil {
+			return nil, jerr
+		}
+		entry, inHead := headEntries[p]
+		inView := matcher.Match(p)
+		if inView && inHead {
+			if werr := r.writeEntryFile(ctx, abs, entry); werr != nil {
+				return nil, fmt.Errorf("repo: restore %s: %w", p, werr)
+			}
+			_ = r.DB.DeleteStat(r.checkoutID(), p)
+			report.Restored = append(report.Restored, p)
+			continue
+		}
+		// Either the path did not exist in HEAD or it sits outside the active
+		// sparse view (pre-merge state was absent on disk).
+		if _, statErr := os.Lstat(abs); statErr == nil {
+			removeFileAndEmptyParents(r.Dir, abs)
+			report.Removed = append(report.Removed, p)
+		}
+	}
+
+	if len(r.Info.PendingOverrides) > 0 {
+		var kept []workspace.ManifestOverride
+		for _, ov := range r.Info.PendingOverrides {
+			if _, ok := touchedSet[ov.Path]; ok {
+				report.ClearedOverrides++
+				continue
+			}
+			kept = append(kept, ov)
+		}
+		r.Info.PendingOverrides = kept
+	}
+
+	r.Info.PendingMerge = nil
+	r.Info.Merging = nil
+	_ = os.RemoveAll(workspace.MergeDir(r.Dir))
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return nil, err
+	}
+	if err := r.register(); err != nil {
+		return nil, err
 	}
 	return report, nil
 }
 
-// ClearMerge removes one (or all, when ref == "") pending merge links and
-// deletes their scratch copies under .furl/merge/.
-func (r *Repo) ClearMerge(ref string) (int, error) {
-	ref = strings.Trim(ref, " \t\r\n\v\f")
-	if ref == "" {
-		removed := len(r.Info.Merging)
-		r.Info.Merging = nil
-		r.Info.PendingOverrides = nil
-		_ = os.RemoveAll(workspace.MergeDir(r.Dir))
-		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-			return 0, err
-		}
-		return removed, r.register()
+func (r *Repo) beginPendingMerge(pm *workspace.PendingMerge) error {
+	_ = os.RemoveAll(workspace.MergeDir(r.Dir))
+	r.Info.PendingMerge = pm
+	if err := r.saveMergeState(); err != nil {
+		r.Info.PendingMerge = nil
+		return err
 	}
-
-	var kept []workspace.MergeRef
-	removed := 0
-	for _, m := range r.Info.Merging {
-		if m.Ref == ref || m.Snapshot == ref || strings.HasPrefix(m.Snapshot, ref) {
-			removed++
-			_ = os.RemoveAll(filepath.Join(workspace.MergeDir(r.Dir), sanitizeDirName(m.Ref)))
-			continue
-		}
-		kept = append(kept, m)
-	}
-	if removed == 0 {
-		return 0, fmt.Errorf("repo: no pending merge link matching %q", ref)
-	}
-	r.Info.Merging = kept
-	if len(kept) == 0 {
-		_ = os.RemoveAll(workspace.MergeDir(r.Dir))
-	}
-	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-		return 0, err
-	}
-	return removed, r.register()
+	return nil
 }
 
-func (r *Repo) addMergeLink(link workspace.MergeRef) {
-	for i, existing := range r.Info.Merging {
-		if existing.Snapshot == link.Snapshot || existing.Ref == link.Ref {
-			r.Info.Merging[i] = link
-			return
+func (r *Repo) saveMergeState() error {
+	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
+		return err
+	}
+	return r.register()
+}
+
+func (r *Repo) requireCleanTreeForMerge(ctx context.Context) error {
+	st, err := r.StatusPaths(ctx, nil)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for _, c := range st.Changes {
+		paths = append(paths, c.Path)
+	}
+	paths = append(paths, st.Collisions...)
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	// Deduplicate collisions that also appear as changes.
+	dedup := paths[:0]
+	for i, p := range paths {
+		if i > 0 && p == paths[i-1] {
+			continue
+		}
+		dedup = append(dedup, p)
+	}
+	paths = dedup
+	if len(paths) > 10 {
+		extra := len(paths) - 10
+		paths = append(paths[:10], fmt.Sprintf("... and %d more", extra))
+	}
+	return fmt.Errorf("repo: merge requires a clean working tree; commit or discard changes first: %s", strings.Join(paths, ", "))
+}
+
+func (r *Repo) headEntryMap(ctx context.Context) (map[string]manifest.Entry, error) {
+	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]manifest.Entry, len(entries))
+	for _, e := range entries {
+		out[e.Path] = e
+	}
+	return out, nil
+}
+
+// pendingMergeInProgressError describes a pending conflicted merge.
+func pendingMergeInProgressError(pm *workspace.PendingMerge, op string) error {
+	return fmt.Errorf("repo: cannot %s while merging %s (%s); resolve conflicts with `furl merge --resolve <paths...>` or run `furl merge --abort`", op, pm.Ref, pendingConflictSummary(pm))
+}
+
+func pendingConflictSummary(pm *workspace.PendingMerge) string {
+	if pm == nil {
+		return "merge in progress"
+	}
+	n := len(pm.UnresolvedPaths())
+	if n == 0 {
+		return "all conflicts resolved, ready to finalize with `furl merge --resolve .`"
+	}
+	if n == 1 {
+		return "1 conflict remaining"
+	}
+	return fmt.Sprintf("%d conflicts remaining", n)
+}
+
+func legacyMergeLinksSummary(links []workspace.MergeRef) string {
+	parts := make([]string, 0, len(links))
+	for _, m := range links {
+		parts = append(parts, m.Ref)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ensurePendingMergeInCheckout blocks mutations if this checkout has a pending
+// merge. When includeLegacy is false, legacy pending links are allowed (used
+// by commit, which still finalizes them for backwards compatibility).
+func (r *Repo) ensurePendingMergeInCheckout(op string, includeLegacy bool) error {
+	if pm := r.Info.PendingMerge; pm != nil {
+		return pendingMergeInProgressError(pm, op)
+	}
+	if includeLegacy && len(r.Info.Merging) > 0 {
+		return fmt.Errorf("repo: cannot %s while legacy pending merge link(s) exist (%s); run `furl commit` to finalize them or `furl merge --abort` to discard", op, legacyMergeLinksSummary(r.Info.Merging))
+	}
+	return nil
+}
+
+// otherCheckoutMergeError blocks mutations when another checkout of branch is
+// mid-merge (including legacy pending links).
+func (r *Repo) otherCheckoutMergeError(branch, op string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" || r.DB == nil {
+		return nil
+	}
+	rows, err := r.DB.ListCheckouts()
+	if err != nil {
+		return nil
+	}
+	for _, row := range rows {
+		if row.Branch != branch || samePath(row.DirPath, r.Dir) {
+			continue
+		}
+		if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr != nil {
+			continue
+		}
+		info, lerr := workspace.LoadCheckoutFile(row.DirPath)
+		if lerr != nil {
+			continue
+		}
+		if info.PendingMerge != nil {
+			return fmt.Errorf("repo: cannot %s: branch %q has a merge in progress in %s (%s); finish or abort it there first", op, branch, row.DirPath, pendingConflictSummary(info.PendingMerge))
+		}
+		if len(info.Merging) > 0 {
+			return fmt.Errorf("repo: cannot %s: branch %q has legacy pending merge link(s) (%s) in %s; finalize or discard them there first", op, branch, legacyMergeLinksSummary(info.Merging), row.DirPath)
 		}
 	}
-	r.Info.Merging = append(r.Info.Merging, link)
+	return nil
+}
+
+// EnsureNoPendingMerge returns an error while this checkout or another
+// checkout of the same branch has a pending merge. CLI callers that mutate refs
+// outside pkg/repo can use this to participate in the merge lock.
+func (r *Repo) EnsureNoPendingMerge(op string) error {
+	return r.ensureNoPendingMerge(op)
+}
+
+// ensureNoPendingMerge blocks a mutating operation while this checkout or
+// another checkout of the same branch has a pending merge.
+func (r *Repo) ensureNoPendingMerge(op string) error {
+	if err := r.ensurePendingMergeInCheckout(op, true); err != nil {
+		return err
+	}
+	return r.otherCheckoutMergeError(r.Info.Branch, op)
+}
+
+// ensureNoPendingMergeForCommit blocks normal commits while a merge is pending.
+// Own legacy pending links are allowed because commit finalizes them.
+func (r *Repo) ensureNoPendingMergeForCommit() error {
+	if err := r.ensurePendingMergeInCheckout("commit", false); err != nil {
+		return err
+	}
+	return r.otherCheckoutMergeError(r.Info.Branch, "commit")
+}
+
+// ensureBranchNotMerging blocks operations that would advance/delete branch.
+func (r *Repo) ensureBranchNotMerging(branch, op string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return nil
+	}
+	if branch == r.Info.Branch {
+		if err := r.ensurePendingMergeInCheckout(op, true); err != nil {
+			return err
+		}
+	}
+	return r.otherCheckoutMergeError(branch, op)
 }
 
 func (r *Repo) setPendingOverrideFromChange(ch manifest.FileChange) {
@@ -461,4 +773,62 @@ func pathMatchesArg(arg, path string) bool {
 		return glob.Match(arg, path)
 	}
 	return false
+}
+
+func mergeConflictArtifactPaths(checkoutDir, ref, path string) (base, theirs string, err error) {
+	root := filepath.Join(workspace.MergeDir(checkoutDir), sanitizeDirName(ref))
+	base, err = safeJoinRepo(filepath.Join(root, "base"), path)
+	if err != nil {
+		return "", "", err
+	}
+	theirs, err = safeJoinRepo(filepath.Join(root, "theirs"), path)
+	if err != nil {
+		return "", "", err
+	}
+	return base, theirs, nil
+}
+
+// mergeConflictEdited reports whether path on disk differs from the expected
+// pre-merge state of ours (HEAD materialized inside the view, absent outside).
+func (r *Repo) mergeConflictEdited(ctx context.Context, path string, headEntries map[string]manifest.Entry, cachedStats map[string]workspace.StatRow, inView bool) (bool, error) {
+	entry, inHead := headEntries[path]
+	abs, err := safeJoinRepo(r.Dir, path)
+	if err != nil {
+		return false, err
+	}
+	fi, statErr := os.Lstat(abs)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return false, statErr
+	}
+	exists := statErr == nil
+	if !inHead {
+		return exists, nil
+	}
+	if !exists {
+		// In-view files are expected materialized; outside-view paths are
+		// expected unmaterialized (ours is carried in HEAD only).
+		return inView, nil
+	}
+	if !inView {
+		// Any on-disk file outside the active view is a resolution edit.
+		return true, nil
+	}
+	if entry.IsSymlink() {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return true, nil
+		}
+		target, lerr := os.Readlink(abs)
+		if lerr != nil {
+			return false, lerr
+		}
+		return target != entry.LinkTarget, nil
+	}
+	if !fi.Mode().IsRegular() {
+		return true, nil
+	}
+	disk, ferr := r.entryForFile(ctx, path, abs, nil, nil, cachedStats, nil)
+	if ferr != nil {
+		return false, ferr
+	}
+	return disk.NormalizedKind() != entry.NormalizedKind() || disk.Mode != entry.Mode || disk.FileHash != entry.FileHash, nil
 }

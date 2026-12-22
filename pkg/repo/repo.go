@@ -78,6 +78,8 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 	if _, err := os.Stat(workspace.RepoConfigPath(abs)); err == nil {
 		return nil, nil, fmt.Errorf("repo: %s is already a furl repository", abs)
 	}
+	_, dirStatErr := os.Stat(abs)
+	dirExisted := dirStatErr == nil
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -93,6 +95,11 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 		}
 		if !furlDirExisted {
 			_ = os.RemoveAll(workspace.Dir(abs))
+		}
+		if !dirExisted {
+			if entries, rerr := os.ReadDir(abs); rerr == nil && len(entries) == 0 {
+				_ = os.Remove(abs)
+			}
 		}
 	}
 
@@ -822,6 +829,28 @@ func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	return nil, fmt.Errorf("repo: chunk %s is unknown; run `furl pull`", hash)
 }
 
+// StatusMergeConflict describes one conflict path in a pending merge.
+type StatusMergeConflict struct {
+	Path         string `json:"path"`
+	OursStatus   string `json:"ours_status,omitempty"`
+	TheirsStatus string `json:"theirs_status,omitempty"`
+	Resolved     bool   `json:"resolved,omitempty"`
+	Edited       bool   `json:"edited,omitempty"`
+	BaseFile     string `json:"base_file,omitempty"`
+	TheirsFile   string `json:"theirs_file,omitempty"`
+}
+
+// StatusMerge describes an in-progress conflicted merge for status output.
+type StatusMerge struct {
+	Ref       string                `json:"ref"`
+	Snapshot  string                `json:"snapshot"`
+	Base      string                `json:"base,omitempty"`
+	Message   string                `json:"message,omitempty"`
+	Remaining int                   `json:"remaining"`
+	Resolved  int                   `json:"resolved"`
+	Conflicts []StatusMergeConflict `json:"conflicts"`
+}
+
 // StatusResult is the exported view of a working-tree check.
 type StatusResult struct {
 	Branch     string               `json:"branch"`
@@ -829,6 +858,7 @@ type StatusResult struct {
 	Detached   bool                 `json:"detached,omitempty"`
 	View       string               `json:"view,omitempty"`
 	Merging    []workspace.MergeRef `json:"merging,omitempty"`
+	Merge      *StatusMerge         `json:"merge,omitempty"`
 	Changes    []StatusEntry        `json:"changes"`
 	Collisions []string             `json:"collisions,omitempty"`
 }
@@ -840,7 +870,19 @@ func (r *Repo) Status(ctx context.Context) (*StatusResult, error) {
 
 // StatusPaths returns working-tree status filtered to paths (when non-empty).
 func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, error) {
-	res, err := r.scan(ctx, nil, paths, false)
+	res, err := r.scan(ctx, nil, paths, false, false)
+	if err != nil {
+		return nil, err
+	}
+	changes := res.changes
+	if changes == nil {
+		changes = []StatusEntry{}
+	}
+	merging := append([]workspace.MergeRef(nil), r.Info.Merging...)
+	if pm := r.Info.PendingMerge; pm != nil {
+		merging = append(merging, workspace.MergeRef{Ref: pm.Ref, Snapshot: pm.Snapshot})
+	}
+	mergeInfo, err := r.statusMergeInfo(ctx, res)
 	if err != nil {
 		return nil, err
 	}
@@ -849,10 +891,72 @@ func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, 
 		Head:       r.Info.Head,
 		Detached:   r.Info.Branch == "",
 		View:       r.Info.View.Describe(),
-		Merging:    r.Info.Merging,
-		Changes:    res.changes,
+		Merging:    merging,
+		Merge:      mergeInfo,
+		Changes:    changes,
 		Collisions: res.collisions,
 	}, nil
+}
+
+func (r *Repo) statusMergeInfo(ctx context.Context, res *scanResult) (*StatusMerge, error) {
+	pm := r.Info.PendingMerge
+	if pm == nil {
+		return nil, nil
+	}
+	sm := &StatusMerge{
+		Ref:       pm.Ref,
+		Snapshot:  pm.Snapshot,
+		Base:      pm.Base,
+		Message:   pm.Message,
+		Conflicts: make([]StatusMergeConflict, 0, len(pm.Conflicts)),
+	}
+	headEntries := map[string]manifest.Entry(nil)
+	if res != nil {
+		headEntries = res.parentByPath
+	}
+	if headEntries == nil {
+		var err error
+		headEntries, err = r.headEntryMap(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cachedStats, err := r.DB.LoadStats(r.checkoutID())
+	if err != nil {
+		return nil, err
+	}
+	matcher, err := r.Matcher()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range pm.Conflicts {
+		sc := StatusMergeConflict{
+			Path:         c.Path,
+			OursStatus:   c.OursStatus,
+			TheirsStatus: c.TheirsStatus,
+			Resolved:     c.Resolved,
+		}
+		if basePath, theirsPath, perr := mergeConflictArtifactPaths(r.Dir, pm.Ref, c.Path); perr == nil {
+			if _, serr := os.Stat(basePath); serr == nil {
+				sc.BaseFile = basePath
+			}
+			if _, serr := os.Stat(theirsPath); serr == nil {
+				sc.TheirsFile = theirsPath
+			}
+		}
+		edited, eerr := r.mergeConflictEdited(ctx, c.Path, headEntries, cachedStats, matcher.Match(c.Path))
+		if eerr != nil {
+			return nil, eerr
+		}
+		sc.Edited = edited
+		if c.Resolved {
+			sm.Resolved++
+		} else {
+			sm.Remaining++
+		}
+		sm.Conflicts = append(sm.Conflicts, sc)
+	}
+	return sm, nil
 }
 
 // CommitOptions configures a commit operation.
@@ -863,6 +967,9 @@ type CommitOptions struct {
 	Paths                   []string
 	Sign                    *bool  // nil = use config/repo default; true/false = explicit override
 	SigningKey              string // optional explicit SSH signing key override
+
+	// finalizeMerge is set only by merge auto-commit finalization.
+	finalizeMerge bool
 }
 
 // Commit captures the full working tree, writes new packs, codifies any
@@ -895,6 +1002,20 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if strings.Trim(message, " \t\r\n\v\f") == "" {
 		return "", fmt.Errorf("repo: commit message is required")
 	}
+	if opts.finalizeMerge {
+		if r.Info.PendingMerge == nil {
+			return "", fmt.Errorf("repo: no merge in progress")
+		}
+		if len(paths) > 0 {
+			return "", fmt.Errorf("repo: cannot path-scope a merge commit")
+		}
+		if unresolved := r.Info.PendingMerge.UnresolvedPaths(); len(unresolved) > 0 {
+			sort.Strings(unresolved)
+			return "", fmt.Errorf("repo: cannot commit merge: %d unresolved conflict(s): %s (resolve with `furl merge --resolve <paths...>` or `furl merge --abort`)", len(unresolved), strings.Join(unresolved, ", "))
+		}
+	} else if err := r.ensureNoPendingMergeForCommit(); err != nil {
+		return "", err
+	}
 	headSnap, err := r.HeadSnapshot(ctx)
 	if err != nil {
 		return "", err
@@ -905,7 +1026,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		return "", err
 	}
 
-	res, err := r.scan(ctx, w, paths, true)
+	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized)
 	if err != nil {
 		return "", err
 	}
@@ -913,8 +1034,30 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		return "", fmt.Errorf("repo: %d path(s) exist remotely outside the active view and differ locally: %s (run `furl fetch` or pass --overwrite-unmaterialized)",
 			len(res.collisions), strings.Join(res.collisions, ", "))
 	}
-	if len(res.changes) == 0 && (len(paths) > 0 || len(r.Info.Merging) == 0) {
-		return "", ErrNothingToDo
+	parents := []string{r.Info.Head}
+	seenParent := map[string]struct{}{r.Info.Head: {}}
+	addParent := func(snapshot string) {
+		if snapshot == "" {
+			return
+		}
+		if _, dup := seenParent[snapshot]; dup {
+			return
+		}
+		seenParent[snapshot] = struct{}{}
+		parents = append(parents, snapshot)
+	}
+	if len(paths) == 0 {
+		for _, m := range r.Info.Merging {
+			addParent(m.Snapshot)
+		}
+		if r.Info.PendingMerge != nil {
+			addParent(r.Info.PendingMerge.Snapshot)
+		}
+	}
+	if len(res.changes) == 0 {
+		if len(paths) > 0 || len(parents) <= 1 {
+			return "", ErrNothingToDo
+		}
 	}
 
 	if err := w.Flush(ctx); err != nil {
@@ -952,21 +1095,6 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	}
 	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.lookupChunk); err != nil {
 		return "", err
-	}
-
-	parents := []string{r.Info.Head}
-	seenParent := map[string]struct{}{r.Info.Head: {}}
-	if len(paths) == 0 {
-		for _, m := range r.Info.Merging {
-			if m.Snapshot == "" {
-				continue
-			}
-			if _, dup := seenParent[m.Snapshot]; dup {
-				continue
-			}
-			seenParent[m.Snapshot] = struct{}{}
-			parents = append(parents, m.Snapshot)
-		}
 	}
 
 	cfg := r.Config()
@@ -1015,6 +1143,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	r.Info.Head = snapHash
 	if len(paths) == 0 {
 		r.Info.Merging = nil
+		r.Info.PendingMerge = nil
 		r.Info.PendingOverrides = nil
 		_ = os.RemoveAll(workspace.MergeDir(r.Dir))
 	} else if len(r.Info.PendingOverrides) > 0 {
@@ -1035,6 +1164,14 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	}
 	for _, p := range res.addedOutsideView {
 		r.Info.View.ExpandInclude(p)
+	}
+	if opts.finalizeMerge {
+		// Conflict resolution may have materialized an outside-view path on
+		// disk (e.g. via `furl cat --from --out`); bring it into the view so
+		// the recorded entry matches the working tree.
+		for _, p := range res.collisions {
+			r.Info.View.ExpandInclude(p)
+		}
 	}
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 		return "", err

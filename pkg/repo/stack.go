@@ -425,6 +425,9 @@ type StackSyncResult struct {
 // bottom-up using append-only 2-parent merge snapshots. Existing snapshots are
 // never mutated and no force-push is ever required.
 func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSyncResult, error) {
+	if err := r.ensureNoPendingMerge("stack sync"); err != nil {
+		return nil, err
+	}
 	refs, err := manifest.ListBranches(ctx, r.Local)
 	if err != nil {
 		return nil, err
@@ -487,6 +490,12 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 		parent := parents[branch]
 		if parent == "" {
 			continue
+		}
+		if err := r.ensureBranchNotMerging(branch, "stack sync"); err != nil {
+			return res, err
+		}
+		if err := r.ensureBranchNotMerging(parent, "stack sync"); err != nil {
+			return res, err
 		}
 		parentRef, _, err := manifest.ReadRef(ctx, r.Local, parent)
 		if err != nil {

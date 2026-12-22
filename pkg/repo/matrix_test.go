@@ -291,15 +291,24 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 		t.Fatalf("unexpected header-only safetensors diff (%s): %+v", prof.name, diffRep.Files)
 	}
 
-	// 6. Diverged sparse merge (`bring_overrides`) + state.db wipe + corrupt cache self-heal!
+	// 6. Diverged sparse merge (auto-commit with PendingOverride for unmaterialized
+	// v2 weights) + state.db wipe + corrupt cache self-heal!
 	writeFile(t, sparseDir, "src/sparse_only.py", []byte("from_sparse = True\n"))
 	if _, err := sparseClient.Commit(ctx, "sparse local commit", nil, false); err != nil {
 		t.Fatalf("sparse commit: %v", err)
 	}
-	if _, err := sparseClient.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
+	mergeRep, err := sparseClient.Merge(ctx, MergeOptions{Ref: "remote/main"})
+	if err != nil {
 		t.Fatalf("sparse Merge remote/main: %v", err)
 	}
-	// Populate cache for src/app.py, then CORRUPT that cache file AND wipe state.db!
+	if !mergeRep.Committed || mergeRep.Pending {
+		t.Fatalf("sparse merge should be clean and auto-commit: %+v", mergeRep)
+	}
+	if _, err := os.Stat(filepath.Join(sparseDir, "weights/model.safetensors")); !os.IsNotExist(err) {
+		t.Fatal("sparse merge must not materialize weights/model.safetensors")
+	}
+	// Populate cache for src/app.py (now v2 from remote/main), then CORRUPT that
+	// cache file AND wipe state.db!
 	writeFile(t, sparseDir, "src/app.py", []byte("trigger-cache"))
 	if _, err := sparseClient.Restore(ctx, "", []string{"src/app.py"}); err != nil {
 		t.Fatalf("restore before chaos: %v", err)
@@ -328,23 +337,21 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 	}
 	defer sparse2.Close()
 
-	// Restore src/app.py -> must self-heal the corrupted cache entry and restore exact HEAD bytes!
+	// Restore src/app.py -> must self-heal the corrupted cache entry and restore exact HEAD bytes (v2 from remote/main)!
 	writeFile(t, sparseDir, "src/app.py", []byte("dirty"))
 	if _, err := sparse2.Restore(ctx, "", []string{"src/app.py"}); err != nil {
 		t.Fatalf("self-healing Restore after corrupt cache: %v", err)
 	}
-	wantAppV1 := "version = 1\ncanary = \"" + canary + "\"\n"
+	wantAppV2 := "version = 2\ncanary = \"" + canary + "\"\n"
 	gotApp, err := os.ReadFile(filepath.Join(sparseDir, "src/app.py"))
-	if err != nil || string(gotApp) != wantAppV1 {
-		t.Fatalf("self-healed src/app.py = %q, want %q (err=%v)", gotApp, wantAppV1, err)
+	if err != nil || string(gotApp) != wantAppV2 {
+		t.Fatalf("self-healed src/app.py = %q, want %q (err=%v)", gotApp, wantAppV2, err)
 	}
 	if _, ok := sparse2.getVerifiedCachedChunk(corruptHash); !ok {
 		t.Fatalf("expected cache entry %s to be healed after Restore", corruptHash)
 	}
-	// Commit merged snapshot (preserving bring_overrides for unmaterialized v2 weights!) and push!
-	if _, err := sparse2.Commit(ctx, "sparse merge after state.db wipe", nil, false); err != nil {
-		t.Fatalf("sparse merge commit after wipe: %v", err)
-	}
+	// Push the already-committed merge snapshot (weights v2 carried in manifest
+	// without ever materializing it locally).
 	if err := sparse2.Push(ctx); err != nil {
 		t.Fatalf("sparse push after wipe: %v", err)
 	}

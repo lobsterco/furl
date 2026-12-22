@@ -100,12 +100,8 @@ func TestPerfAllOperations(t *testing.T) {
 		_, err := r.Diff(ctx, repo.DiffOptions{From: "main", To: "exp-1"})
 		return err
 	})
-	measure("bring_incoming", func() error {
-		_, err := r.Merge(ctx, repo.MergeOptions{Ref: "exp-1", Incoming: true})
-		return err
-	})
-	measure("snap_after_bring", func() error {
-		_, err := r.Commit(ctx, "land exp-1", nil, false)
+	measure("merge_exp1_auto_commit", func() error {
+		_, err := r.Merge(ctx, repo.MergeOptions{Ref: "exp-1", Message: "land exp-1"})
 		return err
 	})
 	measure("push_incremental", func() error {

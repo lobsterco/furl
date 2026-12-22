@@ -160,11 +160,69 @@ func (c *RepoConfig) Normalize() {
 	c.Remote = c.Remotes[c.DefaultRemote]
 }
 
-// MergeRef records a branch or snapshot merged into this checkout that will
-// be linked as a secondary parent on the next `furl commit`.
+// MergeRef records a legacy (pre-0.7) pending merge link that will be linked
+// as a secondary parent on the next `furl commit`. New merges use PendingMerge.
 type MergeRef struct {
 	Ref      string `json:"ref"`
 	Snapshot string `json:"snapshot"`
+}
+
+// MergeConflictState records one conflict path in a pending merge.
+type MergeConflictState struct {
+	Path         string `json:"path"`
+	OursStatus   string `json:"ours_status,omitempty"`
+	TheirsStatus string `json:"theirs_status,omitempty"`
+	Resolved     bool   `json:"resolved,omitempty"`
+}
+
+// PendingMerge records a conflicted merge waiting for conflict resolution.
+// While present, mutating commands in the checkout are blocked; resolving the
+// last conflict auto-commits the merge, and --abort rolls it back.
+type PendingMerge struct {
+	Ref       string               `json:"ref"`
+	Snapshot  string               `json:"snapshot"`
+	Base      string               `json:"base,omitempty"`
+	Message   string               `json:"message,omitempty"`
+	Conflicts []MergeConflictState `json:"conflicts,omitempty"`
+	Applied   []string             `json:"applied,omitempty"`
+}
+
+// UnresolvedPaths returns conflict paths that have not been accepted yet.
+func (m *PendingMerge) UnresolvedPaths() []string {
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range m.Conflicts {
+		if !c.Resolved {
+			out = append(out, c.Path)
+		}
+	}
+	return out
+}
+
+// TouchedPaths returns paths that merge applied or left conflicted.
+func (m *PendingMerge) TouchedPaths() []string {
+	if m == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(m.Applied)+len(m.Conflicts))
+	out := make([]string, 0, len(m.Applied)+len(m.Conflicts))
+	for _, p := range m.Applied {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, c := range m.Conflicts {
+		if _, ok := seen[c.Path]; ok {
+			continue
+		}
+		seen[c.Path] = struct{}{}
+		out = append(out, c.Path)
+	}
+	return out
 }
 
 // ManifestOverride records a manifest-level change for an unmaterialized path
@@ -191,6 +249,7 @@ type CheckoutInfo struct {
 	ParentBranch     string             `json:"parent_branch,omitempty"`
 	View             view.ViewSpec      `json:"view"`
 	Merging          []MergeRef         `json:"merging,omitempty"`
+	PendingMerge     *PendingMerge      `json:"merge,omitempty"`
 	PendingOverrides []ManifestOverride `json:"pending_overrides,omitempty"`
 }
 

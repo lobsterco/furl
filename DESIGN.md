@@ -57,8 +57,9 @@ furl status [--json]
 furl commit <msg> [paths...] [-k key=val ...]
 furl diff [a] [b] [paths...] [--stat] [--json] [--web]
 furl log [-n 20] [--json]
-furl merge <ref> [paths...] [--incoming] [--all] [--dry-run] [--to <branch>] [--json]
-furl merge --clear [ref]
+furl merge <ref> [-m msg] [--dry-run] [--to <branch>] [--json]
+furl merge --resolve <paths...> [-r] [--to <branch>] [--json]
+furl merge --abort [--to <branch>] [--json]
 
 furl ls [prefix] [--ref <ref>] [--json]
 furl tree [prefix] [--ref <ref>] [--depth N]
@@ -84,7 +85,7 @@ furl shell-init <zsh|bash|fish>
 
 ## 4. Explicit Non-Goals for v0
 
-- **3-way binary merging:** v0 supports fast-forward pulls, clean non-overlapping file merges, and explicit `ours`/`theirs` resolution.
+- **Line-level/binary merging:** v0 supports fast-forward pulls, clean non-overlapping file merges, and full-file conflict resolution in the working tree (`furl merge --resolve <paths...>`); there is no conflict-marker or line-hunk merge engine.
 - **FUSE / virtual filesystem mounts:** Named views + `unfurl`/`shed` + fast parallel range downloads cover 90% of use cases without OS-specific kernel/macFUSE friction.
 - **Bundled secret management / IAM:** Secrets have opposite lifecycles from immutable history (rotation/revocation vs. reproducibility) and compose better as a separate layer (e.g., SOPS/age). Optional restic-style repo-wide chunk encryption is reserved via `"encryption": null` in `config.json`.
 - **Distributed lockless GC:** Deferred post-v0 using a 24-hour grace-window `prune` rule.
@@ -105,7 +106,7 @@ These are the deliberate choices the first implementation made where the spec le
 - **Diff images are served over `/assets/<id>` in `--web`** (never blocked `file://` URLs), and the scratch directory stays alive until the viewer exits.
 - **The file digest is a Merkle root over chunk digests**, not a second hash of the file bytes: chunk digests already cover every byte, and a second BLAKE3 pass measured at ~2 GiB/s was pure overhead.
 - **Remotes are scheme-dispatched.** `s3://` covers AWS, R2, MinIO, and RustFS; `gs://` is a separate native backend because the GCS S3-interop API has no conditional PUT. Both are validated by the same store contract, which runs against every provider through one environment variable (`FURL_TEST_STORE_URI`).
-- **No stateful merge mode.** `furl merge <ref>` computes the LCA (`base`), reports incoming files and conflicts (materializing clean `base`/`theirs` copies under `.furl/merge/`), optionally copies `--incoming`, specific paths, or `--all`, and records `<ref>` in `checkout.json` (`merging[]`) unless `--dry-run`. The next `furl commit "<msg>"` codifies all pending links into `Snapshot.Parents` and clears `.furl/merge/`.
+- **Atomic merge with conflict-only pending state.** `furl merge <ref>` computes the LCA (`base`). A clean merge applies incoming changes (or records manifest-level `PendingOverrides` outside a sparse view) and auto-commits a two-parent merge commit. A conflicted merge leaves conflict paths at ours without markers, writes clean `base/` and `theirs/` copies under `.furl/merge/<ref>/`, and persists `PendingMerge` (conflict list, ref, snapshot, base, applied paths) in `checkout.json`. While pending, other mutations in that checkout/branch are refused; `furl merge --resolve <paths|globs>` accepts current disk bytes and auto-commits the last conflict, and `furl merge --abort` rolls merge-touched paths back to pre-merge HEAD. There is no staging area and no `--continue`; `furl cat --from <ref> --out <file>` and `furl restore --from <ref>` are the selective copy tools.
 - **1 branch = at most 1 checkout directory.** `furl branch switch` refuses to open a branch that is already checked out in another folder (pointing to `furl cd`), and switching to a raw snapshot hash enters detached state (`push` refused until `furl branch fork <name> --here`).
 - **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch fork`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--full` is passed.
 - **Shell-integrated `furl cd`.** `furl cd [branch]` (alias for `furl branch cd`) resolves or lazily materializes the branch checkout (fetching from remote if needed, or creating a new branch with `-n`) and prints its path; `eval "$(furl shell-init zsh)"` wraps both `furl cd` and `furl branch cd` so they change the parent shell's working directory directly.

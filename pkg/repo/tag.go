@@ -65,6 +65,9 @@ func listTagInfos(ctx context.Context, st store.Store) ([]TagInfo, error) {
 // snapshot resolved from targetRef (default "HEAD"). It returns the snapshot
 // hash the tag now points to.
 func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool) (string, error) {
+	if err := r.ensureNoPendingMerge("tag"); err != nil {
+		return "", err
+	}
 	if err := store.ValidateRefName(name); err != nil {
 		return "", fmt.Errorf("repo: invalid tag name %q: %w", name, err)
 	}
@@ -129,6 +132,9 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 
 // DeleteTag removes refs/tags/<name> from the local store.
 func (r *Repo) DeleteTag(ctx context.Context, name string) error {
+	if err := r.ensureNoPendingMerge("tag"); err != nil {
+		return err
+	}
 	if err := store.ValidateRefName(name); err != nil {
 		return fmt.Errorf("repo: invalid tag name %q: %w", name, err)
 	}
@@ -170,7 +176,7 @@ func syncMissingTags(ctx context.Context, src, dst store.Store) error {
 	}
 	sort.Strings(names)
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(8)
+	g.SetLimit(64)
 	for _, name := range names {
 		name := name
 		ref := refs[name]

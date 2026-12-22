@@ -200,7 +200,7 @@ func cmdStackSync(args []string) error {
 		switch {
 		case errors.As(syncErr, &conflict):
 			fmt.Fprintf(os.Stderr, "conflict on %s (from %s): %s\n", conflict.Branch, conflict.Parent, strings.Join(conflict.Paths, ", "))
-			fmt.Fprintf(os.Stderr, "resolve locally with `furl merge %s`, commit, then re-run `furl stack sync`\n", conflict.Parent)
+			fmt.Fprintf(os.Stderr, "resolve locally with `furl merge %s` (resolve any conflicts with `furl merge --resolve <paths...>`), then re-run `furl stack sync`\n", conflict.Parent)
 		case errors.As(syncErr, &dirty):
 			fmt.Fprintf(os.Stderr, "branch %s has uncommitted changes in %s; commit or discard them first\n", dirty.Branch, dirty.Dir)
 		}

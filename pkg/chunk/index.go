@@ -189,6 +189,14 @@ type Range struct {
 // Coalesce groups chunk locations by pack and merges nearby reads so the
 // fetcher issues far fewer object requests.
 func Coalesce(locs map[string]Location) []Range {
+	return CoalesceTuned(locs, 64*1024, 4<<20)
+}
+
+// CoalesceTuned merges chunk reads across gaps of at most maxGap and into
+// ranges of at most maxRange bytes. A smaller gap trades more requests for
+// fewer wasted bytes when chunk density inside packs is low (large clones on
+// compressed, sparsely-referenced packs).
+func CoalesceTuned(locs map[string]Location, maxGap, maxRange int64) []Range {
 	byPack := make(map[string][]string)
 	for h, l := range locs {
 		byPack[l.PackHash] = append(byPack[l.PackHash], h)
@@ -201,7 +209,7 @@ func Coalesce(locs map[string]Location) []Range {
 		var group []string
 		for _, h := range hashes {
 			l := locs[h]
-			if len(group) > 0 && (l.Offset-end > 64*1024 || l.Offset+l.StoredLen-cur.Offset > 4<<20) {
+			if len(group) > 0 && (l.Offset-end > maxGap || l.Offset+l.StoredLen-cur.Offset > maxRange) {
 				cur.Length = end - cur.Offset
 				cur.Hashes = group
 				out = append(out, cur)

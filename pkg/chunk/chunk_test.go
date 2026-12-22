@@ -266,3 +266,29 @@ func TestIndexRoundTrip(t *testing.T) {
 		t.Fatalf("want 1 coalesced range, got %d", len(got))
 	}
 }
+
+func TestCoalesceTunedGapAndRange(t *testing.T) {
+	locs := map[string]Location{
+		"a": {PackHash: "p1", Offset: 0, StoredLen: 10, RawLen: 10},
+		"b": {PackHash: "p1", Offset: 100, StoredLen: 10, RawLen: 10},
+		"c": {PackHash: "p1", Offset: 120, StoredLen: 10, RawLen: 10},
+	}
+	// Gaps larger than maxGap split ranges; nearby chunks merge.
+	ranges := CoalesceTuned(locs, 32, 1<<20)
+	if len(ranges) != 2 {
+		t.Fatalf("CoalesceTuned(maxGap=32) = %d ranges, want 2: %+v", len(ranges), ranges)
+	}
+	if ranges[0].Offset != 0 || ranges[0].Length != 10 {
+		t.Fatalf("first range = %+v", ranges[0])
+	}
+	if ranges[1].Offset != 100 || ranges[1].Length != 30 || len(ranges[1].Hashes) != 2 {
+		t.Fatalf("second range = %+v", ranges[1])
+	}
+	if merged := CoalesceTuned(locs, 128, 1<<20); len(merged) != 1 || merged[0].Length != 130 {
+		t.Fatalf("CoalesceTuned(maxGap=128) = %+v, want one 130-byte range", merged)
+	}
+	// maxRange forces a split even when chunks are close together.
+	if split := CoalesceTuned(locs, 128, 20); len(split) != 3 {
+		t.Fatalf("CoalesceTuned(maxRange=20) = %d ranges, want 3: %+v", len(split), split)
+	}
+}

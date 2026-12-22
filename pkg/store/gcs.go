@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ type GCS struct {
 	client *storage.Client
 	bucket string
 	prefix string
+	// knownConditional is true for native GCS (no emulator endpoint).
+	knownConditional bool
 
 	bucketMu      sync.Mutex
 	bucketChecked bool
@@ -63,8 +66,17 @@ func NewGCS(ctx context.Context, uri, endpoint string) (*GCS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: create gcs client: %w", err)
 	}
-	return &GCS{client: client, bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
+	return &GCS{
+		client:           client,
+		bucket:           u.Host,
+		prefix:           strings.Trim(u.Path, "/"),
+		knownConditional: strings.TrimSpace(endpoint) == "" && strings.TrimSpace(os.Getenv("STORAGE_EMULATOR_HOST")) == "",
+	}, nil
 }
+
+// SkipConditionalWriteProbe reports whether this is native GCS (known
+// generation preconditions) rather than an emulator endpoint.
+func (g *GCS) SkipConditionalWriteProbe() bool { return g.knownConditional }
 
 // Bucket returns the GCS bucket name backing this store.
 func (g *GCS) Bucket() string { return g.bucket }
@@ -83,7 +95,7 @@ func (g *GCS) Sub(prefix string) (Store, error) {
 	if g.prefix != "" {
 		next = g.prefix + "/" + clean
 	}
-	return &GCS{client: g.client, bucket: g.bucket, prefix: next}, nil
+	return &GCS{client: g.client, bucket: g.bucket, prefix: next, knownConditional: g.knownConditional}, nil
 }
 
 // Close releases the underlying client.
@@ -363,20 +375,86 @@ func (g *GCS) Delete(ctx context.Context, key string) error {
 // hold on this bucket. GCS emulators without generation preconditions fail
 // here, which is the same fail-fast contract the S3 backend has.
 func (g *GCS) ProbeConditionalWrites(ctx context.Context) error {
-	probe := "probes/conditional"
+	keys := []string{"probes/conditional-1", "probes/conditional-2", "probes/conditional-3"}
 	body := []byte("probe")
-	tag, err := g.PutIfAbsent(ctx, probe, strings.NewReader(string(body)))
-	if err != nil {
-		return fmt.Errorf("store: conditional write probe (create-once): %w", err)
+	type putRes struct {
+		idx int
+		tag string
+		err error
 	}
-	if _, err := g.PutIfAbsent(ctx, probe, strings.NewReader(string(body))); !errors.Is(err, ErrAlreadyExists) {
-		return fmt.Errorf("store: bucket does not enforce create-once (got %v)", err)
+	putCh := make(chan putRes, len(keys))
+	for i, key := range keys {
+		i, key := i, key
+		go func() {
+			tag, err := g.PutIfAbsent(ctx, key, strings.NewReader(string(body)))
+			putCh <- putRes{idx: i, tag: tag, err: err}
+		}()
 	}
-	if _, err := g.CompareAndSwap(ctx, probe, "1", strings.NewReader("nope")); !errors.Is(err, ErrPreconditionFailed) {
-		return fmt.Errorf("store: bucket does not enforce compare-and-swap (got %v)", err)
+	tags := make([]string, len(keys))
+	var createErr error
+	for range keys {
+		r := <-putCh
+		tags[r.idx] = r.tag
+		if r.err != nil && createErr == nil {
+			createErr = r.err
+		}
 	}
-	if _, err := g.CompareAndSwap(ctx, probe, tag, strings.NewReader("probe2")); err != nil {
-		return fmt.Errorf("store: conditional replace failed: %w", err)
+	cleanup := func() error {
+		delCh := make(chan error, len(keys))
+		for _, key := range keys {
+			key := key
+			go func() { delCh <- g.Delete(ctx, key) }()
+		}
+		var firstErr error
+		for range keys {
+			if err := <-delCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
 	}
-	return g.Delete(ctx, probe)
+	if createErr != nil {
+		_ = cleanup()
+		return fmt.Errorf("store: conditional write probe (create-once): %w", createErr)
+	}
+	checkCh := make(chan error, 3)
+	go func() {
+		_, err := g.PutIfAbsent(ctx, keys[0], strings.NewReader(string(body)))
+		if errors.Is(err, ErrAlreadyExists) {
+			checkCh <- nil
+			return
+		}
+		checkCh <- fmt.Errorf("store: bucket does not enforce create-once (got %v)", err)
+	}()
+	go func() {
+		wrongTag := "1"
+		if gen, perr := strconv.ParseInt(tags[1], 10, 64); perr == nil {
+			wrongTag = strconv.FormatInt(gen+1, 10)
+		}
+		_, err := g.CompareAndSwap(ctx, keys[1], wrongTag, strings.NewReader("nope"))
+		if errors.Is(err, ErrPreconditionFailed) {
+			checkCh <- nil
+			return
+		}
+		checkCh <- fmt.Errorf("store: bucket does not enforce compare-and-swap (got %v)", err)
+	}()
+	go func() {
+		_, err := g.CompareAndSwap(ctx, keys[2], tags[2], strings.NewReader("probe2"))
+		if err != nil {
+			checkCh <- fmt.Errorf("store: conditional replace failed: %w", err)
+			return
+		}
+		checkCh <- nil
+	}()
+	var checkErr error
+	for i := 0; i < 3; i++ {
+		if err := <-checkCh; err != nil && checkErr == nil {
+			checkErr = err
+		}
+	}
+	if checkErr != nil {
+		_ = cleanup()
+		return checkErr
+	}
+	return cleanup()
 }
