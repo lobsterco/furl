@@ -31,6 +31,17 @@ type RemoteInfo struct {
 func resolveRemoteConfig(rc workspace.RemoteConfig) workspace.RemoteConfig {
 	rc.URI = strings.Trim(rc.URI, " \t\r\n\v\f")
 	rc.Endpoint = strings.Trim(rc.Endpoint, " \t\r\n\v\f")
+	if strings.HasPrefix(rc.URI, "s3://") {
+		if rc.Endpoint == "" {
+			rc.Endpoint = strings.Trim(os.Getenv("FURL_S3_ENDPOINT"), " \t\r\n\v\f")
+		}
+		if !rc.PathStyle && os.Getenv("FURL_S3_PATH_STYLE") == "1" {
+			rc.PathStyle = true
+		}
+	}
+	if strings.HasPrefix(rc.URI, "gs://") && rc.Endpoint == "" {
+		rc.Endpoint = strings.Trim(os.Getenv("FURL_GCS_ENDPOINT"), " \t\r\n\v\f")
+	}
 	if strings.HasPrefix(rc.URI, "r2://") && rc.Endpoint == "" {
 		if ep := strings.Trim(os.Getenv("R2_ENDPOINT"), " \t\r\n\v\f"); ep != "" {
 			rc.Endpoint = ep
@@ -47,6 +58,7 @@ func resolveRemoteConfig(rc workspace.RemoteConfig) workspace.RemoteConfig {
 // Boundary contract (docs/07-hub-and-store-boundary.md): Hub remotes plug in
 // here as a standard store.Store so pkg/repo stays blind to Hub HTTP.
 func openRemoteConfig(ctx context.Context, rc workspace.RemoteConfig) (store.Store, error) {
+	rc = resolveRemoteConfig(rc)
 	uri := strings.Trim(rc.URI, " \t\r\n\v\f")
 	if uri == "" {
 		return nil, nil

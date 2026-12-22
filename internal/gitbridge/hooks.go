@@ -184,7 +184,7 @@ if [ -z "$git_msg" ]; then
 fi
 out="$(furl commit -m "$git_msg" -k "git_sha=${git_sha}" 2>&1)" || {
   case "$out" in
-    *"nothing to do"*) exit 0 ;;
+    *"nothing to do"*|*"nothing to commit"*) exit 0 ;;
     *) printf 'furl post-commit hook warning: %s\n' "$out" >&2; exit 0 ;;
   esac
 }

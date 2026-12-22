@@ -22,11 +22,59 @@ func jsonMarshal(v any) (string, error) {
 	return string(b), nil
 }
 
+func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entry, force bool) error {
+	if force || len(toWrite) == 0 {
+		return nil
+	}
+	var existing []string
+	for _, e := range toWrite {
+		abs, err := safeJoinRepo(r.Dir, e.Path)
+		if err != nil {
+			return err
+		}
+		fi, statErr := os.Lstat(abs)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil {
+			existing = append(existing, e.Path)
+			continue
+		}
+		// An identical clean copy already on disk is safe to leave/replace.
+		if e.IsSymlink() {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if target, lerr := os.Readlink(abs); lerr == nil && target == e.LinkTarget {
+					continue
+				}
+			}
+			existing = append(existing, e.Path)
+			continue
+		}
+		if !fi.Mode().IsRegular() || fi.Size() != e.Size {
+			existing = append(existing, e.Path)
+			continue
+		}
+		disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+		if ferr != nil || disk.FileHash != e.FileHash || disk.NormalizedKind() != e.NormalizedKind() || disk.Mode != e.Mode {
+			existing = append(existing, e.Path)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	sort.Strings(existing)
+	return fmt.Errorf("repo: refusing to overwrite existing local files while fetching: %s (pass --force to replace)", strings.Join(existing, ", "))
+}
+
 // Fetch materializes more of the current commit into the working tree. Target
 // is either a named view (when asView is true or a matching .view exists) or a
 // path/glob to include. Also cancels any pending remote-only deletion for
 // newly fetched paths.
 func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, error) {
+	return r.FetchWithOptions(ctx, target, asView, false)
+}
+
+func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, force bool) (int, error) {
 	oldMatcher, err := r.Matcher()
 	if err != nil {
 		return 0, err
@@ -58,6 +106,9 @@ func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, erro
 		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
 			toWrite = append(toWrite, e)
 		}
+	}
+	if err := r.guardFetchOverwrites(ctx, toWrite, force); err != nil {
+		return 0, err
 	}
 	if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, r.Dir); err != nil {
 		return 0, err
@@ -109,8 +160,14 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		return 0, err
 	}
 
-	var dirty []string
-	removed := 0
+	type removeItem struct {
+		path string
+		abs  string
+	}
+	var (
+		dirty    []string
+		toRemove []removeItem
+	)
 	for _, e := range entries {
 		if !oldMatcher.Match(e.Path) || newMatcher.Match(e.Path) {
 			continue
@@ -132,15 +189,17 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 				continue
 			}
 		}
-		removeFileAndEmptyParents(r.Dir, abs)
-		_ = r.DB.DeleteStat(r.checkoutID(), e.Path)
-		removed++
+		toRemove = append(toRemove, removeItem{path: e.Path, abs: abs})
 	}
-
 	if len(dirty) > 0 {
 		sort.Strings(dirty)
 		return 0, fmt.Errorf("repo: refusing to evict modified files: %v (pass --force to discard)", dirty)
 	}
+	for _, item := range toRemove {
+		removeFileAndEmptyParents(r.Dir, item.abs)
+		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+	}
+	removed := len(toRemove)
 
 	r.Info.View = spec
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
@@ -170,9 +229,15 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 		return 0, err
 	}
 
+	type removeItem struct {
+		path string
+		abs  string
+	}
 	var (
-		dirty   []string
-		removed int
+		dirty    []string
+		toRemove []removeItem
+		pending  []string
+		removed  int
 	)
 	for _, e := range entries {
 		if !pathMatchesArg(target, e.Path) {
@@ -194,23 +259,28 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 						continue
 					}
 				}
-				removeFileAndEmptyParents(r.Dir, abs)
-				_ = r.DB.DeleteStat(r.checkoutID(), e.Path)
+				toRemove = append(toRemove, removeItem{path: e.Path, abs: abs})
 			}
 			removed++
 			continue
 		}
 		// Unmaterialized [remote] file: record manifest-level deletion with zero download.
-		r.setPendingOverride(workspace.ManifestOverride{Path: e.Path, Deleted: true})
+		pending = append(pending, e.Path)
 		removed++
 	}
-
 	if len(dirty) > 0 {
 		sort.Strings(dirty)
 		return 0, fmt.Errorf("repo: refusing to remove modified files: %v (pass --force to discard)", dirty)
 	}
 	if removed == 0 {
 		return 0, fmt.Errorf("repo: %q did not match any tracked file", target)
+	}
+	for _, item := range toRemove {
+		removeFileAndEmptyParents(r.Dir, item.abs)
+		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+	}
+	for _, p := range pending {
+		r.setPendingOverride(workspace.ManifestOverride{Path: p, Deleted: true})
 	}
 
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
@@ -415,6 +485,10 @@ func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec, entries []manif
 // FetchFull expands the checkout to the full repository and materializes any
 // remaining files.
 func (r *Repo) FetchFull(ctx context.Context) (int, error) {
+	return r.FetchFullWithOptions(ctx, false)
+}
+
+func (r *Repo) FetchFullWithOptions(ctx context.Context, force bool) (int, error) {
 	oldMatcher, err := r.Matcher()
 	if err != nil {
 		return 0, err
@@ -437,6 +511,9 @@ func (r *Repo) FetchFull(ctx context.Context) (int, error) {
 		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
 			toWrite = append(toWrite, e)
 		}
+	}
+	if err := r.guardFetchOverwrites(ctx, toWrite, force); err != nil {
+		return 0, err
 	}
 	if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, ""); err != nil {
 		return 0, err

@@ -383,8 +383,8 @@ func TestRecordScannedEntryAndSameFinalEntryTreatEmptyKindAsFile(t *testing.T) {
 		parentView.Path:  parentView,
 	}
 	var out scanWorkerOut
-	recordScannedEntry(diskFile.Path, diskFile, parentByPath, m, false, &out)
-	recordScannedEntry(diskView.Path, diskView, parentByPath, m, false, &out)
+	recordScannedEntry(diskFile.Path, diskFile, parentByPath, m, false, false, &out)
+	recordScannedEntry(diskView.Path, diskView, parentByPath, m, false, false, &out)
 	if len(out.changes) != 0 || len(out.collisions) != 0 {
 		t.Fatalf("expected 0 changes/collisions when parent Kind is empty and disk Kind is 'file', got changes=%+v collisions=%v", out.changes, out.collisions)
 	}

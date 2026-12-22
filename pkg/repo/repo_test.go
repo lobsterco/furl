@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/view"
 )
 
@@ -225,6 +226,24 @@ func TestSparseCollisionGuard(t *testing.T) {
 	}
 	if _, err := sparse.Commit(ctx, "collide", nil, true); err != nil {
 		t.Fatalf("override should succeed: %v", err)
+	}
+	tree, err := sparse.Tree(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var big *manifest.Entry
+	for i := range tree {
+		if tree[i].Path == "data/big.bin" {
+			big = &tree[i]
+			break
+		}
+	}
+	if big == nil {
+		t.Fatal("data/big.bin missing from tree after override")
+	}
+	got, err := sparse.ReadEntry(ctx, *big)
+	if err != nil || string(got) != "clobber" {
+		t.Fatalf("override did not commit local bytes: %q err=%v", got, err)
 	}
 }
 
@@ -453,5 +472,69 @@ func TestStatusThenSnapStagesChunks(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("materialized bytes differ")
+	}
+}
+
+func TestFetchRefusesExistingLocalFileUnlessForced(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "src/a.txt", []byte("a\n"))
+	writeFile(t, dir, "weights/model.bin", []byte("remote-bytes"))
+	mustSnap(t, r, "base")
+	forkDir, err := r.Fork(ctx, "sparse-fetch", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sparse, err := Open(forkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sparse.Close()
+	writeFile(t, forkDir, "weights/model.bin", []byte("local-mine"))
+	if _, err := sparse.Fetch(ctx, "weights/model.bin", false); err == nil || !strings.Contains(err.Error(), "weights/model.bin") {
+		t.Fatalf("fetch over existing file error = %v", err)
+	}
+	got, _ := os.ReadFile(filepath.Join(forkDir, "weights/model.bin"))
+	if string(got) != "local-mine" {
+		t.Fatalf("fetch overwrote local file despite error: %q", got)
+	}
+	if n, err := sparse.FetchWithOptions(ctx, "weights/model.bin", false, true); err != nil || n != 1 {
+		t.Fatalf("forced fetch: n=%d err=%v", n, err)
+	}
+	got, _ = os.ReadFile(filepath.Join(forkDir, "weights/model.bin"))
+	if string(got) != "remote-bytes" {
+		t.Fatalf("forced fetch content = %q", got)
+	}
+}
+
+func TestEvictAndRemoveValidateBeforeMutating(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "d/a.txt", []byte("a\n"))
+	writeFile(t, dir, "d/b.txt", []byte("b\n"))
+	mustSnap(t, r, "base")
+
+	writeFile(t, dir, "d/b.txt", []byte("modified-b\n"))
+	if _, err := r.Remove(ctx, "d", false); err == nil || !strings.Contains(err.Error(), "d/b.txt") {
+		t.Fatalf("remove dirty error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "d/a.txt")); err != nil {
+		t.Fatalf("remove mutated clean sibling before failing: %v", err)
+	}
+	if _, err := r.Evict(ctx, "d/**", false); err == nil || !strings.Contains(err.Error(), "d/b.txt") {
+		t.Fatalf("evict dirty error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "d/a.txt")); err != nil {
+		t.Fatalf("evict mutated clean sibling before failing: %v", err)
 	}
 }

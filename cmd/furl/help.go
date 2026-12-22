@@ -66,7 +66,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"clone": {
 		Synopsis: "furl clone <remote> [dir] [flags]",
-		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Applies .furl/views/default.view automatically unless --full, --view, or --only is given.",
+		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --full, --view, or --only is given. Clones keep the current snapshot locally; older history is fetched from the remote on demand.",
 		Examples: []string{
 			"furl clone https://hub.furl.sh/org/ml-workbench",
 			"furl clone r2://my-bucket/proj --view code",
@@ -237,12 +237,13 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"fetch": {
-		Synopsis: "furl fetch <path|glob|--view name|--full>",
-		Summary:  "Materialize [remote] files onto local disk without clobbering local edits.",
+		Synopsis: "furl fetch <path|glob|--view name|--full> [--force]",
+		Summary:  "Materialize [remote] files onto local disk without clobbering local edits (refuses existing local files unless --force).",
 		Examples: []string{
 			"furl fetch weights/ckpt-04.safetensors",
 			"furl fetch --view eval",
 			"furl fetch --full",
+			"furl fetch weights/ckpt-04.safetensors --force",
 		},
 	},
 	"evict": {

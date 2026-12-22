@@ -76,7 +76,7 @@ func (r *Repo) IsIgnored(relPath string) (bool, error) {
 // honouring the checkout's sparse scope, and (when w is non-nil) stages new
 // chunk data. When filterPaths is non-empty, only paths matching filterPaths
 // are included as changes; all other paths carry forward unchanged from HEAD.
-func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []string, needEntries bool) (*scanResult, error) {
+func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []string, needEntries, overwriteUnmaterialized bool) (*scanResult, error) {
 	head, err := r.HeadManifest(ctx)
 	if err != nil {
 		return nil, err
@@ -297,7 +297,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 						continue
 					}
 					out.onDisk = append(out.onDisk, rel)
-					recordScannedEntry(rel, entry, parentByPath, matcher, needEntries, out)
+					recordScannedEntry(rel, entry, parentByPath, matcher, needEntries, overwriteUnmaterialized, out)
 				}
 
 				qMu.Lock()
@@ -343,7 +343,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 				return nil, ferr
 			}
 			onDisk[task.rel] = struct{}{}
-			recordScannedEntry(task.rel, entry, parentByPath, matcher, needEntries, &stageOut)
+			recordScannedEntry(task.rel, entry, parentByPath, matcher, needEntries, overwriteUnmaterialized, &stageOut)
 		}
 		if needEntries {
 			res.entries = append(res.entries, stageOut.entries...)
@@ -441,7 +441,7 @@ func recordScannedEntry(
 	entry manifest.Entry,
 	parentByPath map[string]manifest.Entry,
 	matcher *view.Matcher,
-	needEntries bool,
+	needEntries, overwriteUnmaterialized bool,
 	out *scanWorkerOut,
 ) {
 	parent, inParent := parentByPath[rel]
@@ -451,7 +451,11 @@ func recordScannedEntry(
 			out.collisions = append(out.collisions, rel)
 			out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusCollision})
 			if needEntries {
-				out.entries = append(out.entries, parent)
+				if overwriteUnmaterialized {
+					out.entries = append(out.entries, entry)
+				} else {
+					out.entries = append(out.entries, parent)
+				}
 			}
 			return
 		}

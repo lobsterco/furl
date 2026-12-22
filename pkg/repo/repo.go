@@ -78,6 +78,8 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 	if _, err := os.Stat(workspace.RepoConfigPath(abs)); err == nil {
 		return nil, nil, fmt.Errorf("repo: %s is already a furl repository", abs)
 	}
+	_, dirStatErr := os.Stat(abs)
+	dirExisted := dirStatErr == nil
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -93,6 +95,11 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 		}
 		if !furlDirExisted {
 			_ = os.RemoveAll(workspace.Dir(abs))
+		}
+		if !dirExisted {
+			if entries, rerr := os.ReadDir(abs); rerr == nil && len(entries) == 0 {
+				_ = os.Remove(abs)
+			}
 		}
 	}
 
@@ -840,9 +847,13 @@ func (r *Repo) Status(ctx context.Context) (*StatusResult, error) {
 
 // StatusPaths returns working-tree status filtered to paths (when non-empty).
 func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, error) {
-	res, err := r.scan(ctx, nil, paths, false)
+	res, err := r.scan(ctx, nil, paths, false, false)
 	if err != nil {
 		return nil, err
+	}
+	changes := res.changes
+	if changes == nil {
+		changes = []StatusEntry{}
 	}
 	return &StatusResult{
 		Branch:     r.Info.Branch,
@@ -850,7 +861,7 @@ func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, 
 		Detached:   r.Info.Branch == "",
 		View:       r.Info.View.Describe(),
 		Merging:    r.Info.Merging,
-		Changes:    res.changes,
+		Changes:    changes,
 		Collisions: res.collisions,
 	}, nil
 }
@@ -905,7 +916,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		return "", err
 	}
 
-	res, err := r.scan(ctx, w, paths, true)
+	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized)
 	if err != nil {
 		return "", err
 	}

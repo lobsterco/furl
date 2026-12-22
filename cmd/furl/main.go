@@ -449,7 +449,7 @@ func cmdInit(args []string) error {
 func cmdClone(args []string) error {
 	fs := newFlagSet("clone")
 	var branch string
-	stringFlag(fs, &branch, "b", "branch", "main", "branch to check out")
+	stringFlag(fs, &branch, "b", "branch", "", "branch to check out (default: main, or the only remote branch)")
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
@@ -486,7 +486,7 @@ func cmdClone(args []string) error {
 	}
 	defer r.Close()
 	abs, _ := filepath.Abs(dir)
-	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, branch, r.Info.View.Describe())
+	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, r.Info.Branch, r.Info.View.Describe())
 	return nil
 }
 
@@ -1783,6 +1783,7 @@ func cmdFetch(args []string) error {
 	fs := newFlagSet("fetch")
 	viewName := fs.String("view", "", "named view to materialize")
 	full := fs.Bool("full", false, "materialize the entire repository")
+	force := fs.Bool("force", false, "overwrite existing local files while fetching")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1801,9 +1802,9 @@ func cmdFetch(args []string) error {
 	total := 0
 	switch {
 	case *full:
-		total, err = r.FetchFull(ctx)
+		total, err = r.FetchFullWithOptions(ctx, *force)
 	case *viewName != "":
-		total, err = r.Fetch(ctx, *viewName, true)
+		total, err = r.FetchWithOptions(ctx, *viewName, true, *force)
 	default:
 		for _, p := range pos {
 			rp, rerr := resolveRepoPath(r, p)
@@ -1811,14 +1812,14 @@ func cmdFetch(args []string) error {
 				return rerr
 			}
 			if rp == "" {
-				n, ferr := r.FetchFull(ctx)
+				n, ferr := r.FetchFullWithOptions(ctx, *force)
 				if ferr != nil {
 					return ferr
 				}
 				total += n
 				continue
 			}
-			n, ferr := r.Fetch(ctx, rp, false)
+			n, ferr := r.FetchWithOptions(ctx, rp, false, *force)
 			if ferr != nil {
 				return ferr
 			}

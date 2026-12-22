@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,8 +26,18 @@ import (
 
 // Clone initializes a repository from a remote and materializes a branch.
 func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpec, endpoint string, pathStyle bool, verifyConditional bool) (*Repo, error) {
-	if branch == "" {
-		branch = "main"
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	targetExisted := false
+	if entries, rerr := os.ReadDir(absDir); rerr == nil {
+		targetExisted = true
+		if len(entries) > 0 {
+			return nil, fmt.Errorf("repo: destination %q already exists and is not empty", absDir)
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return nil, rerr
 	}
 	r, rollback, err := initSkeleton(dir, remoteURI, endpoint, pathStyle)
 	if err != nil {
@@ -34,6 +47,18 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 	defer func() {
 		if !succeeded {
 			rollback()
+			// Clone was allowed only into a nonexistent or empty directory; on
+			// failure clear anything it created so a retry is not blocked by a
+			// half-materialized destination.
+			if targetExisted {
+				if entries, rerr := os.ReadDir(absDir); rerr == nil {
+					for _, entry := range entries {
+						_ = os.RemoveAll(filepath.Join(absDir, entry.Name()))
+					}
+				}
+			} else {
+				_ = os.RemoveAll(absDir)
+			}
 		}
 	}()
 	if err := cloneFromRemote(ctx, r, branch, spec, verifyConditional); err != nil {
@@ -82,6 +107,10 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	// Copy config.json and keys/ from remote into local-store so encrypted
 	// repos unlock cleanly and remain openable offline. The branch ref is
 	// independent of both, so resolve all three in one round-trip wave.
+	defaultBranch := strings.TrimSpace(branch) == ""
+	if defaultBranch {
+		branch = "main"
+	}
 	var (
 		keysErr       error
 		cfgErr        error
@@ -144,9 +173,23 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	if refErr != nil {
 		if errors.Is(refErr, store.ErrNotFound) {
-			return fmt.Errorf("repo: remote has no branch %q", branch)
+			if names, lerr := manifest.ListBranchNames(ctx, r.Remote); lerr == nil && len(names) > 0 {
+				if defaultBranch && len(names) == 1 {
+					branch = names[0]
+					ref, _, refErr = manifest.ReadRef(ctx, r.Remote, branch)
+				} else {
+					return fmt.Errorf("repo: remote has no branch %q (available: %s)", branch, strings.Join(names, ", "))
+				}
+			}
+			if refErr != nil {
+				if errors.Is(refErr, store.ErrNotFound) {
+					return fmt.Errorf("repo: remote has no branch %q", branch)
+				}
+				return refErr
+			}
+		} else {
+			return refErr
 		}
-		return refErr
 	}
 	cipher, err := loadRepoCipher(ctx, r.Content, "")
 	if err != nil {
@@ -754,6 +797,9 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		return "", err
 	}
 	branch := r.Info.Branch
+	if branch == "" {
+		return "", fmt.Errorf("repo: cannot pull a detached checkout; switch to a branch first")
+	}
 	ref, _, err := manifest.ReadRef(ctx, src, branch)
 	if err != nil {
 		return "", err
@@ -786,10 +832,77 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		}
 		return "", fmt.Errorf("repo: local branch and remote %q have diverged; run `furl merge %s` to reconcile", branch, mergeTarget)
 	}
-	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
-		return "", err
+	// Refuse to overwrite uncommitted edits that conflict with incoming files
+	// (matching git's fast-forward safety), while allowing unrelated dirty files.
+	st, serr := r.Status(ctx)
+	if serr != nil {
+		return "", serr
+	}
+	if len(st.Changes) > 0 {
+		oldManifest, oldHash, merr := r.manifestAndHash(ctx, r.Info.Head)
+		if merr != nil {
+			return "", merr
+		}
+		newManifest, newHash, merr := r.manifestAndHash(ctx, ref.Snapshot)
+		if merr != nil {
+			return "", merr
+		}
+		remoteChanges, derr := manifest.DiffManifestsSealed(ctx, r.Content, oldManifest, newManifest, oldHash, newHash, r.Cipher)
+		if derr != nil {
+			return "", derr
+		}
+		localDirty := make(map[string]struct{}, len(st.Changes))
+		localPaths := make([]string, 0, len(st.Changes))
+		for _, c := range st.Changes {
+			localDirty[c.Path] = struct{}{}
+			localPaths = append(localPaths, c.Path)
+		}
+		sort.Strings(localPaths)
+		conflicts := map[string]string{}
+		for _, c := range remoteChanges {
+			if _, dirty := localDirty[c.Path]; dirty {
+				conflicts[c.Path] = c.Path
+				continue
+			}
+			// Local file at an ancestor path (e.g. local "foo" collides with incoming "foo/bar").
+			for p := c.Path; ; {
+				i := strings.LastIndexByte(p, '/')
+				if i < 0 {
+					break
+				}
+				p = p[:i]
+				if _, dirty := localDirty[p]; dirty {
+					conflicts[c.Path] = p
+					break
+				}
+			}
+			// Local path below an incoming file/directory path.
+			prefix := c.Path + "/"
+			if i := sort.SearchStrings(localPaths, prefix); i < len(localPaths) && strings.HasPrefix(localPaths[i], prefix) {
+				conflicts[c.Path] = localPaths[i]
+			}
+		}
+		if len(conflicts) > 0 {
+			keys := make([]string, 0, len(conflicts))
+			for k := range conflicts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				if conflicts[k] == k {
+					parts = append(parts, k)
+				} else {
+					parts = append(parts, fmt.Sprintf("%s (local %s)", k, conflicts[k]))
+				}
+			}
+			return "", fmt.Errorf("repo: uncommitted changes would be overwritten by pull: %s (commit or discard them first)", strings.Join(parts, ", "))
+		}
 	}
 	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
+		return "", err
+	}
+	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return "", err
 	}
 	if err := syncMissingTags(ctx, src, r.Local); err != nil {

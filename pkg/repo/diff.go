@@ -153,7 +153,7 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 		diffStore  store.Store = r.Content
 	)
 	if toWorking {
-		res, err := r.scan(ctx, nil, nil, true)
+		res, err := r.scan(ctx, nil, nil, true, false)
 		if err != nil {
 			return nil, err
 		}
