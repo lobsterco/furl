@@ -490,7 +490,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		}
 
 		// Slash-named local branch `archive/local-only` is NOT shadowed by remote `archive`!
-		if _, err := bob.Fork(ctx, "archive/local-only", "", view.FullSpec()); err != nil {
+		if _, err := bob.NewWorktree(ctx, "archive/local-only", "", view.FullSpec()); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := bob.ResolveRef(ctx, "archive/local-only"); err != nil {

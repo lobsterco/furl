@@ -28,7 +28,7 @@ func TestCatReadsSnapshotContentsAndErrors(t *testing.T) {
 	if _, err := r.CreateTag(ctx, "v1", "HEAD", false); err != nil {
 		t.Fatalf("CreateTag: %v", err)
 	}
-	if _, err := r.Fork(ctx, "old", snap1[:12], view.FullSpec()); err != nil {
+	if _, err := r.NewWorktree(ctx, "old", snap1[:12], view.FullSpec()); err != nil {
 		t.Fatalf("Fork old: %v", err)
 	}
 

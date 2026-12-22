@@ -22,7 +22,7 @@ func acquireInProcessBranchLock(ctx context.Context, path string) (func(), error
 	}
 }
 
-// lockBranch serializes branch-mutating operations (create/new/fork,
+// lockBranch serializes branch-mutating operations (create/new,
 // EnsureCheckout, switch, drop, delete) for one branch name across goroutines
 // and processes. The lock file lives under .furl/locks and is ignored by
 // status scans.

@@ -37,7 +37,7 @@ func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	forkDir, err := r.Fork(ctx, "exp-views", "", view.ViewSpec{Views: []string{"dev"}})
+	forkDir, err := r.NewWorktree(ctx, "exp-views", "", view.ViewSpec{Views: []string{"dev"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestSparseCheckoutCanEditAndCommitViewDefinition(t *testing.T) {
 	if _, err := r.Commit(ctx, "base sparse view", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	forkDir, err := r.Fork(ctx, "sparse-edit", "", view.ViewSpec{Views: []string{"dev"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse-edit", "", view.ViewSpec{Views: []string{"dev"}})
 	if err != nil {
 		t.Fatal(err)
 	}

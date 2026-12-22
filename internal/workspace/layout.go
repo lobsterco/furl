@@ -282,7 +282,7 @@ func CacheDir(repoRoot string) string { return filepath.Join(Dir(repoRoot), "cac
 // LocalStoreDir holds unpushed content-addressed objects.
 func LocalStoreDir(repoRoot string) string { return filepath.Join(Dir(repoRoot), "local-store") }
 
-// WorkDir is the default parent for forked checkouts.
+// WorkDir is the default parent for branch worktrees.
 func WorkDir(repoRoot string) string { return filepath.Join(Dir(repoRoot), "work") }
 
 // MergeDir holds clean base/theirs reference copies inside a checkout while

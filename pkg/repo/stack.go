@@ -183,7 +183,7 @@ func (r *Repo) reparentChildrenAfterDelete(branch string) {
 	}
 }
 
-func (r *Repo) forkParentBranch(ctx context.Context, from string) string {
+func (r *Repo) newBranchParent(ctx context.Context, from string) string {
 	from = strings.TrimSpace(from)
 	if from == "" || from == "HEAD" {
 		return r.Info.Branch

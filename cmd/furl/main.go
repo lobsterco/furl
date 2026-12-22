@@ -979,7 +979,7 @@ func cmdBranchNew(args []string) error {
 	}
 	defer r.Close()
 
-	path, err := r.Fork(context.Background(), name, *from, specFromFlags(views, only, *full))
+	path, err := r.NewWorktree(context.Background(), name, *from, specFromFlags(views, only, *full))
 	if err != nil {
 		return err
 	}
@@ -1152,7 +1152,7 @@ func cmdCD(args []string) error {
 		if branch == "" {
 			return fmt.Errorf("cd --new needs a new branch name")
 		}
-		dir, err = r.Fork(context.Background(), branch, "", spec)
+		dir, err = r.NewWorktree(context.Background(), branch, "", spec)
 	} else {
 		dir, err = r.EnsureCheckout(context.Background(), branch, spec)
 	}

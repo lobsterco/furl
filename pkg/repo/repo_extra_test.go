@@ -30,7 +30,7 @@ func TestSymlinkAndExecModeRoundTrip(t *testing.T) {
 	}
 	mustSnap(t, r, "links")
 
-	forkDir, err := r.Fork(ctx, "copy", "", view.FullSpec())
+	forkDir, err := r.NewWorktree(ctx, "copy", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestDropRemovesCheckoutAndBranch(t *testing.T) {
 	writeFile(t, dir, "a.txt", []byte("one\n"))
 	mustSnap(t, r, "one")
 
-	forkDir, err := r.Fork(ctx, "temp", "", view.FullSpec())
+	forkDir, err := r.NewWorktree(ctx, "temp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestShedForceDiscardsModifications(t *testing.T) {
 	writeFile(t, dir, "data/x.bin", []byte("payload"))
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestUnfurlNamedView(t *testing.T) {
 	mustSnap(t, r, "base")
 
 	// Start narrow (data only) and then hydrate the named code view.
-	forkDir, err := r.Fork(ctx, "narrow", "", view.ViewSpec{Include: []string{"data/**"}})
+	forkDir, err := r.NewWorktree(ctx, "narrow", "", view.ViewSpec{Include: []string{"data/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}

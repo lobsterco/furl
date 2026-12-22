@@ -31,7 +31,7 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expDir, err := r.Fork(ctx, "exp", "", view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 		call func() error
 	}{
 		{"create existing", func() error { return r.CreateBranch(ctx, "exp", "") }},
-		{"fork existing", func() error { _, err := r.Fork(ctx, "exp", "", view.FullSpec()); return err }},
+		{"fork existing", func() error { _, err := r.NewWorktree(ctx, "exp", "", view.FullSpec()); return err }},
 	} {
 		if err := tc.call(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 			t.Fatalf("%s should fail with already-exists, got %v", tc.name, err)
@@ -76,7 +76,7 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 		call func() error
 	}{
 		{"create remote-only", func() error { return r.CreateBranch(ctx, "ronly", "") }},
-		{"fork remote-only", func() error { _, err := r.Fork(ctx, "ronly", "", view.FullSpec()); return err }},
+		{"fork remote-only", func() error { _, err := r.NewWorktree(ctx, "ronly", "", view.FullSpec()); return err }},
 	} {
 		if err := tc.call(); err == nil || !strings.Contains(err.Error(), "exists on remote") {
 			t.Fatalf("%s should fail with remote exists error, got %v", tc.name, err)
@@ -148,7 +148,7 @@ func TestForkRefusesNonEmptyWorkDirAndCleansRef(t *testing.T) {
 
 	stuck := filepath.Join(workspaceWorkDir(dir), "stuck")
 	writeFile(t, stuck, "keep.txt", []byte("do-not-touch\n"))
-	if _, err := r.Fork(ctx, "stuck", "", view.FullSpec()); err == nil || !strings.Contains(err.Error(), "non-empty") {
+	if _, err := r.NewWorktree(ctx, "stuck", "", view.FullSpec()); err == nil || !strings.Contains(err.Error(), "non-empty") {
 		t.Fatalf("fork into non-empty workdir should fail, got %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(stuck, "keep.txt")); err != nil || string(got) != "do-not-touch\n" {
@@ -175,7 +175,7 @@ func TestForkRefusesNonEmptyWorkDirAndCleansRef(t *testing.T) {
 	if err := os.MkdirAll(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Fork(ctx, "empty-wt", "", view.FullSpec()); err != nil {
+	if _, err := r.NewWorktree(ctx, "empty-wt", "", view.FullSpec()); err != nil {
 		t.Fatalf("fork into empty existing workdir: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(empty, "a.txt")); err != nil || string(got) != "base\n" {
@@ -198,7 +198,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
 	baseSnap := mustSnap(t, r, "base")
-	expDir, err := r.Fork(ctx, "exp", "", view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 	if err := r.Switch(ctx, "main", view.FullSpec()); err != nil {
 		t.Fatalf("switch back to main: %v", err)
 	}
-	dirtyDir, err := r.Fork(ctx, "dirty", "", view.FullSpec())
+	dirtyDir, err := r.NewWorktree(ctx, "dirty", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 	if err := r.Switch(ctx, "main", view.FullSpec()); err != nil {
 		t.Fatalf("switch back to main: %v", err)
 	}
-	mergeDir, err := r.Fork(ctx, "mexp", "", view.FullSpec())
+	mergeDir, err := r.NewWorktree(ctx, "mexp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestBranchDropAndDeleteSemantics(t *testing.T) {
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
 	mustSnap(t, r, "base")
-	expDir, err := r.Fork(ctx, "exp", "", view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestBranchDropAndDeleteSemantics(t *testing.T) {
 	}
 
 	// Delete removes a non-current worktree + ref; dirty needs --force.
-	delDir, err := r.Fork(ctx, "del", "", view.FullSpec())
+	delDir, err := r.NewWorktree(ctx, "del", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +438,7 @@ func TestEnsureCheckoutNonEmptyAndStaleRowsAndConcurrentCreation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dirs[i], errs[i] = rr.Fork(ctx, "racer", "", view.FullSpec())
+			dirs[i], errs[i] = rr.NewWorktree(ctx, "racer", "", view.FullSpec())
 		}()
 	}
 	wg.Wait()
@@ -523,7 +523,7 @@ func TestConcurrentForkVsEnsureCheckoutAndForkVsSwitch(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, forkErr = r.Fork(ctx, name, "", view.FullSpec())
+			_, forkErr = r.NewWorktree(ctx, name, "", view.FullSpec())
 		}()
 		go func() {
 			defer wg.Done()
@@ -542,12 +542,12 @@ func TestConcurrentForkVsEnsureCheckoutAndForkVsSwitch(t *testing.T) {
 			t.Fatalf("iteration %d branch ref %s missing after race: %v", i, name, err)
 		}
 		_ = ref
-		homeOn, forkRows, err := r.branchCheckouts(name)
+		homeOn, worktreeRows, err := r.branchCheckouts(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if homeOn || len(forkRows) != 1 {
-			t.Fatalf("iteration %d checkouts for %s: homeOn=%v forkRows=%+v", i, name, homeOn, forkRows)
+		if homeOn || len(worktreeRows) != 1 {
+			t.Fatalf("iteration %d checkouts for %s: homeOn=%v worktreeRows=%+v", i, name, homeOn, worktreeRows)
 		}
 		workDir := filepath.Join(workspaceWorkDir(dir), name)
 		if _, err := os.Stat(filepath.Join(workDir, ".furl", "checkout.json")); err != nil {
@@ -567,7 +567,7 @@ func TestConcurrentForkVsEnsureCheckoutAndForkVsSwitch(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, forkErr = r.Fork(ctx, "race-switch", "", view.FullSpec())
+		_, forkErr = r.NewWorktree(ctx, "race-switch", "", view.FullSpec())
 	}()
 	go func() {
 		defer wg.Done()
@@ -583,11 +583,11 @@ func TestConcurrentForkVsEnsureCheckoutAndForkVsSwitch(t *testing.T) {
 	if r4.Info.Branch == "race-switch" {
 		t.Fatalf("root switched onto race-switch concurrently with Fork")
 	}
-	homeOn, forkRows, err := r.branchCheckouts("race-switch")
+	homeOn, worktreeRows, err := r.branchCheckouts("race-switch")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if homeOn || len(forkRows) != 1 {
-		t.Fatalf("race-switch not confined to one worktree: homeOn=%v forkRows=%+v", homeOn, forkRows)
+	if homeOn || len(worktreeRows) != 1 {
+		t.Fatalf("race-switch not confined to one worktree: homeOn=%v worktreeRows=%+v", homeOn, worktreeRows)
 	}
 }

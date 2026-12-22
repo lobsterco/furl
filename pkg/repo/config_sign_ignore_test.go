@@ -120,7 +120,7 @@ func TestForkInsideGitRepoWithFurlExcludedIsClean(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	forkDir, err := r.Fork(ctx, "test-branch", "", r.Info.View)
+	forkDir, err := r.NewWorktree(ctx, "test-branch", "", r.Info.View)
 	if err != nil {
 		t.Fatalf("fork: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestForkInsideGitRepoWithFurlExcludedIsClean(t *testing.T) {
 	// Dirty an uncommitted file on main; a second fork must get committed HEAD
 	// bytes rather than leaking main's dirty edit via reflink.
 	writeFile(t, dir, "README.md", []byte("uncommitted dirty edit on main\n"))
-	cleanForkDir, err := r.Fork(ctx, "clean-branch", "", r.Info.View)
+	cleanForkDir, err := r.NewWorktree(ctx, "clean-branch", "", r.Info.View)
 	if err != nil {
 		t.Fatalf("clean fork: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestRestoreHeadAndFromRef(t *testing.T) {
 	}
 
 	// Fork exp and update src/train.py.
-	expDir, err := r.Fork(ctx, "exp", "", r.Info.View)
+	expDir, err := r.NewWorktree(ctx, "exp", "", r.Info.View)
 	if err != nil {
 		t.Fatal(err)
 	}

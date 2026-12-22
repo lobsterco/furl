@@ -189,7 +189,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 			if rng.Intn(2) == 0 {
 				spec = view.ViewSpec{Views: []string{"code"}}
 			}
-			newDir, err := r.Fork(ctx, newName, "", spec)
+			newDir, err := r.NewWorktree(ctx, newName, "", spec)
 			if err != nil {
 				t.Fatalf("step %d: fork %s from %s: %v", step, newName, bName, err)
 			}

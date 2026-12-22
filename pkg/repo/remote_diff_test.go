@@ -186,7 +186,7 @@ func TestRemoteRefResolutionEverywhere(t *testing.T) {
 	}
 
 	// 5. `furl branch new from-remote --from remote/main` starts at v2.
-	forkDir, err := bob.Fork(ctx, "from-remote", "remote/main", view.FullSpec())
+	forkDir, err := bob.NewWorktree(ctx, "from-remote", "remote/main", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork --from remote/main: %v", err)
 	}

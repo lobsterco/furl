@@ -447,7 +447,7 @@ func TestPerfSparseFork(t *testing.T) {
 	}
 
 	start := time.Now()
-	forkDir, err := r.Fork(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}

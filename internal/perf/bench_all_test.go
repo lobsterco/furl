@@ -72,7 +72,7 @@ func TestPerfAllOperations(t *testing.T) {
 	var forkDir string
 	measure("fork_default_view", func() error {
 		var err error
-		forkDir, err = r.Fork(ctx, "exp-1", "", view.ViewSpec{})
+		forkDir, err = r.NewWorktree(ctx, "exp-1", "", view.ViewSpec{})
 		return err
 	})
 	measure("cd_existing_branch", func() error {
