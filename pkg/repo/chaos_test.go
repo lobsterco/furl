@@ -644,8 +644,9 @@ func TestChaosCorruptCacheSelfHeals(t *testing.T) {
 
 // TestChaosStateDBRebuildPreservesPendingSparseMerge verifies that deleting
 // `.furl/state.db` and `.furl/cache/` while a sparse checkout has a pending
-// merge (`bring_overrides` for unmaterialized incoming files) still preserves
-// the remote's unmaterialized updates on the subsequent commit.
+// conflicted merge (with PendingOverrides for unmaterialized incoming files)
+// still preserves both merge state and the remote's unmaterialized updates on
+// the auto-commit that finalizes conflict resolution.
 func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 	ctx := context.Background()
 	p := storetest.AcquireOrLocal(t)
@@ -673,25 +674,36 @@ func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Bob commits locally on src/bob.py (diverging from Alice).
+	// Bob commits locally on src/bob.py and a conflicting src/app.py edit.
 	writeFile(t, bobDir, "src/bob.py", []byte("bob = 1\n"))
+	writeFile(t, bobDir, "src/app.py", []byte("v = bob\n"))
 	mustSnap(t, bob, "bob local")
 
-	// Alice updates unmaterialized weights/w.bin and pushes v2.
+	// Alice updates unmaterialized weights/w.bin and conflicting src/app.py, then pushes v2.
 	v2Weights := deterministicNoise(22, 300<<10)
 	writeFile(t, aliceDir, "weights/w.bin", v2Weights)
+	writeFile(t, aliceDir, "src/app.py", []byte("v = alice\n"))
 	mustSnap(t, alice, "alice v2 weights")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	// Bob runs sparse Merge(remote/main, Incoming: true) -> records bring_overrides in checkout.json!
-	if _, err := bob.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
+	// Bob runs sparse merge remote/main: src/app.py conflicts and the
+	// unmaterialized weights/w.bin update is recorded as a PendingOverride in
+	// checkout.json while merge state is persisted.
+	rep, err := bob.Merge(ctx, MergeOptions{Ref: "remote/main"})
+	if err != nil {
 		t.Fatalf("sparse Merge: %v", err)
+	}
+	if !rep.Pending || bob.Info.PendingMerge == nil || len(bob.Info.PendingMerge.Conflicts) != 1 {
+		t.Fatalf("expected pending conflict from sparse merge: rep=%+v pending=%+v", rep, bob.Info.PendingMerge)
+	}
+	if len(bob.Info.PendingOverrides) != 1 || bob.Info.PendingOverrides[0].Path != "weights/w.bin" {
+		t.Fatalf("expected weights/w.bin pending override, got %+v", bob.Info.PendingOverrides)
 	}
 	_ = bob.Close()
 
-	// DISASTER: wipe state.db (+ WAL/SHM) and cache BEFORE Bob commits the merge!
+	// DISASTER: wipe state.db (+ WAL/SHM) and cache BEFORE Bob resolves/commits the merge!
 	furlDir := filepath.Join(bobDir, ".furl")
 	for _, rm := range []string{"state.db", "state.db-wal", "state.db-shm", "cache"} {
 		_ = os.RemoveAll(filepath.Join(furlDir, rm))
@@ -702,8 +714,18 @@ func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 		t.Fatalf("Open after wipe: %v", err)
 	}
 	defer bob2.Close()
+	if bob2.Info.PendingMerge == nil || len(bob2.Info.PendingMerge.Conflicts) != 1 {
+		t.Fatalf("pending merge state did not survive state.db wipe: %+v", bob2.Info.PendingMerge)
+	}
 
-	mustSnap(t, bob2, "merge commit after state.db wipe")
+	writeFile(t, bobDir, "src/app.py", []byte("v = merged\n"))
+	resRep, err := bob2.ResolveMerge(ctx, []string{"src/app.py"})
+	if err != nil {
+		t.Fatalf("resolve after state.db wipe: %v", err)
+	}
+	if !resRep.Committed {
+		t.Fatalf("resolving last conflict should auto-commit after wipe: %+v", resRep)
+	}
 	if err := bob2.Push(ctx); err != nil {
 		t.Fatalf("Push merged commit: %v", err)
 	}

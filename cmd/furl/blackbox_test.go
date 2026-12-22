@@ -106,13 +106,19 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	writeDemoFile(t, dir, "src/train.py", "lr = 5e-4\n")
 	mustFurl(t, bin, dir, nil, "commit", "main changes")
 
-	// Merge --json into main; verify structured JSON on stdout (no stderr noise).
-	mergeJSON := mustFurl(t, bin, dir, nil, "merge", "exp-1", "--incoming", "--json")
+	// Merge --json into main; conflicts make it exit nonzero while still
+	// emitting structured JSON on stdout (stdout stays clean JSON).
+	mergeJSON, _, mergeErr := runFurl(t, bin, dir, nil, "merge", "exp-1", "-m", "synthesized merge", "--json")
+	if mergeErr == nil {
+		t.Fatalf("conflicted merge must exit nonzero")
+	}
 	var merged struct {
-		Base     string `json:"base"`
-		Linked   bool   `json:"linked"`
-		Incoming []struct {
-			Path string `json:"path"`
+		Base      string `json:"base"`
+		Pending   bool   `json:"pending"`
+		Committed bool   `json:"committed"`
+		Incoming  []struct {
+			Path    string `json:"path"`
+			Applied bool   `json:"applied"`
 		} `json:"incoming"`
 		Conflicts []struct {
 			Path       string `json:"path"`
@@ -123,16 +129,75 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	if err := json.Unmarshal([]byte(mergeJSON), &merged); err != nil {
 		t.Fatalf("merge --json invalid: %v\n%s", err, mergeJSON)
 	}
-	if !merged.Linked || merged.Base == "" || len(merged.Incoming) != 1 || len(merged.Conflicts) != 1 {
+	if !merged.Pending || merged.Committed || merged.Base == "" || len(merged.Incoming) != 1 || !merged.Incoming[0].Applied || len(merged.Conflicts) != 1 {
 		t.Fatalf("unexpected merge report: %+v", merged)
 	}
 	if _, err := os.Stat(merged.Conflicts[0].TheirsFile); err != nil {
 		t.Fatalf("conflict theirs copy missing: %v", err)
 	}
 
-	// Synthesize a new file and commit; verify 2 parents in `furl log --json`.
+	// status --json exposes the pending merge and conflict state.
+	statusJSON := mustFurl(t, bin, dir, nil, "status", "--json")
+	var st struct {
+		Merge *struct {
+			Ref       string `json:"ref"`
+			Remaining int    `json:"remaining"`
+			Conflicts []struct {
+				Path     string `json:"path"`
+				Resolved bool   `json:"resolved"`
+				Edited   bool   `json:"edited"`
+			} `json:"conflicts"`
+		} `json:"merge"`
+	}
+	if err := json.Unmarshal([]byte(statusJSON), &st); err != nil {
+		t.Fatalf("status --json invalid: %v\n%s", err, statusJSON)
+	}
+	if st.Merge == nil || st.Merge.Ref != "exp-1" || st.Merge.Remaining != 1 || len(st.Merge.Conflicts) != 1 || st.Merge.Conflicts[0].Resolved {
+		t.Fatalf("unexpected status merge section: %+v", st.Merge)
+	}
+	statusText := mustFurl(t, bin, dir, nil, "status")
+	for _, want := range []string{"merging exp-1", "1 conflict remaining", "conflict", "src/train.py", ".furl/merge/exp-1/theirs/src/train.py"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("human status missing %q:\n%s", want, statusText)
+		}
+	}
+
+	// Abort rolls back the incoming file and restores the conflict path.
+	mustFurl(t, bin, dir, nil, "merge", "--abort")
+	if _, err := os.Stat(filepath.Join(dir, "src", "helper.py")); !os.IsNotExist(err) {
+		t.Fatalf("abort should remove incoming src/helper.py: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "src", "train.py")); err != nil || string(got) != "lr = 5e-4\n" {
+		t.Fatalf("abort should restore src/train.py to ours, got %q err=%v", got, err)
+	}
+	// status after abort no longer reports a merge.
+	statusJSON = mustFurl(t, bin, dir, nil, "status", "--json")
+	if strings.Contains(statusJSON, "\"merge\"") || strings.Contains(statusJSON, "\"merging\"") {
+		t.Fatalf("status after abort should be clean:\n%s", statusJSON)
+	}
+
+	// Merge again, resolve the conflict, and verify the last resolve auto-commits
+	// a two-parent merge commit with the stored message.
+	_, _, mergeErr = runFurl(t, bin, dir, nil, "merge", "exp-1", "-m", "synthesized merge", "--json")
+	if mergeErr == nil {
+		t.Fatalf("second conflicted merge must exit nonzero")
+	}
 	writeDemoFile(t, dir, "src/train.py", "lr = 4e-4\n")
-	mustFurl(t, bin, dir, nil, "commit", "synthesized")
+	resolveJSON := mustFurl(t, bin, dir, nil, "merge", "--resolve", "src/train.py", "--json")
+	var resolved struct {
+		Committed bool   `json:"committed"`
+		Commit    string `json:"commit"`
+		Message   string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(resolveJSON), &resolved); err != nil {
+		t.Fatalf("merge --resolve --json invalid: %v\n%s", err, resolveJSON)
+	}
+	if !resolved.Committed || resolved.Commit == "" || resolved.Message != "synthesized merge" {
+		t.Fatalf("unexpected resolve report: %+v", resolved)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "src", "helper.py")); err != nil {
+		t.Fatalf("resolved merge should keep incoming src/helper.py: %v", err)
+	}
 
 	logJSON := mustFurl(t, bin, dir, nil, "log", "--json")
 	var logEntries []struct {
@@ -142,8 +207,8 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	if err := json.Unmarshal([]byte(logJSON), &logEntries); err != nil {
 		t.Fatalf("log --json invalid: %v", err)
 	}
-	if len(logEntries) == 0 || len(logEntries[0].Parents) != 2 {
-		t.Fatalf("expected 2 parents on synthesized commit, got %+v", logEntries[0])
+	if len(logEntries) == 0 || len(logEntries[0].Parents) != 2 || logEntries[0].Message != "synthesized merge" {
+		t.Fatalf("expected 2 parents on synthesized merge commit, got %+v", logEntries[0])
 	}
 
 	// External diff plugin discovered via PATH.
@@ -1310,6 +1375,136 @@ func TestBlackBoxResetRemoteProbeAndShellHints(t *testing.T) {
 		!strings.Contains(pushHint, "furl reset remote/main") ||
 		!strings.Contains(pushHint, "\x1b[") {
 		t.Fatalf("unexpected colored protected-branch push hint:\n%s", pushHint)
+	}
+}
+
+func TestBlackBoxMergePartialResolveExitCodes(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "x.txt", "base-x\n")
+	writeDemoFile(t, dir, "y.txt", "base-y\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expDir := strings.Trim(expOut, " \t\r\n\v\f")
+	writeDemoFile(t, expDir, "x.txt", "exp-x\n")
+	writeDemoFile(t, expDir, "y.txt", "exp-y\n")
+	writeDemoFile(t, expDir, "z.txt", "from-exp\n")
+	mustFurl(t, bin, expDir, nil, "commit", "exp changes")
+
+	writeDemoFile(t, dir, "x.txt", "main-x\n")
+	writeDemoFile(t, dir, "y.txt", "main-y\n")
+	mustFurl(t, bin, dir, nil, "commit", "main changes")
+
+	mergeOut, _, err := runFurl(t, bin, dir, nil, "merge", "exp", "--json")
+	if err == nil {
+		t.Fatal("conflicted merge must exit nonzero")
+	}
+	var mergeRep struct {
+		Pending   bool `json:"pending"`
+		Conflicts []struct {
+			Path string `json:"path"`
+		} `json:"conflicts"`
+		Incoming []struct {
+			Path string `json:"path"`
+		} `json:"incoming"`
+	}
+	if jerr := json.Unmarshal([]byte(mergeOut), &mergeRep); jerr != nil {
+		t.Fatalf("merge --json invalid: %v\n%s", jerr, mergeOut)
+	}
+	if !mergeRep.Pending || len(mergeRep.Conflicts) != 2 || len(mergeRep.Incoming) != 1 {
+		t.Fatalf("unexpected merge report: %+v", mergeRep)
+	}
+
+	// Resolving only one of two conflicts still exits nonzero and reports the
+	// remaining conflict in JSON. (-r is the short form of --resolve.)
+	partialOut, _, err := runFurl(t, bin, dir, nil, "merge", "-r", "x.txt", "--json")
+	if err == nil {
+		t.Fatal("partial resolve must exit nonzero while conflicts remain")
+	}
+	var partial struct {
+		Resolved  []string `json:"resolved"`
+		Remaining []string `json:"remaining"`
+		Committed bool     `json:"committed"`
+	}
+	if jerr := json.Unmarshal([]byte(partialOut), &partial); jerr != nil {
+		t.Fatalf("partial resolve --json invalid: %v\n%s", jerr, partialOut)
+	}
+	if partial.Committed || len(partial.Resolved) != 1 || partial.Resolved[0] != "x.txt" || len(partial.Remaining) != 1 || partial.Remaining[0] != "y.txt" {
+		t.Fatalf("unexpected partial resolve report: %+v", partial)
+	}
+	statusOut := mustFurl(t, bin, dir, nil, "status", "--json")
+	if !strings.Contains(statusOut, `"remaining": 1`) || !strings.Contains(statusOut, `"resolved": true`) {
+		t.Fatalf("status should show one remaining and one resolved conflict:\n%s", statusOut)
+	}
+
+	// `--resolve .` accepts the remaining conflict and auto-commits.
+	finalOut := mustFurl(t, bin, dir, nil, "merge", "--resolve", ".", "--json")
+	var final struct {
+		Committed bool   `json:"committed"`
+		Commit    string `json:"commit"`
+		Remaining []string
+	}
+	if jerr := json.Unmarshal([]byte(finalOut), &final); jerr != nil {
+		t.Fatalf("final resolve --json invalid: %v\n%s", jerr, finalOut)
+	}
+	if !final.Committed || final.Commit == "" || len(final.Remaining) != 0 {
+		t.Fatalf("unexpected final resolve report: %+v", final)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "x.txt")); string(got) != "main-x\n" {
+		t.Fatalf("x.txt = %q, want ours", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "y.txt")); string(got) != "main-y\n" {
+		t.Fatalf("y.txt = %q, want ours", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "z.txt")); string(got) != "from-exp\n" {
+		t.Fatalf("z.txt = %q, want incoming", got)
+	}
+	// status is clean after the auto-commit.
+	statusOut = mustFurl(t, bin, dir, nil, "status", "--json")
+	if strings.Contains(statusOut, `"merge"`) || strings.Contains(statusOut, `"merging"`) {
+		t.Fatalf("expected clean status after merge commit:\n%s", statusOut)
+	}
+}
+
+func TestBlackBoxMergeToResolvePathResolution(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "sub/a.txt", "base\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expDir := strings.Trim(expOut, " \t\r\n\v\f")
+	writeDemoFile(t, expDir, "sub/a.txt", "theirs\n")
+	mustFurl(t, bin, expDir, nil, "commit", "exp changes")
+
+	writeDemoFile(t, dir, "sub/a.txt", "ours\n")
+	mustFurl(t, bin, dir, nil, "commit", "main changes")
+	mustFurl(t, bin, dir, nil, "branch", "new", "target")
+
+	// Start the merge inside the `target` checkout using --to.
+	mergeOut, _, err := runFurl(t, bin, dir, nil, "merge", "exp", "--to", "target", "--json")
+	if err == nil {
+		t.Fatal("conflicted --to merge must exit nonzero")
+	}
+	if !strings.Contains(mergeOut, `"pending": true`) {
+		t.Fatalf("unexpected --to merge output:\n%s", mergeOut)
+	}
+	// Resolve from main's subdirectory: with --to, paths resolve relative to
+	// the target checkout root, so `sub/a.txt` (not sub/sub/a.txt) matches.
+	resolveOut := mustFurl(t, bin, filepath.Join(dir, "sub"), nil, "merge", "--resolve", "sub/a.txt", "--to", "target", "--json")
+	if !strings.Contains(resolveOut, `"committed": true`) {
+		t.Fatalf("unexpected --to resolve output:\n%s", resolveOut)
+	}
+	targetDir := filepath.Join(dir, ".furl", "work", "target")
+	if got, err := os.ReadFile(filepath.Join(targetDir, "sub", "a.txt")); err != nil || string(got) != "ours\n" {
+		t.Fatalf("target resolved sub/a.txt = %q err=%v", got, err)
+	}
+	// Main checkout is untouched.
+	if got, err := os.ReadFile(filepath.Join(dir, "sub", "a.txt")); err != nil || string(got) != "ours\n" {
+		t.Fatalf("main sub/a.txt = %q err=%v", got, err)
 	}
 }
 

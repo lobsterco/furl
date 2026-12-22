@@ -191,14 +191,16 @@ Stacked Branches & Pull Requests:
   pr <ls|create|edit|view|merge>     manage stacked pull requests on a furl Hub remote
 
 Current branch:
-  status                             working-tree changes, active view, pending merge links
+  status                             working-tree changes, active view, pending merge conflicts
   commit <msg> [paths...]            record a commit (all changes, or only listed paths)
   diff [a] [b] [paths...]            semantic diff (--stat, --json, --web, --share)
   log [ref] [path] [-n N]            commit history (optionally filtered to a path)
-  merge <ref> [paths...]             3-way report & pull (--incoming, --all, --dry-run, --clear)
+  merge <ref>                       3-way merge; auto-commits clean, blocks on conflicts
+  merge --resolve <paths...>        accept conflict files from disk (auto-commits last)
+  merge --abort                     discard pending merge and restore merge-touched paths
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
   tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
-  cat <path> [--ref R]               print a file from a snapshot without touching disk
+  cat <path> [--ref R] [--out F]     print a file from a snapshot or atomically write it with --out
   fetch <path|--view V|--full>       materialize remote files locally
   evict <path>                       drop local copy from disk (keeps file in repo)
   rm <path>                          delete a [local] or [remote] file in the next commit
@@ -564,12 +566,39 @@ func cmdStatus(args []string) error {
 	if res.View != "" && res.View != "full" {
 		header += pal.dim(fmt.Sprintf(" (view: %s)", res.View))
 	}
-	if len(res.Changes) == 0 && len(res.Merging) == 0 {
+	if len(res.Changes) == 0 && len(res.Merging) == 0 && res.Merge == nil {
 		fmt.Printf("%s; %s\n", header, pal.green("clean"))
 		return nil
 	}
 	fmt.Println(header)
-	if len(res.Merging) > 0 {
+	if res.Merge != nil {
+		remaining := res.Merge.Remaining
+		word := "conflicts"
+		if remaining == 1 {
+			word = "conflict"
+		}
+		if remaining == 0 {
+			fmt.Printf("%s %s (all conflicts resolved; run `furl merge --resolve .` to commit or `furl merge --abort`)\n", pal.cyan("merging"), res.Merge.Ref)
+		} else {
+			fmt.Printf("%s %s (%d %s remaining)\n", pal.cyan("merging"), res.Merge.Ref, remaining, word)
+		}
+		for _, c := range res.Merge.Conflicts {
+			state := "untouched (unresolved)"
+			if c.Resolved {
+				state = "resolved"
+			} else if c.Edited {
+				state = "edited (unresolved)"
+			}
+			label := pal.red(fmt.Sprintf("%-9s", "conflict"))
+			fmt.Printf("  %s %s  %s\n", label, c.Path, pal.dim(state))
+			if c.BaseFile != "" {
+				fmt.Printf("            %s %s\n", pal.dim("base:  "), displayMergeArtifactPath(r.Dir, c.BaseFile))
+			}
+			if c.TheirsFile != "" {
+				fmt.Printf("            %s %s\n", pal.dim("theirs:"), displayMergeArtifactPath(r.Dir, c.TheirsFile))
+			}
+		}
+	} else if len(res.Merging) > 0 {
 		var parts []string
 		for _, m := range res.Merging {
 			parts = append(parts, fmt.Sprintf("%s (%s)", m.Ref, short(m.Snapshot)))
@@ -589,6 +618,13 @@ func cmdStatus(args []string) error {
 		fmt.Printf("  %s %s\n", label, c.Path)
 	}
 	return nil
+}
+
+func displayMergeArtifactPath(checkoutDir, abs string) string {
+	if rel, err := filepath.Rel(checkoutDir, abs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return abs
 }
 
 func cmdCommit(args []string) error {
@@ -1140,15 +1176,26 @@ end
 
 func cmdMerge(args []string) error {
 	fs := newFlagSet("merge")
-	incoming := fs.Bool("incoming", false, "copy all non-conflicting incoming files into the working tree")
-	all := fs.Bool("all", false, "set the working tree to the target ref's exact state")
-	dryRun := fs.Bool("dry-run", false, "report only without writing files or linking the ref")
-	clear := fs.Bool("clear", false, "unlink one (or all) pending merge links before committing")
-	toBranch := fs.String("to", "", "optional target branch checkout to run merge inside")
+	var message string
+	stringFlag(fs, &message, "m", "message", "", "merge commit message (default \"Merge <ref>\")")
+	dryRun := fs.Bool("dry-run", false, "report only without writing files, persisting state, or committing")
+	var resolve bool
+	boolFlag(fs, &resolve, "r", "resolve", false, "accept current working-tree contents for conflict paths/globs")
+	abort := fs.Bool("abort", false, "discard a pending merge and restore merge-touched paths to HEAD")
+	toBranch := fs.String("to", "", "run merge/resolve/abort inside another branch checkout")
 	asJSON := fs.Bool("json", false, "emit structured JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	if *abort && resolve {
+		return fmt.Errorf("merge: --abort and --resolve cannot be combined")
+	}
+	if *dryRun && (resolve || *abort) {
+		return fmt.Errorf("merge: --dry-run cannot be combined with --resolve or --abort")
+	}
+	if *abort && len(pos) > 0 {
+		return fmt.Errorf("merge: --abort takes no positional arguments")
 	}
 
 	r, err := open()
@@ -1171,52 +1218,106 @@ func cmdMerge(args []string) error {
 		defer opened.Close()
 		targetRepo = opened
 	}
+	printJSON := func(v any) error {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(v)
+	}
 
-	if *clear {
-		ref := ""
-		if len(pos) > 0 {
-			ref = pos[0]
-		}
-		n, err := targetRepo.ClearMerge(ref)
+	if *abort {
+		rep, err := targetRepo.AbortMerge(ctx)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("cleared %d merge link(s)\n", n)
+		if *asJSON {
+			return printJSON(rep)
+		}
+		if rep.Legacy {
+			fmt.Printf("discarded legacy pending merge link(s)%s\n", legacyRefSuffix(rep.Ref))
+			return nil
+		}
+		fmt.Printf("aborted merge of %s (restored %d path(s), removed %d path(s))\n", rep.Ref, len(rep.Restored), len(rep.Removed))
 		return nil
 	}
 
-	if len(pos) < 1 {
-		return fmt.Errorf("merge needs a ref (or --clear)")
-	}
-	mergePaths := pos[1:]
-	if *toBranch == "" && len(mergePaths) > 0 {
-		mergePaths, err = resolveRepoPaths(targetRepo, mergePaths)
+	if resolve {
+		if len(pos) == 0 {
+			return fmt.Errorf("merge --resolve requires at least one path/glob (pass . to accept all remaining conflicts)")
+		}
+		var patterns []string
+		if *toBranch != "" {
+			patterns, err = resolveMergePatternsAtRoot(pos)
+		} else {
+			patterns, err = resolveRepoPaths(targetRepo, pos)
+		}
 		if err != nil {
 			return err
 		}
+		rep, err := targetRepo.ResolveMerge(ctx, patterns)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			if err := printJSON(rep); err != nil {
+				return err
+			}
+			if len(rep.Remaining) > 0 {
+				return fmt.Errorf("merge of %s has %d unresolved conflict(s) remaining: %s", rep.Ref, len(rep.Remaining), strings.Join(rep.Remaining, ", "))
+			}
+			return nil
+		}
+		for _, p := range rep.Resolved {
+			fmt.Printf("resolved %s\n", p)
+		}
+		if len(rep.Remaining) > 0 {
+			fmt.Printf("remaining conflicts (%d):\n", len(rep.Remaining))
+			for _, p := range rep.Remaining {
+				fmt.Printf("  conflict  %s\n", p)
+			}
+			return fmt.Errorf("merge of %s has %d unresolved conflict(s) remaining", rep.Ref, len(rep.Remaining))
+		}
+		fmt.Printf("committed merge of %s: %s (%s)\n", rep.Ref, short(rep.Commit), rep.Message)
+		return nil
+	}
+
+	if len(pos) == 0 {
+		if pm := targetRepo.Info.PendingMerge; pm != nil {
+			n := len(pm.UnresolvedPaths())
+			return fmt.Errorf("merge of %s is in progress (%d unresolved conflict(s)); resolve with `furl merge --resolve <paths...>` or run `furl merge --abort`", pm.Ref, n)
+		}
+		return fmt.Errorf("merge needs a ref (e.g. `furl merge main`)")
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("merge accepts exactly one ref; use `furl merge --resolve <paths...>` to accept conflict paths")
 	}
 	report, err := targetRepo.Merge(ctx, repo.MergeOptions{
-		Ref:      pos[0],
-		Incoming: *incoming,
-		All:      *all,
-		Paths:    mergePaths,
-		DryRun:   *dryRun,
+		Ref:     pos[0],
+		Message: message,
+		DryRun:  *dryRun,
 	})
 	if err != nil {
 		return err
 	}
 
+	branchLabel := targetRepo.Info.Branch
+	if branchLabel == "" {
+		branchLabel = "detached"
+	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
+		if err := printJSON(report); err != nil {
+			return err
+		}
+		if report.Pending {
+			return fmt.Errorf("merge of %s has %d unresolved conflict(s)", report.Ref, len(report.Conflicts))
+		}
+		return nil
 	}
 
-	fmt.Printf("merge %s (%s) into %s (%s)\n", report.Ref, short(report.Theirs), targetRepo.Info.Branch, short(report.Ours))
+	fmt.Printf("merge %s (%s) into %s (%s)\n", report.Ref, short(report.Theirs), branchLabel, short(report.Ours))
 	if report.Base != "" {
 		fmt.Printf("base: %s\n", short(report.Base))
 	}
-	if len(report.Incoming) == 0 && len(report.Conflicts) == 0 {
+	if len(report.Incoming) == 0 && len(report.Conflicts) == 0 && !report.Committed {
 		fmt.Println("already incorporated; nothing incoming")
 		return nil
 	}
@@ -1233,11 +1334,7 @@ func cmdMerge(args []string) error {
 	if len(report.Conflicts) > 0 {
 		fmt.Printf("conflicts (%d):\n", len(report.Conflicts))
 		for _, c := range report.Conflicts {
-			tag := ""
-			if c.Applied {
-				tag = " [applied]"
-			}
-			fmt.Printf("  %-9s %s (ours: %s, theirs: %s)%s\n", "conflict", c.Path, c.OursStatus, c.TheirsStatus, tag)
+			fmt.Printf("  %-9s %s (ours: %s, theirs: %s)\n", "conflict", c.Path, c.OursStatus, c.TheirsStatus)
 			if c.BaseFile != "" {
 				fmt.Printf("      base:   %s\n", c.BaseFile)
 			}
@@ -1246,10 +1343,44 @@ func cmdMerge(args []string) error {
 			}
 		}
 	}
-	if report.Linked {
-		fmt.Printf("linked %s for next commit (clear with 'furl merge --clear %s')\n", report.Ref, report.Ref)
+	if report.Committed {
+		fmt.Printf("committed %s (%s)\n", short(report.Commit), report.Message)
+	}
+	if report.Pending {
+		fmt.Printf("merge remains pending: resolve conflict files, then `furl merge --resolve <paths...>` (or `.` for all), or `furl merge --abort`\n")
+		return fmt.Errorf("merge of %s has %d unresolved conflict(s)", report.Ref, len(report.Conflicts))
 	}
 	return nil
+}
+
+func legacyRefSuffix(ref string) string {
+	if ref == "" {
+		return ""
+	}
+	return " (" + ref + ")"
+}
+
+// resolveMergePatternsAtRoot resolves --resolve arguments relative to the
+// target checkout root when --to is used (so paths are not resolved against
+// the caller's unrelated working directory).
+func resolveMergePatternsAtRoot(args []string) ([]string, error) {
+	var out []string
+	for _, a := range args {
+		a = strings.TrimSpace(a)
+		if a == "" || a == "." || a == "./" {
+			return nil, nil
+		}
+		clean := strings.TrimPrefix(filepath.ToSlash(a), "./")
+		if strings.HasPrefix(clean, "/") {
+			return nil, fmt.Errorf("path %q must be relative to the repository root with --to", a)
+		}
+		clean = path.Clean(clean)
+		if clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("path %q escapes repository root", a)
+		}
+		out = append(out, strings.TrimSuffix(clean, "/"))
+	}
+	return out, nil
 }
 
 func cmdPush(args []string) error {

@@ -316,6 +316,9 @@ func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	if r.Info.Branch == "" {
 		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
 	}
+	if err := r.ensureNoPendingMerge("push"); err != nil {
+		return err
+	}
 	return r.pushBranchTo(ctx, r.Info.Branch, remoteName)
 }
 
@@ -325,6 +328,9 @@ func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) erro
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
 		return fmt.Errorf("repo: branch name is required")
+	}
+	if err := r.ensureBranchNotMerging(branch, "push"); err != nil {
+		return err
 	}
 	return r.pushBranchTo(ctx, branch, remoteName)
 }
@@ -792,13 +798,16 @@ func (r *Repo) Pull(ctx context.Context) (string, error) {
 // PullFrom fast-forwards the checkout onto the named remote's branch ("" means
 // the default remote).
 func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) {
-	src, srcName, err := r.openRemoteByName(ctx, remoteName)
-	if err != nil {
-		return "", err
-	}
 	branch := r.Info.Branch
 	if branch == "" {
 		return "", fmt.Errorf("repo: cannot pull a detached checkout; switch to a branch first")
+	}
+	if err := r.ensureNoPendingMerge("pull"); err != nil {
+		return "", err
+	}
+	src, srcName, err := r.openRemoteByName(ctx, remoteName)
+	if err != nil {
+		return "", err
 	}
 	ref, _, err := manifest.ReadRef(ctx, src, branch)
 	if err != nil {

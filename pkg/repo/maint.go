@@ -368,6 +368,14 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 				queue = append(queue, m.Snapshot)
 			}
 		}
+		if pm := r.Info.PendingMerge; pm != nil {
+			if pm.Snapshot != "" {
+				queue = append(queue, pm.Snapshot)
+			}
+			if pm.Base != "" {
+				queue = append(queue, pm.Base)
+			}
+		}
 	}
 
 	// Ancestry may extend into remote-only snapshots on a cloned repo. Walk it

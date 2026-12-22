@@ -14,11 +14,12 @@ import (
 )
 
 // TestMergeAllConflictQuadrants exercises every 3-way conflict shape:
-// - modify / delete (both directions)
-// - add / add with different content (conflict) vs identical content (clean)
-// - delete / delete (clean)
-// - file / symlink type conflict
-// - selective path take (`merge exp-1 <path>`) and 3-parent multi-merge + selective --clear
+//   - modify / delete (both directions)
+//   - add / add with different content (conflict) vs identical content (clean)
+//   - delete / delete (clean)
+//   - file / symlink type conflict
+//   - partial --resolve with restore --from, synthesized resolution, last-resolve
+//     auto-commit, and a subsequent clean merge recording a second merge parent.
 func TestMergeAllConflictQuadrants(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -78,13 +79,16 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	writeFile(t, dir, "kind_flip.txt", []byte("ours-regular-v2\n")) // ours regular, theirs symlink
 	mainSnap := mustSnap(t, r, "main changes")
 
-	rep, err := r.Merge(ctx, MergeOptions{Ref: "exp-a", Incoming: true})
+	rep, err := r.Merge(ctx, MergeOptions{Ref: "exp-a"})
 	if err != nil {
 		t.Fatalf("merge exp-a: %v", err)
 	}
+	if !rep.Pending || rep.Committed {
+		t.Fatalf("expected pending conflicted merge: %+v", rep)
+	}
 
 	// Only `only_a.py` should be incoming; identical add_same.py and both_del.py must NOT conflict.
-	if len(rep.Incoming) != 1 || rep.Incoming[0].Path != "only_a.py" {
+	if len(rep.Incoming) != 1 || rep.Incoming[0].Path != "only_a.py" || !rep.Incoming[0].Applied {
 		t.Fatalf("unexpected incoming: %+v", rep.Incoming)
 	}
 	conflictMap := map[string]MergeConflict{}
@@ -103,44 +107,83 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	if conflictMap["mod_del.py"].OursStatus != "modified" || conflictMap["mod_del.py"].TheirsStatus != "deleted" {
 		t.Fatalf("mod_del statuses = %+v", conflictMap["mod_del.py"])
 	}
+	if conflictMap["mod_del.py"].BaseFile == "" || conflictMap["mod_del.py"].TheirsFile != "" {
+		t.Fatalf("mod_del files = %+v", conflictMap["mod_del.py"])
+	}
 	if conflictMap["del_mod.py"].OursStatus != "deleted" || conflictMap["del_mod.py"].TheirsStatus != "modified" {
 		t.Fatalf("del_mod statuses = %+v", conflictMap["del_mod.py"])
 	}
+	if conflictMap["add_diff.py"].BaseFile != "" || conflictMap["add_diff.py"].TheirsFile == "" {
+		t.Fatalf("add_diff files = %+v", conflictMap["add_diff.py"])
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "only_a.py")); statErr != nil {
+		t.Fatalf("clean incoming only_a.py was not applied: %v", statErr)
+	}
 
-	// Selectively take theirs for `del_mod.py` and `kind_flip.txt`, synthesize `add_diff.py`.
-	if _, err := r.Merge(ctx, MergeOptions{Ref: "exp-a", Paths: []string{"del_mod.py", "kind_flip.txt"}}); err != nil {
-		t.Fatalf("selective take: %v", err)
+	// Pull theirs for two conflict paths with restore --from, then accept disk
+	// bytes with --resolve; the merge stays pending with two conflicts left.
+	if n, err := r.Restore(ctx, "exp-a", []string{"del_mod.py", "kind_flip.txt"}); err != nil || n != 2 {
+		t.Fatalf("restore --from exp-a: n=%d err=%v", n, err)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "del_mod.py")); err != nil || string(got) != "theirs-modified\n" {
-		t.Fatalf("del_mod.py after take = %q err=%v", got, err)
+		t.Fatalf("del_mod.py after restore = %q err=%v", got, err)
 	}
 	if target, err := os.Readlink(filepath.Join(dir, "kind_flip.txt")); err != nil || target != "target-a" {
-		t.Fatalf("kind_flip.txt after take = %q err=%v", target, err)
+		t.Fatalf("kind_flip.txt after restore = %q err=%v", target, err)
 	}
+	partial, err := r.ResolveMerge(ctx, []string{"del_mod.py", "kind_flip.txt"})
+	if err != nil {
+		t.Fatalf("partial resolve: %v", err)
+	}
+	if partial.Committed || len(partial.Remaining) != 2 {
+		t.Fatalf("partial resolve should leave 2 conflicts: %+v", partial)
+	}
+
+	// Synthesize add_diff.py and accept mod_del.py as ours without editing it.
 	writeFile(t, dir, "add_diff.py", []byte("synthesized-both\n"))
-
-	// Also merge exp-b, verify both exp-a and exp-b are pending, clear exp-b, then re-merge exp-b!
-	if _, err := r.Merge(ctx, MergeOptions{Ref: "exp-b", Incoming: true}); err != nil {
+	if _, err := r.ResolveMerge(ctx, []string{"add_diff.py"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Info.Merging) != 2 {
-		t.Fatalf("expected 2 pending merges, got %+v", r.Info.Merging)
+	final, err := r.ResolveMerge(ctx, []string{"mod_del.py"})
+	if err != nil {
+		t.Fatalf("final resolve: %v", err)
 	}
-	if n, err := r.ClearMerge("exp-b"); err != nil || n != 1 || len(r.Info.Merging) != 1 || r.Info.Merging[0].Ref != "exp-a" {
-		t.Fatalf("selective ClearMerge(exp-b) failed: n=%d remaining=%+v err=%v", n, r.Info.Merging, err)
+	if !final.Committed || final.Commit == "" || len(final.Remaining) != 0 {
+		t.Fatalf("last resolution should auto-commit: %+v", final)
 	}
-	if _, err := r.Merge(ctx, MergeOptions{Ref: "exp-b", Incoming: true}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Single commit records ALL THREE parents: [main, exp-a, exp-b]!
-	mergedSnap := mustSnap(t, r, "combine exp-a and exp-b")
+	mergedSnap := final.Commit
 	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, mergedSnap)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 3 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expASnap || snapObj.Parents[2] != expBSnap {
-		t.Fatalf("3-parent commit parents = %v, want [%s %s %s]", snapObj.Parents, mainSnap, expASnap, expBSnap)
+	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expASnap {
+		t.Fatalf("merge parents = %v, want [%s %s]", snapObj.Parents, mainSnap, expASnap)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "mod_del.py")); err != nil || string(got) != "ours-modified\n" {
+		t.Fatalf("mod_del.py kept as ours = %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "only_a.py")); err != nil || string(got) != "incoming from a\n" {
+		t.Fatalf("only_a.py = %q err=%v", got, err)
+	}
+
+	// A subsequent merge of exp-b is clean and auto-commits with parents
+	// [mergedSnap, expBSnap].
+	repB, err := r.Merge(ctx, MergeOptions{Ref: "exp-b"})
+	if err != nil {
+		t.Fatalf("merge exp-b: %v", err)
+	}
+	if !repB.Committed || repB.Pending || len(repB.Conflicts) != 0 {
+		t.Fatalf("exp-b merge should be clean and auto-commit: %+v", repB)
+	}
+	snapObj, err = manifest.ReadSnapshot(ctx, r.Content, repB.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mergedSnap || snapObj.Parents[1] != expBSnap {
+		t.Fatalf("exp-b merge parents = %v, want [%s %s]", snapObj.Parents, mergedSnap, expBSnap)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "only_b.py")); err != nil || string(got) != "incoming from b\n" {
+		t.Fatalf("only_b.py = %q err=%v", got, err)
 	}
 }
 
@@ -233,16 +276,19 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 				t.Fatal("failed pull mutated bob's local HEAD")
 			}
 
-			// Bob runs `merge remote/main --incoming`: alice_only.py lands, src/train.py conflicts cleanly!
-			rep, err := bob.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true})
+			// Bob runs `merge remote/main`: alice_only.py lands, src/train.py conflicts cleanly!
+			rep, err := bob.Merge(ctx, MergeOptions{Ref: "remote/main"})
 			if err != nil {
 				t.Fatalf("bob merge remote/main: %v", err)
 			}
-			if len(rep.Incoming) != 1 || rep.Incoming[0].Path != "src/alice_only.py" {
-				t.Fatalf("unexpected incoming: %+v", rep.Incoming)
+			if !rep.Pending || len(rep.Incoming) != 1 || rep.Incoming[0].Path != "src/alice_only.py" {
+				t.Fatalf("unexpected merge report: %+v", rep)
 			}
 			if len(rep.Conflicts) != 1 || rep.Conflicts[0].Path != "src/train.py" {
 				t.Fatalf("unexpected conflicts: %+v", rep.Conflicts)
+			}
+			if bob.Info.Head != bobLocalSnap || bob.Info.PendingMerge == nil {
+				t.Fatalf("conflicted merge must stay pending without moving HEAD")
 			}
 			// Verify clean base and theirs copies (no conflict markers!).
 			theirsCopy, err := os.ReadFile(rep.Conflicts[0].TheirsFile)
@@ -250,9 +296,16 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 				t.Fatalf("theirs copy = %q err=%v", theirsCopy, err)
 			}
 
-			// Bob synthesizes both changes into a new src/train.py, commits, and pushes!
+			// Bob synthesizes both changes into a new src/train.py, accepts it,
+			// and the merge auto-commits; then he pushes!
 			writeFile(t, bobDir, "src/train.py", []byte("lr = 3e-4\nepochs = 25\n"))
-			mustSnap(t, bob, "combine alice lr + bob epochs")
+			resRep, err := bob.ResolveMerge(ctx, []string{"src/train.py"})
+			if err != nil {
+				t.Fatalf("bob resolve src/train.py: %v", err)
+			}
+			if !resRep.Committed || resRep.Commit == "" || bob.Info.Head != resRep.Commit {
+				t.Fatalf("resolve should auto-commit merge: %+v head=%s", resRep, bob.Info.Head)
+			}
 			if err := bob.Push(ctx); err != nil {
 				t.Fatalf("bob push after reconcile: %v", err)
 			}

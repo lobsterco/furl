@@ -229,9 +229,8 @@ func TestCLIMergeFetchEvictRMAndTree(t *testing.T) {
 
 	chdir(t, dir)
 	mustRun("cd", "exp-1")
-	mustRun("merge", "exp-1", "--incoming")
+	mustRun("merge", "exp-1")
 	mustRun("status")
-	mustRun("commit", "merge exp-1")
 
 	if _, err := os.Stat(filepath.Join(dir, "src", "new.py")); err != nil {
 		t.Fatalf("expected merged file src/new.py: %v", err)

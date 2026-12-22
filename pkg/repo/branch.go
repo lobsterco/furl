@@ -319,6 +319,16 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	if err := store.ValidateRefName(name); err != nil {
 		return "", fmt.Errorf("repo: invalid branch name %q", name)
 	}
+	if err := r.ensureNoPendingMerge("branch new"); err != nil {
+		return "", err
+	}
+	if from = strings.TrimSpace(from); from != "" {
+		if _, _, rerr := manifest.ReadRef(ctx, r.Local, from); rerr == nil {
+			if err := r.ensureBranchNotMerging(from, "branch new"); err != nil {
+				return "", err
+			}
+		}
+	}
 	parentBranch := r.forkParentBranch(ctx, from)
 	if parentBranch == name {
 		parentBranch = ""
@@ -421,6 +431,9 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 // branch already open in another folder, Switch refuses and points to `furl cd`.
 // Switching to a raw snapshot hash puts the checkout in detached state.
 func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) error {
+	if err := r.ensureNoPendingMerge("branch switch"); err != nil {
+		return err
+	}
 	dirty, err := r.isDirty(ctx)
 	if err != nil {
 		return err
@@ -445,6 +458,9 @@ func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) er
 	}
 
 	if isBranch {
+		if err := r.ensureBranchNotMerging(target, "branch switch"); err != nil {
+			return err
+		}
 		rows, err := r.DB.ListCheckouts()
 		if err != nil {
 			return err
@@ -495,6 +511,9 @@ type ResetResult struct {
 // detached, ref exists, working tree clean unless soft or force) without
 // mutating refs or files. Used by CLI confirmation prompts and Reset.
 func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force bool) (*ResetResult, error) {
+	if err := r.ensureNoPendingMerge("reset"); err != nil {
+		return nil, err
+	}
 	if r.Info.Branch == "" {
 		return nil, fmt.Errorf("repo: cannot reset a detached checkout; switch to a branch first (`furl branch switch <name>` or `furl branch new <name> --here`)")
 	}
@@ -713,6 +732,12 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 // Drop removes a forked checkout directory (never the primary root) and, when
 // deleteBranch is set, deletes the local branch ref even if no folder exists.
 func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool) (string, error) {
+	if err := r.ensureNoPendingMerge("branch rm"); err != nil {
+		return "", err
+	}
+	if err := r.ensureBranchNotMerging(branch, "branch rm"); err != nil {
+		return "", err
+	}
 	rows, err := r.DB.ListCheckouts()
 	if err != nil {
 		return "", err

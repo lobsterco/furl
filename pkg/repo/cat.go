@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -13,66 +15,88 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-// Cat streams the contents of relPath at ref (default "HEAD") to w without
-// touching the working tree. Chunks are fetched lazily through fetchChunk so
-// sparse/evicted files can be read straight from remote packs.
-func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error {
+type catTarget struct {
+	p            string
+	refLabel     string
+	snapManifest string
+	entry        *manifest.Entry
+	leafHash     string
+	accelLocs    map[string]chunk.Location
+}
+
+func (r *Repo) resolveCatTarget(ctx context.Context, ref, relPath string) (*catTarget, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		ref = "HEAD"
 	}
 	p := normalizeCatPath(relPath)
 	if p == "" {
-		return fmt.Errorf("repo: cat requires a file path")
+		return nil, fmt.Errorf("repo: cat requires a file path")
 	}
 	if err := manifest.ValidateEntryPath(p); err != nil {
-		return fmt.Errorf("repo: cat %q: %w", relPath, err)
+		return nil, fmt.Errorf("repo: cat %q: %w", relPath, err)
 	}
 	snapHash, err := r.ResolveRef(ctx, ref)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if snapHash == "" {
-		return fmt.Errorf("repo: ref %q has no snapshots yet", ref)
+		return nil, fmt.Errorf("repo: ref %q has no snapshots yet", ref)
 	}
 	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entry, leafHash, accelLocs, err := manifest.FindEntryAcceleratedSealed(ctx, r.Content, m, snap.Manifest, p, r.Cipher)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
+		return nil, err
 	}
 	if entry == nil {
 		entries, werr := manifest.WalkPrefixSealed(ctx, r.Content, m, p+"/", r.Cipher)
 		if werr == nil && len(entries) > 0 {
-			return fmt.Errorf("repo: path %q is a directory at %s", p, ref)
+			return nil, fmt.Errorf("repo: path %q is a directory at %s", p, ref)
 		}
-		return fmt.Errorf("repo: path %q not found at %s: %w", p, ref, store.ErrNotFound)
+		return nil, fmt.Errorf("repo: path %q not found at %s: %w", p, ref, store.ErrNotFound)
 	}
-	if entry.IsSymlink() {
-		return fmt.Errorf("repo: path %q is a symlink -> %s", p, entry.LinkTarget)
+	return &catTarget{p: p, refLabel: ref, snapManifest: snap.Manifest, entry: entry, leafHash: leafHash, accelLocs: accelLocs}, nil
+}
+
+// Cat streams the contents of relPath at ref (default "HEAD") to w without
+// touching the working tree. Chunks are fetched lazily through fetchChunk so
+// sparse/evicted files can be read straight from remote packs.
+func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error {
+	target, err := r.resolveCatTarget(ctx, ref, relPath)
+	if err != nil {
+		return err
+	}
+	if target.entry.IsSymlink() {
+		return fmt.Errorf("repo: path %q is a symlink -> %s", target.p, target.entry.LinkTarget)
 	}
 	if w == nil {
 		return nil
 	}
-	locHash := leafHash
+	return r.writeCatTarget(ctx, target, w)
+}
+
+func (r *Repo) writeCatTarget(ctx context.Context, target *catTarget, w io.Writer) error {
+	entry := target.entry
+	locHash := target.leafHash
 	if locHash == "" {
-		locHash = snap.Manifest
+		locHash = target.snapManifest
 	}
 	// Fast path: coalesce the file's chunk range reads in bounded windows using
 	// the leaf accelerator/locs sidecar (one range GET per contiguous group).
-	if len(accelLocs) > 0 && len(entry.Chunks) > 0 {
-		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, accelLocs, locHash)
+	if len(target.accelLocs) > 0 && len(entry.Chunks) > 0 {
+		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, target.accelLocs, locHash)
 		if werr == nil {
 			return nil
 		}
 		if wrote {
-			return fmt.Errorf("repo: cat %s: %w", p, werr)
+			return fmt.Errorf("repo: cat %s: %w", target.p, werr)
 		}
 	}
 	var sidecarLocs map[string]chunk.Location
@@ -80,12 +104,91 @@ func (r *Repo) Cat(ctx context.Context, ref, relPath string, w io.Writer) error 
 	for _, h := range entry.Chunks {
 		data, err := r.fetchChunkForLeaf(ctx, h, locHash, &sidecarLocs, &sidecarLoaded)
 		if err != nil {
-			return fmt.Errorf("repo: cat %s: %w", p, err)
+			return fmt.Errorf("repo: cat %s: %w", target.p, err)
 		}
 		if _, err := w.Write(data); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// CatToFile writes relPath at ref to outPath atomically (temp file + rename),
+// preserving the source entry's executable mode or symlink target.
+func (r *Repo) CatToFile(ctx context.Context, ref, relPath, outPath string) error {
+	outPath = strings.TrimSpace(outPath)
+	if outPath == "" {
+		return fmt.Errorf("repo: cat --out requires an output path")
+	}
+	target, err := r.resolveCatTarget(ctx, ref, relPath)
+	if err != nil {
+		return err
+	}
+	absOut, err := filepath.Abs(outPath)
+	if err != nil {
+		return err
+	}
+	if fi, statErr := os.Lstat(absOut); statErr == nil && fi.IsDir() {
+		return fmt.Errorf("repo: cat output path %q is a directory", outPath)
+	}
+	dir := filepath.Dir(absOut)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+
+	if target.entry.IsSymlink() {
+		tmp, err := os.CreateTemp(dir, ".furl-cat-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		renamed := false
+		defer func() {
+			if !renamed {
+				_ = os.Remove(tmpName)
+			}
+		}()
+		if err := os.Symlink(target.entry.LinkTarget, tmpName); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpName, absOut); err != nil {
+			return err
+		}
+		renamed = true
+		return nil
+	}
+
+	tmp, err := os.CreateTemp(dir, ".furl-cat-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := r.writeCatTarget(ctx, target, tmp); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if target.entry.Mode&0o111 != 0 {
+		mode = 0o755
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, absOut); err != nil {
+		return err
+	}
+	renamed = true
 	return nil
 }
 

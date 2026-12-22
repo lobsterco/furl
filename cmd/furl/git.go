@@ -55,6 +55,9 @@ func cmdImportGit(args []string) error {
 		return err
 	}
 	defer r.Close()
+	if err := r.EnsureNoPendingMerge("import"); err != nil {
+		return err
+	}
 
 	var impProg *importProgress
 	var progressFn func(gitbridge.ImportProgress)

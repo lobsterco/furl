@@ -13,7 +13,7 @@
 - **Direct to object storage:** Content-defined chunking (FastCDC), BLAKE3-256 digests, zstd compression, 8 MiB immutable packs, 2-level Prolly manifests, and atomic compare-and-swap refs (`If-None-Match` / `If-Match` on S3/R2, `ifGenerationMatch` on GCS).
 - **Fast on massive repos & huge blobs:** Parallel multi-core scanning, CoW reflink forks (`clonefile` / `FICLONE`), and 99%+ deduplication on multi-GB binary appends.
 - **First-class sparse views:** Versioned `.furl/views/*.view` files (with auto-applied `default.view`), directory-scoped `ls` / `tree` with `[local]` / `[remote]` / `[mixed]` tags, `fetch` / `evict` hydration, and zero-download remote `rm`.
-- **Simple daily workflow:** No staging area, no `<<<<<<<` conflict markers (stateless 3-way `merge` with clean base/theirs copies), hierarchical `.gitignore` + `.furlignore` (where `!` in `.furlignore` can track large files Git ignores), and `restore` for dropping edits or cherry-picking files.
+- **Simple daily workflow:** No staging area, no `<<<<<<<` conflict markers (clean 3-way `merge` auto-commits; conflicts leave full-file base/theirs copies and resolve via `furl merge --resolve`), hierarchical `.gitignore` + `.furlignore` (where `!` in `.furlignore` can track large files Git ignores), and `restore` / `cat --out` for dropping edits or cherry-picking files.
 - **Zero-knowledge encryption & SSH commit signing:** Opt-in `age` + SSH envelope encryption (`XChaCha20-Poly1305` with AAD + keyed chunk IDs that preserve dedup) and OpenSSH `SSHSIG` commit signing via `ssh-agent`.
 - **14 built-in semantic diff adapters:** `text`, `json`, `csv`/`tsv`, `ipynb`, `parquet`, `sqlite`, `safetensors`, `npy`/`npz`, `image`, `svg`, `audio`, `archive`, `pdf`, and `binary`, plus external `furl-diff-<ext>` plugins and terminal, `--json`, `--web`, and `--share` viewers.
 - **Optional furl Hub collaboration:** [`hub.furl.sh`](https://hub.furl.sh) adds managed zero-egress R2 or BYOBS hosting, semantic pull requests, and zero-signup `furl diff --share` links.
@@ -82,8 +82,8 @@ furl push && furl pull
 # Parallel branches (CoW reflinks; 1 branch = at most 1 checkout directory)
 furl branch new exp-1                          # create a CoW branch directory from HEAD
 furl cd --new exp-2                            # create & jump into it (-n shorthand)
-furl merge main --incoming                     # 3-way merge without conflict markers
-furl commit "reconcile main"
+furl merge main                                # clean merges auto-commit; conflicts wait for --resolve
+furl merge --resolve .                         # (only if conflicts) accept edited files, auto-commit
 
 # Sparse workspaces & team security
 furl ls                                        # immediate dir listing (-R for recursive)

@@ -156,7 +156,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"status": {
 		Synopsis: "furl status [paths...] [flags]",
-		Summary:  "Show uncommitted working-tree changes, active sparse view, and pending merge links. Paths resolve relative to the current directory.",
+		Summary:  "Show uncommitted working-tree changes, active sparse view, and any in-progress merge conflicts (with base/theirs paths). Paths resolve relative to the current directory.",
 		Examples: []string{
 			"furl status",
 			"furl status .                # scope to current subdirectory",
@@ -199,14 +199,16 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"merge": {
-		Synopsis: "furl merge <ref> [paths...] [flags]",
-		Summary:  "Compute a stateless 3-way merge report against <ref> without conflict markers. Clean base/theirs conflict copies are written under .furl/merge/.",
+		Synopsis: "furl merge <ref> [flags] | furl merge --resolve <paths...> | furl merge --abort",
+		Summary:  "Merge <ref> into the current branch via the lowest common ancestor. Clean merges apply incoming changes and auto-commit a two-parent merge commit. Conflicted merges leave conflict files at ours (no markers), keep clean base/theirs copies under .furl/merge/<ref>/, and block other mutations until every conflict is accepted with `--resolve` (which auto-commits the last one) or rolled back with `--abort`. Because furl has no staging area, that final auto-commit snapshots the whole working tree.",
 		Examples: []string{
-			"furl merge main --dry-run        # preview incoming changes & conflicts",
-			"furl merge main --incoming       # apply non-conflicting files & link parent",
-			"furl merge remote/main --incoming",
-			"furl merge exp-1 src/train.py    # selectively take one path from exp-1",
-			"furl merge --clear exp-1         # unlink pending merge parent before commit",
+			"furl merge main --dry-run         # preview incoming changes & conflicts",
+			"furl merge main                   # apply + auto-commit, or enter conflict resolution",
+			"furl merge main -m \"land exp\"     # custom merge commit message",
+			"furl cat src/shared.py --from main --out src/shared.py",
+			"furl merge --resolve src/shared.py  # accept current disk contents",
+			"furl merge --resolve .            # accept all remaining conflicts",
+			"furl merge --abort                # discard pending merge and restore HEAD",
 		},
 	},
 	"ls": {
@@ -228,11 +230,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"cat": {
-		Synopsis: "furl cat <path> [--ref REF]",
-		Summary:  "Print a file's contents from a snapshot (default HEAD) directly to stdout without touching the working tree. Works for sparse/evicted remote files too.",
+		Synopsis: "furl cat <path> [--ref REF|--from REF] [--out FILE]",
+		Summary:  "Print a file's contents from a snapshot (default HEAD) directly to stdout, or write it atomically with --out (preserving executable mode or symlink target). Works for sparse/evicted remote files too.",
 		Examples: []string{
 			"furl cat README.md",
 			"furl cat src/train.py --ref main",
+			"furl cat src/train.py --from main --out src/train.py",
 			"furl cat weights/metrics.json --ref v1.0 > metrics.json",
 		},
 	},

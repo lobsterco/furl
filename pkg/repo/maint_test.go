@@ -372,7 +372,7 @@ func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
 		t.Fatalf("drop merge-source: %v", err)
 	}
 
-	r.Info.Merging = []workspace.MergeRef{{Ref: "merge-source", Snapshot: mergeSnap}}
+	r.Info.PendingMerge = &workspace.PendingMerge{Ref: "merge-source", Snapshot: mergeSnap}
 	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -380,6 +380,17 @@ func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
 	// With the merge snapshot protected, none of its objects may be deleted.
 	if rep.DeletedObjects != 0 {
 		t.Fatalf("clean deleted objects referenced by in-progress merge: %+v", rep)
+	}
+
+	// Legacy pending merge links are protected the same way.
+	r.Info.PendingMerge = nil
+	r.Info.Merging = []workspace.MergeRef{{Ref: "merge-source", Snapshot: mergeSnap}}
+	rep, err = r.Clean(ctx, CleanOptions{OlderThan: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DeletedObjects != 0 {
+		t.Fatalf("clean deleted objects referenced by legacy pending merge: %+v", rep)
 	}
 
 	// Once the merge is no longer pending, the same objects become collectable.

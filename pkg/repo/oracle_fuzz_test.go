@@ -41,9 +41,9 @@ func cloneFiles(m map[string]oracleFile) map[string]oracleFile {
 }
 
 // TestStatefulOracleFuzz drives furl through randomized multi-branch, sparse,
-// bring, unfurl, shed, push, pull, clone, and mid-run state.db/cache wipe
-// sequences, asserting bit-for-bit equality against an independent in-memory
-// reference model after every snapshot.
+// cross-branch restore, fetch, evict, push, pull, clone, and mid-run
+// state.db/cache wipe sequences, asserting bit-for-bit equality against an
+// independent in-memory reference model after every snapshot.
 func TestStatefulOracleFuzz(t *testing.T) {
 	seeds := []int64{1, 7, 42, 1337, 2026}
 	for _, seed := range seeds {
@@ -230,18 +230,33 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 			assertTreeMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d after shed", step))
 
 		case op == 7 && len(branchOrder) > 1:
-			// Bring --all from another branch into a full checkout and snap.
+			// Cross-branch selective copy: restore one file from another branch
+			// (never linking a merge parent) and commit it.
 			otherName := branchOrder[rng.Intn(len(branchOrder))]
-			if otherName != bName && ob.view.Full && len(ob.view.Exclude) == 0 && len(ob.view.Rules) == 0 {
-				if _, err := r.Merge(ctx, MergeOptions{Ref: otherName, All: true}); err != nil {
-					t.Fatalf("step %d: bring %s --all into %s: %v", step, otherName, bName, err)
+			if otherName != bName && len(branches[otherName].committed) > 0 {
+				paths := make([]string, 0, len(branches[otherName].committed))
+				for p := range branches[otherName].committed {
+					paths = append(paths, p)
 				}
-				if _, err := r.Commit(ctx, fmt.Sprintf("bring-%s", otherName), nil, false); err != nil && err != ErrNothingToDo {
-					t.Fatalf("step %d: snap after bring: %v", step, err)
+				sort.Strings(paths)
+				p := paths[rng.Intn(len(paths))]
+				matcher, merr := r.Matcher()
+				if merr != nil {
+					t.Fatalf("step %d: matcher: %v", step, merr)
 				}
-				ob.committed = cloneFiles(branches[otherName].committed)
-				assertTreeMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d after bring --all", step))
-				assertDiskMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d disk after bring --all", step))
+				if matcher.Match(p) {
+					if _, err := r.Restore(ctx, otherName, []string{p}); err != nil {
+						t.Fatalf("step %d: restore %s from %s into %s: %v", step, p, otherName, bName, err)
+					}
+					if _, err := r.Commit(ctx, fmt.Sprintf("restore-%s", p), nil, false); err != nil && err != ErrNothingToDo {
+						t.Fatalf("step %d: snap after restore: %v", step, err)
+					}
+					one := cloneFiles(map[string]oracleFile{p: branches[otherName].committed[p]})
+					ob.committed[p] = one[p]
+					ob.view = r.Info.View
+					assertTreeMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d after restore from %s", step, otherName))
+					assertDiskMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d disk after restore from %s", step, otherName))
+				}
 			}
 
 		case op == 8:

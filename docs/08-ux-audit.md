@@ -1,0 +1,237 @@
+# UX audit & hardening checklist
+
+This document tracks user-facing friction, data-safety issues, and Git-parity
+gaps found during the clone/workload/UX audit. It is a working checklist, not a
+finalized contract. Items marked **DONE** are on `main`/the current branch;
+items marked **OPEN** still need a design decision or implementation.
+
+## Already fixed (commit 0663de3)
+
+- Clone refuses to overwrite a non-empty destination and cleans up a
+  newly-created destination on failure.
+- Clone defaults to the only remote branch when `main` is absent; explicit
+  missing-branch errors list available branches.
+- Pull refuses conflicting/ancestor-path local edits and updates the branch ref
+  only after materialization succeeds; detached pull has a clear error.
+- Fetch refuses to overwrite existing local files unless `--force` (a clean
+  identical file is allowed), and help documents `--force`.
+- `evict` and `rm` validate all matches before deleting anything.
+- `commit --overwrite-unmaterialized` now records the local file bytes instead
+  of silently carrying forward the old remote entry.
+- Clean `status --json` emits `"changes": []`; documented
+  `FURL_S3_ENDPOINT` / `FURL_S3_PATH_STYLE` / `FURL_GCS_ENDPOINT` env vars are
+  honored; Git post-commit hook matches both no-op messages.
+
+## Open items
+
+### P0 / safety and wrong history
+
+1. **Merge semantics** — **DONE** on `perf/clone-pipelined-materialization`
+   (finalized design below): atomic clean auto-commit, persisted conflict-only
+   pending state, clean-tree guard, `--resolve`/`--abort`, status reporting,
+   checkout/branch mutation lock, nonzero conflict exit; removed `--incoming`,
+   `--all`, `--clear`, and positional cherry-pick.
+2. **Branch safety** — `branch new` can overwrite an existing ref; `--here`
+   skips dirty checks; non-`--here` `--dir` can write into/clobber a
+   non-empty directory; `drop -D` can remove the current cwd or a ref still
+   open in another checkout.
+3. **`furl init` UX** — `furl init ./dir` is parsed as a remote URI; extra
+   positional args are ignored; docs promise init-time conditional-write
+   probing that is not performed.
+4. **Ctrl-C cleanup** — most mutating commands use `context.Background()`, so
+   signal cancellation does not run rollback/cleanup. New direct-write files
+   can also remain truncated if interrupted.
+5. **Shallow clone expectations** — clones cache the current snapshot; older
+   history is lazy-fetched from the remote, so offline `log`/old `cat` fails
+   and there is no explicit deepen/fetch-history command.
+6. **`watch --exec` delivery** — cursor is persisted before the hook runs, so a
+   failed hook loses the event (at-least-once not guaranteed).
+
+### P1 / scriptability and friction
+
+7. **Exit codes / scriptability** — merge conflicts/partial resolve now exit
+   nonzero (done); `commit` with nothing to do still exits 0; no
+   `status --porcelain`/`-s`; no JSON output for several commands.
+8. **No-match success** — `ls/tree` on a typo path, `fetch`/`evict` with no
+   matches, and `commit <msg> <typo-path>` return success/empty output.
+9. **`reset -f` semantics** — refuses a repo with only untracked files unless
+   `-f`; `-f` then leaves untracked files in place despite the prompt saying
+   it discards uncommitted working-tree changes.
+10. **Tag force/push semantics** — local `tag --force` moves a tag, but `push`
+    silently keeps the old remote tag; no remote tag deletion command.
+11. **`merge --to` path resolution** — **DONE**: `--resolve` paths/globs with
+    `--to` now resolve relative to the target checkout root.
+12. **Docs stale command names** — docs still mention `fork/switch/drop/snap/
+    unfurl/shed` in places; sparse collision/fetch docs need consistency with
+    the implemented behavior.
+
+### P2 / performance and platform
+
+13. **`furl branch` performance** — dirty state is computed by scanning every
+    checkout, and can hash files after a state-cache wipe.
+14. **Path-scoped `status <subdir>`** — walks the whole tree before filtering
+    files; directories could be pruned for the filter.
+15. **Platform caveats undocumented** — `furl update` darwin/linux only,
+    `watch --exec` uses `sh -c`, `shell-init` only zsh/bash/fish, non-unix
+    reflink/stat-cache fallbacks.
+16. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
+
+---
+
+## Historical deep dive: old `furl merge` behavior (fixed)
+
+The problems below were present through v0.6.8 and are superseded by the
+finalized model above.
+
+### Old model
+
+Furl merges snapshots, not working trees. `furl merge <ref>`:
+
+1. Resolves `<ref>` to a snapshot; `ours` is the current `HEAD`.
+2. Finds the lowest common ancestor snapshot (`base`).
+3. Computes `base -> ours` and `base -> theirs` manifest diffs.
+4. Classifies every path:
+   - **incoming**: changed only on `theirs` (or changed identically on both).
+   - **conflict**: changed differently on both sides since `base`.
+   - **ours-only**: changed only on `ours` (reported as a count).
+5. For each conflict (unless `--dry-run`), writes two clean copies under
+   `.furl/merge/<sanitized-ref>/`:
+   - `base/<path>` — base bytes
+   - `theirs/<path>` — incoming bytes
+   The working-tree copy (`ours`) is left untouched; **no conflict markers
+   (`<<<<<<<`) are ever written**.
+6. Optionally applies files:
+   - no flags: report only in intent, but currently still writes conflict
+     copies and **links the merge parent** (see problems below);
+   - `--incoming`: copies all non-conflicting incoming files into the working
+     tree (or records `PendingOverrides` for paths outside the sparse view);
+   - `--all`: makes the working tree match `theirs` exactly within the view;
+   - `paths...`: copies named files/globs from `theirs` and removes files that
+     exist only in ours under those paths (and expands the view if needed).
+7. Unless `--dry-run`, adds `{ref, snapshot=theirs}` to `checkout.json`'s
+   `merging` links. The **next commit** attaches every linked snapshot as an
+   additional parent and clears the links. `checkout.json` is persisted, so
+   pending merge links survive commands/restarts until committed or cleared.
+
+`commit` allows a no-change commit when `Merging` is non-empty, specifically so
+a merge whose files match `ours` can still record the second parent.
+
+### Concrete problems in the old model
+
+Suppose `main` and `exp` diverged: both changed `shared.py`; `exp` added
+`new.py`.
+
+- **Report-only merge links too early**:
+  `furl merge exp` writes conflict copies for `shared.py`, links `exp`, but
+  applies no files. A later `furl commit "reconcile"` succeeds with no changes
+  (because a merge link exists), records `exp` as a parent, and marks the whole
+  branch merged — even though `new.py` was never applied and `shared.py` was
+  never reconciled.
+- **Resolved conflict not enforced**:
+  `furl merge exp --incoming` copies `new.py`, leaves `main`'s `shared.py` in
+  place, and links `exp`. `furl commit "merge"` records `exp` as a parent even
+  though the conflict was never explicitly resolved; the commit tree silently
+  contains `ours` for `shared.py`, so `exp`'s edit is treated as merged and
+  disappears from future merges.
+- **Selective merge links whole ref**:
+  `furl merge exp src/a.py` copies one file and links all of `exp`, so every
+  later merge treats the rest of `exp` as already incorporated.
+- **Dirty tree overwritten**:
+  `--incoming`, `--all`, and path merges write/delete files without checking
+  whether the target paths have uncommitted local edits or untracked files.
+- **Conflicts exit 0**:
+  `furl merge --incoming` with conflicts prints them but returns success, so
+  scripts cannot tell the merge is incomplete.
+- **No persisted conflict state**:
+  Conflicts are only printed and copied under `.furl/merge/`; `status` shows
+  only `merging: exp`, and `commit` does not refuse unresolved conflicts.
+
+### Finalized merge model (implemented)
+
+Furl merge is a single atomic operation with one lightweight pending state used
+**only** while conflicts remain unresolved. There is no staging area, no
+conflict markers, no `--continue`, and no `--ours`/`--theirs` flags.
+
+1. **`furl merge <ref> [-m msg] [--dry-run]`**
+   - Requires a clean working tree and no pending merge in this checkout (or
+     on the same branch in another checkout). `--dry-run` is read-only and may
+     run on a dirty tree.
+   - Resolves `<ref>` to a snapshot, finds the LCA (`base`), and classifies
+     paths into incoming (theirs-only or identical-both), conflicts
+     (both-sides-different including delete/modify, add/add, kind changes), and
+     ours-only.
+   - **Clean (no conflicts):** applies all incoming changes (or manifest-level
+     `PendingOverrides` for paths outside the sparse view), then auto-commits a
+     merge commit with parents `[HEAD, <ref snapshot>]` and message
+     `Merge <ref>` (or `-m`). Empty-tree merges (both sides made identical
+     changes) still record the merge parent. No pending state remains.
+   - **Already incorporated** (`base == theirs`, e.g. `<ref>` is an ancestor of
+     HEAD): reports nothing to do and does not commit.
+   - **Conflicted:** applies non-conflicting incoming changes, leaves conflict
+     paths at ours on disk (no markers), writes clean `base/` and `theirs/`
+     copies under `.furl/merge/<ref>/`, persists `PendingMerge` in
+     `checkout.json` (ref, snapshot, base, message, conflict paths/statuses,
+     applied paths), prints conflicts, and exits nonzero while conflicts remain.
+
+2. **Resolve conflicts**
+   - Edit the file(s), or grab either side wholesale:
+     - `furl cat <path> --from <ref> --out <path>` (atomic, preserves
+       executable bit / symlink)
+     - `furl restore <paths...> --from <ref>` (copies incoming entries)
+   - Mark paths resolved by accepting whatever is currently on disk:
+     - `furl merge --resolve <path|glob|dir...>` (`-r` short flag)
+     - `furl merge --resolve .` accepts all remaining conflicts.
+   - Matching is against unresolved conflict paths only. A path/glob matching
+     nothing errors instead of being reinterpreted as a ref or cherry-pick.
+   - Accepting the last unresolved conflict immediately auto-commits the merge
+     with the stored/default message and clears merge state. Exit status is
+     nonzero whenever conflicts remain (including a partial `--resolve`).
+   - Leaving a conflict untouched and running `--resolve <path>` keeps ours;
+     that is the explicit "accept ours" action.
+   - Because furl has no staging area, the final auto-commit snapshots the
+     whole working tree, so unrelated edits made while resolving are included
+     just like `furl commit`.
+
+3. **Abort**
+   - `furl merge --abort` restores all merge-touched paths to pre-merge HEAD
+     (removing incoming additions and clearing merge-added overrides), deletes
+     `.furl/merge/`, clears pending state, and leaves unrelated edits alone.
+     Because commits are blocked while a merge is pending, HEAD never moved and
+     abort is always a clean rollback.
+
+4. **Status**
+   - `furl status` shows a merge section while pending:
+     ```
+     merging main (2 conflicts remaining)
+       conflict  src/shared.py   edited (unresolved)
+                 base:   .furl/merge/main/base/src/shared.py
+                 theirs: .furl/merge/main/theirs/src/shared.py
+       conflict  weights.bin     untouched (unresolved)
+     ```
+   - `status --json` includes a `merge` object with ref, snapshot, base,
+     message, remaining/resolved counts, and per-conflict resolved/edited flags
+     plus base/theirs file paths. It also retains a legacy-shaped
+     `merging[]` entry for compatibility, but for a new pending merge that
+     entry is informational only: `commit` stays blocked until `--resolve`
+     finalizes or `--abort` discards it.
+
+5. **Locking**
+   - While a merge is pending, mutations in that checkout/branch are refused:
+     `commit`, `push`, `pull`, `reset`, `branch switch/new/rm/drop`, `fetch`,
+     `evict`, `rm`, another `merge`, and tag create/rm.
+   - Allowed: read commands (`status`, `diff`, `log`, `ls`, `tree`, `cat`,
+     `check`), `restore` (working-tree resolution aid), `merge --resolve`, and
+     `merge --abort`. Other branch checkouts remain usable (branch-scoped lock
+     also refuses advancing a branch that is mid-merge in another checkout).
+   - Legacy `checkout.json` `merging[]` links from older releases remain
+     readable for `commit` compatibility and can be discarded by
+     `furl merge --abort`.
+
+6. **Removed operations**
+   - `--incoming`, `--all`, `--clear`, `merge <ref> <paths...>` cherry-pick
+     mode, and `--ours`/`--theirs` flags are removed. Selective file copying is
+     `furl restore <paths...> --from <ref>` / `furl cat ... --out`; exact
+     branch replacement is `furl reset <ref> -f` or `restore --from`.
+   - The existing `furl merge --to <branch>` flag remains for running any of
+     the merge/resolve/abort operations inside another branch checkout; with
+     `--to`, `--resolve` paths resolve relative to that checkout root.

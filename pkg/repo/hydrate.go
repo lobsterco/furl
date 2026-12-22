@@ -75,6 +75,9 @@ func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, erro
 }
 
 func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, force bool) (int, error) {
+	if err := r.ensureNoPendingMerge("fetch"); err != nil {
+		return 0, err
+	}
 	oldMatcher, err := r.Matcher()
 	if err != nil {
 		return 0, err
@@ -139,6 +142,9 @@ func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, forc
 // Evict drops clean, materialized paths from local disk while keeping them in
 // the repository and in future commits.
 func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error) {
+	if err := r.ensureNoPendingMerge("evict"); err != nil {
+		return 0, err
+	}
 	oldMatcher, err := r.Matcher()
 	if err != nil {
 		return 0, err
@@ -216,6 +222,9 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 // unmaterialized [remote] files are queued via PendingOverrides so an 8 GB
 // remote file can be deleted without downloading a byte.
 func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, error) {
+	if err := r.ensureNoPendingMerge("rm"); err != nil {
+		return 0, err
+	}
 	matcher, err := r.Matcher()
 	if err != nil {
 		return 0, err
@@ -489,6 +498,9 @@ func (r *Repo) FetchFull(ctx context.Context) (int, error) {
 }
 
 func (r *Repo) FetchFullWithOptions(ctx context.Context, force bool) (int, error) {
+	if err := r.ensureNoPendingMerge("fetch"); err != nil {
+		return 0, err
+	}
 	oldMatcher, err := r.Matcher()
 	if err != nil {
 		return 0, err

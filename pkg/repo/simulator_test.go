@@ -28,7 +28,7 @@ import (
 //  2. Sparse-snapshot safety: unmaterialized files (e.g. weights/pinned.safetensors)
 //     are NEVER accidentally deleted when sparse clients commit, merge, or push.
 //  3. Concurrent convergence: after a parallel push race across all 5 clients,
-//     reconciling via `merge remote/main --incoming` preserves every client's
+//     reconciling via `merge remote/main` preserves every client's
 //     unique artifact and passes `Check(Remote: true, Deep: true)`.
 func TestMultiClientRandomizedSimulator(t *testing.T) {
 	p := storetest.Acquire(t)
@@ -146,16 +146,13 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 			if _, err := c.r.Commit(ctx, fmt.Sprintf("%s edit %d", c.name, step), nil, false); err != nil {
 				t.Fatalf("[%s] Commit: %v", label, err)
 			}
-		case 2: // Push (if diverged, reconcile via merge remote/main --incoming and push!)
+		case 2: // Push (if diverged, reconcile via merge remote/main and push!)
 			if err := c.r.Push(ctx); err != nil {
 				if !strings.Contains(err.Error(), "furl pull") && !strings.Contains(err.Error(), "kept changing") {
 					t.Fatalf("[%s] unexpected Push error: %v", label, err)
 				}
-				if _, merr := c.r.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); merr != nil {
+				if merr := mergeAcceptOurs(ctx, c.r, "remote/main", fmt.Sprintf("%s merge %d", c.name, step)); merr != nil {
 					t.Fatalf("[%s] Merge remote/main: %v", label, merr)
-				}
-				if _, cerr := c.r.Commit(ctx, fmt.Sprintf("%s merge %d", c.name, step), nil, false); cerr != nil {
-					t.Fatalf("[%s] Commit after merge: %v", label, cerr)
 				}
 				if perr := c.r.Push(ctx); perr != nil {
 					t.Fatalf("[%s] Push after merge: %v", label, perr)
@@ -231,16 +228,13 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 	wg.Wait()
 	verifyRemoteInvariants("post-race")
 
-	// Reconcile any losers via merge remote/main --incoming -> commit -> push.
+	// Reconcile any losers via merge remote/main (auto-commit) -> push.
 	for i, c := range clients {
 		if pushErrs[i] == nil {
 			continue
 		}
-		if _, err := c.r.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
+		if err := mergeAcceptOurs(ctx, c.r, "remote/main", fmt.Sprintf("reconcile race %d", i)); err != nil {
 			t.Fatalf("reconcile merge client %d: %v", i, err)
-		}
-		if _, err := c.r.Commit(ctx, fmt.Sprintf("reconcile race %d", i), nil, false); err != nil {
-			t.Fatalf("reconcile commit client %d: %v", i, err)
 		}
 		if err := c.r.Push(ctx); err != nil {
 			t.Fatalf("reconcile push client %d: %v", i, err)
@@ -364,16 +358,13 @@ func TestEncryptedMultiClientSimulator(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Reconcile losers via merge remote/main --incoming -> commit -> push.
+	// Reconcile losers via merge remote/main (auto-commit) -> push.
 	for i, c := range clients {
 		if pushErrs[i] == nil {
 			continue
 		}
-		if _, err := c.r.Merge(ctx, MergeOptions{Ref: "remote/main", Incoming: true}); err != nil {
+		if err := mergeAcceptOurs(ctx, c.r, "remote/main", fmt.Sprintf("enc reconcile %d", i)); err != nil {
 			t.Fatalf("enc reconcile merge %d: %v", i, err)
-		}
-		if _, err := c.r.Commit(ctx, fmt.Sprintf("enc reconcile %d", i), nil, false); err != nil {
-			t.Fatalf("enc reconcile commit %d: %v", i, err)
 		}
 		if err := c.r.Push(ctx); err != nil {
 			t.Fatalf("enc reconcile push %d: %v", i, err)

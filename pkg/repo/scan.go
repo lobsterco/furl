@@ -40,6 +40,7 @@ type scanResult struct {
 	collisions       []string
 	addedOutsideView []string
 	knownChunks      map[string]struct{}
+	parentByPath     map[string]manifest.Entry
 }
 
 // IsIgnored reports whether a repo-relative path (file or directory) is ignored
@@ -144,7 +145,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 	}
 
-	res := &scanResult{knownChunks: knownChunks}
+	res := &scanResult{knownChunks: knownChunks, parentByPath: parentByPath}
 	onDisk := make(map[string]struct{}, len(parentEntries))
 	stats := workspace.NewStatBuffer()
 
