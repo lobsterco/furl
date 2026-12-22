@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,7 +70,7 @@ func NewGCS(ctx context.Context, uri, endpoint string) (*GCS, error) {
 		client:           client,
 		bucket:           u.Host,
 		prefix:           strings.Trim(u.Path, "/"),
-		knownConditional: strings.TrimSpace(endpoint) == "",
+		knownConditional: strings.TrimSpace(endpoint) == "" && strings.TrimSpace(os.Getenv("STORAGE_EMULATOR_HOST")) == "",
 	}, nil
 }
 
@@ -94,7 +95,7 @@ func (g *GCS) Sub(prefix string) (Store, error) {
 	if g.prefix != "" {
 		next = g.prefix + "/" + clean
 	}
-	return &GCS{client: g.client, bucket: g.bucket, prefix: next}, nil
+	return &GCS{client: g.client, bucket: g.bucket, prefix: next, knownConditional: g.knownConditional}, nil
 }
 
 // Close releases the underlying client.
@@ -377,22 +378,23 @@ func (g *GCS) ProbeConditionalWrites(ctx context.Context) error {
 	keys := []string{"probes/conditional-1", "probes/conditional-2", "probes/conditional-3"}
 	body := []byte("probe")
 	type putRes struct {
+		idx int
 		tag string
 		err error
 	}
 	putCh := make(chan putRes, len(keys))
-	for _, key := range keys {
-		key := key
+	for i, key := range keys {
+		i, key := i, key
 		go func() {
 			tag, err := g.PutIfAbsent(ctx, key, strings.NewReader(string(body)))
-			putCh <- putRes{tag: tag, err: err}
+			putCh <- putRes{idx: i, tag: tag, err: err}
 		}()
 	}
 	tags := make([]string, len(keys))
 	var createErr error
-	for i := range keys {
+	for range keys {
 		r := <-putCh
-		tags[i] = r.tag
+		tags[r.idx] = r.tag
 		if r.err != nil && createErr == nil {
 			createErr = r.err
 		}
@@ -425,7 +427,11 @@ func (g *GCS) ProbeConditionalWrites(ctx context.Context) error {
 		checkCh <- fmt.Errorf("store: bucket does not enforce create-once (got %v)", err)
 	}()
 	go func() {
-		_, err := g.CompareAndSwap(ctx, keys[1], "1", strings.NewReader("nope"))
+		wrongTag := "1"
+		if gen, perr := strconv.ParseInt(tags[1], 10, 64); perr == nil {
+			wrongTag = strconv.FormatInt(gen+1, 10)
+		}
+		_, err := g.CompareAndSwap(ctx, keys[1], wrongTag, strings.NewReader("nope"))
 		if errors.Is(err, ErrPreconditionFailed) {
 			checkCh <- nil
 			return

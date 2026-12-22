@@ -72,12 +72,17 @@ func NewS3(ctx context.Context, uri string, endpoint string, pathStyle bool) (*S
 		}
 		o.UsePathStyle = pathStyle
 	})
+	customEndpointEnv := strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")) != "" ||
+		strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_S3")) != ""
+	if cfg.BaseEndpoint != nil && strings.TrimSpace(*cfg.BaseEndpoint) != "" {
+		customEndpointEnv = true
+	}
 	return &S3{
 		client:           client,
 		presign:          s3.NewPresignClient(client),
 		bucket:           bucket,
 		prefix:           prefix,
-		knownConditional: strings.TrimSpace(endpoint) == "",
+		knownConditional: strings.TrimSpace(endpoint) == "" && !customEndpointEnv,
 	}, nil
 }
 
@@ -208,10 +213,11 @@ func (s *S3) Sub(prefix string) (Store, error) {
 		next = s.prefix + "/" + clean
 	}
 	return &S3{
-		client:  s.client,
-		presign: s.presign,
-		bucket:  s.bucket,
-		prefix:  next,
+		client:           s.client,
+		presign:          s.presign,
+		bucket:           s.bucket,
+		prefix:           next,
+		knownConditional: s.knownConditional,
 	}, nil
 }
 
@@ -609,22 +615,23 @@ func (s *S3) ProbeConditionalWrites(ctx context.Context) error {
 	keys := []string{".furl-probe-1", ".furl-probe-2", ".furl-probe-3"}
 	body := []byte("probe")
 	type putRes struct {
+		idx int
 		tag string
 		err error
 	}
 	putCh := make(chan putRes, len(keys))
-	for _, key := range keys {
-		key := key
+	for i, key := range keys {
+		i, key := i, key
 		go func() {
 			tag, err := s.PutIfAbsent(ctx, key, bytes.NewReader(body))
-			putCh <- putRes{tag: tag, err: err}
+			putCh <- putRes{idx: i, tag: tag, err: err}
 		}()
 	}
 	tags := make([]string, len(keys))
 	var createErr error
-	for i := range keys {
+	for range keys {
 		r := <-putCh
-		tags[i] = r.tag
+		tags[r.idx] = r.tag
 		if r.err != nil && createErr == nil {
 			createErr = r.err
 		}
