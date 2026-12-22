@@ -16,6 +16,10 @@ network story.
 | `mixed` | small source + medium data + one large model | realistic ML workspace |
 | `tags` | mixed tree + hundreds of tag refs | tag ref listing/fetching |
 | `views` | mixed tree with default + named sparse views | view resolution + sparse materialization |
+| `fragmented` | many commits each changing one source file | fragmented packs / scattered chunk locations |
+| `duplicates` | groups of identical large files | cross-batch shared-chunk carry and dedup |
+| `large-fetch` | default view excludes one huge file; then `furl fetch` it | unmaterialized large-file fetch path |
+| `million-files` | huge count of tiny files (`-million-files 1000000` for true 1M) | metadata pages, per-file materialization, cache/stat scaling |
 
 ## Fair comparisons
 

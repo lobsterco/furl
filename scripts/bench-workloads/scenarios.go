@@ -8,9 +8,10 @@ import (
 )
 
 type fixtureInfo struct {
-	tags          int
-	directBlobRel string
-	views         []viewMeta
+	tags           int
+	directBlobRel  string
+	views          []viewMeta
+	historyCommits int
 }
 
 type viewMeta struct {
@@ -55,6 +56,32 @@ func buildFixture(cfg config, scenario, srcDir string) (fixtureInfo, error) {
 				err = writeNoiseFile(filepath.Join(srcDir, "weights", "model.bin"), int64(cfg.TagBaseMB)<<20, cfg.Seed+5)
 			}
 		}
+	case "fragmented":
+		info.historyCommits = cfg.FragCommits
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.FragFiles, cfg.Seed+30, 20); err != nil {
+			break
+		}
+	case "duplicates":
+		for g := 0; g < cfg.DupGroups; g++ {
+			for c := 0; c < cfg.DupCopies; c++ {
+				rel := filepath.Join("data", fmt.Sprintf("group%02d", g), fmt.Sprintf("copy%02d.bin", c))
+				if err = writeNoiseFile(filepath.Join(srcDir, rel), int64(cfg.DupMB)<<20, cfg.Seed+40+int64(g)); err != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+	case "large-fetch":
+		info.directBlobRel = filepath.Join("weights", "model.bin")
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.FetchSmallFiles, cfg.Seed+50, 20); err == nil {
+			if err = writeNoiseFile(filepath.Join(srcDir, info.directBlobRel), int64(cfg.FetchBigMB)<<20, cfg.Seed+51); err == nil {
+				err = writeTextFile(filepath.Join(srcDir, ".furl", "views", "default.view"), []byte("src/**\n.furl/views/**\n"))
+			}
+		}
+	case "million-files":
+		_, _, err = writeSmallTree(srcDir, "src", cfg.MillionFiles, cfg.Seed+60, 100)
 	case "views":
 		info.views = []viewMeta{
 			{name: "default", dirs: []string{"src", "data"}, furlVariant: true, gitSparse: true},
@@ -79,6 +106,16 @@ func buildFixture(cfg config, scenario, srcDir string) (fixtureInfo, error) {
 		return fixtureInfo{}, fmt.Errorf("unknown scenario %q", scenario)
 	}
 	return info, err
+}
+
+func applyHistoryEdit(srcDir, label string, iter, files int) error {
+	if files < 1 {
+		files = 1
+	}
+	idx := iter % files
+	rel := filepath.Join("src", fmt.Sprintf("mod%02d", idx%20), fmt.Sprintf("f%05d.txt", idx))
+	data := []byte(fmt.Sprintf("%s fragment revision %d for file %d\n", label, iter, idx))
+	return writeTextFile(filepath.Join(srcDir, rel), data)
 }
 
 func writeMediumFiles(dir string, count int, size int64, seed int64) error {

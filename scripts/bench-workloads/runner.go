@@ -20,12 +20,13 @@ import (
 )
 
 type variantSpec struct {
-	name     string
-	tool     string // "furl", "git", "blob"
-	furlArgs []string
-	gitKind  string // "depth1", "full", "sparse"
-	gitDirs  []string
-	optional bool
+	name          string
+	tool          string // "furl", "git", "blob", "furl-fetch"
+	furlArgs      []string
+	furlFetchPath string
+	gitKind       string // "depth1", "full", "sparse"
+	gitDirs       []string
+	optional      bool
 }
 
 func findRepoRoot() (string, error) {
@@ -101,7 +102,7 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 
 	bareGit := filepath.Join(scDir, "git-remote.git")
 	if !cfg.SkipGit {
-		dur, err := setupGit(ctx, cfg, srcDir, bareGit, info.tags)
+		dur, err := setupGit(ctx, cfg, srcDir, bareGit, info)
 		if err != nil {
 			return scenarioResult{}, fmt.Errorf("setup git: %w", err)
 		}
@@ -139,7 +140,8 @@ func runScenario(ctx context.Context, cfg config, repoRoot, furlBin, name string
 func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 	var out []variantSpec
 	if !cfg.SkipFurl {
-		if scenario == "views" {
+		switch scenario {
+		case "views":
 			out = append(out, variantSpec{name: "furl-default", tool: "furl"})
 			out = append(out, variantSpec{name: "furl-full", tool: "furl", furlArgs: []string{"--full"}})
 			for _, vm := range info.views {
@@ -147,7 +149,10 @@ func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 					out = append(out, variantSpec{name: "furl-view-" + vm.name, tool: "furl", furlArgs: []string{"--view", vm.name}})
 				}
 			}
-		} else {
+		case "large-fetch":
+			out = append(out, variantSpec{name: "furl-default", tool: "furl"})
+			out = append(out, variantSpec{name: "furl-fetch", tool: "furl-fetch", furlFetchPath: "weights/model.bin"})
+		default:
 			out = append(out, variantSpec{name: "furl", tool: "furl"})
 		}
 	}
@@ -172,7 +177,7 @@ func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 	return out
 }
 
-func setupGit(ctx context.Context, cfg config, srcDir, barePath string, tags int) (time.Duration, error) {
+func setupGit(ctx context.Context, cfg config, srcDir, barePath string, info fixtureInfo) (time.Duration, error) {
 	start := time.Now()
 	step := func(args ...string) error {
 		if _, err := runCombined(ctx, srcDir, gitEnv(), cfg.GitBin, args...); err != nil {
@@ -194,7 +199,15 @@ func setupGit(ctx context.Context, cfg config, srcDir, barePath string, tags int
 	if err := step("-C", srcDir, "commit", "-q", "-m", "bench fixture"); err != nil {
 		return 0, err
 	}
-	for i := 1; i <= tags; i++ {
+	for i := 0; i < info.historyCommits; i++ {
+		if err := applyHistoryEdit(srcDir, "git", i, cfg.FragFiles); err != nil {
+			return 0, err
+		}
+		if err := step("-C", srcDir, "commit", "-q", "-am", fmt.Sprintf("fragment %d", i)); err != nil {
+			return 0, err
+		}
+	}
+	for i := 1; i <= info.tags; i++ {
 		if err := step("-C", srcDir, "tag", fmt.Sprintf("v%04d", i)); err != nil {
 			return 0, err
 		}
@@ -238,6 +251,14 @@ func setupFurl(ctx context.Context, cfg config, srcDir, remoteURI string, info f
 	start := time.Now()
 	if _, err := r.Commit(ctx, "bench fixture", nil, false); err != nil {
 		return 0, 0, err
+	}
+	for i := 0; i < info.historyCommits; i++ {
+		if err := applyHistoryEdit(srcDir, "furl", i, cfg.FragFiles); err != nil {
+			return 0, 0, err
+		}
+		if _, err := r.Commit(ctx, fmt.Sprintf("fragment %d", i), nil, false); err != nil {
+			return 0, 0, err
+		}
 	}
 	commitDur := time.Since(start)
 	for i := 1; i <= info.tags; i++ {
@@ -306,6 +327,31 @@ func runVariant(ctx context.Context, cfg config, furlBin, srcDir, remoteURI, bar
 				r.Note = fmt.Sprintf("tag count %d != expected %d", r.Tags, info.tags)
 			}
 		}
+		fillDestStats(&r, dest)
+		return r
+	case "furl-fetch":
+		args := []string{"clone"}
+		if cfg.Endpoint != "" {
+			args = append(args, "--endpoint", cfg.Endpoint)
+		}
+		if cfg.PathStyle {
+			args = append(args, "--path-style")
+		}
+		args = append(args, remoteURI, dest)
+		if _, out, _, err := runSingle(ctx, cfg.Timeout, "", furlEnv(), furlBin, args...); err != nil {
+			r.Status = "error: clone setup failed: " + shortOutput(out, err)
+			return r
+		}
+		fetchArgs := []string{"fetch", v.furlFetchPath}
+		dur, out, rss, err := runSingle(ctx, cfg.Timeout, dest, furlEnv(), furlBin, fetchArgs...)
+		r.Seconds = dur.Seconds()
+		r.MaxRSSMiB = rss
+		if err != nil {
+			r.Status = errStatus(err, out)
+			return r
+		}
+		r.Status = "ok"
+		r.Note = "timed fetch only; clone excluded"
 		fillDestStats(&r, dest)
 		return r
 	case "blob":
@@ -570,6 +616,14 @@ func estimateFixtureBytes(cfg config, scenario string) int64 {
 		return int64(cfg.TagBaseFiles)*1000 + int64(cfg.TagBaseMB)*mb
 	case "views":
 		return int64(cfg.ViewSmall)*1000 + int64(cfg.ViewMedN)*int64(cfg.ViewMedMB)*mb + int64(cfg.ViewBigN)*int64(cfg.ViewBigMB)*mb
+	case "fragmented":
+		return int64(cfg.FragFiles) * 1000
+	case "duplicates":
+		return int64(cfg.DupGroups) * int64(cfg.DupCopies) * int64(cfg.DupMB) * mb
+	case "large-fetch":
+		return int64(cfg.FetchSmallFiles)*1000 + int64(cfg.FetchBigMB)*mb
+	case "million-files":
+		return int64(cfg.MillionFiles) * 1000
 	}
 	return 0
 }

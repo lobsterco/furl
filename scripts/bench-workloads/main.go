@@ -37,45 +37,53 @@ import (
 )
 
 type config struct {
-	WorkDir       string
-	Keep          bool
-	JSONOut       string
-	FurlBin       string
-	GitBin        string
-	Remote        string
-	Endpoint      string
-	PathStyle     bool
-	Scenarios     []string
-	Quick         bool
-	SkipGit       bool
-	SkipFurl      bool
-	GitFull       bool
-	GitSparse     bool
-	DirectBlob    bool
-	CleanupRemote bool
-	MaxTotalMB    int
-	Timeout       time.Duration
-	Seed          int64
-	SmallFiles    int
-	BigSingleMB   int
-	BigMultiN     int
-	BigMultiMB    int
-	MixedSmall    int
-	MixedMedN     int
-	MixedMedMB    int
-	MixedLargeMB  int
-	TagCount      int
-	TagBaseFiles  int
-	TagBaseMB     int
-	ViewSmall     int
-	ViewMedN      int
-	ViewMedMB     int
-	ViewBigN      int
-	ViewBigMB     int
-	ExtraViews    int
+	WorkDir         string
+	Keep            bool
+	JSONOut         string
+	FurlBin         string
+	GitBin          string
+	Remote          string
+	Endpoint        string
+	PathStyle       bool
+	Scenarios       []string
+	Quick           bool
+	SkipGit         bool
+	SkipFurl        bool
+	GitFull         bool
+	GitSparse       bool
+	DirectBlob      bool
+	CleanupRemote   bool
+	MaxTotalMB      int
+	Timeout         time.Duration
+	Seed            int64
+	SmallFiles      int
+	BigSingleMB     int
+	BigMultiN       int
+	BigMultiMB      int
+	MixedSmall      int
+	MixedMedN       int
+	MixedMedMB      int
+	MixedLargeMB    int
+	TagCount        int
+	TagBaseFiles    int
+	TagBaseMB       int
+	ViewSmall       int
+	ViewMedN        int
+	ViewMedMB       int
+	ViewBigN        int
+	ViewBigMB       int
+	ExtraViews      int
+	FragFiles       int
+	FragCommits     int
+	DupGroups       int
+	DupCopies       int
+	DupMB           int
+	MillionFiles    int
+	FetchSmallFiles int
+	FetchBigMB      int
 }
 
-const allScenarios = "small-files,big-single,big-multi,mixed,tags,views"
+const allScenarios = "small-files,big-single,big-multi,mixed,tags,views,fragmented,duplicates,large-fetch,million-files"
 
 func parseFlags() (config, error) {
 	var cfg config
@@ -117,6 +125,14 @@ func parseFlags() (config, error) {
 	fs.IntVar(&cfg.ViewBigN, "view-big-files", 2, "views scenario weights file count")
 	fs.IntVar(&cfg.ViewBigMB, "view-big-mb", 64, "views scenario per-weights-file MiB")
 	fs.IntVar(&cfg.ExtraViews, "extra-views", 4, "views scenario extra generated view definitions")
+	fs.IntVar(&cfg.FragFiles, "frag-files", 1000, "fragmented scenario base small file count")
+	fs.IntVar(&cfg.FragCommits, "frag-commits", 200, "fragmented scenario history commits (one file edited per commit)")
+	fs.IntVar(&cfg.DupGroups, "dup-groups", 2, "duplicates scenario distinct content groups")
+	fs.IntVar(&cfg.DupCopies, "dup-copies", 2, "duplicates scenario copies per group")
+	fs.IntVar(&cfg.DupMB, "dup-mb", 32, "duplicates scenario per-file MiB")
+	fs.IntVar(&cfg.MillionFiles, "million-files", 200000, "million-files scenario small file count (set 1000000 for true 1M)")
+	fs.IntVar(&cfg.FetchSmallFiles, "fetch-small-files", 1000, "large-fetch scenario small source file count")
+	fs.IntVar(&cfg.FetchBigMB, "fetch-big-mb", 256, "large-fetch scenario excluded big file MiB")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return cfg, err
 	}
@@ -149,6 +165,10 @@ func parseFlags() (config, error) {
 		cfg.TagCount, cfg.TagBaseFiles, cfg.TagBaseMB = 10, 50, 2
 		cfg.ViewSmall, cfg.ViewMedN, cfg.ViewMedMB = 50, 2, 1
 		cfg.ViewBigN, cfg.ViewBigMB, cfg.ExtraViews = 1, 8, 1
+		cfg.FragFiles, cfg.FragCommits = 100, 10
+		cfg.DupGroups, cfg.DupCopies, cfg.DupMB = 1, 2, 1
+		cfg.MillionFiles = 1000
+		cfg.FetchSmallFiles, cfg.FetchBigMB = 100, 16
 	}
 	if cfg.Seed == 0 {
 		cfg.Seed = 1
@@ -170,7 +190,7 @@ func parseScenarios(raw string) ([]string, error) {
 			return parseScenarios(raw)
 		}
 		switch name {
-		case "small-files", "big-single", "big-multi", "mixed", "tags", "views":
+		case "small-files", "big-single", "big-multi", "mixed", "tags", "views", "fragmented", "duplicates", "large-fetch", "million-files":
 		default:
 			return nil, fmt.Errorf("unknown scenario %q (choose from %s, all)", name, allScenarios)
 		}
