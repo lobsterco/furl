@@ -58,9 +58,12 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    stale registry rows. Per-branch locks under `.furl/locks/` serialize
    create/new, EnsureCheckout, switch, drop, and delete across goroutines
    and processes. Removed `--here` and `--dir`.
-3. **`furl init` UX** — `furl init ./dir` is parsed as a remote URI; extra
-   positional args are ignored; docs promise init-time conditional-write
-   probing that is not performed.
+3. **`furl init` UX** — **DONE**: bare paths are always directories
+   (`furl init ./dir`), remotes require a URI scheme (`file://` for local
+   folders; `InitWithOptions` rejects bare-path remotes), two positionals
+   require the remote URI first, and more than two args error. Remote init
+   runs the conditional-write probe for custom endpoints and rolls back `.furl`
+   on failure.
 4. **Ctrl-C cleanup** — most mutating commands use `context.Background()`, so
    signal cancellation does not run rollback/cleanup. New direct-write files
    can also remain truncated if interrupted.

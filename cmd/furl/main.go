@@ -179,7 +179,7 @@ func usage() {
 usage: furl <command> [flags]
 
 Setup & Remotes:
-  init [remote]                      initialize a repository (optionally bound to a remote)
+  init [remote-uri] [dir]            initialize a repository (optionally bound to a remote URI)
   clone <remote> [dir]               clone a remote repository (uses default.view if present)
   remote [ls|add|set|rename|default|rm|probe] manage named remotes & probe bucket compatibility
   push [remote]                      upload commits and fast-forward the remote branch
@@ -379,6 +379,10 @@ func specFromFlags(views, only []string, full bool) view.ViewSpec {
 	return view.ViewSpec{Views: views, Include: only}
 }
 
+func looksLikeRemoteURI(arg string) bool {
+	return strings.Contains(strings.TrimSpace(arg), "://")
+}
+
 func cmdInit(args []string) error {
 	fs := newFlagSet("init")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
@@ -396,11 +400,21 @@ func cmdInit(args []string) error {
 	}
 	dir := "."
 	remote := ""
-	if len(pos) > 0 {
-		remote = pos[0]
-		if len(pos) > 1 {
-			dir = pos[1]
+	switch len(pos) {
+	case 0:
+	case 1:
+		if looksLikeRemoteURI(pos[0]) {
+			remote = pos[0]
+		} else {
+			dir = pos[0]
 		}
+	case 2:
+		if !looksLikeRemoteURI(pos[0]) {
+			return fmt.Errorf("init: first positional argument must be a remote URI when a directory is also given (use file:// for a local folder; got %q)", pos[0])
+		}
+		remote, dir = pos[0], pos[1]
+	default:
+		return fmt.Errorf("init accepts at most two positional arguments: [remote-uri] [dir] (got %d)", len(pos))
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
