@@ -68,7 +68,7 @@ func resolvePRClient(r *repo.Repo, remoteName string) (*prClient, error) {
 		repo:    ref.Repo,
 		token:   furlconfig.LookupHubToken(ref.BaseURL),
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}, nil
 }
 

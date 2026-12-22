@@ -13,7 +13,7 @@ import (
 // readTerminalPassword reads a line from stdin. Platforms without a tty
 // termios helper fall back to line input.
 func readTerminalPassword(f *os.File) (string, error) {
-	return readTerminalPasswordContext(context.Background(), f)
+	return readTerminalPasswordContext(commandContext(), f)
 }
 
 func readTerminalPasswordContext(ctx context.Context, f *os.File) (string, error) {

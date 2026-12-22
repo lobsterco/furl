@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -67,7 +66,7 @@ func cmdImportGit(args []string) error {
 		defer impProg.clear()
 	}
 
-	rep, err := gitbridge.Import(context.Background(), r, gitbridge.ImportOptions{
+	rep, err := gitbridge.Import(commandContext(), r, gitbridge.ImportOptions{
 		GitDir:         pos[0],
 		Branches:       branches,
 		IncludeTags:    !*noTags,
@@ -149,7 +148,7 @@ func cmdExportGit(args []string) error {
 	}
 	defer r.Close()
 
-	rep, err := gitbridge.Export(context.Background(), r, gitbridge.ExportOptions{
+	rep, err := gitbridge.Export(commandContext(), r, gitbridge.ExportOptions{
 		OutDir:      pos[0],
 		Branches:    branches,
 		IncludeTags: !*noTags,

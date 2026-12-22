@@ -229,7 +229,7 @@ func executeUpdate(opts updateOptions, cfg updateConfig, out io.Writer) error {
 
 	target := opts.version
 	if target == "" {
-		latest, err := fetchLatestUpdateTag(context.Background(), cfg)
+		latest, err := fetchLatestUpdateTag(commandContext(), cfg)
 		if err != nil {
 			return err
 		}
@@ -255,7 +255,7 @@ func executeUpdate(opts updateOptions, cfg updateConfig, out io.Writer) error {
 	}
 
 	checksumsURL := joinUpdateDownloadURL(cfg.downloadBase, target, "checksums.txt")
-	checksumData, err := httpGetUpdateBytes(context.Background(), cfg, checksumsURL, updateMetadataTimeout, "", maxUpdateMetadataBytes)
+	checksumData, err := httpGetUpdateBytes(commandContext(), cfg, checksumsURL, updateMetadataTimeout, "", maxUpdateMetadataBytes)
 	if err != nil {
 		return err
 	}
@@ -265,7 +265,7 @@ func executeUpdate(opts updateOptions, cfg updateConfig, out io.Writer) error {
 	}
 
 	assetURL := joinUpdateDownloadURL(cfg.downloadBase, target, asset)
-	tarPath, actualHex, err := downloadUpdateTarball(context.Background(), cfg, assetURL, maxUpdateTarballBytes)
+	tarPath, actualHex, err := downloadUpdateTarball(commandContext(), cfg, assetURL, maxUpdateTarballBytes)
 	if err != nil {
 		return err
 	}
@@ -629,7 +629,7 @@ func extractUpdateBinary(tarPath, exeDir string, maxBytes int64) (string, error)
 }
 
 func defaultUpdateSmokeCheck(binPath, tag string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), updateSmokeTimeout)
+	ctx, cancel := context.WithTimeout(commandContext(), updateSmokeTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, binPath, "--version").CombinedOutput()
 	if err != nil {

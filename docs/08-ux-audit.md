@@ -64,9 +64,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    require the remote URI first, and more than two args error. Remote init
    runs the conditional-write probe for custom endpoints and rolls back `.furl`
    on failure.
-4. **Ctrl-C cleanup** — most mutating commands use `context.Background()`, so
-   signal cancellation does not run rollback/cleanup. New direct-write files
-   can also remain truncated if interrupted.
+4. **Ctrl-C cleanup** — **DONE** on `fix/ctrl-c-cleanup`: one root signal
+   context drives all commands; first SIGINT/SIGTERM cancels work and exits
+   130/143 with a prompt to press Ctrl-C again to force quit; a second signal
+   exits immediately. Materialization checks context per chunk and removes
+   partial fresh/temp files; init/clone/branch/merge/commit keep their existing
+   atomic rollback/no-ref-advance behavior on cancellation. Individual
+   `signal.NotifyContext` handlers in watch/MCP/login/integrations were removed.
 5. **Shallow clone expectations** — clones cache the current snapshot; older
    history is lazy-fetched from the remote, so offline `log`/old `cat` fails
    and there is no explicit deepen/fetch-history command.

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -50,7 +49,7 @@ func cmdBackfill(args []string) error {
 	}
 	defer r.Close()
 
-	rep, err := r.Backfill(context.Background(), opts)
+	rep, err := r.Backfill(commandContext(), opts)
 	if err != nil {
 		return err
 	}

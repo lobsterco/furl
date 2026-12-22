@@ -138,7 +138,16 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 // InitWithOptions creates a repository at dir, optionally encrypted with age
 // envelope encryption. RemoteURI must include a URI scheme (use file:// for
 // local folders). Atomic: removes .furl on any error.
-func InitWithOptions(dir string, opts InitOptions) (r *Repo, err error) {
+func InitWithOptions(dir string, opts InitOptions) (*Repo, error) {
+	return InitWithOptionsContext(ctxTODO(), dir, opts)
+}
+
+// InitWithOptionsContext is InitWithOptions with a caller-supplied context so
+// long remote probes/writes can be cancelled.
+func InitWithOptionsContext(ctx context.Context, dir string, opts InitOptions) (r *Repo, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if remote := strings.TrimSpace(opts.RemoteURI); remote != "" && !strings.Contains(remote, "://") {
 		return nil, fmt.Errorf("repo: init remote must be a URI with a scheme (use file:// for local folders; got %q)", opts.RemoteURI)
 	}
@@ -153,7 +162,6 @@ func InitWithOptions(dir string, opts InitOptions) (r *Repo, err error) {
 		}
 	}()
 
-	ctx := ctxTODO()
 	if err = r.probeRemoteConditionalWrites(ctx); err != nil {
 		return nil, err
 	}

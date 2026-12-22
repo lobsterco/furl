@@ -47,7 +47,7 @@ type execRunner interface {
 type osExecRunner struct{}
 
 func (osExecRunner) Run(name string, args []string, stdin string) (string, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(commandContext(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	if stdin != "" {
@@ -382,7 +382,7 @@ func runHubCISetup(args []string, runner execRunner, out io.Writer) error {
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	secretToken := target.Token
 	scopedTokenID := ""
@@ -590,7 +590,7 @@ func runHubMirrorSetup(args []string, runner execRunner, out io.Writer) error {
 			baseURL: target.BaseURL,
 			token:   target.Token,
 			http:    &http.Client{Timeout: 30 * time.Second},
-			ctx:     context.Background(),
+			ctx:     commandContext(),
 		}
 		mintedTok, tokID, minted, merr := mintRepoScopedHubToken(client, "mirror-"+ghRepo, target.repoLabel(), "repo:write")
 		if merr != nil {

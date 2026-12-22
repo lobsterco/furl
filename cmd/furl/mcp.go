@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 
 	"github.com/lobsterco/furl/internal/mcp"
 )
@@ -33,8 +30,10 @@ func cmdMCP(args []string) error {
 			return err
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx := commandContext()
 	srv := mcp.NewServer(target, version)
-	return srv.Serve(ctx, os.Stdin, os.Stdout)
+	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
