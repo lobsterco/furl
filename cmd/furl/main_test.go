@@ -14,7 +14,7 @@ func TestParseArgsFlagOrderIndependence(t *testing.T) {
 		{"--from", "main", "exp-1", "--view", "dev"},
 	}
 	for _, args := range cases {
-		fs := newFlagSet("fork")
+		fs := newFlagSet("branch new")
 		var views stringList
 		fs.Var(&views, "view", "views")
 		from := fs.String("from", "", "from")

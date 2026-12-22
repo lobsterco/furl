@@ -223,7 +223,7 @@ Identity, Security & Maintenance:
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
   branch create <name> [--from R]    create a branch ref only (no worktree)
-  branch new <name> [--from R]       create a branch + immutable worktree (alias: fork)
+  branch new <name> [--from R]       create a branch + immutable worktree
   branch cd [name] [--new]           jump to a branch worktree (lazily checks out remote branches)
   branch switch <ref> [--drop]       switch the primary checkout; --drop removes target worktree
   branch drop <name> [--force]       remove a non-current worktree, keep branch ref
@@ -875,8 +875,8 @@ func cmdBranch(args []string) error {
 			return cmdBranchList(rest)
 		case "create":
 			return cmdBranchCreate(rest)
-		case "fork", "new":
-			return cmdBranchFork(rest)
+		case "new":
+			return cmdBranchNew(rest)
 		case "cd":
 			return cmdCD(rest)
 		case "switch":
@@ -957,8 +957,8 @@ func cmdBranchCreate(args []string) error {
 	return nil
 }
 
-func cmdBranchFork(args []string) error {
-	fs := newFlagSet("branch fork")
+func cmdBranchNew(args []string) error {
+	fs := newFlagSet("branch new")
 	from := fs.String("from", "", "optional source ref (default HEAD)")
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")

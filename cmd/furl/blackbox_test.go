@@ -69,7 +69,7 @@ func mustFurl(t *testing.T, bin, dir string, extraEnv []string, args ...string) 
 }
 
 // TestBlackBoxCLIWorkflowAndPlugin executes the compiled `furl` binary as a
-// real subprocess across init, positional commit, branch fork, merge (json,
+// real subprocess across init, positional commit, branch new, merge (json,
 // incoming, conflict synthesis), ls/tree, diff --json, and an external plugin.
 func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	bin := furlBinary(t)
@@ -96,7 +96,7 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	}
 
 	// Fork exp-1 via real subprocess and capture printed directory on stdout.
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp-1")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp-1")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "src/train.py", "lr = 3e-4\n")
 	writeDemoFile(t, expDir, "src/helper.py", "def ok(): return True\n")
@@ -303,7 +303,7 @@ func TestBlackBoxMultiProcessConcurrency(t *testing.T) {
 	forkDirs := make([]string, numForks)
 	for i := 0; i < numForks; i++ {
 		name := fmt.Sprintf("worker-%d", i)
-		forkDirs[i] = strings.Trim(mustFurl(t, bin, primaryDir, nil, "branch", "fork", name), " \t\r\n\v\f")
+		forkDirs[i] = strings.Trim(mustFurl(t, bin, primaryDir, nil, "branch", "new", name), " \t\r\n\v\f")
 		writeDemoFile(t, forkDirs[i], fmt.Sprintf("w%d.txt", i), fmt.Sprintf("payload-%d\n", i))
 	}
 
@@ -479,7 +479,7 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 		t.Fatalf("prefix typo should error, got err=%v out=%q", err, string(out))
 	}
 	// Commit the deletion; diffing against an older branch that still has the file must work.
-	mustFurl(t, bin, root, env, "branch", "fork", "before-del")
+	mustFurl(t, bin, root, env, "branch", "new", "before-del")
 	mustFurl(t, bin, root, env, "commit", "-S", "delete fleet app", "services/fleet/app.go")
 	oldRefDiff := mustFurl(t, bin, root, env, "diff", "before-del", "services/fleet/app.go")
 	if !strings.Contains(oldRefDiff, "D services/fleet/app.go") {
@@ -530,9 +530,9 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		{"branch", "help"},
 		{"branch", "help", "help"},
 		{"help", "branch", "help"},
-		{"branch", "fork", "-h"},
-		{"branch", "fork", "help"},
-		{"help", "branch", "fork"},
+		{"branch", "new", "-h"},
+		{"branch", "new", "help"},
+		{"help", "branch", "new"},
 		{"help", "restore"},
 		{"restore", "help"},
 		{"help", "reset"},
@@ -1386,7 +1386,7 @@ func TestBlackBoxMergePartialResolveExitCodes(t *testing.T) {
 	writeDemoFile(t, dir, "y.txt", "base-y\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "x.txt", "exp-x\n")
 	writeDemoFile(t, expDir, "y.txt", "exp-y\n")
@@ -1475,7 +1475,7 @@ func TestBlackBoxMergeToResolvePathResolution(t *testing.T) {
 	writeDemoFile(t, dir, "sub/a.txt", "base\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "sub/a.txt", "theirs\n")
 	mustFurl(t, bin, expDir, nil, "commit", "exp changes")

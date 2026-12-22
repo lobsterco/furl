@@ -64,7 +64,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	mustRun("diff", "--stat")
 
 	// Flags after the positional must still be honoured.
-	mustRun("branch", "fork", "exp-1", "--view", "code")
+	mustRun("branch", "new", "exp-1", "--view", "code")
 
 	info, err := workspace.LoadCheckoutFile(filepath.Join(dir, ".furl", "work", "exp-1"))
 	if err != nil {

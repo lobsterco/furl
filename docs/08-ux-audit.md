@@ -46,7 +46,7 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
 2. **Branch safety & worktree model** — **DONE** on `safety/branch-safety`:
    worktrees under `.furl/work/` are immutable-bound to one branch; only the
    primary checkout can `branch switch`. `branch create` makes a ref only;
-   `branch new`/`fork` refuses existing local, default-remote, or live-checkout
+   `branch new` refuses existing local, default-remote, or live-checkout
    names, claims the ref create-once before building a temp sibling checkout
    and atomically renaming it into place, and refuses non-empty/non-directory
    targets. `branch switch` requires a clean root and supports `--drop [--force]`
@@ -56,7 +56,7 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    and refs open elsewhere even with `--force` (legacy `branch rm`/`-D` aliases
    them). `EnsureCheckout` uses the same atomic/non-empty checks and prunes
    stale registry rows. Per-branch locks under `.furl/locks/` serialize
-   create/new/fork, EnsureCheckout, switch, drop, and delete across goroutines
+   create/new, EnsureCheckout, switch, drop, and delete across goroutines
    and processes. Removed `--here` and `--dir`.
 3. **`furl init` UX** — `furl init ./dir` is parsed as a remote URI; extra
    positional args are ignored; docs promise init-time conditional-write

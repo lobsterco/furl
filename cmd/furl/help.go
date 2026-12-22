@@ -354,12 +354,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"branch": {
-		Synopsis: "furl branch [ls|create|new|fork|cd|switch|drop|delete] [flags]",
+		Synopsis: "furl branch [ls|create|new|cd|switch|drop|delete] [flags]",
 		Summary:  "List branches and active worktrees, or manage branch refs and immutable worktrees (1 branch = at most 1 worktree; only the primary checkout can switch).",
 		Examples: []string{
 			"furl branch                      # list branches & worktrees",
 			"furl branch create exp-1         # create branch ref only (no worktree)",
-			"furl branch new exp-1            # create branch + CoW worktree (alias: fork)",
+			"furl branch new exp-1            # create branch + CoW worktree",
 			"furl branch cd exp-1             # print/jump to branch worktree",
 			"furl branch switch main          # switch primary checkout to main",
 			"furl branch switch exp-1 --drop  # drop exp-1's clean worktree, switch root",
@@ -376,8 +376,8 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl branch create exp-1 && furl branch switch exp-1",
 		},
 	},
-	"branch fork": {
-		Synopsis: "furl branch new <name> [flags]  (alias: furl branch fork)",
+	"branch new": {
+		Synopsis: "furl branch new <name> [flags]",
 		Summary:  "Create a branch ref and an immutable CoW worktree at .furl/work/<name> from HEAD (or --from <ref>). Refuses existing local/remote names, live checkouts, and non-empty or non-directory target paths.",
 		Examples: []string{
 			"furl branch new exp-1",
@@ -422,7 +422,7 @@ var commandHelp = map[string]cmdHelpSpec{
 		Synopsis: "furl cd [branch] [--new] [flags]",
 		Summary:  "Jump to a branch checkout directory (requires `eval \"$(furl shell-init zsh|bash|fish)\"`). Without arguments, jumps to the primary repo root.",
 		Examples: []string{
-			"furl cd --new exp-1              # fork exp-1 and cd into it (-n shorthand)",
+			"furl cd --new exp-1              # create branch + worktree and cd into it (-n shorthand)",
 			"furl cd main                     # jump back to main",
 			"furl cd                          # jump to primary repo root",
 		},

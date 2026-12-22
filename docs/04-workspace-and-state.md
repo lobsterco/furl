@@ -6,7 +6,7 @@
 
 ## 1. Local On-Disk Layout
 
-A `furl` repository has **one primary root** holding the shared cache and local store, plus **zero or more forked checkout directories** pointing back to that primary root.
+A `furl` repository has **one primary root** holding the shared cache and local store, plus **zero or more worktree checkout directories** pointing back to that primary root.
 
 ### Primary Checkout (`.furl/`)
 
@@ -23,7 +23,7 @@ A `furl` repository has **one primary root** holding the shared cache and local 
 └── <working files...>
 ```
 
-### Forked Checkout (`.furl/checkout.json` only)
+### Worktree Checkout (`.furl/checkout.json` only)
 
 When a user runs `furl branch new exp-2` (creating `<primary-repo>/.furl/work/exp-2`), the worktree contains **only** a tiny `.furl/checkout.json` linking back to the primary repo root:
 
@@ -49,7 +49,7 @@ Starting from `cwd`, walk upward looking for `.furl/checkout.json`:
 2. Resolve `repo_root` (if empty, `repo_root` is the directory containing `.furl/`).
 3. Open `<repo_root>/.furl/repo.json` and `<repo_root>/.furl/state.db`.
 
-Every checkout—primary or forked—shares the exact same `state.db`, `cache/`, `local-store/`, and remote config.
+Every checkout—primary or worktree—shares the exact same `state.db`, `cache/`, `local-store/`, and remote config.
 
 ### `repo.json` Schema
 
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 
--- Tracks all active local checkouts (primary + forks) for unified `furl branch`.
+-- Tracks all active local checkouts (primary + worktrees) for unified `furl branch`.
 CREATE TABLE IF NOT EXISTS checkouts (
     checkout_id TEXT PRIMARY KEY,
     dir_path    TEXT NOT NULL UNIQUE,
@@ -176,7 +176,7 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 ---
 
-## 6. Unified Branch & Fork Semantics
+## 6. Unified Branch & Worktree Semantics
 
 | Command | Behavior |
 |---|---|
@@ -194,5 +194,5 @@ When `furl branch new <name>` materializes files that already exist with identic
 1. **Concurrent SQLite access:** Spawn 8 goroutines simultaneously updating `stat_cache` and `chunk_cache` in the same `state.db` under `-race`; assert zero `SQLITE_BUSY` errors.
 2. **Stat cache fast path:** Snapshot a 10 MiB file, run `status` again, verify the file is not re-read (can assert via cached entry match or file read counter).
 3. **Reflink mutation isolation:** `furl branch new exp-2` from a checkout containing a 5 MiB file; modify the file in `exp-2`; assert the original checkout's file bytes and BLAKE3 hash are completely unchanged.
-4. **Fork discovery from nested dir:** Run `furl status` from `<fork-dir>/sub/dir`; assert it resolves `checkout.json` → `repo_root` → shared `state.db` cleanly.
+4. **Worktree discovery from nested dir:** Run `furl status` from `<worktree-dir>/sub/dir`; assert it resolves `checkout.json` → `repo_root` → shared `state.db` cleanly.
 5. **LRU eviction:** Set `max_cache_bytes = 1 MiB`, insert 2 MiB of chunks, assert cache shrinks below 1 MiB while preserving most-recently-used entries.

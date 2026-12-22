@@ -185,7 +185,7 @@ func TestRemoteRefResolutionEverywhere(t *testing.T) {
 		t.Fatalf("restored src/app.py = %q", gotApp)
 	}
 
-	// 5. `furl branch fork from-remote --from remote/main` starts at v2.
+	// 5. `furl branch new from-remote --from remote/main` starts at v2.
 	forkDir, err := bob.Fork(ctx, "from-remote", "remote/main", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork --from remote/main: %v", err)
