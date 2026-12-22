@@ -170,7 +170,7 @@ func syncMissingTags(ctx context.Context, src, dst store.Store) error {
 	}
 	sort.Strings(names)
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(32)
+	g.SetLimit(64)
 	for _, name := range names {
 		name := name
 		ref := refs[name]

@@ -257,7 +257,7 @@ func ListBranches(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	out := make(map[string]Ref, len(infos))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(64)
+	g.SetLimit(128)
 	for _, info := range infos {
 		name := info.Key[len("refs/branches/"):]
 		g.Go(func() error {
@@ -345,7 +345,7 @@ func ListTags(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	out := make(map[string]Ref, len(infos))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(64)
+	g.SetLimit(128)
 	for _, info := range infos {
 		name := info.Key[len("refs/tags/"):]
 		g.Go(func() error {

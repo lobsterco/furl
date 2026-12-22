@@ -550,7 +550,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 	var normalTargets, largeTargets []materializeTarget
 	for _, target := range targets {
 		if plan != nil && len(plan.locs) > 0 && target.reflinkSrc == "" && !target.entry.IsSymlink() &&
-			target.entry.Size > materializeBatchBytes && len(target.entry.Chunks) > 1 {
+			target.entry.Size > maxPrefetchBytes && len(target.entry.Chunks) > 1 {
 			largeTargets = append(largeTargets, target)
 		} else {
 			normalTargets = append(normalTargets, target)
