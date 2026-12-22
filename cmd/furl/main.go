@@ -222,10 +222,12 @@ Identity, Security & Maintenance:
 
 Branches & Workspaces:
   branch                             list branches, active directories, and dirty state
-  branch new <name> [--here]         create a branch + CoW directory from HEAD (alias: fork)
-  branch cd [name] [--new]           jump to a branch dir (lazily checks out remote branches)
-  branch switch <ref>                switch current folder in-place (1 branch = at most 1 dir)
-  branch rm <name> [-D]              remove forked folder (-D also deletes branch ref)
+  branch create <name> [--from R]    create a branch ref only (no worktree)
+  branch new <name> [--from R]       create a branch + immutable worktree (alias: fork)
+  branch cd [name] [--new]           jump to a branch worktree (lazily checks out remote branches)
+  branch switch <ref> [--drop]       switch the primary checkout; --drop removes target worktree
+  branch drop <name> [--force]       remove a non-current worktree, keep branch ref
+  branch delete <name> [--force]     delete branch ref + non-current worktree (never current/open)
   cd [name] [--new]                  shorthand for 'furl branch cd' (via 'furl shell-init')
   shell-init <zsh|bash|fish>         print shell wrapper enabling 'furl cd'
 
@@ -333,7 +335,7 @@ func newFlagSet(name string) *flag.FlagSet {
 
 // parseArgs accepts flags and positionals in any order. The stdlib flag
 // package stops at the first non-flag argument, which would make
-// `furl branch fork exp-1 --view dev` silently drop the view.
+// `furl branch new exp-1 --view dev` silently drop the view.
 func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	rest := args
@@ -871,13 +873,19 @@ func cmdBranch(args []string) error {
 		switch sub {
 		case "ls", "list":
 			return cmdBranchList(rest)
+		case "create":
+			return cmdBranchCreate(rest)
 		case "fork", "new":
 			return cmdBranchFork(rest)
 		case "cd":
 			return cmdCD(rest)
 		case "switch":
 			return cmdBranchSwitch(rest)
-		case "rm", "drop":
+		case "drop":
+			return cmdBranchDrop(rest)
+		case "delete":
+			return cmdBranchDelete(rest)
+		case "rm":
 			return cmdBranchRM(rest)
 		default:
 			printCommandHelpTo(os.Stderr, "branch")
@@ -927,11 +935,31 @@ func cmdBranchList(args []string) error {
 	return nil
 }
 
+func cmdBranchCreate(args []string) error {
+	fs := newFlagSet("branch create")
+	from := fs.String("from", "", "optional source ref (default HEAD)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("branch create needs exactly one branch name")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.CreateBranch(context.Background(), pos[0], *from); err != nil {
+		return err
+	}
+	fmt.Printf("created branch %s\n", pos[0])
+	return nil
+}
+
 func cmdBranchFork(args []string) error {
 	fs := newFlagSet("branch fork")
 	from := fs.String("from", "", "optional source ref (default HEAD)")
-	dir := fs.String("dir", "", "directory for the new checkout")
-	here := fs.Bool("here", false, "switch this checkout instead of creating a directory")
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
@@ -940,8 +968,8 @@ func cmdBranchFork(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) < 1 {
-		return fmt.Errorf("branch fork needs a branch name")
+	if len(pos) != 1 {
+		return fmt.Errorf("branch new needs exactly one branch name")
 	}
 	name := pos[0]
 
@@ -951,7 +979,7 @@ func cmdBranchFork(args []string) error {
 	}
 	defer r.Close()
 
-	path, err := r.Fork(context.Background(), name, *from, *dir, *here, specFromFlags(views, only, *full))
+	path, err := r.Fork(context.Background(), name, *from, specFromFlags(views, only, *full))
 	if err != nil {
 		return err
 	}
@@ -965,19 +993,24 @@ func cmdBranchSwitch(args []string) error {
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
 	full := fs.Bool("full", false, "materialize the entire repository")
+	drop := fs.Bool("drop", false, "remove a clean worktree currently owning the target branch before switching")
+	force := fs.Bool("force", false, "with --drop, discard uncommitted changes in that target worktree")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) < 1 {
-		return fmt.Errorf("branch switch needs a ref")
+	if len(pos) != 1 {
+		return fmt.Errorf("branch switch needs exactly one ref")
+	}
+	if *force && !*drop {
+		return fmt.Errorf("branch switch: --force requires --drop")
 	}
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	if err := r.Switch(context.Background(), pos[0], specFromFlags(views, only, *full)); err != nil {
+	if err := r.SwitchWithOptions(context.Background(), pos[0], specFromFlags(views, only, *full), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
 		return err
 	}
 	if r.Info.Branch == "" {
@@ -988,18 +1021,84 @@ func cmdBranchSwitch(args []string) error {
 	return nil
 }
 
+func cmdBranchDrop(args []string) error {
+	fs := newFlagSet("branch drop")
+	var force, yes bool
+	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in the worktree")
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (with --force)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("branch drop needs exactly one branch name")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if force {
+		if err := confirmAction(yes, fmt.Sprintf("Discard uncommitted changes and remove worktree %q?", pos[0])); err != nil {
+			return err
+		}
+	}
+	removed, err := r.DropWorktree(context.Background(), pos[0], force)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("dropped %s\n", removed)
+	return nil
+}
+
+func cmdBranchDelete(args []string) error {
+	fs := newFlagSet("branch delete")
+	var force, yes bool
+	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in any removed worktree")
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("branch delete needs exactly one branch name")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	action := fmt.Sprintf("Permanently delete branch %q (and any non-current worktree)?", pos[0])
+	if force {
+		action = fmt.Sprintf("Discard uncommitted changes and permanently delete branch %q (and any non-current worktree)?", pos[0])
+	}
+	if err := confirmAction(yes, action); err != nil {
+		return err
+	}
+	removed, err := r.DeleteBranch(context.Background(), pos[0], force)
+	if err != nil {
+		return err
+	}
+	if removed == "branch "+pos[0] {
+		fmt.Printf("deleted branch %s\n", pos[0])
+	} else {
+		fmt.Printf("deleted branch %s (removed worktree %s)\n", pos[0], removed)
+	}
+	return nil
+}
+
 func cmdBranchRM(args []string) error {
 	fs := newFlagSet("branch rm")
 	var deleteBranch, force, yes bool
-	boolFlag(fs, &deleteBranch, "D", "delete-branch", false, "also delete the local branch ref")
-	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes")
+	boolFlag(fs, &deleteBranch, "D", "delete-branch", false, "also delete the local branch ref (alias for `branch delete`)")
+	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in the removed worktree")
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (required non-interactively with -D or -f)")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) < 1 {
-		return fmt.Errorf("branch rm needs a branch name")
+	if len(pos) != 1 {
+		return fmt.Errorf("branch rm needs exactly one branch name")
 	}
 	r, err := open()
 	if err != nil {
@@ -1053,7 +1152,7 @@ func cmdCD(args []string) error {
 		if branch == "" {
 			return fmt.Errorf("cd --new needs a new branch name")
 		}
-		dir, err = r.Fork(context.Background(), branch, "", "", false, spec)
+		dir, err = r.Fork(context.Background(), branch, "", spec)
 	} else {
 		dir, err = r.EnsureCheckout(context.Background(), branch, spec)
 	}

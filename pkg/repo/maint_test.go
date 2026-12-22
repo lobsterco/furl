@@ -74,7 +74,7 @@ func TestLocalFurlIgnoreNotTrackedAndAppliesToForks(t *testing.T) {
 	}
 
 	// Forked checkouts must also respect <repoRoot>/.furl/ignore.
-	forkDir, err := r.Fork(ctx, "exp-1", "", "", false, view.FullSpec())
+	forkDir, err := r.Fork(ctx, "exp-1", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestCleanGraceWindowAbandonedBranchAndCache(t *testing.T) {
 	mustSnap(t, r, "main")
 
 	// Create an abandoned branch with a unique 200 KiB blob, then delete it.
-	forkDir, err := r.Fork(ctx, "abandoned", "", "", false, view.FullSpec())
+	forkDir, err := r.Fork(ctx, "abandoned", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
 	writeFile(t, dir, "main.txt", []byte("main\n"))
 	mustSnap(t, r, "main")
 
-	forkDir, err := r.Fork(ctx, "merge-source", "", "", false, view.FullSpec())
+	forkDir, err := r.Fork(ctx, "merge-source", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestRemoteCheckAndClean(t *testing.T) {
 	}
 
 	// Push an extra branch, then delete its remote ref so its objects become orphaned.
-	forkDir, err := r.Fork(ctx, "throwaway", "", "", false, view.FullSpec())
+	forkDir, err := r.Fork(ctx, "throwaway", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}

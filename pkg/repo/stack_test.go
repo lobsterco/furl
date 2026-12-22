@@ -31,7 +31,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	}
 
 	// Fork feat/schema from main.
-	schemaDir, err := r.Fork(ctx, "feat/schema", "", "", false, view.FullSpec())
+	schemaDir, err := r.Fork(ctx, "feat/schema", "", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork feat/schema: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	}
 
 	// Fork feat/ingest from feat/schema.
-	ingestDir, err := r.Fork(ctx, "feat/ingest", "feat/schema", "", false, view.FullSpec())
+	ingestDir, err := r.Fork(ctx, "feat/ingest", "feat/schema", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork feat/ingest: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	}
 
 	// Fork feat/eval from feat/ingest.
-	evalDir, err := r.Fork(ctx, "feat/eval", "feat/ingest", "", false, view.FullSpec())
+	evalDir, err := r.Fork(ctx, "feat/eval", "feat/ingest", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork feat/eval: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	// Branch a downstream child off eval before introducing the conflict.
-	_, err = r.Fork(ctx, "feat/eval-next", "feat/eval", "", false, view.FullSpec())
+	_, err = r.Fork(ctx, "feat/eval-next", "feat/eval", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork feat/eval-next: %v", err)
 	}
@@ -291,7 +291,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	}
 
 	// --- Branch deletion reparents children + abandoned draft GC ---
-	draftDir, err := r.Fork(ctx, "feat/draft", "", "", false, view.FullSpec())
+	draftDir, err := r.Fork(ctx, "feat/draft", "", view.FullSpec())
 	if err != nil {
 		t.Fatalf("fork feat/draft: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	writeFile(t, draftDir, "draft.txt", []byte("abandoned\n"))
 	d1 := mustSnap(t, draftR, "draft commit")
 	_ = draftR.Close()
-	if _, err := r.Fork(ctx, "feat/draft-child", "feat/draft", "", false, view.FullSpec()); err != nil {
+	if _, err := r.Fork(ctx, "feat/draft-child", "feat/draft", view.FullSpec()); err != nil {
 		t.Fatalf("fork feat/draft-child: %v", err)
 	}
 	// Drop draft branch (and its checkout) - child reparented to draft's parent.
@@ -375,7 +375,7 @@ func TestStackSyncSparseChildPreservesUnmaterializedFile(t *testing.T) {
 	}
 
 	// Sparse child checkout materializes only code/**; data/big.bin stays remote.
-	sparseDir, err := r.Fork(ctx, "feat/sparse", "", "", false, view.ViewSpec{Include: []string{"code/**"}})
+	sparseDir, err := r.Fork(ctx, "feat/sparse", "", view.ViewSpec{Include: []string{"code/**"}})
 	if err != nil {
 		t.Fatalf("fork feat/sparse: %v", err)
 	}

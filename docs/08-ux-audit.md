@@ -22,6 +22,18 @@ items marked **OPEN** still need a design decision or implementation.
   `FURL_S3_ENDPOINT` / `FURL_S3_PATH_STYLE` / `FURL_GCS_ENDPOINT` env vars are
   honored; Git post-commit hook matches both no-op messages.
 
+## Review follow-ups (from PR #101)
+
+Recorded for later; non-blocking with reviewer verdict **ship**:
+
+- **Oracle fuzz merge coverage (#2)** — op 7 now tests cross-branch `restore`
+  instead of a diverged merge; add a merge/commit-parent fuzzer step that
+  asserts tree equality.
+- **Pending-merge status hashing (#4)** — `status` may hash a cold multi-GB
+  conflict file via `mergeConflictEdited`; consider a cheaper unchanged check.
+- **`cat --out` symlink hardening (#6)** — symlink temp creation has a local
+  TOCTOU window and no fsync before rename.
+
 ## Open items
 
 ### P0 / safety and wrong history
@@ -31,10 +43,21 @@ items marked **OPEN** still need a design decision or implementation.
    pending state, clean-tree guard, `--resolve`/`--abort`, status reporting,
    checkout/branch mutation lock, nonzero conflict exit; removed `--incoming`,
    `--all`, `--clear`, and positional cherry-pick.
-2. **Branch safety** — `branch new` can overwrite an existing ref; `--here`
-   skips dirty checks; non-`--here` `--dir` can write into/clobber a
-   non-empty directory; `drop -D` can remove the current cwd or a ref still
-   open in another checkout.
+2. **Branch safety & worktree model** — **DONE** on `safety/branch-safety`:
+   worktrees under `.furl/work/` are immutable-bound to one branch; only the
+   primary checkout can `branch switch`. `branch create` makes a ref only;
+   `branch new`/`fork` refuses existing local, default-remote, or live-checkout
+   names, claims the ref create-once before building a temp sibling checkout
+   and atomically renaming it into place, and refuses non-empty/non-directory
+   targets. `branch switch` requires a clean root and supports `--drop [--force]`
+   to remove the target branch's worktree (pending merges still refused).
+   `branch drop` removes a non-current worktree keeping the ref; `branch delete`
+   deletes the ref and any non-current worktree; both refuse current checkouts
+   and refs open elsewhere even with `--force` (legacy `branch rm`/`-D` aliases
+   them). `EnsureCheckout` uses the same atomic/non-empty checks and prunes
+   stale registry rows. Per-branch locks under `.furl/locks/` serialize
+   create/new/fork, EnsureCheckout, switch, drop, and delete across goroutines
+   and processes. Removed `--here` and `--dir`.
 3. **`furl init` UX** — `furl init ./dir` is parsed as a remote URI; extra
    positional args are ignored; docs promise init-time conditional-write
    probing that is not performed.
@@ -217,8 +240,8 @@ conflict markers, no `--continue`, and no `--ours`/`--theirs` flags.
 
 5. **Locking**
    - While a merge is pending, mutations in that checkout/branch are refused:
-     `commit`, `push`, `pull`, `reset`, `branch switch/new/rm/drop`, `fetch`,
-     `evict`, `rm`, another `merge`, and tag create/rm.
+     `commit`, `push`, `pull`, `reset`, `branch switch/create/new/drop/delete/rm`,
+     `fetch`, `evict`, `rm`, another `merge`, and tag create/rm.
    - Allowed: read commands (`status`, `diff`, `log`, `ls`, `tree`, `cat`,
      `check`), `restore` (working-tree resolution aid), `merge --resolve`, and
      `merge --abort`. Other branch checkouts remain usable (branch-scoped lock

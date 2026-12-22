@@ -80,8 +80,9 @@ furl restore path/to/file                      # discard local edit (or --from <
 furl push && furl pull
 
 # Parallel branches (CoW reflinks; 1 branch = at most 1 checkout directory)
-furl branch new exp-1                          # create a CoW branch directory from HEAD
+furl branch new exp-1                          # create a CoW branch worktree from HEAD
 furl cd --new exp-2                            # create & jump into it (-n shorthand)
+furl branch create review && furl branch switch review   # root-only branch ref + switch
 furl merge main                                # clean merges auto-commit; conflicts wait for --resolve
 furl merge --resolve .                         # (only if conflicts) accept edited files, auto-commit
 
@@ -112,7 +113,7 @@ furl watch --json                              # poll watermarked push events
 ```sh
 furl hub login                                  # device-code flow (or --token / --username)
 furl clone https://hub.furl.sh/org/project && cd project   # Hub remote; data plane goes direct to blob storage
-furl branch new exp-1 --here
+furl branch create exp-1 && furl branch switch exp-1
 # edit files...
 furl commit "tune lr" && furl push
 furl hub pr create --title "Tune LR" --head exp-1 --base main

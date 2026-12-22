@@ -1508,6 +1508,85 @@ func TestBlackBoxMergeToResolvePathResolution(t *testing.T) {
 	}
 }
 
+func TestBlackBoxBranchSafetyErrors(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "a.txt", "base\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
+	expDir := strings.TrimSpace(expOut)
+
+	// Re-creating an existing branch fails and leaves its worktree intact.
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "new", "exp"); err == nil || !strings.Contains(stderr, "already exists") {
+		t.Fatalf("duplicate branch new should fail with already-exists, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "create", "exp"); err == nil || !strings.Contains(stderr, "already exists") {
+		t.Fatalf("duplicate branch create should fail with already-exists, err=%v stderr=%s", err, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(expDir, "a.txt")); err != nil {
+		t.Fatalf("duplicate branch new damaged existing worktree: %v", err)
+	}
+
+	// Non-empty default worktree dir is refused and preserved, without leaving a ref.
+	stuck := filepath.Join(dir, ".furl", "work", "stuck")
+	writeDemoFile(t, stuck, "keep.txt", "keep\n")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "new", "stuck"); err == nil || !strings.Contains(stderr, "non-empty") {
+		t.Fatalf("non-empty work dir should fail, err=%v stderr=%s", err, stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(stuck, "keep.txt")); err != nil || string(got) != "keep\n" {
+		t.Fatalf("non-empty work dir content changed: %q err=%v", got, err)
+	}
+
+	// Switch is root-only; --force requires --drop; --drop removes clean target
+	// worktree; --drop --force discards a dirty one.
+	if _, stderr, err := runFurl(t, bin, expDir, nil, "branch", "switch", "main"); err == nil || !strings.Contains(stderr, "primary checkout") {
+		t.Fatalf("switch from worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "exp", "--force"); err == nil || !strings.Contains(stderr, "requires --drop") {
+		t.Fatalf("switch --force without --drop should fail, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "exp"); err == nil || !strings.Contains(stderr, "already open") {
+		t.Fatalf("switch onto open worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "exp", "--drop")
+	if _, err := os.Stat(expDir); !os.IsNotExist(err) {
+		t.Fatalf("switch --drop should remove clean worktree: %v", err)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "main")
+
+	dirtyOut := mustFurl(t, bin, dir, nil, "branch", "new", "dirty")
+	dirtyDir := strings.TrimSpace(dirtyOut)
+	writeDemoFile(t, dirtyDir, "dirty.txt", "wip\n")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop"); err == nil || !strings.Contains(stderr, "uncommitted") {
+		t.Fatalf("switch --drop on dirty worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop", "--force")
+	if _, err := os.Stat(dirtyDir); !os.IsNotExist(err) {
+		t.Fatalf("switch --drop --force should remove dirty worktree: %v", err)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "main")
+
+	// Drop keeps the branch ref; delete removes it. Both refuse the current checkout.
+	dropOut := mustFurl(t, bin, dir, nil, "branch", "new", "dropme")
+	dropDir := strings.TrimSpace(dropOut)
+	if _, stderr, err := runFurl(t, bin, dropDir, nil, "branch", "drop", "dropme"); err == nil || !strings.Contains(stderr, "current") {
+		t.Fatalf("branch drop of current checkout should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "drop", "dropme")
+	if _, err := os.Stat(dropDir); !os.IsNotExist(err) {
+		t.Fatalf("branch drop should remove worktree: %v", err)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "delete", "main", "-f", "-y"); err == nil || !strings.Contains(stderr, "current") {
+		t.Fatalf("branch delete of current branch should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "delete", "dropme", "-y")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dropme"); err == nil {
+		t.Fatalf("switch to deleted branch should fail, stderr=%s", stderr)
+	}
+}
+
 func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 	cases := []struct {
 		remote string

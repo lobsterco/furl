@@ -18,13 +18,14 @@ A `furl` repository has **one primary root** holding the shared cache and local 
 │   ├── state.db           # local SQLite cache (WAL mode) — NEVER uploaded to S3
 │   ├── cache/             # bounded LRU cache of uncompressed chunks (by <hash[:2]>/<hash>)
 │   ├── local-store/       # localfs Store for unpushed objects (and full store when no remote)
-│   └── work/              # default parent dir for `furl fork <name>` when --dir is omitted
+│   ├── locks/             # per-branch advisory lock files (runtime only)
+│   └── work/              # immutable branch worktrees (`furl branch new <name>`)
 └── <working files...>
 ```
 
 ### Forked Checkout (`.furl/checkout.json` only)
 
-When a user runs `furl fork exp-2` (creating `<primary-repo>/.furl/work/exp-2`, or `--dir /path/to/dir`), the forked directory contains **only** a tiny `.furl/checkout.json` linking back to the primary repo root:
+When a user runs `furl branch new exp-2` (creating `<primary-repo>/.furl/work/exp-2`), the worktree contains **only** a tiny `.furl/checkout.json` linking back to the primary repo root:
 
 ```json
 {
@@ -166,7 +167,7 @@ When scanning a file in checkout `C` at relative path `P`:
 
 ## 5. Copy-on-Write Reflink Checkout (`internal/workspace/reflink_*.go`)
 
-When `furl fork <name>` materializes files that already exist with identical `file_hash` in the source checkout (or when switching branches):
+When `furl branch new <name>` materializes files that already exist with identical `file_hash` in the source checkout (or when switching branches):
 
 - **macOS (`reflink_darwin.go`):** Call `unix.Clonefile(src, dst, 0)` (APFS copy-on-write).
 - **Linux (`reflink_linux.go`):** Open `src` (RD) and `dst` (WR|CREATE|TRUNC), call `unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))` (`FICLONE`, supported on Btrfs and XFS).
@@ -180,9 +181,11 @@ When `furl fork <name>` materializes files that already exist with identical `fi
 | Command | Behavior |
 |---|---|
 | `furl branch` | Lists all local + known remote branches alongside head snapshot, dirty flag (if checked out), and active checkout directory path. |
-| `furl fork <name> [--from <ref>] [--dir <path> \| --here] [--view <name>] [--only <glob,...>]` | Creates branch `<name>` pointing to `<ref>` (default current HEAD). Without `--here`, creates a new directory (default `<repo_root>/.furl/work/<name>`, or `--dir`), registers it in `checkouts`, materializes files matching the view (using CoW reflinks from the source checkout where `file_hash` matches), and prints the directory path to stdout. With `--here`, switches the current checkout to the new branch in-place. |
-| `furl switch <branch\|snap> [--view <name>]` | Refuses if current checkout has uncommitted changes (unless `--force`). Updates files in-place (only touching paths whose `file_hash` changed between old and new manifests within view scope). |
-| `furl drop <branch> [--delete-branch] [--force]` | Refuses if the checkout has uncommitted changes (unless `--force`). Removes the forked checkout directory (never removes the primary repo root), deletes its row from `checkouts`, and if `--delete-branch` is set removes the local branch ref. |
+| `furl branch create <name> [--from <ref>]` | Creates local branch `<name>` pointing to `<ref>` (default current HEAD) without creating a worktree. Refuses names that exist locally, on the default remote, or in a live checkout. |
+| `furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>]` | Creates branch `<name>` and an immutable worktree at `<repo_root>/.furl/work/<name>`, registers it in `checkouts`, materializes files matching the view (CoW reflinks where `file_hash` matches), and prints the directory path. Refuses existing local/remote names, live checkouts, and non-empty target directories. |
+| `furl branch switch <branch\|snap> [--drop [--force]] [--view <name>]` | Primary checkout only. Refuses dirty trees; updates files in-place (only paths whose `file_hash` changed within view scope). Refuses a branch open in a worktree unless `--drop` removes that clean worktree (keeping the ref); `--force` requires `--drop` and discards only that target worktree’s changes. |
+| `furl branch drop <name> [--force]` | Removes a non-current worktree directory and its `checkouts` row, keeping the local branch ref. Refuses the current checkout and the primary checkout; `--force` discards uncommitted worktree changes. |
+| `furl branch delete <name> [--force]` | Deletes the local branch ref and removes its non-current worktree if present. Refuses if the branch is the current checkout or open in the primary/another worktree; `--force` only discards changes in the removed worktree. Legacy `branch rm`/`-D` aliases these two operations. |
 
 ---
 
@@ -190,6 +193,6 @@ When `furl fork <name>` materializes files that already exist with identical `fi
 
 1. **Concurrent SQLite access:** Spawn 8 goroutines simultaneously updating `stat_cache` and `chunk_cache` in the same `state.db` under `-race`; assert zero `SQLITE_BUSY` errors.
 2. **Stat cache fast path:** Snapshot a 10 MiB file, run `status` again, verify the file is not re-read (can assert via cached entry match or file read counter).
-3. **Reflink mutation isolation:** `furl fork exp-2` from a checkout containing a 5 MiB file; modify the file in `exp-2`; assert the original checkout's file bytes and BLAKE3 hash are completely unchanged.
+3. **Reflink mutation isolation:** `furl branch new exp-2` from a checkout containing a 5 MiB file; modify the file in `exp-2`; assert the original checkout's file bytes and BLAKE3 hash are completely unchanged.
 4. **Fork discovery from nested dir:** Run `furl status` from `<fork-dir>/sub/dir`; assert it resolves `checkout.json` → `repo_root` → shared `state.db` cleanly.
 5. **LRU eviction:** Set `max_cache_bytes = 1 MiB`, insert 2 MiB of chunks, assert cache shrinks below 1 MiB while preserving most-recently-used entries.

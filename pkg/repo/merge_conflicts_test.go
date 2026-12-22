@@ -36,7 +36,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	mustSnap(t, r, "base")
 
 	// Branch A (exp-a)
-	expADir, err := r.Fork(ctx, "exp-a", "", "", false, view.FullSpec())
+	expADir, err := r.Fork(ctx, "exp-a", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	expASnap := mustSnap(t, expA, "exp-a changes")
 
 	// Branch B (exp-b) for 3-parent multi-merge test.
-	expBDir, err := r.Fork(ctx, "exp-b", "", "", false, view.FullSpec())
+	expBDir, err := r.Fork(ctx, "exp-b", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}

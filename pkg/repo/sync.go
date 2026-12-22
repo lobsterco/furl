@@ -314,7 +314,7 @@ func (r *Repo) Push(ctx context.Context) error {
 // one command.
 func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
 	if r.Info.Branch == "" {
-		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch fork <name> --here` first")
+		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch create <name>` then `furl branch switch <name>` first")
 	}
 	if err := r.ensureNoPendingMerge("push"); err != nil {
 		return err

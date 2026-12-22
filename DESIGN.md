@@ -73,10 +73,14 @@ furl key [gen | add <pub|file> | ls | rm <id|label>]
 furl watch [--since <id>] [--cursor <file>] [--interval 5s] [--once] [--json]
 
 furl branch [--json]
-furl branch fork <name> [--from <ref>] [--dir <path> | --here] [--view <name>] [--only <glob,...>] [--full]
+furl branch create <name> [--from <ref>]
+furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>] [--full]
+furl branch fork <name> ...                    # alias for branch new
 furl branch cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
-furl branch switch <ref> [--view <name>] [--only <glob,...>] [--full]
-furl branch rm <name> [-D | --delete-branch] [--force]
+furl branch switch <ref> [--drop [--force]] [--view <name>] [--only <glob,...>] [--full]
+furl branch drop <name> [--force] [-y]
+furl branch delete <name> [--force] [-y]
+furl branch rm <name> [-D | --delete-branch] [--force]   # legacy alias for drop/delete
 furl cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
 furl shell-init <zsh|bash|fish>
 ```
@@ -101,12 +105,12 @@ These are the deliberate choices the first implementation made where the spec le
 - **Sparse snapshots rebuild rather than reuse leaves.** Carry-forward is correct because unmaterialized entries are re-encoded into the new manifest; leaf-hash reuse is an optimization still to do.
 - **Staging is verified, not assumed.** `status` fills the stat cache without writing packs, so `snap` re-reads a file whose chunks are not yet resolvable and `verifyStaged` refuses to write a snapshot referencing an unstored chunk.
 - **One store, two tiers.** All writes land in `.furl/local-store`; reads fall through to the remote; `push` copies immutable objects then CAS-updates the remote ref. Refs are kept per tier explicitly, never through the read-through layer.
-- **Flags and positionals are order-independent** in every command (`furl fork exp-1 --view dev` and `furl fork --view dev exp-1` both work), because the stdlib `flag` package stops at the first positional.
+- **Flags and positionals are order-independent** in every command (`furl branch new exp-1 --view dev` and `furl branch new --view dev exp-1` both work), because the stdlib `flag` package stops at the first positional.
 - **`furl diff` positional form is `[from] [to] [paths…]`.** With no arguments it compares `HEAD` to the working tree.
 - **Diff images are served over `/assets/<id>` in `--web`** (never blocked `file://` URLs), and the scratch directory stays alive until the viewer exits.
 - **The file digest is a Merkle root over chunk digests**, not a second hash of the file bytes: chunk digests already cover every byte, and a second BLAKE3 pass measured at ~2 GiB/s was pure overhead.
 - **Remotes are scheme-dispatched.** `s3://` covers AWS, R2, MinIO, and RustFS; `gs://` is a separate native backend because the GCS S3-interop API has no conditional PUT. Both are validated by the same store contract, which runs against every provider through one environment variable (`FURL_TEST_STORE_URI`).
 - **Atomic merge with conflict-only pending state.** `furl merge <ref>` computes the LCA (`base`). A clean merge applies incoming changes (or records manifest-level `PendingOverrides` outside a sparse view) and auto-commits a two-parent merge commit. A conflicted merge leaves conflict paths at ours without markers, writes clean `base/` and `theirs/` copies under `.furl/merge/<ref>/`, and persists `PendingMerge` (conflict list, ref, snapshot, base, applied paths) in `checkout.json`. While pending, other mutations in that checkout/branch are refused; `furl merge --resolve <paths|globs>` accepts current disk bytes and auto-commits the last conflict, and `furl merge --abort` rolls merge-touched paths back to pre-merge HEAD. There is no staging area and no `--continue`; `furl cat --from <ref> --out <file>` and `furl restore --from <ref>` are the selective copy tools.
-- **1 branch = at most 1 checkout directory.** `furl branch switch` refuses to open a branch that is already checked out in another folder (pointing to `furl cd`), and switching to a raw snapshot hash enters detached state (`push` refused until `furl branch fork <name> --here`).
-- **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch fork`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--full` is passed.
+- **1 branch = at most 1 checkout directory; worktrees are immutable-bound.** `furl branch new` creates an immutable worktree tied to one branch. Only the primary checkout can `furl branch switch`; switching to a raw snapshot hash enters detached state (`push` refused until `furl branch create <name>` + `furl branch switch <name>`). A branch open in a worktree is refused unless `switch --drop` removes that clean worktree (keeping the ref); `--force` requires `--drop` and only discards the target worktree’s changes.
+- **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch new`/`fork`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--full` is passed.
 - **Shell-integrated `furl cd`.** `furl cd [branch]` (alias for `furl branch cd`) resolves or lazily materializes the branch checkout (fetching from remote if needed, or creating a new branch with `-n`) and prints its path; `eval "$(furl shell-init zsh)"` wraps both `furl cd` and `furl branch cd` so they change the parent shell's working directory directly.

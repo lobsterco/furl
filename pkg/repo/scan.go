@@ -266,7 +266,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 					abs := filepath.Join(job.abs, name)
 					if de.IsDir() {
 						switch rel {
-						case ".git", ".furl/cache", ".furl/local-store", ".furl/work", ".furl/merge":
+						case ".git", ".furl/cache", ".furl/local-store", ".furl/work", ".furl/merge", ".furl/locks":
 							continue
 						}
 						if scope.MayPrune(rel) {

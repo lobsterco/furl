@@ -170,7 +170,7 @@ func TestTortureCorruptionAndStateDBRecovery(t *testing.T) {
 	writeFile(t, dir, "important.bin", payload)
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "exp-recover", "", "", false, view.FullSpec())
+	forkDir, err := r.Fork(ctx, "exp-recover", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}

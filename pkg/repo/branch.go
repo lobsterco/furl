@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/manifest"
@@ -313,31 +314,196 @@ func sanitizeDirName(name string) string {
 	return strings.NewReplacer("/", "-", "\\", "-").Replace(name)
 }
 
-// Fork creates a branch and, unless here is set, materializes it in its own
-// directory, returning that directory.
-func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec view.ViewSpec) (string, error) {
-	if err := store.ValidateRefName(name); err != nil {
-		return "", fmt.Errorf("repo: invalid branch name %q", name)
+// ensureNewBranchName refuses to create a branch whose local ref, live
+// checkout, or default-remote ref already exists.
+func (r *Repo) ensureNewBranchName(ctx context.Context, name string) error {
+	if _, _, err := manifest.ReadRef(ctx, r.Local, name); err == nil {
+		return fmt.Errorf("repo: branch %q already exists; choose a new branch name", name)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
 	}
-	if err := r.ensureNoPendingMerge("branch new"); err != nil {
-		return "", err
+	rows, err := r.DB.ListCheckouts()
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Branch != name {
+			continue
+		}
+		if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr == nil {
+			return fmt.Errorf("repo: branch %q already has a checkout at %s; choose a new branch name", name, row.DirPath)
+		} else if os.IsNotExist(statErr) {
+			_ = r.DB.DeleteCheckout(row.CheckoutID)
+		}
+	}
+	if r.Remote != nil {
+		if _, _, rerr := manifest.ReadRef(ctx, r.Remote, name); rerr == nil {
+			remoteName := r.Cfg.DefaultRemote
+			if remoteName == "" {
+				remoteName = workspace.DefaultRemoteName
+			}
+			return fmt.Errorf("repo: branch %q already exists on remote %q; use `furl branch cd %q` to check it out, or choose a new branch name", name, remoteName, name)
+		}
+		// A transport/auth error on the remote must not prevent local branch
+		// creation; only a positive remote match blocks the new name.
+	}
+	return nil
+}
+
+// createLocalRef creates a brand-new local branch ref using create-once
+// semantics so concurrent branch creation cannot overwrite an existing ref.
+func (r *Repo) createLocalRef(ctx context.Context, branch, snap string) error {
+	now := time.Now().UTC()
+	by := r.Config().AuthorDisplay()
+	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
+	if s, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); err == nil {
+		ref = manifest.RefForSnapshot(snap, s, now, by)
+	}
+	_, err := manifest.WriteRef(ctx, r.Local, branch, ref, "")
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return fmt.Errorf("repo: branch %q already exists; choose a new branch name", branch)
+	}
+	return err
+}
+
+// validateNewCheckoutTarget accepts a missing path or an existing empty
+// directory, and refuses files, symlinks, and non-empty directories.
+func validateNewCheckoutTarget(abs string) error {
+	fi, statErr := os.Lstat(abs)
+	if os.IsNotExist(statErr) {
+		return nil
+	}
+	if statErr != nil {
+		return statErr
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("repo: %s exists and is not a directory", abs)
+	}
+	entries, rerr := os.ReadDir(abs)
+	if rerr != nil {
+		return rerr
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("repo: refusing to create a checkout in non-empty directory %s", abs)
+	}
+	return nil
+}
+
+// createCheckoutAt builds a complete checkout in a private temporary sibling
+// directory and atomically renames it into abs. Concurrent creators can never
+// observe or delete each other's in-progress checkout.
+func (r *Repo) createCheckoutAt(abs string, build func(tmpDir string) error) error {
+	if err := validateNewCheckoutTarget(abs); err != nil {
+		return err
+	}
+	parent := filepath.Dir(abs)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(parent, ".furl-checkout-*")
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	if err := build(tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		// Some platforms refuse to rename over an existing empty directory;
+		// remove it only if it is still an empty directory, then retry.
+		if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
+			if entries, rerr := os.ReadDir(abs); rerr == nil && len(entries) == 0 {
+				if rmErr := os.Remove(abs); rmErr == nil || os.IsNotExist(rmErr) {
+					if retryErr := os.Rename(tmp, abs); retryErr == nil {
+						cleanup = false
+						return nil
+					} else {
+						err = retryErr
+					}
+				}
+			}
+		}
+		return fmt.Errorf("repo: create checkout at %s: %w", abs, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func (r *Repo) prepareNewBranch(ctx context.Context, name, from, op string) (target, parentBranch string, err error) {
+	if err := store.ValidateRefName(name); err != nil {
+		return "", "", fmt.Errorf("repo: invalid branch name %q", name)
+	}
+	if err := r.ensureNoPendingMerge(op); err != nil {
+		return "", "", err
 	}
 	if from = strings.TrimSpace(from); from != "" {
 		if _, _, rerr := manifest.ReadRef(ctx, r.Local, from); rerr == nil {
-			if err := r.ensureBranchNotMerging(from, "branch new"); err != nil {
-				return "", err
+			if err := r.ensureBranchNotMerging(from, op); err != nil {
+				return "", "", err
 			}
 		}
 	}
-	parentBranch := r.forkParentBranch(ctx, from)
+	if err := r.ensureNewBranchName(ctx, name); err != nil {
+		return "", "", err
+	}
+	parentBranch = r.forkParentBranch(ctx, from)
 	if parentBranch == name {
 		parentBranch = ""
 	}
-	target, err := r.resolveSnapshot(ctx, from)
+	target, err = r.resolveSnapshot(ctx, from)
+	if err != nil {
+		return "", "", err
+	}
+	return target, parentBranch, nil
+}
+
+// CreateBranch creates a local branch ref at HEAD (or from) without creating
+// a worktree. Use Switch in the primary checkout or Fork for a worktree.
+func (r *Repo) CreateBranch(ctx context.Context, name, from string) error {
+	if err := store.ValidateRefName(name); err != nil {
+		return fmt.Errorf("repo: invalid branch name %q", name)
+	}
+	unlock, err := r.lockBranch(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	target, parentBranch, err := r.prepareNewBranch(ctx, name, from, "branch create")
+	if err != nil {
+		return err
+	}
+	if err := r.createLocalRef(ctx, name, target); err != nil {
+		return err
+	}
+	if parentBranch != "" {
+		_ = r.SetBranchParent(name, parentBranch)
+	}
+	return nil
+}
+
+// Fork creates a branch and materializes it in its own worktree directory
+// under .furl/work/, returning that directory.
+func (r *Repo) Fork(ctx context.Context, name, from string, spec view.ViewSpec) (string, error) {
+	if err := store.ValidateRefName(name); err != nil {
+		return "", fmt.Errorf("repo: invalid branch name %q", name)
+	}
+	unlock, err := r.lockBranch(ctx, name)
 	if err != nil {
 		return "", err
 	}
-
+	defer unlock()
+	target, parentBranch, err := r.prepareNewBranch(ctx, name, from, "branch new")
+	if err != nil {
+		return "", err
+	}
 	m, _, err := r.manifestAndHash(ctx, target)
 	if err != nil {
 		return "", err
@@ -348,42 +514,27 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 	}
 	spec = r.resolveCheckoutView(spec, r.Info.View, entries)
 
-	if here {
-		if err := r.setLocalRef(ctx, name, target); err != nil {
-			return "", err
-		}
-		if err := r.applySnapshot(ctx, target, spec, r.Dir); err != nil {
-			return "", err
-		}
-		r.Info.Branch = name
-		r.Info.ParentBranch = parentBranch
-		if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-			return "", err
-		}
-		if err := r.register(); err != nil {
-			return "", err
-		}
-		if parentBranch != "" {
-			_ = r.SetBranchParent(name, parentBranch)
-		}
-		return r.Dir, nil
-	}
-
-	if dir == "" {
-		dir = filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(name))
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return "", err
-	}
+	abs := filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(name))
 	if _, statErr := os.Stat(workspace.CheckoutPath(abs)); statErr == nil {
 		return "", fmt.Errorf("repo: %s already has a checkout", abs)
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	// Claim the branch ref first; this serializes concurrent creations of the
+	// same branch so no two processes can build/remove the same worktree.
+	if err := r.createLocalRef(ctx, name, target); err != nil {
 		return "", err
 	}
-	if err := r.hydrateViewDefsAt(ctx, abs, entries, nil); err != nil {
-		return "", err
+	cleanupRef := func() {
+		// Under the per-branch lock no concurrent Fork/EnsureCheckout can own
+		// this branch; still verify no live checkout exists before deleting.
+		homeOn, forkRows, derr := r.branchCheckouts(name)
+		if derr != nil || homeOn || len(forkRows) > 0 {
+			return
+		}
+		if _, lerr := workspace.LoadCheckoutFile(abs); lerr == nil {
+			return
+		}
+		_ = r.Local.Delete(ctx, "refs/branches/"+name)
+		_ = r.RemoveBranchParent(name)
 	}
 
 	info := workspace.CheckoutInfo{
@@ -394,21 +545,21 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 		ParentBranch: parentBranch,
 		View:         spec,
 	}
-	if err := workspace.SaveCheckout(abs, info); err != nil {
-		return "", err
-	}
-	if err := r.setLocalRef(ctx, name, target); err != nil {
-		return "", err
-	}
-	if parentBranch != "" {
-		_ = r.SetBranchParent(name, parentBranch)
-	}
-
-	matcher, err := matcherFor(abs, spec)
+	err = r.createCheckoutAt(abs, func(tmp string) error {
+		if err := r.hydrateViewDefsAt(ctx, tmp, entries, nil); err != nil {
+			return err
+		}
+		if err := workspace.SaveCheckout(tmp, info); err != nil {
+			return err
+		}
+		matcher, err := matcherFor(tmp, spec)
+		if err != nil {
+			return err
+		}
+		return r.writeEntries(ctx, tmp, matcher, entries, r.Dir)
+	})
 	if err != nil {
-		return "", err
-	}
-	if err := r.writeEntries(ctx, abs, matcher, entries, r.Dir); err != nil {
+		cleanupRef()
 		return "", err
 	}
 
@@ -420,17 +571,44 @@ func (r *Repo) Fork(ctx context.Context, name, from, dir string, here bool, spec
 		Head:       target,
 		ViewJSON:   vj,
 	}); err != nil {
+		cleanupRef()
+		_ = os.RemoveAll(abs)
 		return "", err
+	}
+	if parentBranch != "" {
+		_ = r.SetBranchParent(name, parentBranch)
 	}
 	return abs, nil
 }
 
-// Switch moves the current checkout onto another branch or snapshot.
+// SwitchOptions controls `furl branch switch`.
+type SwitchOptions struct {
+	// Drop removes a clean worktree that currently owns the target branch
+	// before switching the primary checkout onto it.
+	Drop bool
+	// Force discards uncommitted changes in that dropped worktree. It is only
+	// valid together with Drop and never discards changes in the primary checkout.
+	Force bool
+}
+
+// Switch moves the primary (root) checkout onto another branch or snapshot.
 //
-// Enforces 1 branch = at most 1 active checkout directory: if target is a
-// branch already open in another folder, Switch refuses and points to `furl cd`.
-// Switching to a raw snapshot hash puts the checkout in detached state.
+// Worktrees under .furl/work/ are permanently bound to their branch; only the
+// primary checkout can switch. A branch already open in a worktree is refused
+// unless opts.Drop is set (which drops that worktree, keeping the branch ref).
+// Switching to a raw snapshot hash puts the primary checkout in detached state.
 func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) error {
+	return r.SwitchWithOptions(ctx, target, spec, SwitchOptions{})
+}
+
+// SwitchWithOptions is Switch with --drop/--force worktree handling.
+func (r *Repo) SwitchWithOptions(ctx context.Context, target string, spec view.ViewSpec, opts SwitchOptions) error {
+	if opts.Force && !opts.Drop {
+		return fmt.Errorf("repo: --force requires --drop")
+	}
+	if !samePath(r.Dir, r.RepoRoot) {
+		return fmt.Errorf("repo: branch switch only works in the primary checkout %s; from a worktree use `furl cd <branch>` or `furl branch new <name>`", r.RepoRoot)
+	}
 	if err := r.ensureNoPendingMerge("branch switch"); err != nil {
 		return err
 	}
@@ -441,6 +619,11 @@ func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) er
 	if dirty {
 		return fmt.Errorf("repo: working tree has uncommitted changes; commit or discard them first")
 	}
+	unlock, err := r.lockBranch(ctx, target)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	isBranch := false
 	if _, _, err := manifest.ReadRef(ctx, r.Local, target); err == nil {
@@ -457,6 +640,14 @@ func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) er
 		}
 	}
 
+	if opts.Drop && !isBranch {
+		return fmt.Errorf("repo: --drop requires an existing branch target (got snapshot or unknown ref %q)", target)
+	}
+	snap, err := r.resolveSnapshot(ctx, target)
+	if err != nil {
+		return err
+	}
+
 	if isBranch {
 		if err := r.ensureBranchNotMerging(target, "branch switch"); err != nil {
 			return err
@@ -465,20 +656,32 @@ func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) er
 		if err != nil {
 			return err
 		}
+		var openDirs []string
 		for _, row := range rows {
-			if row.Branch != target || samePath(row.DirPath, r.Dir) {
+			if row.Branch != target {
 				continue
 			}
-			if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr == nil {
-				return fmt.Errorf("repo: branch %q is already open at %s; run `furl cd %s` (or `furl branch rm %s` first)", target, row.DirPath, target, target)
+			if samePath(row.DirPath, r.RepoRoot) {
+				continue
+			}
+			if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr != nil {
+				continue
+			}
+			openDirs = append(openDirs, row.DirPath)
+		}
+		if len(openDirs) > 0 {
+			if !opts.Drop {
+				return fmt.Errorf("repo: branch %q is already open at %s; run `furl cd %s`, or pass --drop to remove that worktree and switch the primary checkout", target, openDirs[0], target)
+			}
+			if len(openDirs) > 1 {
+				return fmt.Errorf("repo: branch %q is open in multiple worktrees (%s); drop the extras with `furl branch drop %s` first", target, strings.Join(openDirs, ", "), target)
+			}
+			if _, err := r.dropWorktreeLocked(ctx, target, opts.Force); err != nil {
+				return err
 			}
 		}
 	}
 
-	snap, err := r.resolveSnapshot(ctx, target)
-	if err != nil {
-		return err
-	}
 	if spec.IsUnspecified() {
 		spec = r.Info.View
 	}
@@ -515,7 +718,7 @@ func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force b
 		return nil, err
 	}
 	if r.Info.Branch == "" {
-		return nil, fmt.Errorf("repo: cannot reset a detached checkout; switch to a branch first (`furl branch switch <name>` or `furl branch new <name> --here`)")
+		return nil, fmt.Errorf("repo: cannot reset a detached checkout; switch to a branch first (`furl branch switch <name>`)")
 	}
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
 	if trimmed == "" {
@@ -635,6 +838,11 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 	if err := store.ValidateRefName(branch); err != nil {
 		return "", fmt.Errorf("repo: invalid branch name %q", branch)
 	}
+	unlock, err := r.lockBranch(ctx, branch)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 
 	rows, err := r.DB.ListCheckouts()
 	if err != nil {
@@ -646,6 +854,11 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 			continue
 		}
 		if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr != nil {
+			if os.IsNotExist(statErr) {
+				// Prune stale registry rows whose checkout metadata is gone so a
+				// fresh checkout in the same directory can be registered.
+				_ = r.DB.DeleteCheckout(row.CheckoutID)
+			}
 			continue
 		}
 		if samePath(row.DirPath, r.RepoRoot) {
@@ -667,7 +880,7 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		ref, _, rerr := manifest.ReadRef(ctx, r.Remote, branch)
 		if rerr != nil {
 			if errors.Is(rerr, store.ErrNotFound) {
-				return "", fmt.Errorf("repo: branch %q not found locally or on remote (use `furl branch fork %s` to create it)", branch, branch)
+				return "", fmt.Errorf("repo: branch %q not found locally or on remote (use `furl branch new %s` to create it)", branch, branch)
 			}
 			return "", rerr
 		}
@@ -679,7 +892,7 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		}
 		snapHash = ref.Snapshot
 	} else {
-		return "", fmt.Errorf("repo: branch %q not found (use `furl branch fork %s` to create it)", branch, branch)
+		return "", fmt.Errorf("repo: branch %q not found (use `furl branch new %s` to create it)", branch, branch)
 	}
 
 	m, _, err := r.manifestAndHash(ctx, snapHash)
@@ -693,12 +906,6 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 	spec = r.resolveCheckoutView(spec, view.FullSpec(), entries)
 
 	abs := filepath.Join(workspace.WorkDir(r.RepoRoot), sanitizeDirName(branch))
-	if err := os.MkdirAll(abs, 0o755); err != nil {
-		return "", err
-	}
-	if err := r.hydrateViewDefsAt(ctx, abs, entries, nil); err != nil {
-		return "", err
-	}
 	info := workspace.CheckoutInfo{
 		CheckoutID: workspace.NewID("chk"),
 		RepoRoot:   r.RepoRoot,
@@ -706,14 +913,25 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		Head:       snapHash,
 		View:       spec,
 	}
-	if err := workspace.SaveCheckout(abs, info); err != nil {
-		return "", err
-	}
-	matcher, err := matcherFor(abs, spec)
+	err = r.createCheckoutAt(abs, func(tmp string) error {
+		if err := r.hydrateViewDefsAt(ctx, tmp, entries, nil); err != nil {
+			return err
+		}
+		if err := workspace.SaveCheckout(tmp, info); err != nil {
+			return err
+		}
+		matcher, err := matcherFor(tmp, spec)
+		if err != nil {
+			return err
+		}
+		return r.writeEntries(ctx, tmp, matcher, entries, r.Dir)
+	})
 	if err != nil {
-		return "", err
-	}
-	if err := r.writeEntries(ctx, abs, matcher, entries, r.Dir); err != nil {
+		// A concurrent EnsureCheckout may have completed the same branch; reuse
+		// its checkout instead of failing.
+		if co, lerr := workspace.LoadCheckoutFile(abs); lerr == nil && co.Branch == branch {
+			return abs, nil
+		}
 		return "", err
 	}
 	vj, _ := jsonMarshal(spec)
@@ -724,74 +942,112 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		Head:       snapHash,
 		ViewJSON:   vj,
 	}); err != nil {
+		_ = os.RemoveAll(abs)
 		return "", err
 	}
 	return abs, nil
 }
 
-// Drop removes a forked checkout directory (never the primary root) and, when
-// deleteBranch is set, deletes the local branch ref even if no folder exists.
-func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool) (string, error) {
-	if err := r.ensureNoPendingMerge("branch rm"); err != nil {
-		return "", err
-	}
-	if err := r.ensureBranchNotMerging(branch, "branch rm"); err != nil {
-		return "", err
-	}
+func (r *Repo) branchCheckouts(branch string) (homeOn bool, forkRows []workspace.CheckoutRow, err error) {
 	rows, err := r.DB.ListCheckouts()
 	if err != nil {
-		return "", err
+		return false, nil, err
 	}
-	var (
-		forkRow *workspace.CheckoutRow
-		homeOn  bool
-	)
-	for i := range rows {
-		if rows[i].Branch != branch {
+	for _, row := range rows {
+		if row.Branch != branch {
 			continue
 		}
-		if samePath(rows[i].DirPath, r.RepoRoot) {
+		if _, statErr := os.Stat(workspace.CheckoutPath(row.DirPath)); statErr != nil {
+			continue
+		}
+		if samePath(row.DirPath, r.RepoRoot) {
 			homeOn = true
 			continue
 		}
-		forkRow = &rows[i]
-		break
+		forkRows = append(forkRows, row)
 	}
-	if forkRow == nil {
-		if !deleteBranch {
-			return "", fmt.Errorf("repo: branch %q has no forked checkout to remove (pass -D to delete the branch ref)", branch)
-		}
-		if homeOn && !force {
-			return "", fmt.Errorf("repo: branch %q is currently open in the home folder; switch away first (or pass --force)", branch)
-		}
-		if _, _, err := manifest.ReadRef(ctx, r.Local, branch); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return "", fmt.Errorf("repo: branch %q not found", branch)
-			}
-			return "", err
-		}
-		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return "", err
-		}
-		r.reparentChildrenAfterDelete(branch)
-		return "branch " + branch, nil
+	return homeOn, forkRows, nil
+}
+
+func (r *Repo) worktreeDirty(ctx context.Context, dir string) (bool, error) {
+	co, err := workspace.LoadCheckoutFile(dir)
+	if err != nil {
+		return false, err
 	}
-	if !force && samePath(forkRow.DirPath, r.Dir) {
-		return "", fmt.Errorf("repo: refusing to remove the current checkout")
+	sub, err := openRepo(co.RepoRoot, dir, *co)
+	if err != nil {
+		return false, err
 	}
+	defer sub.Close()
+	return sub.isDirty(ctx)
+}
+
+func validateBranchOpName(branch, op string) (string, error) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return "", fmt.Errorf("repo: %s requires a branch name", op)
+	}
+	if err := store.ValidateRefName(branch); err != nil {
+		return "", fmt.Errorf("repo: invalid branch name %q", branch)
+	}
+	return branch, nil
+}
+
+// DropWorktree removes a non-current worktree directory while keeping the
+// branch ref. It never removes the primary/current checkout.
+func (r *Repo) DropWorktree(ctx context.Context, branch string, force bool) (string, error) {
+	branch, err := validateBranchOpName(branch, "branch drop")
+	if err != nil {
+		return "", err
+	}
+	unlock, err := r.lockBranch(ctx, branch)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return r.dropWorktreeLocked(ctx, branch, force)
+}
+
+func (r *Repo) dropWorktreeLocked(ctx context.Context, branch string, force bool) (string, error) {
+	if err := r.ensureNoPendingMerge("branch drop"); err != nil {
+		return "", err
+	}
+	if err := r.ensureBranchNotMerging(branch, "branch drop"); err != nil {
+		return "", err
+	}
+	if r.Info.Branch == branch && !samePath(r.Dir, r.RepoRoot) {
+		return "", fmt.Errorf("repo: refusing to remove the current checkout %s; switch away first", r.Dir)
+	}
+	homeOn, forkRows, err := r.branchCheckouts(branch)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range forkRows {
+		if samePath(row.DirPath, r.Dir) {
+			return "", fmt.Errorf("repo: refusing to remove the current checkout %s; switch away first", row.DirPath)
+		}
+	}
+	if len(forkRows) == 0 {
+		if homeOn {
+			return "", fmt.Errorf("repo: branch %q is checked out in the primary checkout %s; use `furl branch switch` to change the root branch", branch, r.RepoRoot)
+		}
+		return "", fmt.Errorf("repo: branch %q has no worktree to drop", branch)
+	}
+	if len(forkRows) > 1 {
+		dirs := make([]string, 0, len(forkRows))
+		for _, row := range forkRows {
+			dirs = append(dirs, row.DirPath)
+		}
+		return "", fmt.Errorf("repo: branch %q is open in multiple worktrees (%s); drop the extras first", branch, strings.Join(dirs, ", "))
+	}
+	forkRow := forkRows[0]
 	if !force {
-		if co, loadErr := workspace.LoadCheckoutFile(forkRow.DirPath); loadErr == nil {
-			sub, openErr := openRepo(co.RepoRoot, forkRow.DirPath, *co)
-			if openErr == nil {
-				dirty, dirtyErr := sub.isDirty(ctx)
-				_ = sub.Close()
-				if dirtyErr != nil {
-					return "", dirtyErr
-				}
-				if dirty {
-					return "", fmt.Errorf("repo: %s has uncommitted changes; use --force to discard", forkRow.DirPath)
-				}
-			}
+		dirty, derr := r.worktreeDirty(ctx, forkRow.DirPath)
+		if derr != nil {
+			return "", derr
+		}
+		if dirty {
+			return "", fmt.Errorf("repo: %s has uncommitted changes; use --force to discard", forkRow.DirPath)
 		}
 	}
 	if err := os.RemoveAll(forkRow.DirPath); err != nil {
@@ -800,13 +1056,97 @@ func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool
 	if err := r.DB.DeleteCheckout(forkRow.CheckoutID); err != nil {
 		return "", err
 	}
-	if deleteBranch {
-		if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
+	return forkRow.DirPath, nil
+}
+
+// DeleteBranch deletes a local branch ref and removes its non-current worktree
+// if one exists. It refuses if the branch is the current checkout or remains
+// open in any other checkout; force only discards changes in the removed worktree.
+func (r *Repo) DeleteBranch(ctx context.Context, branch string, force bool) (string, error) {
+	branch, err := validateBranchOpName(branch, "branch delete")
+	if err != nil {
+		return "", err
+	}
+	unlock, err := r.lockBranch(ctx, branch)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return r.deleteBranchLocked(ctx, branch, force)
+}
+
+func (r *Repo) deleteBranchLocked(ctx context.Context, branch string, force bool) (string, error) {
+	if err := r.ensureNoPendingMerge("branch delete"); err != nil {
+		return "", err
+	}
+	if err := r.ensureBranchNotMerging(branch, "branch delete"); err != nil {
+		return "", err
+	}
+	if r.Info.Branch == branch {
+		return "", fmt.Errorf("repo: branch %q is currently open at %s; switch away first", branch, r.Dir)
+	}
+	homeOn, forkRows, err := r.branchCheckouts(branch)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range forkRows {
+		if samePath(row.DirPath, r.Dir) {
+			return "", fmt.Errorf("repo: refusing to delete branch %q while checked out in the current checkout %s", branch, r.Dir)
+		}
+	}
+	if homeOn {
+		return "", fmt.Errorf("repo: branch %q is currently open in the primary checkout %s; switch away first", branch, r.RepoRoot)
+	}
+	if len(forkRows) > 1 {
+		dirs := make([]string, 0, len(forkRows))
+		for _, row := range forkRows {
+			dirs = append(dirs, row.DirPath)
+		}
+		return "", fmt.Errorf("repo: branch %q is open in multiple worktrees (%s); drop the extras first", branch, strings.Join(dirs, ", "))
+	}
+	if _, _, err := manifest.ReadRef(ctx, r.Local, branch); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("repo: branch %q not found", branch)
+		}
+		return "", err
+	}
+	removedDir := ""
+	if len(forkRows) == 1 {
+		forkRow := forkRows[0]
+		if !force {
+			dirty, derr := r.worktreeDirty(ctx, forkRow.DirPath)
+			if derr != nil {
+				return "", derr
+			}
+			if dirty {
+				return "", fmt.Errorf("repo: %s has uncommitted changes; use --force to discard", forkRow.DirPath)
+			}
+		}
+		if err := os.RemoveAll(forkRow.DirPath); err != nil {
 			return "", err
 		}
-		r.reparentChildrenAfterDelete(branch)
+		if err := r.DB.DeleteCheckout(forkRow.CheckoutID); err != nil {
+			return "", err
+		}
+		removedDir = forkRow.DirPath
 	}
-	return forkRow.DirPath, nil
+	if err := r.Local.Delete(ctx, "refs/branches/"+branch); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "", err
+	}
+	r.reparentChildrenAfterDelete(branch)
+	if removedDir != "" {
+		return removedDir, nil
+	}
+	return "branch " + branch, nil
+}
+
+// Drop is the legacy branch rm helper: deleteBranch=false drops the worktree,
+// deleteBranch=true deletes the branch ref (and its non-current worktree).
+func (r *Repo) Drop(ctx context.Context, branch string, deleteBranch, force bool) (string, error) {
+	if deleteBranch {
+		return r.DeleteBranch(ctx, branch, force)
+	}
+	return r.DropWorktree(ctx, branch, force)
 }
 
 func samePath(a, b string) bool {
