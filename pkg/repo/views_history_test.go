@@ -37,7 +37,7 @@ func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	forkDir, err := r.Fork(ctx, "exp-views", "", "", false, view.ViewSpec{Views: []string{"dev"}})
+	forkDir, err := r.NewWorktree(ctx, "exp-views", "", view.ViewSpec{Views: []string{"dev"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,39 +63,49 @@ func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
 		t.Fatalf("fork dev view (data/**) should not materialize src/a.txt: %v", err)
 	}
 
-	// Switching to the older snapshot must restore that snapshot's view files
-	// and recompute the materialized scope from them (dev.view -> src/**).
-	if err := fork.Switch(ctx, c1, view.ViewSpec{}); err != nil {
-		t.Fatal(err)
+	// Put the primary checkout on main with the dev view, then switch it to
+	// the older snapshot: tracked view files must follow the snapshot and
+	// recompute the materialized scope from them (dev.view -> src/**).
+	if err := r.Switch(ctx, "main", view.ViewSpec{Views: []string{"dev"}}); err != nil {
+		t.Fatalf("switch root main dev view: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(forkDir, ".furl", "views", "dev.view")); err != nil || string(got) != "src/**\n" {
-		t.Fatalf("fork dev.view after switch to v1 = %q err=%v", got, err)
+	if err := r.Switch(ctx, c1, view.ViewSpec{}); err != nil {
+		t.Fatalf("switch root to c1: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(forkDir, ".furl", "views", "legacy.view")); err != nil || string(got) != "legacy/**\n" {
-		t.Fatalf("fork legacy.view after switch to v1 = %q err=%v", got, err)
+	if got, err := os.ReadFile(filepath.Join(root, ".furl", "views", "dev.view")); err != nil || string(got) != "src/**\n" {
+		t.Fatalf("root dev.view after switch to v1 = %q err=%v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(forkDir, ".furl", "views", "extra.view")); !os.IsNotExist(err) {
+	if got, err := os.ReadFile(filepath.Join(root, ".furl", "views", "legacy.view")); err != nil || string(got) != "legacy/**\n" {
+		t.Fatalf("root legacy.view after switch to v1 = %q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".furl", "views", "extra.view")); !os.IsNotExist(err) {
 		t.Fatalf("extra.view should be removed after switch to v1: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(forkDir, "src", "a.txt")); err != nil || string(got) != "a1\n" {
+	if got, err := os.ReadFile(filepath.Join(root, "src", "a.txt")); err != nil || string(got) != "a1\n" {
 		t.Fatalf("src/a.txt after switching dev view to src/** = %q err=%v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(forkDir, "data", "big.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "data", "big.txt")); !os.IsNotExist(err) {
 		t.Fatalf("data/big.txt should be pruned when dev view changes to src/**: %v", err)
 	}
-	if st, err := fork.Status(ctx); err != nil || len(st.Changes) != 0 {
-		t.Fatalf("fork status after historical view switch = %+v err=%v", st, err)
+	if st, err := r.Status(ctx); err != nil || len(st.Changes) != 0 {
+		t.Fatalf("root status after historical view switch = %+v err=%v", st, err)
 	}
 
-	// The primary checkout's newer view definitions must remain untouched.
-	if got, err := os.ReadFile(filepath.Join(root, ".furl", "views", "dev.view")); err != nil || string(got) != "data/**\n" {
-		t.Fatalf("primary dev.view changed unexpectedly: %q err=%v", got, err)
+	// The exp-views worktree's newer view definitions must remain untouched.
+	if got, err := os.ReadFile(filepath.Join(forkDir, ".furl", "views", "dev.view")); err != nil || string(got) != "data/**\n" {
+		t.Fatalf("worktree dev.view changed unexpectedly: %q err=%v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".furl", "views", "extra.view")); err != nil {
-		t.Fatalf("primary extra.view missing after fork switch: %v", err)
+	if _, err := os.Stat(filepath.Join(forkDir, ".furl", "views", "extra.view")); err != nil {
+		t.Fatalf("worktree extra.view missing after root switch: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".furl", "views", "legacy.view")); !os.IsNotExist(err) {
-		t.Fatalf("primary legacy.view should remain absent: %v", err)
+	if _, err := os.Stat(filepath.Join(forkDir, ".furl", "views", "legacy.view")); !os.IsNotExist(err) {
+		t.Fatalf("worktree legacy.view should remain absent: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(forkDir, "data", "big.txt")); err != nil || string(got) != "data\n" {
+		t.Fatalf("worktree data/big.txt changed unexpectedly: %q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(forkDir, "src", "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("worktree src/a.txt should remain unmaterialized: %v", err)
 	}
 }
 
@@ -182,32 +192,26 @@ func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	forkDir, err := r.Fork(ctx, "dev-checkout", "", "", false, view.ViewSpec{Views: []string{"dev"}})
-	if err != nil {
-		t.Fatal(err)
+	if err := r.Switch(ctx, "main", view.ViewSpec{Views: []string{"dev"}}); err != nil {
+		t.Fatalf("switch root to dev view: %v", err)
 	}
-	fork, err := Open(forkDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fork.Close()
-	headBefore := fork.Info.Head
-	viewPath := filepath.Join(forkDir, ".furl", "views", "dev.view")
+	headBefore := r.Info.Head
+	viewPath := filepath.Join(root, ".furl", "views", "dev.view")
 	before, err := os.ReadFile(viewPath)
 	if err != nil || string(before) != "src/**\n" {
-		t.Fatalf("fork dev.view before switch = %q err=%v", before, err)
+		t.Fatalf("root dev.view before switch = %q err=%v", before, err)
 	}
 
-	if err := fork.Switch(ctx, baseSnap, view.ViewSpec{}); err == nil {
+	if err := r.Switch(ctx, baseSnap, view.ViewSpec{}); err == nil {
 		t.Fatal("Switch to snapshot lacking referenced dev view should fail")
 	}
 	if got, err := os.ReadFile(viewPath); err != nil || string(got) != "src/**\n" {
 		t.Fatalf("failed Switch mutated dev.view on disk: %q err=%v", got, err)
 	}
-	if fork.Info.Head != headBefore {
-		t.Fatalf("failed Switch changed HEAD to %q, want %q", fork.Info.Head, headBefore)
+	if r.Info.Head != headBefore {
+		t.Fatalf("failed Switch changed HEAD to %q, want %q", r.Info.Head, headBefore)
 	}
-	if st, err := fork.Status(ctx); err != nil || len(st.Changes) != 0 {
+	if st, err := r.Status(ctx); err != nil || len(st.Changes) != 0 {
 		t.Fatalf("checkout status after failed Switch = %+v err=%v", st, err)
 	}
 }
@@ -227,7 +231,7 @@ func TestSparseCheckoutCanEditAndCommitViewDefinition(t *testing.T) {
 	if _, err := r.Commit(ctx, "base sparse view", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	forkDir, err := r.Fork(ctx, "sparse-edit", "", "", false, view.ViewSpec{Views: []string{"dev"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse-edit", "", view.ViewSpec{Views: []string{"dev"}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	baseSnap := mustSnap(t, r, "base")
 
 	// Fork exp-1 and make one non-overlapping edit + one conflicting edit.
-	expDir, err := r.Fork(ctx, "exp-1", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp-1", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	if err := r.Switch(ctx, "exp-1", view.FullSpec()); err == nil || !strings.Contains(err.Error(), "merging") {
 		t.Fatalf("switch during merge must fail, got %v", err)
 	}
-	if _, err := r.Fork(ctx, "blocked-branch", "", "", false, view.FullSpec()); err == nil || !strings.Contains(err.Error(), "merging") {
+	if _, err := r.NewWorktree(ctx, "blocked-branch", "", view.FullSpec()); err == nil || !strings.Contains(err.Error(), "merging") {
 		t.Fatalf("branch new during merge must fail, got %v", err)
 	}
 	if _, err := r.Drop(ctx, "exp-1", false, false); err == nil || !strings.Contains(err.Error(), "merging") {
@@ -267,7 +267,7 @@ func TestMergeAbortKeepOursAndRetry(t *testing.T) {
 	writeFile(t, dir, "keep.txt", []byte("keep\n"))
 	mustSnap(t, r, "base")
 
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +393,7 @@ func TestMergeFileDirectoryTransitions(t *testing.T) {
 	writeFile(t, dir, "c", []byte("base-file\n"))
 	mustSnap(t, r, "base")
 
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
 	mustSnap(t, r, "base")
 
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +509,7 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 
 	// Ours is an ancestor of theirs: merge still auto-commits (not a ref reset)
 	// with both parents and the incoming tree.
-	ffDir, err := r.Fork(ctx, "ff", "", "", false, view.FullSpec())
+	ffDir, err := r.NewWorktree(ctx, "ff", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,7 +553,7 @@ func TestMergeSparseOutsideViewConflictResolutionMaterializes(t *testing.T) {
 	writeFile(t, dir, "weights/w.bin", []byte("weights-v1\n"))
 	mustSnap(t, r, "base")
 
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +690,7 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 	}
 
 	// Fork try-1, change a.py, then clean-merge try-1 back onto main.
-	tryDir, err := src.Fork(ctx, "try-1", "", "", false, view.FullSpec())
+	tryDir, err := src.NewWorktree(ctx, "try-1", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +734,7 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
 	mustSnap(t, r, "base")
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -745,7 +745,7 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 	defer exp.Close()
 	writeFile(t, expDir, "b.txt", []byte("from-exp\n"))
 	expSnap := mustSnap(t, exp, "exp")
-	exp2Dir, err := r.Fork(ctx, "exp2", "", "", false, view.FullSpec())
+	exp2Dir, err := r.NewWorktree(ctx, "exp2", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -814,7 +814,7 @@ func TestMergeLocksSameBranchInOtherCheckout(t *testing.T) {
 	writeFile(t, dir, "a.txt", []byte("base\n"))
 	mustSnap(t, r, "base")
 
-	expDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -831,7 +831,7 @@ func TestMergeLocksSameBranchInOtherCheckout(t *testing.T) {
 
 	// Create a second checkout whose checkout.json claims branch "main" to
 	// exercise the cross-checkout branch lock.
-	dupDir, err := r.Fork(ctx, "dup", "", "", false, view.FullSpec())
+	dupDir, err := r.NewWorktree(ctx, "dup", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestDefaultViewAndEnsureCheckout(t *testing.T) {
 	}
 
 	// Create a remote-only branch feature/r1 and push it.
-	featDir, err := src.Fork(ctx, "feature/r1", "", "", false, view.FullSpec())
+	featDir, err := src.NewWorktree(ctx, "feature/r1", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -972,7 +972,7 @@ func TestOneBranchOneDirDetachedHeadAndDropWithoutFolder(t *testing.T) {
 	mustSnap(t, r, "v2")
 
 	// Open exp-1 in a fork folder -> switching home onto exp-1 must be refused!
-	if _, err := r.Fork(ctx, "exp-1", "", "", false, view.FullSpec()); err != nil {
+	if _, err := r.NewWorktree(ctx, "exp-1", "", view.FullSpec()); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Switch(ctx, "exp-1", view.FullSpec()); err == nil || !strings.Contains(err.Error(), "already open") {

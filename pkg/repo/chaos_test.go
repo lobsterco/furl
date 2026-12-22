@@ -384,7 +384,7 @@ func TestChaosStateDBAndCacheDisasterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Create a fork, edit a local file, and add a new untracked file.
-	if _, err := bob.Fork(ctx, "exp-recover", "", "", false, view.ViewSpec{}); err != nil {
+	if _, err := bob.NewWorktree(ctx, "exp-recover", "", view.ViewSpec{}); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, bobDir, "src/app.py", []byte("v = 2\n"))

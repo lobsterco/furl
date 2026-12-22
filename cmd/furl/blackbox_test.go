@@ -69,7 +69,7 @@ func mustFurl(t *testing.T, bin, dir string, extraEnv []string, args ...string) 
 }
 
 // TestBlackBoxCLIWorkflowAndPlugin executes the compiled `furl` binary as a
-// real subprocess across init, positional commit, branch fork, merge (json,
+// real subprocess across init, positional commit, branch new, merge (json,
 // incoming, conflict synthesis), ls/tree, diff --json, and an external plugin.
 func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	bin := furlBinary(t)
@@ -96,7 +96,7 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	}
 
 	// Fork exp-1 via real subprocess and capture printed directory on stdout.
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp-1")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp-1")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "src/train.py", "lr = 3e-4\n")
 	writeDemoFile(t, expDir, "src/helper.py", "def ok(): return True\n")
@@ -303,7 +303,7 @@ func TestBlackBoxMultiProcessConcurrency(t *testing.T) {
 	forkDirs := make([]string, numForks)
 	for i := 0; i < numForks; i++ {
 		name := fmt.Sprintf("worker-%d", i)
-		forkDirs[i] = strings.Trim(mustFurl(t, bin, primaryDir, nil, "branch", "fork", name), " \t\r\n\v\f")
+		forkDirs[i] = strings.Trim(mustFurl(t, bin, primaryDir, nil, "branch", "new", name), " \t\r\n\v\f")
 		writeDemoFile(t, forkDirs[i], fmt.Sprintf("w%d.txt", i), fmt.Sprintf("payload-%d\n", i))
 	}
 
@@ -479,7 +479,7 @@ func TestBlackBoxSubdirConfigAndSignedCommits(t *testing.T) {
 		t.Fatalf("prefix typo should error, got err=%v out=%q", err, string(out))
 	}
 	// Commit the deletion; diffing against an older branch that still has the file must work.
-	mustFurl(t, bin, root, env, "branch", "fork", "before-del")
+	mustFurl(t, bin, root, env, "branch", "new", "before-del")
 	mustFurl(t, bin, root, env, "commit", "-S", "delete fleet app", "services/fleet/app.go")
 	oldRefDiff := mustFurl(t, bin, root, env, "diff", "before-del", "services/fleet/app.go")
 	if !strings.Contains(oldRefDiff, "D services/fleet/app.go") {
@@ -530,9 +530,9 @@ func TestBlackBoxHelpConsistency(t *testing.T) {
 		{"branch", "help"},
 		{"branch", "help", "help"},
 		{"help", "branch", "help"},
-		{"branch", "fork", "-h"},
-		{"branch", "fork", "help"},
-		{"help", "branch", "fork"},
+		{"branch", "new", "-h"},
+		{"branch", "new", "help"},
+		{"help", "branch", "new"},
 		{"help", "restore"},
 		{"restore", "help"},
 		{"help", "reset"},
@@ -1386,7 +1386,7 @@ func TestBlackBoxMergePartialResolveExitCodes(t *testing.T) {
 	writeDemoFile(t, dir, "y.txt", "base-y\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "x.txt", "exp-x\n")
 	writeDemoFile(t, expDir, "y.txt", "exp-y\n")
@@ -1475,7 +1475,7 @@ func TestBlackBoxMergeToResolvePathResolution(t *testing.T) {
 	writeDemoFile(t, dir, "sub/a.txt", "base\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	expOut := mustFurl(t, bin, dir, nil, "branch", "fork", "exp")
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
 	expDir := strings.Trim(expOut, " \t\r\n\v\f")
 	writeDemoFile(t, expDir, "sub/a.txt", "theirs\n")
 	mustFurl(t, bin, expDir, nil, "commit", "exp changes")
@@ -1505,6 +1505,85 @@ func TestBlackBoxMergeToResolvePathResolution(t *testing.T) {
 	// Main checkout is untouched.
 	if got, err := os.ReadFile(filepath.Join(dir, "sub", "a.txt")); err != nil || string(got) != "ours\n" {
 		t.Fatalf("main sub/a.txt = %q err=%v", got, err)
+	}
+}
+
+func TestBlackBoxBranchSafetyErrors(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "a.txt", "base\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	expOut := mustFurl(t, bin, dir, nil, "branch", "new", "exp")
+	expDir := strings.TrimSpace(expOut)
+
+	// Re-creating an existing branch fails and leaves its worktree intact.
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "new", "exp"); err == nil || !strings.Contains(stderr, "already exists") {
+		t.Fatalf("duplicate branch new should fail with already-exists, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "create", "exp"); err == nil || !strings.Contains(stderr, "already exists") {
+		t.Fatalf("duplicate branch create should fail with already-exists, err=%v stderr=%s", err, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(expDir, "a.txt")); err != nil {
+		t.Fatalf("duplicate branch new damaged existing worktree: %v", err)
+	}
+
+	// Non-empty default worktree dir is refused and preserved, without leaving a ref.
+	stuck := filepath.Join(dir, ".furl", "work", "stuck")
+	writeDemoFile(t, stuck, "keep.txt", "keep\n")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "new", "stuck"); err == nil || !strings.Contains(stderr, "non-empty") {
+		t.Fatalf("non-empty work dir should fail, err=%v stderr=%s", err, stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(stuck, "keep.txt")); err != nil || string(got) != "keep\n" {
+		t.Fatalf("non-empty work dir content changed: %q err=%v", got, err)
+	}
+
+	// Switch is root-only; --force requires --drop; --drop removes clean target
+	// worktree; --drop --force discards a dirty one.
+	if _, stderr, err := runFurl(t, bin, expDir, nil, "branch", "switch", "main"); err == nil || !strings.Contains(stderr, "primary checkout") {
+		t.Fatalf("switch from worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "exp", "--force"); err == nil || !strings.Contains(stderr, "requires --drop") {
+		t.Fatalf("switch --force without --drop should fail, err=%v stderr=%s", err, stderr)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "exp"); err == nil || !strings.Contains(stderr, "already open") {
+		t.Fatalf("switch onto open worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "exp", "--drop")
+	if _, err := os.Stat(expDir); !os.IsNotExist(err) {
+		t.Fatalf("switch --drop should remove clean worktree: %v", err)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "main")
+
+	dirtyOut := mustFurl(t, bin, dir, nil, "branch", "new", "dirty")
+	dirtyDir := strings.TrimSpace(dirtyOut)
+	writeDemoFile(t, dirtyDir, "dirty.txt", "wip\n")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop"); err == nil || !strings.Contains(stderr, "uncommitted") {
+		t.Fatalf("switch --drop on dirty worktree should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop", "--force")
+	if _, err := os.Stat(dirtyDir); !os.IsNotExist(err) {
+		t.Fatalf("switch --drop --force should remove dirty worktree: %v", err)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "main")
+
+	// Drop keeps the branch ref; delete removes it. Both refuse the current checkout.
+	dropOut := mustFurl(t, bin, dir, nil, "branch", "new", "dropme")
+	dropDir := strings.TrimSpace(dropOut)
+	if _, stderr, err := runFurl(t, bin, dropDir, nil, "branch", "drop", "dropme"); err == nil || !strings.Contains(stderr, "current") {
+		t.Fatalf("branch drop of current checkout should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "drop", "dropme")
+	if _, err := os.Stat(dropDir); !os.IsNotExist(err) {
+		t.Fatalf("branch drop should remove worktree: %v", err)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "delete", "main", "-f", "-y"); err == nil || !strings.Contains(stderr, "current") {
+		t.Fatalf("branch delete of current branch should fail, err=%v stderr=%s", err, stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "delete", "dropme", "-y")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dropme"); err == nil {
+		t.Fatalf("switch to deleted branch should fail, stderr=%s", stderr)
 	}
 }
 

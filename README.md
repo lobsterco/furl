@@ -11,7 +11,7 @@
 ## Why furl
 
 - **Direct to object storage:** Content-defined chunking (FastCDC), BLAKE3-256 digests, zstd compression, 8 MiB immutable packs, 2-level Prolly manifests, and atomic compare-and-swap refs (`If-None-Match` / `If-Match` on S3/R2, `ifGenerationMatch` on GCS).
-- **Fast on massive repos & huge blobs:** Parallel multi-core scanning, CoW reflink forks (`clonefile` / `FICLONE`), and 99%+ deduplication on multi-GB binary appends.
+- **Fast on massive repos & huge blobs:** Parallel multi-core scanning, CoW reflink worktrees (`clonefile` / `FICLONE`), and 99%+ deduplication on multi-GB binary appends.
 - **First-class sparse views:** Versioned `.furl/views/*.view` files (with auto-applied `default.view`), directory-scoped `ls` / `tree` with `[local]` / `[remote]` / `[mixed]` tags, `fetch` / `evict` hydration, and zero-download remote `rm`.
 - **Simple daily workflow:** No staging area, no `<<<<<<<` conflict markers (clean 3-way `merge` auto-commits; conflicts leave full-file base/theirs copies and resolve via `furl merge --resolve`), hierarchical `.gitignore` + `.furlignore` (where `!` in `.furlignore` can track large files Git ignores), and `restore` / `cat --out` for dropping edits or cherry-picking files.
 - **Zero-knowledge encryption & SSH commit signing:** Opt-in `age` + SSH envelope encryption (`XChaCha20-Poly1305` with AAD + keyed chunk IDs that preserve dedup) and OpenSSH `SSHSIG` commit signing via `ssh-agent`.
@@ -80,8 +80,9 @@ furl restore path/to/file                      # discard local edit (or --from <
 furl push && furl pull
 
 # Parallel branches (CoW reflinks; 1 branch = at most 1 checkout directory)
-furl branch new exp-1                          # create a CoW branch directory from HEAD
+furl branch new exp-1                          # create a CoW branch worktree from HEAD
 furl cd --new exp-2                            # create & jump into it (-n shorthand)
+furl branch create review && furl branch switch review   # root-only branch ref + switch
 furl merge main                                # clean merges auto-commit; conflicts wait for --resolve
 furl merge --resolve .                         # (only if conflicts) accept edited files, auto-commit
 
@@ -112,7 +113,7 @@ furl watch --json                              # poll watermarked push events
 ```sh
 furl hub login                                  # device-code flow (or --token / --username)
 furl clone https://hub.furl.sh/org/project && cd project   # Hub remote; data plane goes direct to blob storage
-furl branch new exp-1 --here
+furl branch create exp-1 && furl branch switch exp-1
 # edit files...
 furl commit "tune lr" && furl push
 furl hub pr create --title "Tune LR" --head exp-1 --base main
@@ -162,7 +163,7 @@ Measured on Apple Silicon (real 32k-file monorepo + opt-in perf suite against Ru
 | Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB** (**99.78% dedup**) |
 | 100k distinct files, first snapshot | **3.1 s** (32k files/s) |
 | Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** |
-| Sparse fork of 512 MiB repo | **40 ms, 0 MiB extra** (CoW reflink) |
+| Sparse worktree of 512 MiB repo | **40 ms, 0 MiB extra** (CoW reflink) |
 
 ---
 

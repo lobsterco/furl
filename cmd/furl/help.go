@@ -354,36 +354,65 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"branch": {
-		Synopsis: "furl branch [ls|new|fork|cd|switch|rm] [flags]",
-		Summary:  "List branches and active checkout directories, or manage parallel CoW branch checkouts (1 branch = at most 1 directory).",
+		Synopsis: "furl branch [ls|create|new|cd|switch|drop|delete] [flags]",
+		Summary:  "List branches and active worktrees, or manage branch refs and immutable worktrees (1 branch = at most 1 worktree; only the primary checkout can switch).",
 		Examples: []string{
-			"furl branch                      # list branches & checkout dirs",
-			"furl branch new exp-1            # create branch + CoW directory (alias: fork)",
-			"furl branch cd exp-1             # print/jump to branch directory",
-			"furl branch switch main          # switch current folder in-place",
-			"furl branch rm exp-1 -D          # remove fork folder & delete branch ref",
+			"furl branch                      # list branches & worktrees",
+			"furl branch create exp-1         # create branch ref only (no worktree)",
+			"furl branch new exp-1            # create branch + CoW worktree",
+			"furl branch cd exp-1             # print/jump to branch worktree",
+			"furl branch switch main          # switch primary checkout to main",
+			"furl branch switch exp-1 --drop  # drop exp-1's clean worktree, switch root",
+			"furl branch drop exp-1           # remove worktree, keep branch ref",
+			"furl branch delete exp-1 -y      # delete branch ref (+ non-current worktree)",
 		},
 	},
-	"branch fork": {
-		Synopsis: "furl branch new <name> [flags]  (alias: furl branch fork)",
-		Summary:  "Create a new branch from HEAD (or --from <ref>) in a Copy-on-Write directory (or switch in-place with --here).",
+	"branch create": {
+		Synopsis: "furl branch create <name> [--from <ref>]",
+		Summary:  "Create a local branch ref at HEAD (or --from <ref>) without creating a worktree. Refuses names that already exist locally, on the default remote, or in a live checkout; use `furl branch switch <name>` in the primary checkout or `furl branch new <name>` for a worktree.",
+		Examples: []string{
+			"furl branch create exp-1",
+			"furl branch create exp-1 --from main",
+			"furl branch create exp-1 && furl branch switch exp-1",
+		},
+	},
+	"branch new": {
+		Synopsis: "furl branch new <name> [flags]",
+		Summary:  "Create a branch ref and an immutable CoW worktree at .furl/work/<name> from HEAD (or --from <ref>). Refuses existing local/remote names, live checkouts, and non-empty or non-directory target paths.",
 		Examples: []string{
 			"furl branch new exp-1",
 			"furl branch new exp-1 --from main --view code",
-			"furl branch new exp-1 --here",
 		},
 	},
 	"branch switch": {
-		Synopsis: "furl branch switch <ref> [flags]",
-		Summary:  "Switch the current checkout directory in-place to another branch or detached snapshot hash (refuses if that branch is already open in another directory).",
+		Synopsis: "furl branch switch <ref> [--drop [--force]] [flags]",
+		Summary:  "Switch the primary checkout in-place to an existing branch or detached snapshot. Requires a clean primary tree and only works in the primary checkout. If the target branch is open in a worktree, refuses unless --drop removes that clean worktree (keeping the branch ref); --force requires --drop and discards uncommitted changes in that target worktree only.",
 		Examples: []string{
 			"furl branch switch main",
-			"furl branch switch 73d18f0c      # detached snapshot inspection",
+			"furl branch switch 73d18f0c          # detached snapshot inspection",
+			"furl branch switch exp-1 --drop      # drop clean exp-1 worktree, switch root",
+			"furl branch switch exp-1 --drop --force",
+		},
+	},
+	"branch drop": {
+		Synopsis: "furl branch drop <name> [--force] [-y]",
+		Summary:  "Remove a non-current worktree directory while keeping the local branch ref. Refuses the current checkout and branches open in the primary checkout; --force discards uncommitted changes in the removed worktree.",
+		Examples: []string{
+			"furl branch drop exp-1",
+			"furl branch drop exp-1 --force -y",
+		},
+	},
+	"branch delete": {
+		Synopsis: "furl branch delete <name> [--force] [-y]",
+		Summary:  "Delete a local branch ref and remove its non-current worktree if present. Refuses the current checkout and refuses while the branch is open in the primary or another worktree; --force only discards changes in the removed non-current worktree.",
+		Examples: []string{
+			"furl branch delete exp-1 -y",
+			"furl branch delete exp-1 --force -y",
 		},
 	},
 	"branch rm": {
-		Synopsis: "furl branch rm <name> [flags]",
-		Summary:  "Remove a forked branch checkout directory (add -D / --delete-branch to also delete the local branch ref).",
+		Synopsis: "furl branch rm <name> [flags]  (legacy alias for drop/delete)",
+		Summary:  "Legacy alias: without -D removes a non-current worktree (`branch drop`); with -D / --delete-branch deletes the branch ref and its non-current worktree (`branch delete`). Never removes the current checkout or a branch ref still open elsewhere.",
 		Examples: []string{
 			"furl branch rm exp-1",
 			"furl branch rm exp-1 -D --force",
@@ -393,7 +422,7 @@ var commandHelp = map[string]cmdHelpSpec{
 		Synopsis: "furl cd [branch] [--new] [flags]",
 		Summary:  "Jump to a branch checkout directory (requires `eval \"$(furl shell-init zsh|bash|fish)\"`). Without arguments, jumps to the primary repo root.",
 		Examples: []string{
-			"furl cd --new exp-1              # fork exp-1 and cd into it (-n shorthand)",
+			"furl cd --new exp-1              # create branch + worktree and cd into it (-n shorthand)",
 			"furl cd main                     # jump back to main",
 			"furl cd                          # jump to primary repo root",
 		},
@@ -842,7 +871,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"pr create": {
 		Synopsis: "furl hub pr create --title \"...\" [--body \"...\"] [--head branch] [--base main] [--remote name] [--json]",
-		Summary:  "Open a pull request on the Hub. --head defaults to the current checkout branch and --base defaults to the branch's tracked stack parent (recorded by `furl branch fork`), falling back to main.",
+		Summary:  "Open a pull request on the Hub. --head defaults to the current checkout branch and --base defaults to the branch's tracked stack parent (recorded by `furl branch new`/`create`), falling back to main.",
 		Examples: []string{
 			"furl hub pr create --title \"Add training script\"",
 			"furl hub pr create --title \"Fix loss\" --body \"Details\" --head fix/loss --base main",

@@ -8,7 +8,7 @@
 
 View files live inside the repository at `.furl/views/<name>.view` so they are versioned alongside code and data. (Exception to the `.furl/` ignore rule: **`.furl/views/**` and `.furl/diff.toml` ARE tracked in manifests**, while `.furl/state.db`, `.furl/cache/`, `.furl/local-store/`, `.furl/work/`, `.furl/repo.json`, and `.furl/checkout.json` are NEVER tracked.)
 
-> **Snapshot-tracked metadata:** view files are part of the snapshot manifest and are always synced into each checkout's own `.furl/views/` directory when cloning, forking, switching, pulling, or merging. Historical snapshots therefore evaluate the view definitions that existed at that commit, even when the active view does not explicitly include `.furl/views/**`. Legacy forked checkouts that predate per-checkout view hydration fall back to the shared repo root until their next checkout operation refreshes them.
+> **Snapshot-tracked metadata:** view files are part of the snapshot manifest and are always synced into each checkout's own `.furl/views/` directory when cloning, creating worktrees, switching, pulling, or merging. Historical snapshots therefore evaluate the view definitions that existed at that commit, even when the active view does not explicitly include `.furl/views/**`. Legacy worktrees that predate per-checkout view hydration fall back to the shared repo root until their next checkout operation refreshes them.
 
 ### Grammar
 
@@ -119,7 +119,7 @@ When running `furl status` or `furl snap` inside a checkout with parent manifest
 ## 5. Acceptance Tests
 
 1. **View composition & cycle detection:** `@include dev` inherits rules cleanly; `!` exclusion overrides an earlier include; cyclic `@include` returns `ErrViewCycle`.
-2. **Sparse snapshot carry-forward:** Create repo with `src/a.py` + `data/big.bin` (2 MiB). Fork with `--only "src/**"`. Verify `data/big.bin` is absent on disk. Edit `src/a.py`, run `furl snap`. Switch a full checkout to the new snapshot and assert **both** the edited `src/a.py` AND the original `data/big.bin` are intact.
+2. **Sparse snapshot carry-forward:** Create repo with `src/a.py` + `data/big.bin` (2 MiB). Create a worktree with `--only "src/**"`. Verify `data/big.bin` is absent on disk. Edit `src/a.py`, commit. Switch a full checkout to the new snapshot and assert **both** the edited `src/a.py` AND the original `data/big.bin` are intact.
 3. **Deleted materialized file IS deleted:** In the same sparse checkout, delete `src/a.py`, run `furl snap`; assert `src/a.py` is removed from the new manifest while `data/big.bin` remains intact.
 4. **Collision guard:** In the same sparse checkout, create a local file at `data/big.bin` with different content. Assert `furl snap` fails with a collision error; assert `furl snap --overwrite-unmaterialized` succeeds and updates `data/big.bin`.
 5. **Unfurl + shed round-trip:** `furl unfurl data/big.bin` materializes exact bytes; modifying `data/big.bin` causes `furl shed data/big.bin` to refuse; reverting/snapping allows `furl shed data/big.bin` to remove the local file while preserving it in the next snapshot.

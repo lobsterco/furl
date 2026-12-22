@@ -335,7 +335,7 @@ func (r *Repo) viewDefsFromManifest(ctx context.Context, m *manifest.Manifest) (
 }
 
 // viewRoot returns the checkout directory whose .furl/views definitions should
-// be used. Each checkout keeps its own historical view files; legacy forks
+// be used. Each checkout keeps its own historical view files; legacy worktrees
 // without a hydrated .furl/views directory fall back to the shared repo root.
 func (r *Repo) viewRoot() string {
 	if r.Dir != "" {

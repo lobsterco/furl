@@ -106,7 +106,7 @@ func TestSparseSnapshotCarryForward(t *testing.T) {
 	writeFile(t, dir, "data/big.bin", big)
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "sparse", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSparseDeletedMaterializedIsDeleted(t *testing.T) {
 	writeFile(t, dir, "data/big.bin", bytes.Repeat([]byte("x"), 4096))
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "sparse", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestSparseCollisionGuard(t *testing.T) {
 	writeFile(t, dir, "data/big.bin", []byte("original"))
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "sparse", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestUnfurlAndShed(t *testing.T) {
 	writeFile(t, dir, "data/x.bin", []byte("payload"))
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "sparse", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestForkReflinkIsolation(t *testing.T) {
 	writeFile(t, dir, "data.bin", payload)
 	mustSnap(t, r, "base")
 
-	forkDir, err := r.Fork(ctx, "exp", "", "", false, view.FullSpec())
+	forkDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestStatusThenSnapStagesChunks(t *testing.T) {
 	}
 	mustSnap(t, r, "after status")
 
-	forkDir, err := r.Fork(ctx, "full", "", "", false, view.FullSpec())
+	forkDir, err := r.NewWorktree(ctx, "full", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestFetchRefusesExistingLocalFileUnlessForced(t *testing.T) {
 	writeFile(t, dir, "src/a.txt", []byte("a\n"))
 	writeFile(t, dir, "weights/model.bin", []byte("remote-bytes"))
 	mustSnap(t, r, "base")
-	forkDir, err := r.Fork(ctx, "sparse-fetch", "", "", false, view.ViewSpec{Include: []string{"src/**"}})
+	forkDir, err := r.NewWorktree(ctx, "sparse-fetch", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
 	}

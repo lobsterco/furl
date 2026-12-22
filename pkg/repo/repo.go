@@ -29,7 +29,7 @@ import (
 // Repo is an opened working checkout plus its shared object stores.
 type Repo struct {
 	RepoRoot string // directory holding .furl
-	Dir      string // working directory (primary root or a fork)
+	Dir      string // working directory (primary root or a worktree)
 	Cfg      *workspace.RepoConfig
 	Info     workspace.CheckoutInfo
 
@@ -312,7 +312,7 @@ func Open(startDir string) (*Repo, error) {
 	return r, nil
 }
 
-// syncWorkCheckouts re-discovers the primary checkout and any sibling forks
+// syncWorkCheckouts re-discovers the primary checkout and any sibling worktrees
 // under .furl/work/ so wiping state.db rebuilds the full checkout registry.
 func (r *Repo) syncWorkCheckouts() {
 	candidates := []string{r.RepoRoot}
@@ -405,7 +405,7 @@ func (r *Repo) register() error {
 func (r *Repo) checkoutID() string { return r.Info.CheckoutID }
 
 // Matcher compiles the checkout's sparse scope against its own view definitions
-// (falling back to the shared repo root only for legacy forks without views).
+// (falling back to the shared repo root only for legacy worktrees without views).
 func (r *Repo) Matcher() (*view.Matcher, error) {
 	return matcherFor(r.viewRoot(), r.Info.View)
 }

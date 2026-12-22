@@ -389,7 +389,7 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 	if err != nil || string(gotRestored) != "from_sparse = True\n" {
 		t.Fatalf("fullClient restored src/sparse_only.py = %q err=%v", gotRestored, err)
 	}
-	if _, err := fullClient.Fork(ctx, "exp-matrix", "", "", false, view.FullSpec()); err != nil {
+	if _, err := fullClient.NewWorktree(ctx, "exp-matrix", "", view.FullSpec()); err != nil {
 		t.Fatalf("fullClient Fork: %v", err)
 	}
 

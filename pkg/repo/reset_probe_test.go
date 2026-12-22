@@ -50,7 +50,7 @@ func TestResetHardSoftForceAndProtectedMainFlow(t *testing.T) {
 	s2 := mustSnap(t, r, "accidental commit on main")
 
 	// Save the commit on branch `first`.
-	firstDir, err := r.Fork(ctx, "first", "", "", false, view.FullSpec())
+	firstDir, err := r.NewWorktree(ctx, "first", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
