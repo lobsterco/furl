@@ -680,10 +680,16 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 					return err
 				}
 				e, abs := target.entry, target.abs
-				if fi, statErr := os.Lstat(abs); statErr == nil && fi.IsDir() {
-					if err := os.RemoveAll(abs); err != nil {
-						return err
+				fresh := false
+				if fi, statErr := os.Lstat(abs); statErr == nil {
+					if fi.IsDir() {
+						if err := os.RemoveAll(abs); err != nil {
+							return err
+						}
+						fresh = true
 					}
+				} else if errors.Is(statErr, os.ErrNotExist) {
+					fresh = true
 				}
 				if e.IsSymlink() {
 					_ = os.Remove(abs)
@@ -695,7 +701,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 						return nil
 					}
 				}
-				if err := r.writeBlobWithMem(gctx, abs, e, prefetched); err != nil {
+				if err := r.writeBlobWithMemFresh(gctx, abs, e, prefetched, fresh); err != nil {
 					return err
 				}
 				recordStat(e, abs)
@@ -946,6 +952,54 @@ func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) erro
 		return err
 	}
 	return r.writeBlobWithMem(ctx, abs, e, nil)
+}
+
+// writeBlobWithMemFresh writes a brand-new regular file directly to its final
+// path when fresh is true (clone/fresh checkout), avoiding temp-file creation
+// and rename syscalls per file. Existing targets still take the atomic
+// temp+rename path. On any error the partially written file is removed.
+func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte, fresh bool) error {
+	if !fresh {
+		return r.writeBlobWithMem(ctx, abs, e, mem)
+	}
+	mode := os.FileMode(0o644)
+	if e.Mode&0o111 != 0 {
+		mode = 0o755
+	}
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return r.writeBlobWithMem(ctx, abs, e, mem)
+		}
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(abs)
+		}
+	}()
+	for _, hash := range e.Chunks {
+		data, exists := mem[hash]
+		if !exists {
+			data, err = r.fetchChunk(ctx, hash)
+			if err != nil {
+				return fmt.Errorf("repo: materialize %s: %w", e.Path, err)
+			}
+		}
+		if _, err := f.Write(data); err != nil {
+			return err
+		}
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // writeBlobWithMem writes a file whose parent directory and target path have
