@@ -55,13 +55,15 @@ type cmdHelpSpec struct {
 
 var commandHelp = map[string]cmdHelpSpec{
 	"init": {
-		Synopsis: "furl init [remote] [dir] [flags]",
-		Summary:  "Initialize a furl repository in place (or in dir), optionally bound to an object-storage remote (r2://, s3://, gs://, or file://).",
+		Synopsis: "furl init [remote-uri] [dir] [flags]",
+		Summary:  "Initialize a furl repository in place or in dir, optionally bound to a remote URI (r2://, s3://, gs://, file://, or https:// Hub). A bare path is always treated as a directory; local-folder remotes require file://. Remote init verifies conditional writes on custom endpoints (known providers skip the probe) and rolls back cleanly on failure.",
 		Examples: []string{
-			"furl init                                      # local-only repository",
+			"furl init                                      # local-only repository in current dir",
+			"furl init ./project                            # local-only repository in ./project",
 			"furl init r2://my-bucket/proj --encrypt        # Cloudflare R2 with age/SSH encryption",
 			"furl init gs://my-bucket/proj --sign           # GCS with required SSH commit signing",
 			"furl init s3://my-bucket/proj --no-gitignore   # ignore .gitignore rules",
+			"furl init file:///tmp/furl-remote ./project    # local folder remote in ./project",
 		},
 	},
 	"clone": {

@@ -59,7 +59,8 @@ type InitOptions struct {
 // ErrNothingToDo signals a no-op command such as snapshotting a clean tree.
 var ErrNothingToDo = errors.New("repo: nothing to do")
 
-// Init creates an unencrypted repository at dir, optionally bound to a remote.
+// Init creates an unencrypted repository at dir, optionally bound to a remote
+// URI with an explicit scheme (use file:// for local folders).
 func Init(dir, remoteURI, endpoint string, pathStyle bool) (*Repo, error) {
 	return InitWithOptions(dir, InitOptions{
 		RemoteURI: remoteURI,
@@ -135,8 +136,12 @@ func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cle
 }
 
 // InitWithOptions creates a repository at dir, optionally encrypted with age
-// envelope encryption. Atomic: removes .furl on any error.
+// envelope encryption. RemoteURI must include a URI scheme (use file:// for
+// local folders). Atomic: removes .furl on any error.
 func InitWithOptions(dir string, opts InitOptions) (r *Repo, err error) {
+	if remote := strings.TrimSpace(opts.RemoteURI); remote != "" && !strings.Contains(remote, "://") {
+		return nil, fmt.Errorf("repo: init remote must be a URI with a scheme (use file:// for local folders; got %q)", opts.RemoteURI)
+	}
 	r, rollback, err := initSkeleton(dir, opts.RemoteURI, opts.Endpoint, opts.PathStyle)
 	if err != nil {
 		return nil, err
@@ -149,6 +154,9 @@ func InitWithOptions(dir string, opts InitOptions) (r *Repo, err error) {
 	}()
 
 	ctx := ctxTODO()
+	if err = r.probeRemoteConditionalWrites(ctx); err != nil {
+		return nil, err
+	}
 	if opts.NoGitignore {
 		f := false
 		r.Cfg.RespectGitignore = &f
@@ -200,6 +208,31 @@ func InitWithOptions(dir string, opts InitOptions) (r *Repo, err error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// probeRemoteConditionalWrites fails init when a custom object-store endpoint
+// does not reliably honor If-None-Match/If-Match. Providers with guaranteed
+// semantics skip the probe.
+func (r *Repo) probeRemoteConditionalWrites(ctx context.Context) error {
+	if r.Remote == nil {
+		return nil
+	}
+	if skipper, ok := r.Remote.(store.ConditionalProbeSkipper); ok && skipper.SkipConditionalWriteProbe() {
+		return nil
+	}
+	prober, ok := r.Remote.(store.ConditionalProber)
+	if !ok {
+		return nil
+	}
+	if err := prober.ProbeConditionalWrites(ctx); err != nil {
+		// Preserve actionable provider/credential errors without claiming the
+		// endpoint failed the conditional-write checks.
+		if errors.Is(err, store.ErrNoBucket) || errors.Is(err, store.ErrPermissionDenied) || errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		return fmt.Errorf("repo: remote conditional-write probe failed: %w (endpoint must honor If-None-Match/If-Match; run `furl remote probe` for details)", err)
+	}
+	return nil
 }
 
 func ctxTODO() context.Context { return context.Background() }
