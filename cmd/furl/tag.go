@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -88,7 +87,7 @@ func cmdTagList(args []string) error {
 	}
 	defer r.Close()
 
-	ctx := context.Background()
+	ctx := commandContext()
 	var tags []repo.TagInfo
 	scope := "local"
 	if !remoteSet {
@@ -148,7 +147,7 @@ func cmdTagCreate(args []string) error {
 	}
 	defer r.Close()
 
-	snap, err := r.CreateTag(context.Background(), name, target, force)
+	snap, err := r.CreateTag(commandContext(), name, target, force)
 	if err != nil {
 		return err
 	}
@@ -174,7 +173,7 @@ func cmdTagRM(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.DeleteTag(context.Background(), pos[0]); err != nil {
+	if err := r.DeleteTag(commandContext(), pos[0]); err != nil {
 		return err
 	}
 	fmt.Printf("deleted tag %s\n", pos[0])

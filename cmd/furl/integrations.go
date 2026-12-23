@@ -8,9 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -90,10 +88,9 @@ func runHubLinearSetup(args []string, in io.Reader, out, errOut io.Writer) error
 	// If neither an API key nor a workspace slug was supplied and stdin is an
 	// interactive terminal, offer a 1-keypress browser jump to Linear's API keys
 	// page and read the pasted key with local echo disabled.
-	reqCtx := context.Background()
+	reqCtx := commandContext()
 	if apiKey == "" && workspace == "" && !*clearKey && in == os.Stdin && isTerminal(os.Stdin) {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
+		ctx := commandContext()
 		key, perr := promptLinearAPIKey(ctx, in, errOut, *noBrowser, openBrowserForBase, func(rctx context.Context) (string, error) {
 			return readTerminalPasswordContext(rctx, os.Stdin)
 		})
@@ -275,7 +272,7 @@ func runHubLinearStatus(args []string, out io.Writer) error {
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/linear", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	raw, err := client.do(http.MethodGet, endpoint, nil)
@@ -342,7 +339,7 @@ func runHubLinearDelete(args []string, out io.Writer) error {
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/linear", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	if _, err := client.do(http.MethodDelete, endpoint, nil); err != nil {
@@ -437,8 +434,7 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 		}
 	}
 	if destURL == "" && kind == "slack" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
+		ctx := commandContext()
 		noBrowser := noBrowserFlag != nil && *noBrowserFlag
 		return runHubSlackOAuthSetup(
 			ctx, target,
@@ -468,7 +464,7 @@ func runHubNotifySetup(kind, cmdName string, args []string, out io.Writer) error
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	integrationsPath := fmt.Sprintf("/api/v1/repos/%s/%s/integrations", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	raw, err := client.do(http.MethodPost, integrationsPath, createBody)
@@ -731,7 +727,7 @@ func runHubIntegrationList(kindFilter, cmdName string, args []string, out io.Wri
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	integrationsPath := fmt.Sprintf("/api/v1/repos/%s/%s/integrations", url.PathEscape(target.Owner), url.PathEscape(target.Repo))
 	raw, err := client.do(http.MethodGet, integrationsPath, nil)
@@ -806,7 +802,7 @@ func runHubIntegrationTest(cmdName string, args []string, out io.Writer) error {
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	id := strings.TrimSpace(pos[0])
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/%s/test", url.PathEscape(target.Owner), url.PathEscape(target.Repo), url.PathEscape(id))
@@ -862,7 +858,7 @@ func runHubIntegrationDelete(cmdName string, args []string, out io.Writer) error
 		baseURL: target.BaseURL,
 		token:   target.Token,
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}
 	id := strings.TrimSpace(pos[0])
 	endpoint := fmt.Sprintf("/api/v1/repos/%s/%s/integrations/%s", url.PathEscape(target.Owner), url.PathEscape(target.Repo), url.PathEscape(id))

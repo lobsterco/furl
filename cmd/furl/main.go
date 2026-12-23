@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,8 +38,80 @@ type hintedError struct {
 func (e *hintedError) Error() string { return e.err.Error() }
 func (e *hintedError) Unwrap() error { return e.err }
 
+var (
+	cliCtxMu sync.RWMutex
+	cliCtx   = context.Background()
+)
+
+// commandContext returns the root context for the active CLI invocation. In
+// the real binary it is cancelled on SIGINT/SIGTERM; tests using run() get a
+// plain background context.
+func commandContext() context.Context {
+	cliCtxMu.RLock()
+	defer cliCtxMu.RUnlock()
+	return cliCtx
+}
+
+func setCommandContext(ctx context.Context) func() {
+	cliCtxMu.Lock()
+	prev := cliCtx
+	cliCtx = ctx
+	cliCtxMu.Unlock()
+	return func() {
+		cliCtxMu.Lock()
+		cliCtx = prev
+		cliCtxMu.Unlock()
+	}
+}
+
+func signalExitCode(sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok {
+		return 128 + int(s)
+	}
+	return 130
+}
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var (
+		sigMu  sync.Mutex
+		gotSig os.Signal
+	)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			sigMu.Lock()
+			gotSig = sig
+			sigMu.Unlock()
+			cancel()
+			ep := stderrPalette()
+			fmt.Fprintf(os.Stderr, "\n%s %s\n", ep.boldYellow("furl:"), "interrupted — press Ctrl-C again to force quit")
+			select {
+			case sig2 := <-sigCh:
+				os.Exit(signalExitCode(sig2))
+			case <-done:
+			}
+		case <-done:
+		}
+	}()
+
+	err := runWithContext(ctx, os.Args[1:])
+	close(done)
+
+	sigMu.Lock()
+	sig := gotSig
+	sigMu.Unlock()
+	if sig != nil && err != nil && ctx.Err() != nil {
+		os.Exit(signalExitCode(sig))
+	}
+	if err != nil {
 		if isErrHelp(err) {
 			return
 		}
@@ -53,6 +126,16 @@ func main() {
 }
 
 func run(args []string) error {
+	return runWithContext(context.Background(), args)
+}
+
+func runWithContext(ctx context.Context, args []string) error {
+	restore := setCommandContext(ctx)
+	defer restore()
+	return dispatch(args)
+}
+
+func dispatch(args []string) error {
 	if len(args) == 0 {
 		usage()
 		return nil
@@ -206,7 +289,7 @@ Current branch:
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
   reset <ref> [--soft] [-f] [-y]     move the current branch ref to <ref> (e.g. remote/main)
-  tag [ls|create|rm]                 list, create, or delete tags (refs/tags/*, synced on push/pull/clone)
+  tag [ls|create|rm]                 list, create, or delete tags (packed ref map, synced on push/pull/clone)
 
 Identity, Security & Maintenance:
   identity [ls|set|unset]            view or update author name, email, and SSH signing key
@@ -428,7 +511,7 @@ func cmdInit(args []string) error {
 	}
 	defer func() { _ = os.Chdir(prev) }()
 
-	r, err := repo.InitWithOptions(".", repo.InitOptions{
+	r, err := repo.InitWithOptionsContext(commandContext(), ".", repo.InitOptions{
 		RemoteURI:   remote,
 		Endpoint:    *endpoint,
 		PathStyle:   *pathStyle,
@@ -495,7 +578,7 @@ func cmdClone(args []string) error {
 			return err
 		}
 	}
-	ctx, doneProgress := withTTYProgress(context.Background())
+	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
 	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
 	doneProgress()
@@ -565,7 +648,7 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := r.StatusPaths(context.Background(), paths)
+	res, err := r.StatusPaths(commandContext(), paths)
 	if err != nil {
 		return err
 	}
@@ -698,7 +781,7 @@ func cmdCommit(args []string) error {
 		signOpt = &f
 	}
 
-	hash, err := r.CommitWithOptions(context.Background(), repo.CommitOptions{
+	hash, err := r.CommitWithOptions(commandContext(), repo.CommitOptions{
 		Message:                 msg,
 		Meta:                    metaMap,
 		OverwriteUnmaterialized: *overwrite,
@@ -753,7 +836,7 @@ func cmdLog(args []string) error {
 		return err
 	}
 	defer r.Close()
-	ctx := context.Background()
+	ctx := commandContext()
 
 	var ref, pathFilter string
 	pathResolved := false
@@ -862,7 +945,7 @@ func cmdLog(args []string) error {
 }
 
 func repoPathExistsInHead(r *repo.Repo, p string) bool {
-	entries, err := r.Tree(context.Background(), "HEAD", p)
+	entries, err := r.Tree(commandContext(), "HEAD", p)
 	if err != nil {
 		return false
 	}
@@ -925,7 +1008,7 @@ func cmdBranchList(args []string) error {
 	}
 	defer r.Close()
 
-	branches, err := r.Branches(context.Background())
+	branches, err := r.Branches(commandContext())
 	if err != nil {
 		return err
 	}
@@ -964,7 +1047,7 @@ func cmdBranchCreate(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.CreateBranch(context.Background(), pos[0], *from); err != nil {
+	if err := r.CreateBranch(commandContext(), pos[0], *from); err != nil {
 		return err
 	}
 	fmt.Printf("created branch %s\n", pos[0])
@@ -993,7 +1076,7 @@ func cmdBranchNew(args []string) error {
 	}
 	defer r.Close()
 
-	path, err := r.NewWorktree(context.Background(), name, *from, specFromFlags(views, only, *full))
+	path, err := r.NewWorktree(commandContext(), name, *from, specFromFlags(views, only, *full))
 	if err != nil {
 		return err
 	}
@@ -1024,7 +1107,7 @@ func cmdBranchSwitch(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.SwitchWithOptions(context.Background(), pos[0], specFromFlags(views, only, *full), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
+	if err := r.SwitchWithOptions(commandContext(), pos[0], specFromFlags(views, only, *full), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
 		return err
 	}
 	if r.Info.Branch == "" {
@@ -1057,7 +1140,7 @@ func cmdBranchDrop(args []string) error {
 			return err
 		}
 	}
-	removed, err := r.DropWorktree(context.Background(), pos[0], force)
+	removed, err := r.DropWorktree(commandContext(), pos[0], force)
 	if err != nil {
 		return err
 	}
@@ -1089,7 +1172,7 @@ func cmdBranchDelete(args []string) error {
 	if err := confirmAction(yes, action); err != nil {
 		return err
 	}
-	removed, err := r.DeleteBranch(context.Background(), pos[0], force)
+	removed, err := r.DeleteBranch(commandContext(), pos[0], force)
 	if err != nil {
 		return err
 	}
@@ -1130,7 +1213,7 @@ func cmdBranchRM(args []string) error {
 			return err
 		}
 	}
-	removed, err := r.Drop(context.Background(), pos[0], deleteBranch, force)
+	removed, err := r.Drop(commandContext(), pos[0], deleteBranch, force)
 	if err != nil {
 		return err
 	}
@@ -1166,9 +1249,9 @@ func cmdCD(args []string) error {
 		if branch == "" {
 			return fmt.Errorf("cd --new needs a new branch name")
 		}
-		dir, err = r.NewWorktree(context.Background(), branch, "", spec)
+		dir, err = r.NewWorktree(commandContext(), branch, "", spec)
 	} else {
-		dir, err = r.EnsureCheckout(context.Background(), branch, spec)
+		dir, err = r.EnsureCheckout(commandContext(), branch, spec)
 	}
 	if err != nil {
 		return err
@@ -1317,7 +1400,7 @@ func cmdMerge(args []string) error {
 	}
 	defer r.Close()
 
-	ctx := context.Background()
+	ctx := commandContext()
 	targetRepo := r
 	if *toBranch != "" {
 		dir, err := r.EnsureCheckout(ctx, *toBranch, view.ViewSpec{})
@@ -1514,7 +1597,7 @@ func cmdPush(args []string) error {
 		return err
 	}
 	defer r.Close()
-	ctx, doneProgress := withTTYProgress(context.Background())
+	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
 	if err := r.PushTo(ctx, remoteName); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "direct pushes are disabled") {
@@ -1573,7 +1656,7 @@ func cmdPull(args []string) error {
 		return err
 	}
 	defer r.Close()
-	ctx, doneProgress := withTTYProgress(context.Background())
+	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
 	msg, err := r.PullFrom(ctx, remoteName)
 	if err != nil {
@@ -1675,7 +1758,7 @@ func cmdRemoteAdd(args []string) error {
 	}
 	defer r.Close()
 	rc := workspace.RemoteConfig{URI: pos[1], Endpoint: *endpoint, PathStyle: *pathStyle}
-	if err := r.AddRemote(context.Background(), pos[0], rc, setDefault); err != nil {
+	if err := r.AddRemote(commandContext(), pos[0], rc, setDefault); err != nil {
 		return err
 	}
 	fmt.Printf("added remote %s (%s)\n", pos[0], pos[1])
@@ -1724,7 +1807,7 @@ func cmdRemoteSet(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.UpdateRemote(context.Background(), pos[0], upd); err != nil {
+	if err := r.UpdateRemote(commandContext(), pos[0], upd); err != nil {
 		return err
 	}
 	rc, _, _ := r.Cfg.LookupRemote(pos[0])
@@ -1798,7 +1881,7 @@ func cmdRemoteDefault(args []string) error {
 		return err
 	}
 	defer r.Close()
-	if err := r.SetDefaultRemote(context.Background(), pos[0]); err != nil {
+	if err := r.SetDefaultRemote(commandContext(), pos[0]); err != nil {
 		return err
 	}
 	fmt.Printf("default remote is now %s\n", pos[0])
@@ -1858,7 +1941,7 @@ func cmdRemoteProbe(args []string) error {
 		targetLabel = fmt.Sprintf("%s (%s)", resolvedName, rc.URI)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(commandContext(), 60*time.Second)
 	defer cancel()
 
 	rep, err := repo.ProbeRemote(ctx, rc)
@@ -1952,7 +2035,7 @@ func cmdLS(args []string) error {
 		}
 	}
 	if recursive {
-		files, err := r.ListFiles(context.Background(), *ref, prefix)
+		files, err := r.ListFiles(commandContext(), *ref, prefix)
 		if err != nil {
 			return err
 		}
@@ -1968,7 +2051,7 @@ func cmdLS(args []string) error {
 		}
 		return nil
 	}
-	entries, err := r.ListDir(context.Background(), *ref, prefix)
+	entries, err := r.ListDir(commandContext(), *ref, prefix)
 	if err != nil {
 		return err
 	}
@@ -2011,7 +2094,7 @@ func cmdTree(args []string) error {
 	if err != nil {
 		return err
 	}
-	files, err := r.ListFiles(context.Background(), *ref, prefix)
+	files, err := r.ListFiles(commandContext(), *ref, prefix)
 	if err != nil {
 		return err
 	}
@@ -2041,7 +2124,7 @@ func cmdFetch(args []string) error {
 	}
 	defer r.Close()
 
-	ctx, doneProgress := withTTYProgress(context.Background())
+	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
 	total := 0
 	switch {
@@ -2103,7 +2186,7 @@ func cmdEvict(args []string) error {
 		if rp == "" {
 			rp = "**"
 		}
-		n, eerr := r.Evict(context.Background(), rp, force)
+		n, eerr := r.Evict(commandContext(), rp, force)
 		if eerr != nil {
 			return eerr
 		}
@@ -2138,7 +2221,7 @@ func cmdRM(args []string) error {
 		if rp == "" {
 			return fmt.Errorf("rm refuses to delete the entire repository root; pass an explicit path")
 		}
-		n, rerr := r.Remove(context.Background(), rp, force)
+		n, rerr := r.Remove(commandContext(), rp, force)
 		if rerr != nil {
 			return rerr
 		}
@@ -2172,7 +2255,7 @@ func cmdRestore(args []string) error {
 		}
 		resolved = append(resolved, rp)
 	}
-	n, err := r.Restore(context.Background(), *from, resolved)
+	n, err := r.Restore(commandContext(), *from, resolved)
 	if err != nil {
 		return err
 	}
@@ -2206,7 +2289,7 @@ func cmdReset(args []string) error {
 	}
 	defer r.Close()
 
-	ctx := context.Background()
+	ctx := commandContext()
 	preview, err := r.ResolveResetTarget(ctx, pos[0], *soft, force)
 	if err != nil {
 		return err
@@ -2293,7 +2376,7 @@ func cmdCheck(args []string) error {
 	}
 	defer r.Close()
 
-	rep, err := r.Check(context.Background(), repo.CheckOptions{
+	rep, err := r.Check(commandContext(), repo.CheckOptions{
 		Remote:     *remote || remoteName != "",
 		RemoteName: remoteName,
 		Deep:       *deep,
@@ -2367,7 +2450,7 @@ func cmdClean(args []string) error {
 	if !opts.DryRun && !yes {
 		previewOpts := opts
 		previewOpts.DryRun = true
-		preview, err := r.Clean(context.Background(), previewOpts)
+		preview, err := r.Clean(commandContext(), previewOpts)
 		if err != nil {
 			return err
 		}
@@ -2391,7 +2474,7 @@ func cmdClean(args []string) error {
 		}
 	}
 
-	rep, err := r.Clean(context.Background(), opts)
+	rep, err := r.Clean(commandContext(), opts)
 	if err != nil {
 		return err
 	}
@@ -2449,7 +2532,7 @@ func cmdDiff(args []string) error {
 	}
 	defer r.Close()
 
-	ctx := context.Background()
+	ctx := commandContext()
 	isKnownPath := func(arg string, extraRef string) bool {
 		if arg == "." || arg == "./" || strings.ContainsAny(arg, "*?[") {
 			return true
@@ -2522,7 +2605,7 @@ func cmdDiff(args []string) error {
 		defer func() { _ = os.RemoveAll(scratch) }()
 	}
 
-	report, err := r.Diff(context.Background(), repo.DiffOptions{
+	report, err := r.Diff(commandContext(), repo.DiffOptions{
 		From:           from,
 		To:             to,
 		Paths:          diffPaths,
@@ -2597,7 +2680,7 @@ func cmdVerify(args []string) error {
 	}
 	defer r.Close()
 
-	rep, err := r.Verify(context.Background(), ref)
+	rep, err := r.Verify(commandContext(), ref)
 	if err != nil {
 		return err
 	}
@@ -2670,7 +2753,7 @@ func cmdKeyList(args []string) error {
 		return err
 	}
 	defer r.Close()
-	keys, err := r.KeyList(context.Background())
+	keys, err := r.KeyList(commandContext())
 	if err != nil {
 		return err
 	}
@@ -2709,7 +2792,7 @@ func cmdKeyAdd(args []string) error {
 		return err
 	}
 	defer r.Close()
-	kf, err := r.KeyAdd(context.Background(), pos[0], label)
+	kf, err := r.KeyAdd(commandContext(), pos[0], label)
 	if err != nil {
 		return err
 	}
@@ -2734,14 +2817,14 @@ func cmdKeyRM(args []string) error {
 		return err
 	}
 	defer r.Close()
-	target, err := r.ResolveKeyRemoval(context.Background(), pos[0], force)
+	target, err := r.ResolveKeyRemoval(commandContext(), pos[0], force)
 	if err != nil {
 		return err
 	}
 	if err := confirmAction(yes, fmt.Sprintf("Revoke recipient key %s (%s)?", target.ID, target.Recipient)); err != nil {
 		return err
 	}
-	removed, err := r.KeyRemove(context.Background(), target.ID, force)
+	removed, err := r.KeyRemove(commandContext(), target.ID, force)
 	if err != nil {
 		return err
 	}
@@ -2779,8 +2862,7 @@ func cmdWatch(args []string) error {
 	}
 	defer r.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx := commandContext()
 
 	opts := repo.WatchOptions{
 		RemoteName: remoteName,
@@ -2864,7 +2946,7 @@ func cmdWatch(args []string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		case <-ticker.C:
 			opts.Since = ""
 			events, _, err := r.PollEvents(ctx, opts)

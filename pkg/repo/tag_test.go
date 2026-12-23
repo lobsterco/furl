@@ -3,9 +3,13 @@ package repo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/view"
 )
 
@@ -257,4 +261,77 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		cm["v2"].Snapshot != snapB || cm["from-alice"].Snapshot != snapB || cm["new-remote"].Snapshot != snapB {
 		t.Fatalf("charlie clone tags = %+v", ctags)
 	}
+}
+
+func TestTagPackPushCloneSingleObject(t *testing.T) {
+	ctx := context.Background()
+	remotePath := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remotePath
+	aliceDir := t.TempDir()
+	alice, err := Init(aliceDir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+
+	writeFile(t, aliceDir, "a.txt", []byte("a\n"))
+	snap := mustSnap(t, alice, "a")
+	const count = 250
+	refs := make(map[string]manifest.Ref, count)
+	now := time.Now().UTC()
+	for i := 0; i < count; i++ {
+		refs[fmt.Sprintf("v%03d", i)] = manifest.Ref{
+			Snapshot:  snap,
+			Manifest:  mustSnapshotManifest(t, alice, snap),
+			UpdatedAt: now,
+			UpdatedBy: "tester",
+		}
+	}
+	if err := manifest.PutTags(ctx, alice.Local, refs, false); err != nil {
+		t.Fatalf("PutTags: %v", err)
+	}
+	if err := alice.Push(ctx); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	raw, err := store.NewLocalFS(remotePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteTags, err := manifest.ListTags(ctx, raw)
+	if err != nil || len(remoteTags) != count {
+		t.Fatalf("remote tags = %d err=%v, want %d", len(remoteTags), err, count)
+	}
+	if infos, err := raw.List(ctx, "refs/tags/"); err != nil || len(infos) != 0 {
+		t.Fatalf("remote wrote loose tag refs: %+v err=%v", infos, err)
+	}
+	if _, _, err := raw.Get(ctx, manifest.TagPackKey); err != nil {
+		t.Fatalf("remote missing %s: %v", manifest.TagPackKey, err)
+	}
+
+	bobDir := t.TempDir()
+	bob, err := Clone(ctx, remoteURI, bobDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.Close()
+	bobTags, err := bob.Tags(ctx)
+	if err != nil || len(bobTags) != count {
+		t.Fatalf("clone tags = %d err=%v, want %d", len(bobTags), err, count)
+	}
+	if infos, err := bob.Local.List(ctx, "refs/tags/"); err != nil || len(infos) != 0 {
+		t.Fatalf("clone wrote loose tag refs: %+v err=%v", infos, err)
+	}
+	if _, _, err := bob.Local.Get(ctx, manifest.TagPackKey); err != nil {
+		t.Fatalf("clone missing local %s: %v", manifest.TagPackKey, err)
+	}
+}
+
+func mustSnapshotManifest(t *testing.T, r *Repo, snap string) string {
+	t.Helper()
+	obj, err := manifest.ReadSnapshotSealed(context.Background(), r.Content, snap, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obj.Manifest
 }

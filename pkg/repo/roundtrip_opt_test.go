@@ -375,27 +375,44 @@ func TestPullUpToDateSkipsIndexList(t *testing.T) {
 
 type tagWriteSpy struct {
 	store.Store
-	mu       sync.Mutex
-	tagPuts  map[string]int
-	tagLists []string
+	mu          sync.Mutex
+	packWrites  map[string]int
+	looseWrites map[string]int
+	tagLists    int
+}
+
+func (s *tagWriteSpy) recordWrite(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == manifest.TagPackKey {
+		if s.packWrites == nil {
+			s.packWrites = map[string]int{}
+		}
+		s.packWrites[key]++
+		return
+	}
+	if strings.HasPrefix(key, "refs/tags/") {
+		if s.looseWrites == nil {
+			s.looseWrites = map[string]int{}
+		}
+		s.looseWrites[key]++
+	}
 }
 
 func (s *tagWriteSpy) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
-	if strings.HasPrefix(key, "refs/tags/") {
-		s.mu.Lock()
-		if s.tagPuts == nil {
-			s.tagPuts = map[string]int{}
-		}
-		s.tagPuts[key]++
-		s.mu.Unlock()
-	}
+	s.recordWrite(key)
 	return s.Store.PutIfAbsent(ctx, key, r)
+}
+
+func (s *tagWriteSpy) CompareAndSwap(ctx context.Context, key, expectedETag string, r io.Reader) (string, error) {
+	s.recordWrite(key)
+	return s.Store.CompareAndSwap(ctx, key, expectedETag, r)
 }
 
 func (s *tagWriteSpy) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
 	if prefix == "refs/tags/" {
 		s.mu.Lock()
-		s.tagLists = append(s.tagLists, prefix)
+		s.tagLists++
 		s.mu.Unlock()
 	}
 	return s.Store.List(ctx, prefix)
@@ -418,11 +435,11 @@ func TestSyncMissingTagsSkipsExistingWithoutConditionalPuts(t *testing.T) {
 	if err := syncMissingTags(ctx, srcBase, spy); err != nil {
 		t.Fatalf("syncMissingTags all-existing: %v", err)
 	}
-	if len(spy.tagPuts) != 0 {
-		t.Fatalf("existing tags triggered tag PUTs: %v", spy.tagPuts)
+	if len(spy.packWrites) != 0 || len(spy.looseWrites) != 0 {
+		t.Fatalf("existing tags triggered writes: pack=%v loose=%v", spy.packWrites, spy.looseWrites)
 	}
-	if len(spy.tagLists) != 1 {
-		t.Fatalf("expected 1 List(refs/tags/) check, got %d", len(spy.tagLists))
+	if spy.tagLists != 0 {
+		t.Fatalf("packed tag sync listed legacy refs/tags/ %d times, want 0", spy.tagLists)
 	}
 	if _, err := manifest.WriteTag(ctx, srcBase, "v3", ref, ""); err != nil {
 		t.Fatal(err)
@@ -430,8 +447,21 @@ func TestSyncMissingTagsSkipsExistingWithoutConditionalPuts(t *testing.T) {
 	if err := syncMissingTags(ctx, srcBase, spy); err != nil {
 		t.Fatalf("syncMissingTags missing v3: %v", err)
 	}
-	if spy.tagPuts["refs/tags/v3"] != 1 || len(spy.tagPuts) != 1 {
-		t.Fatalf("tag puts = %v, want only refs/tags/v3 once", spy.tagPuts)
+	if spy.packWrites[manifest.TagPackKey] != 1 || len(spy.packWrites) != 1 {
+		t.Fatalf("pack writes = %v, want only %s once", spy.packWrites, manifest.TagPackKey)
+	}
+	if len(spy.looseWrites) != 0 {
+		t.Fatalf("tag sync wrote loose objects: %v", spy.looseWrites)
+	}
+	if spy.tagLists != 0 {
+		t.Fatalf("tag sync listed legacy refs/tags/ %d times, want 0", spy.tagLists)
+	}
+	dstTags, err := manifest.ListTags(ctx, dstBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dstTags) != 3 || dstTags["v3"].Snapshot != ref.Snapshot {
+		t.Fatalf("destination tags after sync = %+v", dstTags)
 	}
 }
 

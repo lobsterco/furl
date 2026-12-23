@@ -899,6 +899,9 @@ func (r *Repo) materializeLargeTarget(ctx context.Context, target materializeTar
 			}
 		}
 		for idx := win.bounds.start; idx < win.bounds.end; idx++ {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
 			h := chunks[idx]
 			data, ok := prefetched[h]
 			if !ok {
@@ -959,6 +962,9 @@ func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) erro
 // and rename syscalls per file. Existing targets still take the atomic
 // temp+rename path. On any error the partially written file is removed.
 func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte, fresh bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !fresh {
 		return r.writeBlobWithMem(ctx, abs, e, mem)
 	}
@@ -981,6 +987,9 @@ func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest
 		}
 	}()
 	for _, hash := range e.Chunks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, exists := mem[hash]
 		if !exists {
 			data, err = r.fetchChunk(ctx, hash)
@@ -1005,6 +1014,9 @@ func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest
 // writeBlobWithMem writes a file whose parent directory and target path have
 // already been prepared by the caller.
 func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(abs), ".tmp-*")
 	if err != nil {
 		return err
@@ -1018,6 +1030,10 @@ func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entr
 	}()
 
 	for _, hash := range e.Chunks {
+		if err := ctx.Err(); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 		data, ok := mem[hash]
 		if !ok {
 			data, err = r.fetchChunk(ctx, hash)

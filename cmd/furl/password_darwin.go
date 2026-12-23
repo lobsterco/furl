@@ -15,7 +15,7 @@ import (
 
 // readTerminalPassword reads a line from a terminal with local echo disabled.
 func readTerminalPassword(f *os.File) (string, error) {
-	return readTerminalPasswordContext(context.Background(), f)
+	return readTerminalPasswordContext(commandContext(), f)
 }
 
 // readTerminalPasswordContext reads a line from a terminal with local echo

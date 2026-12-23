@@ -12,10 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
@@ -49,8 +47,7 @@ Without --token or --username, starts a browser device-code login flow.
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx := commandContext()
 	client := &http.Client{Timeout: 30 * time.Second}
 
 	// Mode 1: explicit personal access token.
@@ -218,8 +215,7 @@ func cmdWhoami(args []string) error {
 	if tok == "" {
 		return fmt.Errorf("not logged in to %s (run `furl login %s`)", hostKey, hostKey)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx := commandContext()
 	client := &http.Client{Timeout: 15 * time.Second}
 	handle, err := fetchHubWhoami(ctx, client, baseURL, tok)
 	if err != nil {

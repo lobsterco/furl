@@ -288,7 +288,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"tag": {
 		Synopsis: "furl tag [ls|create|rm] [flags]",
-		Summary:  "List, create, and delete repository tags (refs/tags/*). `furl tag <name> [ref]` is shorthand for `furl tag create <name> [ref]` when <name> is not one of ls, create, rm, or help. Tags are pushed/pulled without overwriting existing tags on either side.",
+		Summary:  "List, create, and delete repository tags. Tags are stored as one packed ref map, so listing and syncing thousands of tags takes one object read. `furl tag <name> [ref]` is shorthand for `furl tag create <name> [ref]` when <name> is not one of ls, create, rm, or help. Tags are pushed/pulled without overwriting existing tags on either side.",
 		Examples: []string{
 			"furl tag                                  # list local tags (alias: furl tag ls)",
 			"furl tag create v1.0                      # tag HEAD as v1.0",

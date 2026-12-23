@@ -9,7 +9,8 @@
 All manifests, snapshots, and refs use **UTF-8 JSON** (no CBOR).
 - **Manifests** (`manifests/<hash>.zst`): `encoding/json.Marshal` of deterministic structs (fields ordered by struct definition, slices sorted by `Path`), then compressed with zstd. The manifest hash is **BLAKE3-256 of the uncompressed canonical JSON bytes** (so the hash is stable regardless of zstd encoder settings).
 - **Snapshots** (`snapshots/<hash>.json`): Uncompressed `encoding/json.Marshal` of `Snapshot` (with `meta` keys sorted by Go's `encoding/json` map marshaling). The snapshot hash is **BLAKE3-256 of those exact JSON bytes**.
-- **Refs** (`refs/branches/<name>`, `refs/tags/<name>`): Uncompressed JSON.
+- **Branch refs** (`refs/branches/<name>`): Uncompressed JSON.
+- **Tag refs** (`refs/tags.pack`): One zstd-compressed JSON map (`version: 1`, compact `s/m/t/u` fields) covering every tag, written with CAS. Legacy loose `refs/tags/<name>` JSON objects remain readable when the pack is absent and are merged into the pack on the next write; they are left in place but ignored once the pack exists.
 
 ---
 

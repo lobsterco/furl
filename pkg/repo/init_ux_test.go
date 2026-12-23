@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/lobsterco/furl/pkg/store"
 )
@@ -75,6 +77,57 @@ func TestInitProbePreservesProviderErrors(t *testing.T) {
 		if strings.Contains(err.Error(), "conditional-write probe failed") {
 			t.Fatalf("provider error mislabeled as probe failure: %v", err)
 		}
+	}
+}
+
+func TestInitCanceledDuringProbeRollsBack(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_DEFAULT_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := filepath.Join(t.TempDir(), "repo")
+	done := make(chan error, 1)
+	go func() {
+		_, err := InitWithOptionsContext(ctx, dir, InitOptions{
+			RemoteURI: "s3://bucket/proj",
+			Endpoint:  server.URL,
+			PathStyle: true,
+		})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("conditional-write probe did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled init unexpectedly succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled init did not return")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, ".furl")); !os.IsNotExist(statErr) {
+		t.Fatalf("canceled init left .furl behind: %v", statErr)
 	}
 }
 

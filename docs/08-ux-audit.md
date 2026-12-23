@@ -64,9 +64,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    require the remote URI first, and more than two args error. Remote init
    runs the conditional-write probe for custom endpoints and rolls back `.furl`
    on failure.
-4. **Ctrl-C cleanup** — most mutating commands use `context.Background()`, so
-   signal cancellation does not run rollback/cleanup. New direct-write files
-   can also remain truncated if interrupted.
+4. **Ctrl-C cleanup** — **DONE** on `fix/ctrl-c-cleanup`: one root signal
+   context drives all commands; first SIGINT/SIGTERM cancels work and exits
+   130/143 with a prompt to press Ctrl-C again to force quit; a second signal
+   exits immediately. Materialization checks context per chunk and removes
+   partial fresh/temp files; init/clone/branch/merge/commit keep their existing
+   atomic rollback/no-ref-advance behavior on cancellation. Individual
+   `signal.NotifyContext` handlers in watch/MCP/login/integrations were removed.
 5. **Shallow clone expectations** — clones cache the current snapshot; older
    history is lazy-fetched from the remote, so offline `log`/old `cat` fails
    and there is no explicit deepen/fetch-history command.
@@ -101,6 +105,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `watch --exec` uses `sh -c`, `shell-init` only zsh/bash/fish, non-unix
     reflink/stat-cache fallbacks.
 16. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
+17. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
+    one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
+    single `Get`, push/clone/pull merge tags with at most one pack write, and
+    legacy loose `refs/tags/<name>` objects are read as a fallback and merged
+    into the pack on first write (loose objects are left in place to avoid N
+    delete round trips). Once the pack exists it is authoritative; old clients
+    writing loose tags are not overlaid.
 
 ---
 

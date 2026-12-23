@@ -57,7 +57,7 @@ func cmdStackLS(args []string) error {
 		return err
 	}
 	defer r.Close()
-	nodes, err := r.StackNodes(context.Background())
+	nodes, err := r.StackNodes(commandContext())
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func cmdStackSync(args []string) error {
 		return err
 	}
 	defer r.Close()
-	res, syncErr := r.StackSync(context.Background(), repo.StackSyncOptions{Branch: *branch})
+	res, syncErr := r.StackSync(commandContext(), repo.StackSyncOptions{Branch: *branch})
 	if *asJSON {
 		if res != nil {
 			enc := json.NewEncoder(os.Stdout)
@@ -255,7 +255,7 @@ func cmdStackSubmit(args []string) error {
 		return err
 	}
 	defer r.Close()
-	ctx := context.Background()
+	ctx := commandContext()
 	nodes, err := r.StackNodes(ctx)
 	if err != nil {
 		return err

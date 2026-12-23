@@ -26,6 +26,9 @@ import (
 
 // Clone initializes a repository from a remote and materializes a branch.
 func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpec, endpoint string, pathStyle bool, verifyConditional bool) (*Repo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err

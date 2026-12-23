@@ -259,7 +259,7 @@ func shareDiffReport(report *diff.Report, opts shareDiffOptions) error {
 		return fmt.Errorf("share: diff payload exceeds 8 MiB limit")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(commandContext(), 60*time.Second)
 	defer cancel()
 	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/diffs/share"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))

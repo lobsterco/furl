@@ -63,6 +63,12 @@ type delayedGetStore struct {
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 	gets        atomic.Int64
+	lists       atomic.Int64
+}
+
+func (s *delayedGetStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	s.lists.Add(1)
+	return s.Store.List(ctx, prefix)
 }
 
 func (s *delayedGetStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
@@ -80,7 +86,7 @@ func (s *delayedGetStore) Get(ctx context.Context, key string) (io.ReadCloser, s
 	return rc, etag, err
 }
 
-func TestListBranchesAndTagsParallelAndZeroGetNames(t *testing.T) {
+func TestListBranchesParallelAndTagsSingleGet(t *testing.T) {
 	ctx := context.Background()
 	lf, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
@@ -118,6 +124,8 @@ func TestListBranchesAndTagsParallelAndZeroGetNames(t *testing.T) {
 		t.Fatalf("ListBranches peak in-flight = %d, want >= 2", got)
 	}
 
+	// Tags are stored in one packed object, so listing them is a single Get
+	// with no legacy loose-ref List.
 	tagStore := &delayedGetStore{Store: lf, delay: 5 * time.Millisecond}
 	tags, err := ListTags(ctx, tagStore)
 	if err != nil {
@@ -126,11 +134,17 @@ func TestListBranchesAndTagsParallelAndZeroGetNames(t *testing.T) {
 	if len(tags) != count {
 		t.Fatalf("ListTags returned %d refs, want %d", len(tags), count)
 	}
-	if got := tagStore.maxInFlight.Load(); got < 2 {
-		t.Fatalf("ListTags peak in-flight = %d, want >= 2", got)
+	if got := tagStore.gets.Load(); got != 1 {
+		t.Fatalf("ListTags made %d Get calls, want 1", got)
+	}
+	if got := tagStore.maxInFlight.Load(); got != 1 {
+		t.Fatalf("ListTags peak in-flight = %d, want 1", got)
+	}
+	if got := tagStore.lists.Load(); got != 0 {
+		t.Fatalf("ListTags made %d List calls, want 0", got)
 	}
 
-	// Name-only listing must issue zero ref GETs.
+	// Branch name-only listing must issue zero ref GETs.
 	nameBranchStore := &delayedGetStore{Store: lf}
 	gotBranches, err := ListBranchNames(ctx, nameBranchStore)
 	if err != nil {
@@ -161,8 +175,11 @@ func TestListBranchesAndTagsParallelAndZeroGetNames(t *testing.T) {
 			t.Fatalf("ListTagNames[%d] = %q, want %q", i, gotTags[i], tagNames[i])
 		}
 	}
-	if got := nameTagStore.gets.Load(); got != 0 {
-		t.Fatalf("ListTagNames made %d Get calls, want 0", got)
+	if got := nameTagStore.gets.Load(); got != 1 {
+		t.Fatalf("ListTagNames made %d Get calls, want 1", got)
+	}
+	if got := nameTagStore.lists.Load(); got != 0 {
+		t.Fatalf("ListTagNames made %d List calls, want 0", got)
 	}
 }
 

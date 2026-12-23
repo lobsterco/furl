@@ -88,7 +88,7 @@ func newHubAPIClient(rawHost string) (*hubAPIClient, error) {
 		baseURL: baseURL,
 		token:   furlconfig.LookupHubToken(baseURL),
 		http:    &http.Client{Timeout: 30 * time.Second},
-		ctx:     context.Background(),
+		ctx:     commandContext(),
 	}, nil
 }
 
@@ -991,7 +991,7 @@ func cmdHubStatusLS(args []string) error {
 	if err != nil {
 		return err
 	}
-	snap, err := resolveHubStatusSnapshot(context.Background(), r, rawSnap)
+	snap, err := resolveHubStatusSnapshot(commandContext(), r, rawSnap)
 	if err != nil {
 		return err
 	}
@@ -1062,7 +1062,7 @@ func cmdHubStatusSet(args []string) error {
 	if err != nil {
 		return err
 	}
-	snap, err := resolveHubStatusSnapshot(context.Background(), r, rawSnap)
+	snap, err := resolveHubStatusSnapshot(commandContext(), r, rawSnap)
 	if err != nil {
 		return err
 	}

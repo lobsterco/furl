@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 )
@@ -38,7 +37,7 @@ func cmdCat(args []string) error {
 		return fmt.Errorf("cat requires a file path")
 	}
 	if *out != "" && *out != "-" {
-		return r.CatToFile(context.Background(), effectiveRef, rel, *out)
+		return r.CatToFile(commandContext(), effectiveRef, rel, *out)
 	}
-	return r.Cat(context.Background(), effectiveRef, rel, os.Stdout)
+	return r.Cat(commandContext(), effectiveRef, rel, os.Stdout)
 }
