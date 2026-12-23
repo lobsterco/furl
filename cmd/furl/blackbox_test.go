@@ -641,7 +641,7 @@ func TestBlackBoxShortLongFlagsAndGroupedHelp(t *testing.T) {
 		wants []string
 	}{
 		{[]string{"init", "-h"}, []string{"-e, --encrypt", "-S, --sign"}},
-		{[]string{"clone", "-h"}, []string{"-b, --branch string"}},
+		{[]string{"clone", "-h"}, []string{"-b, --branch string", "--all-paths"}},
 		{[]string{"commit", "-h"}, []string{"-m, --message string", "-k, --meta value", "-S, --sign"}},
 		{[]string{"log", "-h"}, []string{"-n, --limit int"}},
 		{[]string{"branch", "rm", "-h"}, []string{"-D, --delete-branch", "-f, --force", "-y, --yes"}},
@@ -1615,7 +1615,7 @@ func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 		}
 	}
 
-	// End-to-end compiled binary: `furl clone <remote> --full` without [dir]
+	// End-to-end compiled binary: `furl clone <remote> --all-paths` without [dir]
 	// MUST create ./ml-workbench/ and leave the parent cwd untouched!
 	bin := furlBinary(t)
 	tmp := t.TempDir()
@@ -1629,7 +1629,7 @@ func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 
 	parentDir := filepath.Join(tmp, "workspace")
 	_ = os.MkdirAll(parentDir, 0o755)
-	out := mustFurl(t, bin, parentDir, nil, "clone", "file://"+remoteDir, "--full")
+	out := mustFurl(t, bin, parentDir, nil, "clone", "file://"+remoteDir, "--all-paths")
 	if !strings.Contains(out, filepath.Join(parentDir, "ml-workbench")) {
 		t.Fatalf("unexpected clone output: %q", out)
 	}

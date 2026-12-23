@@ -136,6 +136,17 @@ func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto
 }
 
 func listAllRefs(ctx context.Context, st store.Store) (map[string]manifest.Ref, error) {
+	return listAllRefsWithCachedRemote(ctx, st, false)
+}
+
+// listAllRefsForGC returns the same refs as listAllRefs plus locally cached
+// remote branch pointers, so local garbage collection preserves history that
+// was explicitly fetched for offline use.
+func listAllRefsForGC(ctx context.Context, st store.Store) (map[string]manifest.Ref, error) {
+	return listAllRefsWithCachedRemote(ctx, st, true)
+}
+
+func listAllRefsWithCachedRemote(ctx context.Context, st store.Store, includeCachedRemote bool) (map[string]manifest.Ref, error) {
 	out := map[string]manifest.Ref{}
 	branches, err := manifest.ListBranches(ctx, st)
 	if err != nil {
@@ -150,6 +161,13 @@ func listAllRefs(ctx context.Context, st store.Store) (map[string]manifest.Ref, 
 	}
 	for name, ref := range tags {
 		out["refs/tags/"+name] = ref
+	}
+	if includeCachedRemote {
+		if cached, rerr := listCachedRemoteBranchRefs(ctx, st); rerr == nil {
+			for key, ref := range cached {
+				out[key] = ref
+			}
+		}
 	}
 	return out, nil
 }
@@ -329,7 +347,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		target = "local"
 	}
 
-	refs, err := listAllRefs(ctx, st)
+	refs, err := listAllRefsForGC(ctx, st)
 	if err != nil {
 		return nil, fmt.Errorf("clean: aborting before delete (could not list refs): %w", err)
 	}

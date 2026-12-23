@@ -300,3 +300,66 @@ func TestCLIEncryptKeysAndWatch(t *testing.T) {
 		t.Fatalf("watch --once --json: %v", err)
 	}
 }
+
+func TestCLIFetchHistorySelectors(t *testing.T) {
+	base := t.TempDir()
+	remote := "file://" + filepath.Join(base, "remote")
+	src := filepath.Join(base, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, src)
+	if err := run([]string{"init", remote}); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	writeDemoFile(t, src, "a.txt", "old\n")
+	if err := run([]string{"commit", "old"}); err != nil {
+		t.Fatal(err)
+	}
+	srcRepo, err := repo.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapOld := srcRepo.Info.Head
+	_ = srcRepo.Close()
+	writeDemoFile(t, src, "a.txt", "new\n")
+	if err := run([]string{"commit", "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"push"}); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(base, "dst")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, dst)
+	if err := run([]string{"clone", remote, "."}); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	if err := run([]string{"fetch", "--ref", snapOld, "--depth", "1", "a.txt"}); err != nil {
+		t.Fatalf("fetch history point: %v", err)
+	}
+	if err := run([]string{"fetch", "--ref", snapOld, "--depth", "0", "a.txt", "--metadata-only"}); err != nil {
+		t.Fatalf("fetch history metadata-only: %v", err)
+	}
+	if err := run([]string{"fetch", "--ref", snapOld, "--all-refs"}); err == nil {
+		t.Fatal("fetch --ref with --all-refs succeeded")
+	}
+	if err := run([]string{"fetch", "--ref", snapOld, "--force"}); err == nil {
+		t.Fatal("fetch --force in history mode succeeded")
+	}
+	if err := run([]string{"fetch", "--all-paths", "--view", "nope"}); err == nil {
+		t.Fatal("fetch --all-paths with --view succeeded")
+	}
+	if err := run([]string{"fetch", "a.txt", "--all-paths"}); err == nil {
+		t.Fatal("fetch --all-paths with positional path succeeded")
+	}
+	if err := run([]string{"fetch", "--full"}); err != nil {
+		t.Fatalf("hidden --full compatibility alias failed: %v", err)
+	}
+	if err := run([]string{"fetch", "--all-paths"}); err != nil {
+		t.Fatalf("fetch --all-paths failed: %v", err)
+	}
+}

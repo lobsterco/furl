@@ -169,7 +169,7 @@ func variantsFor(cfg config, scenario string, info fixtureInfo) []variantSpec {
 		switch {
 		case len(info.views) > 0:
 			out = append(out, variantSpec{name: "furl-default", tool: "furl"})
-			out = append(out, variantSpec{name: "furl-full", tool: "furl", furlArgs: []string{"--full"}})
+			out = append(out, variantSpec{name: "furl-full", tool: "furl", furlArgs: []string{"--all-paths"}})
 			for _, vm := range info.views {
 				if vm.furlVariant && vm.name != "default" {
 					out = append(out, variantSpec{name: "furl-view-" + vm.name, tool: "furl", furlArgs: []string{"--view", vm.name}})

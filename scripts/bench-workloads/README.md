@@ -30,7 +30,7 @@ network story.
 * **Git baseline** is `git clone --depth=1 --single-branch --tags` from a packed
   bare repo. That is the closest analogue to a snapshot clone; use `-git-full`
   to also measure a full clone with history.
-* **Views** compare furl's `--full`, `default.view`, and `--view <name>` clones
+* **Views** compare furl's `--all-paths`, `default.view`, and `--view <name>` clones
   against Git's full depth-1 clone and `--filter=blob:none --sparse` cone-mode
   checkout of the equivalent directories.
 * **Direct blob** (for `big-single`) uploads the same raw bytes under a
