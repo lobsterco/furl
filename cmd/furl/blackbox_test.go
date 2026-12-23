@@ -990,6 +990,24 @@ func TestBlackBoxWatchBranchFilterAndExec(t *testing.T) {
 	if !strings.Contains(failErr, "warning: watch hook failed") || !strings.Contains(failErr, "hook-fail") {
 		t.Fatalf("expected clear hook failure warning on stderr, got %q", failErr)
 	}
+
+	// At-least-once: the failed hook must not have advanced the cursor. The
+	// next poll redelivers the event, and a successful poll then advances it.
+	retryOut, retryErr, err := runFurl(t, bin, repoDir, nil, "watch", "--branch", "main", "--once", "--json")
+	if err != nil {
+		t.Fatalf("retrying watch after failed hook: %v\nstdout=%s\nstderr=%s", err, retryOut, retryErr)
+	}
+	var retryEv repo.Event
+	if jerr := json.Unmarshal([]byte(strings.TrimSpace(retryOut)), &retryEv); jerr != nil {
+		t.Fatalf("retry --json output is not valid JSON: %v\n%s", jerr, retryOut)
+	}
+	if retryEv.ID != failEv.ID || retryEv.Message != "main two" {
+		t.Fatalf("retried event = %+v, want %+v", retryEv, failEv)
+	}
+	afterRetryOut, afterRetryErr, err := runFurl(t, bin, repoDir, nil, "watch", "--branch", "main", "--once", "--json")
+	if err != nil || strings.TrimSpace(afterRetryOut) != "" {
+		t.Fatalf("expected no events after successful retry, err=%v stdout=%q stderr=%q", err, afterRetryOut, afterRetryErr)
+	}
 }
 
 // TestBlackBoxIdentityIgnoreSettingsAndYesConfirmations exercises the dedicated

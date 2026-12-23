@@ -2913,7 +2913,7 @@ func cmdWatch(args []string) error {
 	cursorFile := fs.String("cursor", "", "file to persist watermark (defaults to local state.db)")
 	interval := fs.Duration("interval", 5*time.Second, "poll interval")
 	skew := fs.Duration("skew", 30*time.Second, "clock-skew lookback window")
-	once := fs.Bool("once", false, "poll once, update watermark, and exit")
+	once := fs.Bool("once", false, "poll once, run hooks, commit the watermark on success, and exit")
 	asJSON := fs.Bool("json", false, "emit NDJSON (one JSON event per line)")
 	var branches stringList
 	fs.Var(&branches, "branch", "only deliver events for matching branch glob (repeatable, e.g. main or 'exp/*')")
@@ -2938,12 +2938,14 @@ func cmdWatch(args []string) error {
 
 	ctx := commandContext()
 
+	deferCursor := *execCmd != ""
 	opts := repo.WatchOptions{
-		RemoteName: remoteName,
-		Since:      *since,
-		CursorFile: *cursorFile,
-		SkewWindow: *skew,
-		Branches:   branches,
+		RemoteName:  remoteName,
+		Since:       *since,
+		CursorFile:  *cursorFile,
+		SkewWindow:  *skew,
+		Branches:    branches,
+		DeferCursor: deferCursor,
 	}
 
 	runHook := func(ctx context.Context, ev repo.Event) error {
@@ -2976,7 +2978,6 @@ func cmdWatch(args []string) error {
 	}
 
 	emit := func(ctx context.Context, events []repo.Event) error {
-		var hookErr error
 		for _, ev := range events {
 			if *asJSON {
 				b, err := json.Marshal(ev)
@@ -2991,23 +2992,34 @@ func cmdWatch(args []string) error {
 			}
 			if err := runHook(ctx, ev); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: watch hook failed for event %s: %v\n", ev.ID, err)
-				if hookErr == nil {
-					hookErr = fmt.Errorf("watch hook failed for event %s: %w", ev.ID, err)
-				}
+				return fmt.Errorf("watch hook failed for event %s: %w", ev.ID, err)
 			}
-		}
-		if *once {
-			return hookErr
 		}
 		return nil
 	}
 
-	events, _, err := r.PollEvents(ctx, opts)
+	saveCursor := func(cur repo.WatchCursor) error {
+		if !deferCursor {
+			return nil
+		}
+		return r.SaveWatchCursorFor(*cursorFile, remoteName, cur)
+	}
+
+	events, cur, err := r.PollEvents(ctx, opts)
 	if err != nil {
 		return err
 	}
-	if err := emit(ctx, events); err != nil {
-		return err
+	if hookErr := emit(ctx, events); hookErr != nil {
+		if *once {
+			return hookErr
+		}
+		// Keep the cursor (and any explicit --since) unchanged so the next poll
+		// retries the failed hook/event.
+	} else {
+		if err := saveCursor(cur); err != nil {
+			return err
+		}
+		opts.Since = ""
 	}
 	if *once {
 		return nil
@@ -3022,14 +3034,18 @@ func cmdWatch(args []string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			opts.Since = ""
-			events, _, err := r.PollEvents(ctx, opts)
+			events, cur, err := r.PollEvents(ctx, opts)
 			if err != nil {
 				return err
 			}
-			if err := emit(ctx, events); err != nil {
+			if hookErr := emit(ctx, events); hookErr != nil {
+				// Do not advance the cursor; retry the same events next tick.
+				continue
+			}
+			if err := saveCursor(cur); err != nil {
 				return err
 			}
+			opts.Since = ""
 		}
 	}
 }

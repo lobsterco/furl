@@ -555,7 +555,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"watch": {
 		Synopsis: "furl watch [remote] [flags]",
-		Summary:  "Poll watermarked push events from the default (or named) remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS). Filter with repeatable --branch globs and run a shell command per matched event with --exec (event fields exposed as FURL_EVENT_* env vars; hook output goes to stderr when --json is set).",
+		Summary:  "Poll watermarked push events from the default (or named) remote bucket using cursor-based listing (StartAfter on S3/R2, StartOffset on GCS). Filter with repeatable --branch globs and run a shell command per matched event with --exec (event fields exposed as FURL_EVENT_* env vars; hook output goes to stderr when --json is set). With --exec the cursor advances only after every matched hook succeeds, so failed hooks are retried at-least-once (including across --once/restarts). Delivery stops at the first failing hook and retries the same events on the next poll, so later events wait for it to succeed.",
 		Examples: []string{
 			"furl watch --once --json",
 			"furl watch r2 --once --json",

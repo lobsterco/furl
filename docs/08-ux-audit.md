@@ -85,8 +85,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    `--all-paths` across clone/branch/cd (`--full` remains a hidden alias), and
    `--all-paths` conflicts with `--view`/path selectors. Remaining clone-side
    deepening flags (`clone --depth`/history selection) are still open.
-6. **`watch --exec` delivery** — cursor is persisted before the hook runs, so a
-   failed hook loses the event (at-least-once not guaranteed).
+6. **`watch --exec` delivery** — **DONE** on `fix/watch-exec-delivery`:
+   `PollEvents` supports deferred cursor commit, and watch advances the cursor
+   only after every matched `--exec` hook succeeds. A failed hook leaves the
+   cursor (and any explicit `--since`) unchanged so the next poll or restart
+   retries the event at-least-once; `--once` returns nonzero and preserves the
+   uncommitted cursor. Hooks are processed in event order and delivery stops
+   at the first failure.
 
 ### P1 / scriptability and friction
 

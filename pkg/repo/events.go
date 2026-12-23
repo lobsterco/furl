@@ -52,12 +52,13 @@ type WatchCursor struct {
 
 // WatchOptions configures `PollEvents`.
 type WatchOptions struct {
-	RemoteName string        // optional named remote ("" uses default remote)
-	Since      string        // explicit starting event ID (overrides persisted cursor on first poll)
-	CursorFile string        // optional file path to persist WatchCursor (defaults to local state.db)
-	SkewWindow time.Duration // clock-skew lookback window (default 30s; negative disables lookback)
-	UseLocal   bool          // poll local-store instead of remote (for local-only testing)
-	Branches   []string      // optional branch glob filters (empty matches all branches)
+	RemoteName  string        // optional named remote ("" uses default remote)
+	Since       string        // explicit starting event ID (overrides persisted cursor on first poll)
+	CursorFile  string        // optional file path to persist WatchCursor (defaults to local state.db)
+	SkewWindow  time.Duration // clock-skew lookback window (default 30s; negative disables lookback)
+	UseLocal    bool          // poll local-store instead of remote (for local-only testing)
+	Branches    []string      // optional branch glob filters (empty matches all branches)
+	DeferCursor bool          // return the advanced cursor without saving it; caller saves after handling events
 }
 
 func matchEventBranch(pattern, branch string) bool {
@@ -229,6 +230,16 @@ func (r *Repo) SaveWatchCursor(cursorFile string, cur WatchCursor) error {
 	return r.saveWatchCursorFor(cursorFile, "", cur)
 }
 
+// SaveWatchCursorFor persists cur for remoteName (""/"remote" means the default
+// remote). Use with WatchOptions.DeferCursor after event hooks succeed.
+func (r *Repo) SaveWatchCursorFor(cursorFile, remoteName string, cur WatchCursor) error {
+	name := strings.Trim(remoteName, " \t\r\n\v\f")
+	if name == "" || name == "remote" {
+		name = r.defaultRemoteName()
+	}
+	return r.saveWatchCursorFor(cursorFile, name, cur)
+}
+
 func (r *Repo) saveWatchCursorFor(cursorFile, remoteName string, cur WatchCursor) error {
 	b, err := json.MarshalIndent(cur, "", "  ")
 	if err != nil {
@@ -350,8 +361,10 @@ func (r *Repo) PollEvents(ctx context.Context, opts WatchOptions) ([]Event, Watc
 		}
 		sort.Strings(kept)
 		cur.RecentIDs = kept
-		if err := r.saveWatchCursorFor(opts.CursorFile, canonical, cur); err != nil {
-			return out, cur, err
+		if !opts.DeferCursor {
+			if err := r.saveWatchCursorFor(opts.CursorFile, canonical, cur); err != nil {
+				return out, cur, err
+			}
 		}
 	}
 
