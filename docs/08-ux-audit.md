@@ -105,6 +105,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `watch --exec` uses `sh -c`, `shell-init` only zsh/bash/fish, non-unix
     reflink/stat-cache fallbacks.
 16. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
+17. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
+    one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
+    single `Get`, push/clone/pull merge tags with at most one pack write, and
+    legacy loose `refs/tags/<name>` objects are read as a fallback and merged
+    into the pack on first write (loose objects are left in place to avoid N
+    delete round trips). Once the pack exists it is authoritative; old clients
+    writing loose tags are not overlaid.
 
 ---
 

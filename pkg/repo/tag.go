@@ -10,7 +10,6 @@ import (
 
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
-	"golang.org/x/sync/errgroup"
 )
 
 // ErrTagExists signals that a tag ref already exists locally.
@@ -61,9 +60,9 @@ func listTagInfos(ctx context.Context, st store.Store) ([]TagInfo, error) {
 	return out, nil
 }
 
-// CreateTag creates (or with force moves) refs/tags/<name> locally to the
-// snapshot resolved from targetRef (default "HEAD"). It returns the snapshot
-// hash the tag now points to.
+// CreateTag creates (or with force moves) a tag locally to the snapshot
+// resolved from targetRef (default "HEAD"). It returns the snapshot hash the
+// tag now points to.
 func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool) (string, error) {
 	if err := r.ensureNoPendingMerge("tag"); err != nil {
 		return "", err
@@ -89,48 +88,16 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 		ref = manifest.RefForSnapshot(snap, snapObj, now, by)
 	}
 
-	if !force {
-		if _, _, rerr := manifest.ReadTag(ctx, r.Local, name); rerr == nil {
+	if err := manifest.PutTag(ctx, r.Local, name, ref, force); err != nil {
+		if !force && errors.Is(err, store.ErrAlreadyExists) {
 			return "", fmt.Errorf("%w: %q (use --force to move it)", ErrTagExists, name)
-		} else if !errors.Is(rerr, store.ErrNotFound) {
-			return "", rerr
 		}
-		if _, werr := manifest.WriteTag(ctx, r.Local, name, ref, ""); werr != nil {
-			if errors.Is(werr, store.ErrAlreadyExists) || errors.Is(werr, store.ErrPreconditionFailed) {
-				return "", fmt.Errorf("%w: %q (use --force to move it)", ErrTagExists, name)
-			}
-			return "", werr
-		}
-		return snap, nil
+		return "", err
 	}
-
-	for attempt := 0; attempt < 3; attempt++ {
-		_, etag, rerr := manifest.ReadTag(ctx, r.Local, name)
-		if rerr != nil {
-			if !errors.Is(rerr, store.ErrNotFound) {
-				return "", rerr
-			}
-			_, werr := manifest.WriteTag(ctx, r.Local, name, ref, "")
-			if werr == nil {
-				return snap, nil
-			}
-			if errors.Is(werr, store.ErrAlreadyExists) || errors.Is(werr, store.ErrPreconditionFailed) {
-				continue
-			}
-			return "", werr
-		}
-		_, werr := manifest.WriteTag(ctx, r.Local, name, ref, etag)
-		if werr == nil {
-			return snap, nil
-		}
-		if !errors.Is(werr, store.ErrPreconditionFailed) && !errors.Is(werr, store.ErrAlreadyExists) {
-			return "", werr
-		}
-	}
-	return "", fmt.Errorf("repo: tag %q kept changing; retry", name)
+	return snap, nil
 }
 
-// DeleteTag removes refs/tags/<name> from the local store.
+// DeleteTag removes a tag from the local packed tag map.
 func (r *Repo) DeleteTag(ctx context.Context, name string) error {
 	if err := r.ensureNoPendingMerge("tag"); err != nil {
 		return err
@@ -138,57 +105,17 @@ func (r *Repo) DeleteTag(ctx context.Context, name string) error {
 	if err := store.ValidateRefName(name); err != nil {
 		return fmt.Errorf("repo: invalid tag name %q: %w", name, err)
 	}
-	if _, _, err := manifest.ReadTag(ctx, r.Local, name); err != nil {
+	if err := manifest.DeleteTag(ctx, r.Local, name); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("repo: no such tag %q", name)
 		}
 		return err
 	}
-	return r.Local.Delete(ctx, "refs/tags/"+name)
+	return nil
 }
 
-// syncMissingTags copies every tag from src to dst using PutIfAbsent semantics
-// so an existing tag on dst is never overwritten.
+// syncMissingTags copies every tag from src to dst without overwriting an
+// existing tag on dst, packing all newly added tags into one CAS write.
 func syncMissingTags(ctx context.Context, src, dst store.Store) error {
-	if src == nil || dst == nil || src == dst {
-		return nil
-	}
-	refs, err := manifest.ListTags(ctx, src)
-	if err != nil {
-		return err
-	}
-	dstNames, err := manifest.ListTagNames(ctx, dst)
-	if err != nil {
-		return err
-	}
-	have := make(map[string]struct{}, len(dstNames))
-	for _, name := range dstNames {
-		have[name] = struct{}{}
-	}
-	names := make([]string, 0, len(refs))
-	for name := range refs {
-		if _, exists := have[name]; !exists {
-			names = append(names, name)
-		}
-	}
-	if len(names) == 0 {
-		return nil
-	}
-	sort.Strings(names)
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(64)
-	for _, name := range names {
-		name := name
-		ref := refs[name]
-		g.Go(func() error {
-			if _, err := manifest.WriteTag(gctx, dst, name, ref, ""); err != nil {
-				if errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrPreconditionFailed) {
-					return nil
-				}
-				return err
-			}
-			return nil
-		})
-	}
-	return g.Wait()
+	return manifest.CopyMissingTags(ctx, src, dst)
 }

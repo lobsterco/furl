@@ -289,7 +289,7 @@ Current branch:
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
   reset <ref> [--soft] [-f] [-y]     move the current branch ref to <ref> (e.g. remote/main)
-  tag [ls|create|rm]                 list, create, or delete tags (refs/tags/*, synced on push/pull/clone)
+  tag [ls|create|rm]                 list, create, or delete tags (packed ref map, synced on push/pull/clone)
 
 Identity, Security & Maintenance:
   identity [ls|set|unset]            view or update author name, email, and SSH signing key

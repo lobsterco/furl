@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -138,24 +137,19 @@ func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto
 
 func listAllRefs(ctx context.Context, st store.Store) (map[string]manifest.Ref, error) {
 	out := map[string]manifest.Ref{}
-	for _, prefix := range []string{"refs/branches/", "refs/tags/"} {
-		infos, err := st.List(ctx, prefix)
-		if err != nil {
-			return nil, err
-		}
-		for _, info := range infos {
-			rc, _, err := st.Get(ctx, info.Key)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", info.Key, err)
-			}
-			var ref manifest.Ref
-			decErr := json.NewDecoder(rc).Decode(&ref)
-			_ = rc.Close()
-			if decErr != nil {
-				return nil, fmt.Errorf("decode %s: %w", info.Key, decErr)
-			}
-			out[info.Key] = ref
-		}
+	branches, err := manifest.ListBranches(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	for name, ref := range branches {
+		out["refs/branches/"+name] = ref
+	}
+	tags, err := manifest.ListTags(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	for name, ref := range tags {
+		out["refs/tags/"+name] = ref
 	}
 	return out, nil
 }

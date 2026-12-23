@@ -717,13 +717,22 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	if pruneEmptyMain {
 		_ = r.Local.Delete(ctx, "refs/branches/main")
 	}
-	for _, tg := range tagNames {
-		sha := selectedTags[tg]
-		furlHash := gitToFurl[sha]
-		if err := upsertLocalTagRef(ctx, r.Local, tg, furlHash, tipManifest(sha), now, by); err != nil {
-			return nil, fmt.Errorf("gitbridge: write tag %q: %w", tg, err)
+	if len(tagNames) > 0 {
+		tagRefs := make(map[string]manifest.Ref, len(tagNames))
+		for _, tg := range tagNames {
+			sha := selectedTags[tg]
+			furlHash := gitToFurl[sha]
+			tagRefs[tg] = manifest.Ref{
+				Snapshot:  furlHash,
+				Manifest:  tipManifest(sha),
+				UpdatedAt: now,
+				UpdatedBy: by,
+			}
+			rep.Tags[tg] = furlHash
 		}
-		rep.Tags[tg] = furlHash
+		if err := manifest.PutTags(ctx, r.Local, tagRefs, true); err != nil {
+			return nil, fmt.Errorf("gitbridge: write tags: %w", err)
+		}
 	}
 
 	// 7. Point checkout at default branch (and optionally materialize working tree).
@@ -790,16 +799,6 @@ func upsertLocalBranchRef(ctx context.Context, st store.Store, branch, snap, man
 		return err
 	}
 	_, err = manifest.WriteRef(ctx, st, branch, ref, etag)
-	return err
-}
-
-func upsertLocalTagRef(ctx context.Context, st store.Store, tag, snap, manifestHash string, now time.Time, by string) error {
-	ref := manifest.Ref{Snapshot: snap, Manifest: manifestHash, UpdatedAt: now, UpdatedBy: by}
-	_, etag, err := manifest.ReadTag(ctx, st, tag)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	_, err = manifest.WriteTag(ctx, st, tag, ref, etag)
 	return err
 }
 

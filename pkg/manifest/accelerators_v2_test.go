@@ -272,7 +272,7 @@ func TestDiffManifestsParallelLeafLoadAndPrefetch(t *testing.T) {
 	}
 }
 
-func TestListBranchesAndTagsPrefetchRefBodies(t *testing.T) {
+func TestListBranchesPrefetchRefBodiesAndTagsPackSingleGet(t *testing.T) {
 	ctx := context.Background()
 	base, _ := store.NewLocalFS(t.TempDir())
 	counting := &accelCountingStore{Store: base}
@@ -295,12 +295,18 @@ func TestListBranchesAndTagsPrefetchRefBodies(t *testing.T) {
 	if err != nil || len(tags) != 2 {
 		t.Fatalf("ListTags = %d err=%v", len(tags), err)
 	}
+	if got := counting.get(TagPackKey); got != 1 {
+		t.Fatalf("ListTags fetched %s %d times, want 1", TagPackKey, got)
+	}
 	counting.mu.Lock()
 	prefetched := strings.Join(counting.prefetch, ",")
 	counting.mu.Unlock()
-	for _, want := range []string{"refs/branches/main", "refs/branches/dev", "refs/tags/v1", "refs/tags/v2"} {
+	for _, want := range []string{"refs/branches/main", "refs/branches/dev"} {
 		if !strings.Contains(prefetched, want) {
 			t.Fatalf("prefetch keys %q missing %q", prefetched, want)
 		}
+	}
+	if strings.Contains(prefetched, "refs/tags/") {
+		t.Fatalf("packed tags should not prefetch loose tag refs: %q", prefetched)
 	}
 }
