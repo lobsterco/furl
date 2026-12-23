@@ -138,10 +138,16 @@ func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (strin
 		branch := strings.TrimPrefix(trimmed, "remote/")
 		st, canonical, err := r.openRemoteByName(ctx, "")
 		if err != nil {
+			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, r.defaultRemoteName(), branch); cerr == nil {
+				return cached.Snapshot, nil
+			}
 			return "", err
 		}
 		obj, _, err := manifest.ReadRef(ctx, st, branch)
 		if err != nil {
+			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, canonical, branch); cerr == nil {
+				return cached.Snapshot, nil
+			}
 			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
 		}
 		return obj.Snapshot, nil
@@ -154,10 +160,16 @@ func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (strin
 	if remoteName, branch, ok := r.splitRemoteRef(trimmed); ok {
 		st, canonical, err := r.openRemoteByName(ctx, remoteName)
 		if err != nil {
+			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, remoteName, branch); cerr == nil {
+				return cached.Snapshot, nil
+			}
 			return "", err
 		}
 		obj, _, err := manifest.ReadRef(ctx, st, branch)
 		if err != nil {
+			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, canonical, branch); cerr == nil {
+				return cached.Snapshot, nil
+			}
 			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
 		}
 		if st != r.Remote {
@@ -193,6 +205,9 @@ func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (strin
 				return full, err
 			}
 		}
+	}
+	if cached, err := readCachedRemoteBranchRef(ctx, r.Local, r.defaultRemoteName(), trimmed); err == nil {
+		return cached.Snapshot, nil
 	}
 	return "", fmt.Errorf("repo: unknown ref %q", trimmed)
 }

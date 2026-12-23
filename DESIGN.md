@@ -49,7 +49,7 @@ Working Dir(s) ──(stat_cache + FastCDC + zstd)──► .pack + .idx ──(
 
 ```text
 furl init [remote] [--encrypt] [--recipient <age|ssh|.pub>]
-furl clone <remote> [dir] [--view <name>] [--only <glob,...>] [--full]
+furl clone <remote> [dir] [--view <name>] [--only <glob,...>] [--all-paths]
 furl push
 furl pull
 
@@ -63,7 +63,8 @@ furl merge --abort [--to <branch>] [--json]
 
 furl ls [prefix] [--ref <ref>] [--json]
 furl tree [prefix] [--ref <ref>] [--depth N]
-furl fetch <path|glob> [--view <name>] [--full]
+furl fetch [paths...] [--view <name>] [--all-paths]
+furl fetch [paths...] [--ref <ref>...] [--all-refs] [--depth N] [--metadata-only]
 furl evict <path|glob> [--force]
 furl rm <path|glob> [--force]
 
@@ -74,13 +75,13 @@ furl watch [--since <id>] [--cursor <file>] [--interval 5s] [--once] [--json]
 
 furl branch [--json]
 furl branch create <name> [--from <ref>]
-furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>] [--full]
-furl branch cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
-furl branch switch <ref> [--drop [--force]] [--view <name>] [--only <glob,...>] [--full]
+furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>] [--all-paths]
+furl branch cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--all-paths]
+furl branch switch <ref> [--drop [--force]] [--view <name>] [--only <glob,...>] [--all-paths]
 furl branch drop <name> [--force] [-y]
 furl branch delete <name> [--force] [-y]
 furl branch rm <name> [-D | --delete-branch] [--force]   # legacy alias for drop/delete
-furl cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--full]
+furl cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--all-paths]
 furl shell-init <zsh|bash|fish>
 ```
 
@@ -111,5 +112,5 @@ These are the deliberate choices the first implementation made where the spec le
 - **Remotes are scheme-dispatched.** `s3://` covers AWS, R2, MinIO, and RustFS; `gs://` is a separate native backend because the GCS S3-interop API has no conditional PUT. Both are validated by the same store contract, which runs against every provider through one environment variable (`FURL_TEST_STORE_URI`).
 - **Atomic merge with conflict-only pending state.** `furl merge <ref>` computes the LCA (`base`). A clean merge applies incoming changes (or records manifest-level `PendingOverrides` outside a sparse view) and auto-commits a two-parent merge commit. A conflicted merge leaves conflict paths at ours without markers, writes clean `base/` and `theirs/` copies under `.furl/merge/<ref>/`, and persists `PendingMerge` (conflict list, ref, snapshot, base, applied paths) in `checkout.json`. While pending, other mutations in that checkout/branch are refused; `furl merge --resolve <paths|globs>` accepts current disk bytes and auto-commits the last conflict, and `furl merge --abort` rolls merge-touched paths back to pre-merge HEAD. There is no staging area and no `--continue`; `furl cat --from <ref> --out <file>` and `furl restore --from <ref>` are the selective copy tools.
 - **1 branch = at most 1 checkout directory; worktrees are immutable-bound.** `furl branch new` creates an immutable worktree tied to one branch. Only the primary checkout can `furl branch switch`; switching to a raw snapshot hash enters detached state (`push` refused until `furl branch create <name>` + `furl branch switch <name>`). A branch open in a worktree is refused unless `switch --drop` removes that clean worktree (keeping the ref); `--force` requires `--drop` and only discards the target worktree’s changes.
-- **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch new`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--full` is passed.
+- **Maintainer default view.** When `.furl/views/default.view` exists, `clone`, `branch new`, and `cd` (for a newly checked-out branch) automatically select it unless `--view`, `--only`, or `--all-paths` is passed.
 - **Shell-integrated `furl cd`.** `furl cd [branch]` (alias for `furl branch cd`) resolves or lazily materializes the branch checkout (fetching from remote if needed, or creating a new branch with `-n`) and prints its path; `eval "$(furl shell-init zsh)"` wraps both `furl cd` and `furl branch cd` so they change the parent shell's working directory directly.

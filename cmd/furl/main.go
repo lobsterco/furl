@@ -284,7 +284,7 @@ Current branch:
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
   tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
   cat <path> [--ref R] [--out F]     print a file from a snapshot or atomically write it with --out
-  fetch <path|--view V|--full>       materialize remote files locally
+  fetch [paths...] [--view V]        materialize files, or fetch history metadata/content with --ref/--depth
   evict <path>                       drop local copy from disk (keeps file in repo)
   rm <path>                          delete a [local] or [remote] file in the next commit
   restore <paths...> [--from <ref>]  discard local edits (back to HEAD) or copy files from <ref>
@@ -452,14 +452,38 @@ func (s *stringList) Set(v string) error {
 	return nil
 }
 
-func specFromFlags(views, only []string, full bool) view.ViewSpec {
-	if full {
+func specFromFlags(views, only []string, allPaths bool) view.ViewSpec {
+	if allPaths {
 		return view.FullSpec()
 	}
 	if len(views) == 0 && len(only) == 0 {
 		return view.ViewSpec{}
 	}
 	return view.ViewSpec{Views: views, Include: only}
+}
+
+func validatePathSelectorFlags(cmd string, allPaths bool, views, only, paths []string) error {
+	if allPaths && (len(views) > 0 || len(only) > 0 || len(paths) > 0) {
+		return fmt.Errorf("%s: --all-paths cannot be combined with --view or path selectors", cmd)
+	}
+	return nil
+}
+
+// resolveFetchPaths resolves positional path/dir/glob arguments. A path that
+// resolves to the repository root (for example "." at the root) selects all
+// paths, matching other commands' path semantics.
+func resolveFetchPaths(r *repo.Repo, args []string) (paths []string, all bool, err error) {
+	for _, arg := range args {
+		rp, rerr := resolveRepoPath(r, arg)
+		if rerr != nil {
+			return nil, false, rerr
+		}
+		if rp == "" {
+			return nil, true, nil
+		}
+		paths = append(paths, rp)
+	}
+	return paths, false, nil
 }
 
 func looksLikeRemoteURI(arg string) bool {
@@ -554,7 +578,8 @@ func cmdClone(args []string) error {
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
-	full := fs.Bool("full", false, "materialize the entire repository, ignoring default.view")
+	allPaths := fs.Bool("all-paths", false, "materialize every path, ignoring default.view")
+	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
 	noProbe := fs.Bool("no-probe", false, "skip the conditional-write probe")
@@ -568,6 +593,9 @@ func cmdClone(args []string) error {
 	if len(pos) > 2 {
 		return fmt.Errorf("clone accepts at most <remote> [dir] (got extra argument %q)", pos[2])
 	}
+	if err := validatePathSelectorFlags("clone", *allPaths, views, only, nil); err != nil {
+		return err
+	}
 	remote := pos[0]
 	var dir string
 	if len(pos) > 1 {
@@ -580,7 +608,7 @@ func cmdClone(args []string) error {
 	}
 	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
-	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *full), *endpoint, *pathStyle, !*noProbe)
+	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *allPaths), *endpoint, *pathStyle, !*noProbe)
 	doneProgress()
 	if err != nil {
 		return err
@@ -1060,13 +1088,17 @@ func cmdBranchNew(args []string) error {
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
-	full := fs.Bool("full", false, "materialize the entire repository, ignoring default.view")
+	allPaths := fs.Bool("all-paths", false, "materialize every path, ignoring default.view")
+	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
 		return fmt.Errorf("branch new needs exactly one branch name")
+	}
+	if err := validatePathSelectorFlags("branch new", *allPaths, views, only, nil); err != nil {
+		return err
 	}
 	name := pos[0]
 
@@ -1076,7 +1108,7 @@ func cmdBranchNew(args []string) error {
 	}
 	defer r.Close()
 
-	path, err := r.NewWorktree(commandContext(), name, *from, specFromFlags(views, only, *full))
+	path, err := r.NewWorktree(commandContext(), name, *from, specFromFlags(views, only, *allPaths))
 	if err != nil {
 		return err
 	}
@@ -1089,7 +1121,8 @@ func cmdBranchSwitch(args []string) error {
 	var views, only stringList
 	fs.Var(&views, "view", "named view to materialize (repeatable)")
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
-	full := fs.Bool("full", false, "materialize the entire repository")
+	allPaths := fs.Bool("all-paths", false, "materialize every path")
+	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	drop := fs.Bool("drop", false, "remove a clean worktree currently owning the target branch before switching")
 	force := fs.Bool("force", false, "with --drop, discard uncommitted changes in that target worktree")
 	pos, err := parseArgs(fs, args)
@@ -1102,12 +1135,15 @@ func cmdBranchSwitch(args []string) error {
 	if *force && !*drop {
 		return fmt.Errorf("branch switch: --force requires --drop")
 	}
+	if err := validatePathSelectorFlags("branch switch", *allPaths, views, only, nil); err != nil {
+		return err
+	}
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	if err := r.SwitchWithOptions(commandContext(), pos[0], specFromFlags(views, only, *full), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
+	if err := r.SwitchWithOptions(commandContext(), pos[0], specFromFlags(views, only, *allPaths), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
 		return err
 	}
 	if r.Info.Branch == "" {
@@ -1228,9 +1264,13 @@ func cmdCD(args []string) error {
 	var views, only stringList
 	fs.Var(&views, "view", "named view when checking out a branch for the first time")
 	fs.Var(&only, "only", "path globs when checking out a branch for the first time")
-	full := fs.Bool("full", false, "materialize the entire repository when checking out a new branch")
+	allPaths := fs.Bool("all-paths", false, "materialize every path when checking out a new branch")
+	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
+		return err
+	}
+	if err := validatePathSelectorFlags("cd", *allPaths, views, only, nil); err != nil {
 		return err
 	}
 	branch := ""
@@ -1243,7 +1283,7 @@ func cmdCD(args []string) error {
 	}
 	defer r.Close()
 
-	spec := specFromFlags(views, only, *full)
+	spec := specFromFlags(views, only, *allPaths)
 	var dir string
 	if createNew {
 		if branch == "" {
@@ -2108,55 +2148,89 @@ func cmdTree(args []string) error {
 
 func cmdFetch(args []string) error {
 	fs := newFlagSet("fetch")
-	viewName := fs.String("view", "", "named view to materialize")
-	full := fs.Bool("full", false, "materialize the entire repository")
-	force := fs.Bool("force", false, "overwrite existing local files while fetching")
+	var views stringList
+	fs.Var(&views, "view", "named view to materialize or scope history (repeatable)")
+	allPaths := fs.Bool("all-paths", false, "select every path, ignoring --view/path selectors")
+	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
+	var force bool
+	boolFlag(fs, &force, "f", "force", false, "overwrite existing local files while fetching")
+	var refs stringList
+	fs.Var(&refs, "ref", "history ref to fetch (branch, tag, remote ref, snapshot hash, or HEAD; repeatable)")
+	allRefs := fs.Bool("all-refs", false, "fetch history for all branches and tags")
+	depth := fs.Int("depth", 1, "history depth in snapshots (0 = all reachable)")
+	metadataOnly := fs.Bool("metadata-only", false, "fetch history metadata without file content")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
-	if !*full && *viewName == "" && len(pos) < 1 {
-		return fmt.Errorf("fetch needs a path/glob, --view <name>, or --full")
+	if *depth < 0 {
+		return fmt.Errorf("fetch: --depth must be >= 0")
 	}
+	if *allRefs && len(refs) > 0 {
+		return fmt.Errorf("fetch: --all-refs cannot be combined with --ref")
+	}
+	if err := validatePathSelectorFlags("fetch", *allPaths, views, nil, pos); err != nil {
+		return err
+	}
+	depthSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "depth" {
+			depthSet = true
+		}
+	})
+	historyMode := len(refs) > 0 || *allRefs || *metadataOnly || depthSet
+	if historyMode && force {
+		return fmt.Errorf("fetch: --force only applies to working-tree path fetches (history fetches never modify the working tree)")
+	}
+	hasPathSelector := len(pos) > 0 || len(views) > 0 || *allPaths
+	if !historyMode && !hasPathSelector {
+		return fmt.Errorf("fetch needs paths/globs, --view <name>, --all-paths, or history selectors (--ref, --all-refs, --depth, --metadata-only)")
+	}
+
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-
-	ctx, doneProgress := withTTYProgress(commandContext())
-	defer doneProgress()
-	total := 0
-	switch {
-	case *full:
-		total, err = r.FetchFullWithOptions(ctx, *force)
-	case *viewName != "":
-		total, err = r.FetchWithOptions(ctx, *viewName, true, *force)
-	default:
-		for _, p := range pos {
-			rp, rerr := resolveRepoPath(r, p)
-			if rerr != nil {
-				return rerr
-			}
-			if rp == "" {
-				n, ferr := r.FetchFullWithOptions(ctx, *force)
-				if ferr != nil {
-					return ferr
-				}
-				total += n
-				continue
-			}
-			n, ferr := r.FetchWithOptions(ctx, rp, false, *force)
-			if ferr != nil {
-				return ferr
-			}
-			total += n
-		}
-	}
+	paths, rootAll, err := resolveFetchPaths(r, pos)
 	if err != nil {
 		return err
 	}
+	selectedAllPaths := *allPaths || rootAll
+	if rootAll {
+		paths = nil
+		views = nil
+	}
+
+	ctx, doneProgress := withTTYProgress(commandContext())
+	defer doneProgress()
+	if historyMode {
+		rep, ferr := r.FetchHistory(ctx, repo.FetchHistoryOptions{
+			Refs:         refs,
+			AllRefs:      *allRefs,
+			Depth:        *depth,
+			AllPaths:     selectedAllPaths,
+			Views:        views,
+			Paths:        paths,
+			MetadataOnly: *metadataOnly,
+		})
+		doneProgress()
+		if ferr != nil {
+			return ferr
+		}
+		if rep.MetadataOnly {
+			fmt.Printf("fetched history metadata: %d ref(s), %d snapshot(s), %d manifest(s)\n", rep.Refs, rep.Snapshots, rep.Manifests)
+		} else {
+			fmt.Printf("fetched history: %d ref(s), %d snapshot(s), %d manifest(s), %d content chunk(s)\n", rep.Refs, rep.Snapshots, rep.Manifests, rep.Chunks)
+		}
+		return nil
+	}
+
+	total, ferr := r.FetchPaths(ctx, paths, views, selectedAllPaths, force)
 	doneProgress()
+	if ferr != nil {
+		return ferr
+	}
 	fmt.Printf("fetched %d path(s)\n", total)
 	return nil
 }

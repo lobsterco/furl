@@ -75,6 +75,26 @@ func (r *Repo) Fetch(ctx context.Context, target string, asView bool) (int, erro
 }
 
 func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, force bool) (int, error) {
+	if target == "" {
+		return r.FetchFullWithOptions(ctx, force)
+	}
+	if asView || viewExists(r.viewRoot(), target) {
+		return r.FetchPaths(ctx, nil, []string{target}, false, force)
+	}
+	return r.FetchPaths(ctx, []string{target}, nil, false, force)
+}
+
+// FetchPaths expands the checkout view with the union of paths and named views
+// and materializes any newly matched current-HEAD files. allPaths replaces the
+// view and path selectors with the full repository tree. Literal directory
+// paths also include their descendants.
+func (r *Repo) FetchPaths(ctx context.Context, paths, views []string, allPaths, force bool) (int, error) {
+	if allPaths && (len(paths) > 0 || len(views) > 0) {
+		return 0, fmt.Errorf("repo: --all-paths cannot be combined with paths or --view")
+	}
+	if !allPaths && len(paths) == 0 && len(views) == 0 {
+		return 0, fmt.Errorf("repo: fetch needs a path/glob, --view <name>, or --all-paths")
+	}
 	if err := r.ensureNoPendingMerge("fetch"); err != nil {
 		return 0, err
 	}
@@ -84,10 +104,23 @@ func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, forc
 	}
 
 	spec := r.Info.View
-	if asView || viewExists(r.viewRoot(), target) {
-		spec.Views = appendUnique(spec.Views, target)
+	if allPaths {
+		spec = view.FullSpec()
 	} else {
-		spec.ExpandInclude(target)
+		for _, v := range views {
+			spec.Views = appendUnique(spec.Views, v)
+		}
+		for _, p := range paths {
+			p = strings.Trim(strings.TrimSpace(p), "/")
+			if p == "" || p == "." {
+				spec = view.FullSpec()
+				break
+			}
+			spec.ExpandInclude(p)
+			if !strings.ContainsAny(p, "*?[") {
+				spec.ExpandInclude(p + "/**")
+			}
+		}
 	}
 
 	newMatcher, err := matcherFor(r.viewRoot(), spec)
@@ -105,10 +138,17 @@ func (r *Repo) FetchWithOptions(ctx context.Context, target string, asView, forc
 	}
 
 	var toWrite []manifest.Entry
+	matched := false
 	for _, e := range entries {
-		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
-			toWrite = append(toWrite, e)
+		if newMatcher.Match(e.Path) {
+			matched = true
+			if !oldMatcher.Match(e.Path) {
+				toWrite = append(toWrite, e)
+			}
 		}
+	}
+	if !matched && len(paths) > 0 {
+		return 0, fmt.Errorf("repo: paths %q did not match any tracked file", strings.Join(paths, ", "))
 	}
 	if err := r.guardFetchOverwrites(ctx, toWrite, force); err != nil {
 		return 0, err
@@ -476,7 +516,7 @@ func hasDefaultViewEntry(entries []manifest.Entry) bool {
 }
 
 // resolveCheckoutView picks the effective view when the user did not specify
-// --view, --only, or --full: prefer .furl/views/default.view from the target
+// --view, --only, or --all-paths: prefer .furl/views/default.view from the target
 // snapshot when present, otherwise fall back to fallback.
 func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec, entries []manifest.Entry) view.ViewSpec {
 	if !spec.IsUnspecified() {
@@ -498,46 +538,7 @@ func (r *Repo) FetchFull(ctx context.Context) (int, error) {
 }
 
 func (r *Repo) FetchFullWithOptions(ctx context.Context, force bool) (int, error) {
-	if err := r.ensureNoPendingMerge("fetch"); err != nil {
-		return 0, err
-	}
-	oldMatcher, err := r.Matcher()
-	if err != nil {
-		return 0, err
-	}
-	spec := view.FullSpec()
-	newMatcher, err := matcherFor(r.viewRoot(), spec)
-	if err != nil {
-		return 0, err
-	}
-	m, _, err := r.manifestAndHash(ctx, r.Info.Head)
-	if err != nil {
-		return 0, err
-	}
-	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
-	if err != nil {
-		return 0, err
-	}
-	var toWrite []manifest.Entry
-	for _, e := range entries {
-		if newMatcher.Match(e.Path) && !oldMatcher.Match(e.Path) {
-			toWrite = append(toWrite, e)
-		}
-	}
-	if err := r.guardFetchOverwrites(ctx, toWrite, force); err != nil {
-		return 0, err
-	}
-	if err := r.writeEntries(ctx, r.Dir, newMatcher, toWrite, ""); err != nil {
-		return 0, err
-	}
-	r.Info.View = spec
-	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
-		return 0, err
-	}
-	if err := r.register(); err != nil {
-		return 0, err
-	}
-	return len(toWrite), nil
+	return r.FetchPaths(ctx, nil, nil, true, force)
 }
 
 // Restore resets working-tree files matching paths back to their committed

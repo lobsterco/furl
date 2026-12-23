@@ -152,7 +152,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 		t.Fatalf("fetch during merge must fail, got %v", err)
 	}
 	if _, err := r.FetchFull(ctx); err == nil || !strings.Contains(err.Error(), "merging") {
-		t.Fatalf("fetch --full during merge must fail, got %v", err)
+		t.Fatalf("fetch --all-paths during merge must fail, got %v", err)
 	}
 	if _, err := r.Evict(ctx, "shared.py", false); err == nil || !strings.Contains(err.Error(), "merging") {
 		t.Fatalf("evict during merge must fail, got %v", err)

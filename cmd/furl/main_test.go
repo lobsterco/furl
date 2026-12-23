@@ -59,7 +59,7 @@ func TestSpecFromFlags(t *testing.T) {
 		t.Fatalf("no flags should yield an unspecified spec so default.view can apply: %+v", spec)
 	}
 	if spec := specFromFlags(nil, nil, true); !spec.Full {
-		t.Fatal("--full should yield a full spec")
+		t.Fatal("--all-paths should yield a full spec")
 	}
 	spec := specFromFlags([]string{"dev"}, nil, false)
 	if spec.Full || len(spec.Views) != 1 || spec.Views[0] != "dev" {

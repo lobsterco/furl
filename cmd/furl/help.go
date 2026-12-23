@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 )
 
 // Flag registration helpers bind an optional 1-letter short flag and a long
@@ -47,6 +48,14 @@ func varFlag(fs *flag.FlagSet, v flag.Value, short, long, usage string) {
 	}
 }
 
+const hiddenFlagMarker = "hidden: "
+
+// hiddenBoolFlag registers a bool flag that is accepted for compatibility but
+// omitted from generated help output.
+func hiddenBoolFlag(fs *flag.FlagSet, p *bool, long, usage string) {
+	fs.BoolVar(p, long, false, hiddenFlagMarker+usage)
+}
+
 type cmdHelpSpec struct {
 	Synopsis string
 	Summary  string
@@ -68,11 +77,11 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"clone": {
 		Synopsis: "furl clone <remote> [dir] [flags]",
-		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --full, --view, or --only is given. Clones keep the current snapshot locally; older history is fetched from the remote on demand.",
+		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --all-paths, --view, or --only is given. Clones keep the current snapshot locally; older history can be fetched explicitly with `furl fetch --ref`/`--depth`.",
 		Examples: []string{
 			"furl clone https://hub.furl.sh/org/ml-workbench",
 			"furl clone r2://my-bucket/proj --view code",
-			"furl clone gs://my-bucket/proj ./custom-dir --full",
+			"furl clone gs://my-bucket/proj ./custom-dir --all-paths",
 			"furl clone s3://my-bucket/proj . --branch exp-1",
 		},
 	},
@@ -242,13 +251,17 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"fetch": {
-		Synopsis: "furl fetch <path|glob|--view name|--full> [--force]",
-		Summary:  "Materialize [remote] files onto local disk without clobbering local edits (refuses existing local files unless --force).",
+		Synopsis: "furl fetch [paths...] [--view name]... [--all-paths] [-f|--force] | furl fetch --ref <ref>... [--depth N] [--metadata-only]",
+		Summary:  "Without history selectors (--ref/--all-refs/--depth/--metadata-only), materialize current-HEAD paths/globs/directories or views onto local disk without clobbering local edits (refuses existing files unless --force). With history selectors, copy selected history metadata and content into the durable local store without touching the working tree: paths/views scope the files (default: active view), `--depth N` counts ancestry levels from the ref (tip=1; merge parents at the same level both count; 0 = all reachable ancestors), `--all-refs` walks all branches/tags, and `--metadata-only` omits file content. Remote-only refs cache a local tracking pointer (no local branch/worktree is created).",
 		Examples: []string{
 			"furl fetch weights/ckpt-04.safetensors",
 			"furl fetch --view eval",
-			"furl fetch --full",
+			"furl fetch --all-paths",
 			"furl fetch weights/ckpt-04.safetensors --force",
+			"furl fetch --ref v1.0 old/weights.bin",
+			"furl fetch --ref main --depth 0 src/ --metadata-only",
+			"furl fetch --ref main --depth 10 --all-paths",
+			"furl fetch --all-refs --depth 1",
 		},
 	},
 	"evict": {
@@ -1096,6 +1109,9 @@ func printFlagSetUsage(w io.Writer, name string, fs *flag.FlagSet) {
 	byVal := map[flag.Value]*flagGroup{}
 	var groups []*flagGroup
 	fs.VisitAll(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Usage, hiddenFlagMarker) {
+			return
+		}
 		g, ok := byVal[f.Value]
 		if !ok {
 			tn, unq := flag.UnquoteUsage(f)

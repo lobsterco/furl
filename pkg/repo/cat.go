@@ -90,8 +90,25 @@ func (r *Repo) writeCatTarget(ctx context.Context, target *catTarget, w io.Write
 	}
 	// Fast path: coalesce the file's chunk range reads in bounded windows using
 	// the leaf accelerator/locs sidecar (one range GET per contiguous group).
-	if len(target.accelLocs) > 0 && len(entry.Chunks) > 0 {
-		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, target.accelLocs, locHash)
+	// Prefer local-store chunk locations when present so history fetched into
+	// local packs reads offline even though sidecars retain original pack hashes.
+	locs := target.accelLocs
+	if len(entry.Chunks) > 0 {
+		if rows, err := r.DB.ChunkLocationsWithSource(entry.Chunks); err == nil {
+			for _, h := range entry.Chunks {
+				rec, ok := rows[h]
+				if !ok || rec.Source != "local" {
+					continue
+				}
+				if locs == nil {
+					locs = map[string]chunk.Location{}
+				}
+				locs[h] = rec.Location
+			}
+		}
+	}
+	if len(locs) > 0 && len(entry.Chunks) > 0 {
+		wrote, werr := r.writeCatChunksCoalesced(ctx, w, entry.Chunks, locs, locHash)
 		if werr == nil {
 			return nil
 		}

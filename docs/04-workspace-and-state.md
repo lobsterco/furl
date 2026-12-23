@@ -162,6 +162,7 @@ When scanning a file in checkout `C` at relative path `P`:
 - On cache hit: update `chunk_cache.last_used = now`.
 - After writes: if `SUM(size) > max_cache_bytes`, evict oldest `last_used` entries until total ≤ 85% of `max_cache_bytes`.
 - **Important:** Unpushed chunks live in `<repo_root>/.furl/local-store/` (never evicted by LRU until pushed). Only the read-through `cache/` is evicted by LRU.
+- `furl fetch` history mode copies selected snapshots/manifests/sidecars and content packs/indexes into `local-store/` so they remain available offline after cache eviction. Remote-only branch pointers fetched as history context are cached locally under `refs/remotes/<remote>/<branch>` (not as local branches/worktrees); local `clean` preserves objects reachable from them, while `check`/`backfill` treat them as a read-only cache rather than local branch/tag refs.
 
 ---
 

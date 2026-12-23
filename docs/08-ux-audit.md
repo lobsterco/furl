@@ -71,9 +71,20 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    partial fresh/temp files; init/clone/branch/merge/commit keep their existing
    atomic rollback/no-ref-advance behavior on cancellation. Individual
    `signal.NotifyContext` handlers in watch/MCP/login/integrations were removed.
-5. **Shallow clone expectations** — clones cache the current snapshot; older
-   history is lazy-fetched from the remote, so offline `log`/old `cat` fails
-   and there is no explicit deepen/fetch-history command.
+5. **Shallow clone / fetch history** — clones still cache only the current
+   snapshot; older history defaults to lazy remote read-through. **DONE (fetch
+   side)**: `furl fetch` now takes optional positional paths/dirs/globs plus
+   `--view`/`--all-paths` for working-tree materialization, or history selectors
+   `--ref`/`--all-refs`/`--depth N`/`--metadata-only` to copy selected history
+   metadata and (by default) content into the durable local store. Depth counts
+   ancestry levels from the ref (tip=1; merge parents at the same level both
+   count; 0 = all ancestors); paths default to the active checkout view;
+   path-scoped metadata/content avoids other paths' chunks.
+   Remote-only refs cache a local `refs/remotes/<remote>/<branch>` pointer
+   without creating a local branch/worktree. `--full` was renamed to
+   `--all-paths` across clone/branch/cd (`--full` remains a hidden alias), and
+   `--all-paths` conflicts with `--view`/path selectors. Remaining clone-side
+   deepening flags (`clone --depth`/history selection) are still open.
 6. **`watch --exec` delivery** — cursor is persisted before the hook runs, so a
    failed hook loses the event (at-least-once not guaranteed).
 
@@ -82,8 +93,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
 7. **Exit codes / scriptability** — merge conflicts/partial resolve now exit
    nonzero (done); `commit` with nothing to do still exits 0; no
    `status --porcelain`/`-s`; no JSON output for several commands.
-8. **No-match success** — `ls/tree` on a typo path, `fetch`/`evict` with no
-   matches, and `commit <msg> <typo-path>` return success/empty output.
+8. **No-match success** — `ls/tree` on a typo path, `evict` with no matches,
+   and `commit <msg> <typo-path>` still return success/empty output. `fetch`
+   positional paths and history path selections now error when they match
+   nothing.
 9. **`reset -f` semantics** — refuses a repo with only untracked files unless
    `-f`; `-f` then leaves untracked files in place despite the prompt saying
    it discards uncommitted working-tree changes.
@@ -94,18 +107,31 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
 12. **Docs stale command names** — docs still mention `fork/switch/drop/snap/
     unfurl/shed` in places; sparse collision/fetch docs need consistency with
     the implemented behavior.
+13. **Destructive confirmation / `--yes` audit** — fix all in one PR. Keep the
+    split clear: `-f/--force` authorizes an otherwise-refused destructive
+    action; `-y/--yes` bypasses confirmation and is required non-interactively
+    when a command prompts. Add confirmation + `-y/--yes` where gaps remain:
+    - `branch switch --drop --force` discards target-worktree changes silently
+      (unlike `branch drop --force` / `branch delete`).
+    - `hub branch rm`, `hub key rm`, and `hub token revoke` perform destructive
+      remote/admin actions without confirmation.
+    - `tag rm` deletes a local ref without confirmation.
+    - `merge --abort` discards pending conflict-resolution work without
+      confirmation.
+    Keep file-level commands (`fetch --force`, `evict --force`, `rm --force`,
+    `restore`) relying on explicit paths/force rather than adding prompts.
 
 ### P2 / performance and platform
 
-13. **`furl branch` performance** — dirty state is computed by scanning every
+14. **`furl branch` performance** — dirty state is computed by scanning every
     checkout, and can hash files after a state-cache wipe.
-14. **Path-scoped `status <subdir>`** — walks the whole tree before filtering
+15. **Path-scoped `status <subdir>`** — walks the whole tree before filtering
     files; directories could be pruned for the filter.
-15. **Platform caveats undocumented** — `furl update` darwin/linux only,
+16. **Platform caveats undocumented** — `furl update` darwin/linux only,
     `watch --exec` uses `sh -c`, `shell-init` only zsh/bash/fish, non-unix
     reflink/stat-cache fallbacks.
-16. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
-17. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
+17. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
+18. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
     one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
     single `Get`, push/clone/pull merge tags with at most one pack write, and
     legacy loose `refs/tags/<name>` objects are read as a fallback and merged
