@@ -654,6 +654,8 @@ func cmdHubBranchRM(args []string) error {
 	repoFlag := fs.String("repo", "", "target repository as <owner/repo> (default: configured Hub remote)")
 	remote := fs.String("remote", "", "remote name (default: configured Hub remote)")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -671,6 +673,9 @@ func cmdHubBranchRM(args []string) error {
 	}
 	if cleanup != nil {
 		defer cleanup()
+	}
+	if err := confirmAction(yes, fmt.Sprintf("Delete remote branch %q from %s/%s?", name, owner, repoName)); err != nil {
+		return err
 	}
 	data, err := client.do(http.MethodDelete, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repoName)+"/branches/"+escapeHubPathSegments(name), nil)
 	if err != nil {
@@ -887,6 +892,8 @@ func cmdHubKeyRM(args []string) error {
 	fs := newFlagSet("hub key rm")
 	host := fs.String("host", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -900,6 +907,9 @@ func cmdHubKeyRM(args []string) error {
 	}
 	client, err := newHubAPIClient(*host)
 	if err != nil {
+		return err
+	}
+	if err := confirmAction(yes, fmt.Sprintf("Delete SSH key %s?", id)); err != nil {
 		return err
 	}
 	data, err := client.do(http.MethodDelete, "/api/v1/user/keys/"+url.PathEscape(id), nil)

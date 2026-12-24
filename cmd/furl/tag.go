@@ -167,6 +167,8 @@ func cmdTagRM(args []string) error {
 	fs := newFlagSet("tag rm")
 	remote := fs.String("remote", "", "delete on a remote instead of local (--remote [name])")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, normalizeTagRemoteArgs(args))
 	if err != nil {
 		return err
@@ -185,8 +187,21 @@ func cmdTagRM(args []string) error {
 		return err
 	}
 	defer r.Close()
+	ctx := commandContext()
 	if remoteSet {
-		if err := r.DeleteRemoteTag(commandContext(), pos[0], *remote); err != nil {
+		tags, err := r.RemoteTags(ctx, *remote)
+		if err != nil {
+			return err
+		}
+		for _, tg := range tags {
+			if tg.Name == pos[0] {
+				if err := confirmAction(yes, fmt.Sprintf("Delete remote tag %q?", pos[0])); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if err := r.DeleteRemoteTag(ctx, pos[0], *remote); err != nil {
 			return err
 		}
 		if *asJSON {
@@ -199,7 +214,19 @@ func cmdTagRM(args []string) error {
 		}
 		return nil
 	}
-	if err := r.DeleteTag(commandContext(), pos[0]); err != nil {
+	tags, err := r.Tags(ctx)
+	if err != nil {
+		return err
+	}
+	for _, tg := range tags {
+		if tg.Name == pos[0] {
+			if err := confirmAction(yes, fmt.Sprintf("Delete tag %q?", pos[0])); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if err := r.DeleteTag(ctx, pos[0]); err != nil {
 		return err
 	}
 	if *asJSON {

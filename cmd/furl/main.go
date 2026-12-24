@@ -287,7 +287,7 @@ Current branch:
   log [ref] [path] [-n N]            commit history (optionally filtered to a path)
   merge <ref>                       3-way merge; auto-commits clean, blocks on conflicts
   merge --resolve <paths...>        accept conflict files from disk (auto-commits last)
-  merge --abort                     discard pending merge and restore merge-touched paths
+  merge --abort [-y]                discard pending merge and restore merge-touched paths
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
   tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
   cat <path> [--ref R] [--out F]     print a file from a snapshot or atomically write it with --out
@@ -315,7 +315,7 @@ Branches & Workspaces:
   branch create <name> [--from R]    create a branch ref only (no worktree)
   branch new <name> [--from R]       create a branch + immutable worktree
   branch cd [name] [--new]           jump to a branch worktree (lazily checks out remote branches)
-  branch switch <ref> [--drop]       switch the primary checkout; --drop removes target worktree
+  branch switch <ref> [--drop] [-y]  switch the primary checkout; --drop removes target worktree
   branch drop <name> [--force]       remove a non-current worktree, keep branch ref
   branch delete <name> [--force]     delete branch ref + non-current worktree (never current/open)
   cd [name] [--new]                  shorthand for 'furl branch cd' (via 'furl shell-init')
@@ -1235,6 +1235,8 @@ func cmdBranchSwitch(args []string) error {
 	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	drop := fs.Bool("drop", false, "remove a clean worktree currently owning the target branch before switching")
 	force := fs.Bool("force", false, "with --drop, discard uncommitted changes in that target worktree")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (with --drop --force)")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -1254,6 +1256,11 @@ func cmdBranchSwitch(args []string) error {
 		return err
 	}
 	defer r.Close()
+	if *drop && *force {
+		if err := confirmAction(yes, fmt.Sprintf("Discard uncommitted changes and remove the worktree for %q before switching?", pos[0])); err != nil {
+			return err
+		}
+	}
 	if err := r.SwitchWithOptions(commandContext(), pos[0], specFromFlags(views, only, *allPaths), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
 		return err
 	}
@@ -1548,6 +1555,8 @@ func cmdMerge(args []string) error {
 	var resolve bool
 	boolFlag(fs, &resolve, "r", "resolve", false, "accept current working-tree contents for conflict paths/globs")
 	abort := fs.Bool("abort", false, "discard a pending merge and restore merge-touched paths to HEAD")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (with --abort)")
 	toBranch := fs.String("to", "", "run merge/resolve/abort inside another branch checkout")
 	asJSON := fs.Bool("json", false, "emit structured JSON")
 	pos, err := parseArgs(fs, args)
@@ -1591,6 +1600,11 @@ func cmdMerge(args []string) error {
 	}
 
 	if *abort {
+		if targetRepo.Info.PendingMerge != nil || len(targetRepo.Info.Merging) > 0 {
+			if err := confirmAction(yes, "Abort pending merge and discard conflict-resolution work?"); err != nil {
+				return err
+			}
+		}
 		rep, err := targetRepo.AbortMerge(ctx)
 		if err != nil {
 			return err

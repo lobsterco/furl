@@ -146,6 +146,8 @@ func cmdHubTokenRevoke(args []string) error {
 	fs := newFlagSet("hub token revoke")
 	hubFlag := fs.String("hub", "", "furl Hub base URL (default: $FURL_HUB_URL or https://hub.furl.sh)")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var yes bool
+	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -153,11 +155,15 @@ func cmdHubTokenRevoke(args []string) error {
 	if len(pos) != 1 {
 		return fmt.Errorf("usage: furl hub token revoke <token-id>")
 	}
+	id := strings.TrimSpace(pos[0])
 	c, err := newHubAPIClient(*hubFlag)
 	if err != nil {
 		return err
 	}
-	raw, err := c.do(http.MethodDelete, "/api/v1/tokens/"+url.PathEscape(strings.TrimSpace(pos[0])), nil)
+	if err := confirmAction(yes, fmt.Sprintf("Revoke Hub token %q?", id)); err != nil {
+		return err
+	}
+	raw, err := c.do(http.MethodDelete, "/api/v1/tokens/"+url.PathEscape(id), nil)
 	if err != nil {
 		return err
 	}
