@@ -892,36 +892,49 @@ func TestBlackBoxHubHelpListsSubcommands(t *testing.T) {
 
 func TestBlackBoxHubAuthHints(t *testing.T) {
 	bin := furlBinary(t)
-	dir := t.TempDir()
-	mustFurl(t, bin, dir, nil, "init")
-	writeDemoFile(t, dir, "app.txt", "v1\n")
-	mustFurl(t, bin, dir, nil, "commit", "base")
-	writeDemoFile(t, dir, "app.txt", "v2\n")
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			dir := t.TempDir()
+			mustFurl(t, bin, dir, nil, "init")
+			writeDemoFile(t, dir, "app.txt", "v1\n")
+			mustFurl(t, bin, dir, nil, "commit", "base")
+			writeDemoFile(t, dir, "app.txt", "v2\n")
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
-	}))
-	defer ts.Close()
-	env := []string{"FURL_HUB_TOKEN=expired-token"}
-	mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "denied"})
+			}))
+			defer ts.Close()
+			env := []string{"FURL_HUB_TOKEN=expired-token"}
+			mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
 
-	cases := [][]string{
-		{"hub", "repo", "ls", "--host", ts.URL},
-		{"hub", "whoami", ts.URL},
-		{"pr", "ls", "--remote", "hub"},
-		{"hub", "diff", "share", "--hub", ts.URL},
-		{"hub", "ci", "ls", "--repo", "taylor/reef", "--hub", ts.URL},
-	}
-	for _, args := range cases {
-		_, stderr, err := runFurl(t, bin, dir, env, args...)
-		if err == nil {
-			t.Fatalf("furl %v succeeded against 401 server", args)
-		}
-		if !strings.Contains(stderr, "furl hub login") {
-			t.Fatalf("furl %v error missing login hint: stderr=%q", args, stderr)
-		}
+			cases := [][]string{
+				{"hub", "repo", "ls", "--host", ts.URL},
+				{"hub", "whoami", ts.URL},
+				{"pr", "ls", "--remote", "hub"},
+				{"hub", "diff", "share", "--hub", ts.URL},
+				{"hub", "ci", "ls", "--repo", "taylor/reef", "--hub", ts.URL},
+			}
+			for _, args := range cases {
+				_, stderr, err := runFurl(t, bin, dir, env, args...)
+				if err == nil {
+					t.Fatalf("furl %v succeeded against %d server", args, code)
+				}
+				if !strings.Contains(stderr, "furl hub login") {
+					t.Fatalf("furl %v error missing login hint: stderr=%q", args, stderr)
+				}
+			}
+
+			// Running login itself must not tell the user to run login.
+			_, stderr, err := runFurl(t, bin, dir, env, "hub", "login", ts.URL, "--token", "bad-token")
+			if err == nil || !strings.Contains(stderr, "verify token") {
+				t.Fatalf("login with bad token err=%v stderr=%q", err, stderr)
+			}
+			if strings.Contains(stderr, "furl hub login") {
+				t.Fatalf("login failure should not hint `furl hub login`: stderr=%q", stderr)
+			}
+		})
 	}
 }
 
