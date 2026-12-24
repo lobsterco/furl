@@ -80,7 +80,11 @@ func (c *hubClient) do(ctx context.Context, method, path string, body any) ([]by
 		if msg == "" {
 			msg = resp.Status
 		}
-		return nil, fmt.Errorf("hub returned %s: %s", resp.Status, msg)
+		err = fmt.Errorf("hub returned %s: %s", resp.Status, msg)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			err = fmt.Errorf("%w (run `furl hub login` to authenticate)", err)
+		}
+		return nil, err
 	}
 	return data, nil
 }

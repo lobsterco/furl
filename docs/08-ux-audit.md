@@ -144,7 +144,12 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `fix/cli-friction-bundle`: added `docs/04` platform caveats covering
     darwin/linux-only self-update, `sh -c` watch hooks, zsh/bash/fish
     shell-init, non-Unix reflink fallbacks, and stat-cache inode limitations.
-17. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
+17. **Hub auth error hints** — **DONE** on `fix/hub-auth-hints`: Hub 401/403
+    responses now append (run `furl hub login` to authenticate) across the CLI
+    Hub API client (`hub repo/branch/key/token/status/ci/integrations`, `pr`),
+    `hub diff share`, `hub whoami`, the Hub store backend used by clone/push/pull,
+    and the MCP Hub client. Non-auth errors are unchanged, and
+    `errors.Is(err, store.ErrPermissionDenied)` still matches.
 18. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
     one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
     single `Get`, push/clone/pull merge tags with at most one pack write, and

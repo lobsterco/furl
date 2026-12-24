@@ -890,6 +890,41 @@ func TestBlackBoxHubHelpListsSubcommands(t *testing.T) {
 	}
 }
 
+func TestBlackBoxHubAuthHints(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "app.txt", "v1\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+	writeDemoFile(t, dir, "app.txt", "v2\n")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+	}))
+	defer ts.Close()
+	env := []string{"FURL_HUB_TOKEN=expired-token"}
+	mustFurl(t, bin, dir, env, "remote", "add", "hub", ts.URL+"/taylor/reef")
+
+	cases := [][]string{
+		{"hub", "repo", "ls", "--host", ts.URL},
+		{"hub", "whoami", ts.URL},
+		{"pr", "ls", "--remote", "hub"},
+		{"hub", "diff", "share", "--hub", ts.URL},
+		{"hub", "ci", "ls", "--repo", "taylor/reef", "--hub", ts.URL},
+	}
+	for _, args := range cases {
+		_, stderr, err := runFurl(t, bin, dir, env, args...)
+		if err == nil {
+			t.Fatalf("furl %v succeeded against 401 server", args)
+		}
+		if !strings.Contains(stderr, "furl hub login") {
+			t.Fatalf("furl %v error missing login hint: stderr=%q", args, stderr)
+		}
+	}
+}
+
 func TestBlackBoxHubDiffShareAlias(t *testing.T) {
 	bin := furlBinary(t)
 	dir := t.TempDir()

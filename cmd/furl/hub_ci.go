@@ -874,7 +874,7 @@ func mintRepoScopedHubToken(client *hubAPIClient, name, repoSlug, scope string) 
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", "", false, withHubAuthHint(resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 	var created struct {
 		ID    string `json:"id"`

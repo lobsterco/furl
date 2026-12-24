@@ -242,7 +242,7 @@ func fetchHubWhoami(ctx context.Context, client *http.Client, baseURL, token str
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("hub returned %s: %s", resp.Status, readShortErr(resp.Body))
+		return "", withHubAuthHint(resp.StatusCode, fmt.Errorf("hub returned %s: %s", resp.Status, readShortErr(resp.Body)))
 	}
 	var out struct {
 		Handle string `json:"handle"`
