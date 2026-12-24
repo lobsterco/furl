@@ -159,6 +159,15 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     into the pack on first write (loose objects are left in place to avoid N
     delete round trips). Once the pack exists it is authoritative; old clients
     writing loose tags are not overlaid.
+19. **Status/commit performance vs Git** — **OPEN**. Rerun
+    `scripts/bench-workloads -ops -ops-cold` and capture CPU/syscall profiles
+    (plus SQLite timing) for `status` and one-file `commit` against the Git
+    baseline to explain the previously observed ~5x gap. Determine whether the
+    dominant cost is process startup, the full tree walk/manifest decode,
+    SQLite stat-cache reads/writes, manifest build/persist, or filesystem
+    hashing, then fix the measured hotspot. Prior targeted work (stat-cache
+    seeding on clone, manifest-leaf reuse, batched SQLite lookups) improved
+    cold status/commits but no profile/write-up of the relative gap exists.
 
 ---
 
