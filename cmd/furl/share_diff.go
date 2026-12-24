@@ -292,7 +292,7 @@ func shareDiffReport(report *diff.Report, opts shareDiffOptions) error {
 		if msg == "" {
 			msg = resp.Status
 		}
-		return fmt.Errorf("share: hub returned %s: %s", resp.Status, msg)
+		return fmt.Errorf("share: %w", withHubAuthHint(resp.StatusCode, fmt.Errorf("hub returned %s: %s", resp.Status, msg)))
 	}
 	var out shareDiffResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {

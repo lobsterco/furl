@@ -176,10 +176,11 @@ func decodeHubError(resp *http.Response) error {
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
+		var permErr error = ErrPermissionDenied
 		if msg != "" {
-			return fmt.Errorf("%w: %s", ErrPermissionDenied, msg)
+			permErr = fmt.Errorf("%w: %s", ErrPermissionDenied, msg)
 		}
-		return ErrPermissionDenied
+		return fmt.Errorf("%w (run `furl hub login` to authenticate)", permErr)
 	case http.StatusNotFound:
 		if msg != "" {
 			return fmt.Errorf("%w: %s", ErrNotFound, msg)

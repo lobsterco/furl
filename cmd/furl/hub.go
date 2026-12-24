@@ -92,6 +92,17 @@ func newHubAPIClient(rawHost string) (*hubAPIClient, error) {
 	}, nil
 }
 
+const hubLoginHint = "run `furl hub login` to authenticate"
+
+// withHubAuthHint appends a login hint to Hub 401/403 errors so users know how
+// to refresh or obtain credentials instead of seeing only a bare status.
+func withHubAuthHint(statusCode int, err error) error {
+	if err == nil || (statusCode != http.StatusUnauthorized && statusCode != http.StatusForbidden) {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, hubLoginHint)
+}
+
 func (c *hubAPIClient) do(method, path string, body any) ([]byte, error) {
 	var rd io.Reader
 	if body != nil {
@@ -132,7 +143,7 @@ func (c *hubAPIClient) do(method, path string, body any) ([]byte, error) {
 		if msg == "" {
 			msg = resp.Status
 		}
-		return nil, fmt.Errorf("hub returned %s: %s", resp.Status, msg)
+		return nil, withHubAuthHint(resp.StatusCode, fmt.Errorf("hub returned %s: %s", resp.Status, msg))
 	}
 	return data, nil
 }

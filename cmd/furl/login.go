@@ -52,7 +52,7 @@ Without --token or --username, starts a browser device-code login flow.
 
 	// Mode 1: explicit personal access token.
 	if tok := strings.TrimSpace(*tokenFlag); tok != "" {
-		handle, err := fetchHubWhoami(ctx, client, baseURL, tok)
+		handle, _, err := fetchHubWhoami(ctx, client, baseURL, tok)
 		if err != nil {
 			return fmt.Errorf("login: verify token against %s: %w", baseURL, err)
 		}
@@ -217,9 +217,9 @@ func cmdWhoami(args []string) error {
 	}
 	ctx := commandContext()
 	client := &http.Client{Timeout: 15 * time.Second}
-	handle, err := fetchHubWhoami(ctx, client, baseURL, tok)
+	handle, statusCode, err := fetchHubWhoami(ctx, client, baseURL, tok)
 	if err != nil {
-		return err
+		return withHubAuthHint(statusCode, err)
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -230,30 +230,30 @@ func cmdWhoami(args []string) error {
 	return nil
 }
 
-func fetchHubWhoami(ctx context.Context, client *http.Client, baseURL, token string) (string, error) {
+func fetchHubWhoami(ctx context.Context, client *http.Client, baseURL, token string) (string, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/whoami", nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("hub returned %s: %s", resp.Status, readShortErr(resp.Body))
+		return "", resp.StatusCode, fmt.Errorf("hub returned %s: %s", resp.Status, readShortErr(resp.Body))
 	}
 	var out struct {
 		Handle string `json:"handle"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
+		return "", resp.StatusCode, err
 	}
 	if out.Handle == "" {
-		return "", fmt.Errorf("hub returned empty user handle")
+		return "", resp.StatusCode, fmt.Errorf("hub returned empty user handle")
 	}
-	return out.Handle, nil
+	return out.Handle, resp.StatusCode, nil
 }
 
 func loginHubPassword(ctx context.Context, client *http.Client, baseURL, username, password, tokenName string) (string, string, error) {

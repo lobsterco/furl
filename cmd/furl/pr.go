@@ -155,7 +155,7 @@ func (c *prClient) do(method, path string, body any) ([]byte, error) {
 		if msg == "" {
 			msg = resp.Status
 		}
-		return nil, fmt.Errorf("hub returned %s: %s", resp.Status, msg)
+		return nil, withHubAuthHint(resp.StatusCode, fmt.Errorf("hub returned %s: %s", resp.Status, msg))
 	}
 	return data, nil
 }
