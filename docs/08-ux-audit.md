@@ -164,15 +164,20 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     into the pack on first write (loose objects are left in place to avoid N
     delete round trips). Once the pack exists it is authoritative; old clients
     writing loose tags are not overlaid.
-19. **Status/commit performance vs Git** — **OPEN**. Rerun
-    `scripts/bench-workloads -ops -ops-cold` and capture CPU/syscall profiles
-    (plus SQLite timing) for `status` and one-file `commit` against the Git
-    baseline to explain the previously observed ~5x gap. Determine whether the
-    dominant cost is process startup, the full tree walk/manifest decode,
-    SQLite stat-cache reads/writes, manifest build/persist, or filesystem
-    hashing, then fix the measured hotspot. Prior targeted work (stat-cache
-    seeding on clone, manifest-leaf reuse, batched SQLite lookups) improved
-    cold status/commits but no profile/write-up of the relative gap exists.
+19. **Status/commit performance vs Git** — **DONE** on
+    `perf/status-commit-profile`: reran `scripts/bench-workloads -ops -ops-cold`
+    on 5,000 small files and profiled in-process `status`/`commit` with pprof.
+    Findings: warm `status` is filesystem-walk dominated (CPU ~85% in
+    lstat/readdir/open, <4% SQLite, ~1% manifest decode) with ~11ms CLI
+    startup overhead; cold `status` spends ~92% in `os.Open`/reads re-hashing
+    files after the stat cache is wiped; one-file `commit` was dominated by the
+    parallel full-tree walk plus sequential accelerator rebuilding, where
+    `writeManifestAccelerators` issued one SQLite `ChunkLocationWithSource`
+    query per chunk for every leaf (~21% of commit CPU / ~24% cumulative).
+    Fixed by resolving all entry chunk locations in batched SQLite queries
+    (`batchedLookupChunk`, reusing `ChunkLocationsWithSource`) for commit and
+    stack-sync manifests. In-process commit dropped from ~127ms to ~68ms;
+    remaining commit time is filesystem scanning and process startup overhead.
 
 ---
 

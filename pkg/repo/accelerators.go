@@ -17,6 +17,40 @@ func (r *Repo) lookupChunk(hash string) (chunk.Location, bool) {
 	return loc, ok
 }
 
+// batchedLookupChunk resolves all entry chunks in batched SQLite queries instead
+// of one query per chunk. Accelerator rebuilds otherwise issue one lookup per
+// chunk in the manifest on every commit.
+func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.Location, bool) {
+	seen := make(map[string]struct{})
+	hashes := make([]string, 0)
+	for _, e := range entries {
+		for _, h := range e.Chunks {
+			if h == "" {
+				continue
+			}
+			if _, ok := seen[h]; ok {
+				continue
+			}
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+	}
+	if len(hashes) == 0 {
+		return r.lookupChunk
+	}
+	located, err := r.DB.ChunkLocationsWithSource(hashes)
+	if err != nil {
+		return r.lookupChunk
+	}
+	return func(hash string) (chunk.Location, bool) {
+		lc, ok := located[hash]
+		if !ok {
+			return chunk.Location{}, false
+		}
+		return lc.Location, lc.Location.PackHash != ""
+	}
+}
+
 // writeManifestAccelerators persists the immutable dirs/ and dual-write leaf
 // accelerator/locs sidecars for built using lookup to resolve chunk locations.
 func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {

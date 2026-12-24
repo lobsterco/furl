@@ -1156,7 +1156,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.batchedLookupChunk(res.entries)); err != nil {
 		return "", err
 	}
 
