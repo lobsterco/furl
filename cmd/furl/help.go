@@ -211,8 +211,8 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"merge": {
-		Synopsis: "furl merge <ref> [flags] | furl merge --resolve <paths...> | furl merge --abort",
-		Summary:  "Merge <ref> into the current branch via the lowest common ancestor. Clean merges apply incoming changes and auto-commit a two-parent merge commit. Conflicted merges leave conflict files at ours (no markers), keep clean base/theirs copies under .furl/merge/<ref>/, and block other mutations until every conflict is accepted with `--resolve` (which auto-commits the last one) or rolled back with `--abort`. Because furl has no staging area, that final auto-commit snapshots the whole working tree.",
+		Synopsis: "furl merge <ref> [flags] | furl merge --resolve <paths...> | furl merge --abort [-y]",
+		Summary:  "Merge <ref> into the current branch via the lowest common ancestor. Clean merges apply incoming changes and auto-commit a two-parent merge commit. Conflicted merges leave conflict files at ours (no markers), keep clean base/theirs copies under .furl/merge/<ref>/, and block other mutations until every conflict is accepted with `--resolve` (which auto-commits the last one) or rolled back with `--abort` (prompts unless `-y/--yes`). Because furl has no staging area, that final auto-commit snapshots the whole working tree.",
 		Examples: []string{
 			"furl merge main --dry-run         # preview incoming changes & conflicts",
 			"furl merge main                   # apply + auto-commit, or enter conflict resolution",
@@ -220,7 +220,7 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl cat src/shared.py --from main --out src/shared.py",
 			"furl merge --resolve src/shared.py  # accept current disk contents",
 			"furl merge --resolve .            # accept all remaining conflicts",
-			"furl merge --abort                # discard pending merge and restore HEAD",
+			"furl merge --abort -y             # discard pending merge and restore HEAD (non-interactive)",
 		},
 	},
 	"ls": {
@@ -333,13 +333,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"tag rm": {
-		Synopsis: "furl tag rm <name> [--remote [name]]",
-		Summary:  "Delete a local tag ref (aliases: remove, delete), or delete the tag on a remote with --remote [name].",
+		Synopsis: "furl tag rm <name> [--remote [name]] [-y|--yes]",
+		Summary:  "Delete a local tag ref (aliases: remove, delete), or delete the tag on a remote with --remote [name]. Prompts for confirmation unless -y/--yes is passed.",
 		Examples: []string{
-			"furl tag rm v1.0",
-			"furl tag delete v1.0",
-			"furl tag rm v1.0 --remote",
-			"furl tag rm v1.0 --remote origin",
+			"furl tag rm v1.0 -y",
+			"furl tag rm v1.0 --remote -y",
+			"furl tag rm v1.0 --remote origin -y",
 		},
 	},
 	"check": {
@@ -403,13 +402,13 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"branch switch": {
-		Synopsis: "furl branch switch <ref> [--drop [--force]] [flags]",
-		Summary:  "Switch the primary checkout in-place to an existing branch or detached snapshot. Requires a clean primary tree and only works in the primary checkout. If the target branch is open in a worktree, refuses unless --drop removes that clean worktree (keeping the branch ref); --force requires --drop and discards uncommitted changes in that target worktree only.",
+		Synopsis: "furl branch switch <ref> [--drop [--force]] [-y] [flags]",
+		Summary:  "Switch the primary checkout in-place to an existing branch or detached snapshot. Requires a clean primary tree and only works in the primary checkout. If the target branch is open in a worktree, refuses unless --drop removes that clean worktree (keeping the branch ref); --force requires --drop, discards uncommitted changes in that target worktree only, and prompts unless -y/--yes is passed.",
 		Examples: []string{
 			"furl branch switch main",
 			"furl branch switch 73d18f0c          # detached snapshot inspection",
 			"furl branch switch exp-1 --drop      # drop clean exp-1 worktree, switch root",
-			"furl branch switch exp-1 --drop --force",
+			"furl branch switch exp-1 --drop --force -y",
 		},
 	},
 	"branch drop": {
@@ -701,11 +700,11 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub branch rm": {
-		Synopsis: "furl hub branch rm <name> [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
-		Summary:  "Delete a branch on a Hub repository. The default branch and protected branches cannot be deleted.",
+		Synopsis: "furl hub branch rm <name> [-y|--yes] [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
+		Summary:  "Delete a branch on a Hub repository. Prompts for confirmation unless -y/--yes is passed. The default branch and protected branches cannot be deleted.",
 		Examples: []string{
-			"furl hub branch rm exp",
-			"furl hub branch rm exp --repo taylor/reef --json",
+			"furl hub branch rm exp -y",
+			"furl hub branch rm exp --repo taylor/reef -y --json",
 		},
 	},
 	"hub key": {
@@ -736,10 +735,10 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub key rm": {
-		Synopsis: "furl hub key rm <id> [--host URL] [--json]",
-		Summary:  "Delete an SSH signing key registered on your furl Hub account.",
+		Synopsis: "furl hub key rm <id> [-y|--yes] [--host URL] [--json]",
+		Summary:  "Delete an SSH signing key registered on your furl Hub account. Prompts for confirmation unless -y/--yes is passed.",
 		Examples: []string{
-			"furl hub key rm key_abc123",
+			"furl hub key rm key_abc123 -y",
 		},
 	},
 	"hub status": {
@@ -785,12 +784,12 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"hub token": {
 		Synopsis: "furl hub token <ls|create|revoke> [args...]",
-		Summary:  "List, mint, or revoke furl Hub API tokens. Supports single-repository scoping (--repo owner/repo) and least-privilege scopes (repo:write, ci, repo:read).",
+		Summary:  "List, mint, or revoke furl Hub API tokens. Supports single-repository scoping (--repo owner/repo) and least-privilege scopes (repo:write, ci, repo:read). Token revoke prompts unless -y/--yes is passed.",
 		Examples: []string{
 			"furl hub token ls",
 			"furl hub token create ocean-mirror --repo taylor/ocean --scope repo:write",
 			"furl hub token create ocean-ci --repo taylor/ocean --scope ci",
-			"furl hub token revoke tok_...",
+			"furl hub token revoke tok_... -y",
 		},
 	},
 	"hub ci": {

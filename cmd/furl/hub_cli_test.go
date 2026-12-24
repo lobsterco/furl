@@ -95,12 +95,12 @@ func TestBlackBoxTagCLI(t *testing.T) {
 		t.Fatalf("expected v1.0 to move to the second commit: %+v", tags)
 	}
 
-	out = mustFurl(t, bin, dir, nil, "tag", "rm", "v2")
+	out = mustFurl(t, bin, dir, nil, "tag", "rm", "v2", "-y")
 	if !strings.Contains(out, "deleted tag v2") {
 		t.Fatalf("unexpected tag rm output: %q", out)
 	}
 	mustFurl(t, bin, dir, nil, "tag", "v3")
-	out = mustFurl(t, bin, dir, nil, "tag", "delete", "v3")
+	out = mustFurl(t, bin, dir, nil, "tag", "delete", "v3", "-y")
 	if !strings.Contains(out, "deleted tag v3") {
 		t.Fatalf("unexpected tag delete alias output: %q", out)
 	}
@@ -456,8 +456,12 @@ func TestBlackBoxHubKeyCLI(t *testing.T) {
 		t.Fatalf("unexpected key add literal body: %+v", addLitReq.Body)
 	}
 
+	// Remove a key: confirmation is required non-interactively.
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "key", "rm", "key_1", "--host", ts.URL); err == nil {
+		t.Fatalf("hub key rm without -y succeeded; stderr=%s", stderr)
+	}
 	// Remove a key: handles 204 No Content in both JSON and human modes.
-	rmJSON := mustFurl(t, bin, tmp, env, "hub", "key", "rm", "key_1", "--host", ts.URL, "--json")
+	rmJSON := mustFurl(t, bin, tmp, env, "hub", "key", "rm", "key_1", "-y", "--host", ts.URL, "--json")
 	var removed map[string]any
 	if err := json.Unmarshal([]byte(rmJSON), &removed); err != nil || removed["id"] != "key_1" || removed["deleted"] != true {
 		t.Fatalf("key rm --json invalid: err=%v out=%s", err, rmJSON)
@@ -468,7 +472,7 @@ func TestBlackBoxHubKeyCLI(t *testing.T) {
 	if rmReq.Method != http.MethodDelete || rmReq.Path != "/api/v1/user/keys/key_1" || rmReq.Auth != "Bearer key-token" {
 		t.Fatalf("unexpected key rm request: %+v", rmReq)
 	}
-	rmHuman := mustFurl(t, bin, tmp, env, "hub", "key", "delete", "key_1", "--host", ts.URL)
+	rmHuman := mustFurl(t, bin, tmp, env, "hub", "key", "delete", "key_1", "-y", "--host", ts.URL)
 	if !strings.Contains(rmHuman, "deleted SSH key key_1") {
 		t.Fatalf("unexpected key delete human output: %q", rmHuman)
 	}
@@ -793,7 +797,10 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 	}
 
 	// branch rm (simple and slash-containing branch names).
-	rmBranchOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "exp", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
+	if _, stderr, err := runFurl(t, bin, tmp, env, "hub", "branch", "rm", "exp", "--repo", "taylor/reef", "--hub", ts.URL); err == nil {
+		t.Fatalf("hub branch rm without -y succeeded; stderr=%s", stderr)
+	}
+	rmBranchOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "exp", "-y", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
 	var deletedBranch map[string]any
 	if err := json.Unmarshal([]byte(rmBranchOut), &deletedBranch); err != nil || deletedBranch["deleted"] != true || deletedBranch["branch"] != "exp" {
 		t.Fatalf("branch rm --json invalid: err=%v out=%s", err, rmBranchOut)
@@ -802,7 +809,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 	if req.Method != http.MethodDelete || req.Path != "/api/v1/repos/taylor/reef/branches/exp" {
 		t.Fatalf("unexpected branch rm request: %+v", req)
 	}
-	slashOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "release/v1", "--repo", "taylor/reef", "--hub", ts.URL)
+	slashOut := mustFurl(t, bin, tmp, env, "hub", "branch", "rm", "release/v1", "-y", "--repo", "taylor/reef", "--hub", ts.URL)
 	if !strings.Contains(slashOut, "deleted branch release/v1") {
 		t.Fatalf("unexpected slash branch rm output: %q", slashOut)
 	}

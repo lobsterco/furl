@@ -124,19 +124,15 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     replaced legacy `snap`/`unfurl`/`shed`/fork wording with `commit`/`fetch`/
     `evict`/worktree terminology across docs, DESIGN, ROADMAP, and AGENTS, and
     aligned sparse-view docs with current fetch/evict semantics.
-13. **Destructive confirmation / `--yes` audit** — fix all in one PR. Keep the
-    split clear: `-f/--force` authorizes an otherwise-refused destructive
-    action; `-y/--yes` bypasses confirmation and is required non-interactively
-    when a command prompts. Add confirmation + `-y/--yes` where gaps remain:
-    - `branch switch --drop --force` discards target-worktree changes silently
-      (unlike `branch drop --force` / `branch delete`).
-    - `hub branch rm`, `hub key rm`, and `hub token revoke` perform destructive
-      remote/admin actions without confirmation.
-    - `tag rm` deletes a local ref without confirmation.
-    - `merge --abort` discards pending conflict-resolution work without
-      confirmation.
-    Keep file-level commands (`fetch --force`, `evict --force`, `rm --force`,
-    `restore`) relying on explicit paths/force rather than adding prompts.
+13. **Destructive confirmation / `--yes` audit** — **DONE** on
+    `fix/destructive-confirmations`: `-f/--force` authorizes an otherwise-refused
+    destructive action while `-y/--yes` bypasses confirmation and is required
+    non-interactively when a command prompts. Added `-y/--yes` + confirmation to
+    `branch switch --drop --force`, `hub branch rm`, `hub key rm`,
+    `hub token revoke`, `tag rm` (local and `--remote`), and `merge --abort`
+    (only when a merge is pending; legacy links included). File-level commands
+    (`fetch --force`, `evict --force`, `rm --force`, `restore`) remain
+    explicit-path/force operations without prompts.
 
 ### P2 / performance and platform
 

@@ -163,7 +163,7 @@ func TestBlackBoxCLIWorkflowAndPlugin(t *testing.T) {
 	}
 
 	// Abort rolls back the incoming file and restores the conflict path.
-	mustFurl(t, bin, dir, nil, "merge", "--abort")
+	mustFurl(t, bin, dir, nil, "merge", "--abort", "-y")
 	if _, err := os.Stat(filepath.Join(dir, "src", "helper.py")); !os.IsNotExist(err) {
 		t.Fatalf("abort should remove incoming src/helper.py: %v", err)
 	}
@@ -1580,7 +1580,10 @@ func TestBlackBoxBranchSafetyErrors(t *testing.T) {
 	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop"); err == nil || !strings.Contains(stderr, "uncommitted") {
 		t.Fatalf("switch --drop on dirty worktree should fail, err=%v stderr=%s", err, stderr)
 	}
-	mustFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop", "--force")
+	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop", "--force"); err == nil {
+		t.Fatalf("switch --drop --force without -y succeeded; stderr=%s", stderr)
+	}
+	mustFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop", "--force", "-y")
 	if _, err := os.Stat(dirtyDir); !os.IsNotExist(err) {
 		t.Fatalf("switch --drop --force should remove dirty worktree: %v", err)
 	}
@@ -1730,7 +1733,7 @@ func TestBlackBoxScriptabilityPorcelainAndJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(tagOut), &tagRes); err != nil || tagRes.Tag != "v1" || tagRes.Snapshot == "" {
 		t.Fatalf("tag create --json = %s err=%v", tagOut, err)
 	}
-	if out := mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "--json"); !strings.Contains(out, `"deleted": true`) {
+	if out := mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "-y", "--json"); !strings.Contains(out, `"deleted": true`) {
 		t.Fatalf("tag rm --json = %s", out)
 	}
 
@@ -1887,7 +1890,7 @@ func TestBlackBoxPushForceTagsAndRemoteTagDelete(t *testing.T) {
 	if err := json.Unmarshal([]byte(remoteTags), &tags); err != nil || len(tags) != 1 || tags[0].Name != "v1" {
 		t.Fatalf("remote tags after --force-tags = %s err=%v", remoteTags, err)
 	}
-	mustFurl(t, bin, bobDir, nil, "tag", "rm", "v1", "--remote")
+	mustFurl(t, bin, bobDir, nil, "tag", "rm", "v1", "--remote", "-y")
 	remoteTags = mustFurl(t, bin, bobDir, nil, "tag", "ls", "--remote", "--json")
 	if err := json.Unmarshal([]byte(remoteTags), &tags); err != nil || len(tags) != 0 {
 		t.Fatalf("remote tags after rm = %s err=%v", remoteTags, err)
@@ -1895,5 +1898,32 @@ func TestBlackBoxPushForceTagsAndRemoteTagDelete(t *testing.T) {
 	localTags := mustFurl(t, bin, bobDir, nil, "tag", "ls", "--json")
 	if err := json.Unmarshal([]byte(localTags), &tags); err != nil || len(tags) != 1 {
 		t.Fatalf("local tags after remote delete = %s err=%v", localTags, err)
+	}
+}
+
+func TestBlackBoxDestructiveConfirmationRefusals(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "a.txt", "a\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+	mustFurl(t, bin, dir, nil, "tag", "create", "v1")
+
+	// tag rm refuses without -y and leaves the tag intact.
+	if out, errOut, err := runFurl(t, bin, dir, nil, "tag", "rm", "v1"); err == nil {
+		t.Fatalf("tag rm without -y succeeded; stdout=%q stderr=%q", out, errOut)
+	}
+	if tags := mustFurl(t, bin, dir, nil, "tag", "ls", "--json"); !strings.Contains(tags, `"v1"`) {
+		t.Fatalf("tag removed despite refusal: %s", tags)
+	}
+	// Missing tag reports no-such-tag without prompting (even without -y).
+	if _, errOut, err := runFurl(t, bin, dir, nil, "tag", "rm", "missing"); err == nil || !strings.Contains(errOut, "no such tag") {
+		t.Fatalf("tag rm missing err=%v stderr=%q", err, errOut)
+	}
+	mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "-y")
+
+	// Idle merge --abort reports no merge without prompting.
+	if _, errOut, err := runFurl(t, bin, dir, nil, "merge", "--abort"); err == nil || !strings.Contains(errOut, "no merge in progress") {
+		t.Fatalf("idle merge --abort err=%v stderr=%q", err, errOut)
 	}
 }
