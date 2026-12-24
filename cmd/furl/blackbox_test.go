@@ -1829,3 +1829,71 @@ func TestBlackBoxPorcelainConflictOrderingAndCollision(t *testing.T) {
 		t.Fatalf("merge porcelain = %q, want %q", mergeOut, "U a.txt\nM z.txt\n")
 	}
 }
+
+func TestBlackBoxNoMatchErrors(t *testing.T) {
+	bin := furlBinary(t)
+	dir := t.TempDir()
+	mustFurl(t, bin, dir, nil, "init")
+	writeDemoFile(t, dir, "a.txt", "a\n")
+	mustFurl(t, bin, dir, nil, "commit", "base")
+
+	for _, args := range [][]string{
+		{"ls", "missing"},
+		{"ls", "-R", "missing"},
+		{"tree", "missing"},
+		{"evict", "missing"},
+		{"fetch", "missing"},
+	} {
+		if out, errOut, err := runFurl(t, bin, dir, nil, args...); err == nil {
+			t.Fatalf("furl %v succeeded, want no-match error\nstdout=%q stderr=%q", args, out, errOut)
+		}
+	}
+	if out, errOut, err := runFurl(t, bin, dir, nil, "commit", "typo", "missing"); err == nil || !strings.Contains(errOut, "did not match any tracked") {
+		t.Fatalf("commit typo path: err=%v stdout=%q stderr=%q", err, out, errOut)
+	}
+	// Existing tracked paths remain valid.
+	mustFurl(t, bin, dir, nil, "ls", "a.txt")
+	mustFurl(t, bin, dir, nil, "tree", "a.txt")
+}
+
+func TestBlackBoxPushForceTagsAndRemoteTagDelete(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	remoteURI := "file://" + filepath.Join(tmp, "remote")
+	aliceDir := filepath.Join(tmp, "alice")
+	if err := os.MkdirAll(aliceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, aliceDir, nil, "init", remoteURI)
+	writeDemoFile(t, aliceDir, "a.txt", "a\n")
+	mustFurl(t, bin, aliceDir, nil, "commit", "a")
+	mustFurl(t, bin, aliceDir, nil, "tag", "create", "v1")
+	mustFurl(t, bin, aliceDir, nil, "push")
+
+	bobDir := filepath.Join(tmp, "bob")
+	if err := os.MkdirAll(bobDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, tmp, nil, "clone", remoteURI, bobDir)
+	writeDemoFile(t, bobDir, "b.txt", "b\n")
+	mustFurl(t, bin, bobDir, nil, "commit", "b")
+	mustFurl(t, bin, bobDir, nil, "tag", "create", "v1", "--force")
+	if out, errOut, err := runFurl(t, bin, bobDir, nil, "push"); err == nil || !strings.Contains(errOut, "force-tags") {
+		t.Fatalf("conflicting push: err=%v stdout=%q stderr=%q", err, out, errOut)
+	}
+	mustFurl(t, bin, bobDir, nil, "push", "--force-tags")
+	remoteTags := mustFurl(t, bin, bobDir, nil, "tag", "ls", "--remote", "--json")
+	var tags []repo.TagInfo
+	if err := json.Unmarshal([]byte(remoteTags), &tags); err != nil || len(tags) != 1 || tags[0].Name != "v1" {
+		t.Fatalf("remote tags after --force-tags = %s err=%v", remoteTags, err)
+	}
+	mustFurl(t, bin, bobDir, nil, "tag", "rm", "v1", "--remote")
+	remoteTags = mustFurl(t, bin, bobDir, nil, "tag", "ls", "--remote", "--json")
+	if err := json.Unmarshal([]byte(remoteTags), &tags); err != nil || len(tags) != 0 {
+		t.Fatalf("remote tags after rm = %s err=%v", remoteTags, err)
+	}
+	localTags := mustFurl(t, bin, bobDir, nil, "tag", "ls", "--json")
+	if err := json.Unmarshal([]byte(localTags), &tags); err != nil || len(tags) != 1 {
+		t.Fatalf("local tags after remote delete = %s err=%v", localTags, err)
+	}
+}

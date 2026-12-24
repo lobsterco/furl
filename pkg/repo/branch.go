@@ -817,16 +817,21 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 
 	// When --force is passed on a dirty checkout, also restore any tracked
 	// files that were modified/deleted on disk despite being unchanged between
-	// old HEAD and target snapshot (applySnapshot only rewrites manifest diffs).
+	// old HEAD and target snapshot (applySnapshot only rewrites manifest diffs),
+	// and remove untracked files so the discard prompt is truthful.
 	if force && res.WasDirty {
 		st, serr := r.Status(ctx)
 		if serr != nil {
 			return nil, serr
 		}
 		var dirtyTracked []string
+		var untracked []string
 		for _, ch := range st.Changes {
-			if ch.Status == StatusModified || ch.Status == StatusDeleted {
+			switch ch.Status {
+			case StatusModified, StatusDeleted:
 				dirtyTracked = append(dirtyTracked, ch.Path)
+			case StatusAdded:
+				untracked = append(untracked, ch.Path)
 			}
 		}
 		if len(dirtyTracked) > 0 {
@@ -834,7 +839,16 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 			if rerr != nil {
 				return nil, rerr
 			}
-			res.Discarded = n
+			res.Discarded += n
+		}
+		for _, p := range untracked {
+			abs, aerr := safeJoinRepo(r.Dir, p)
+			if aerr != nil {
+				return nil, aerr
+			}
+			removeFileAndEmptyParents(r.Dir, abs)
+			_ = r.DB.DeleteStat(r.checkoutID(), p)
+			res.Discarded++
 		}
 	}
 

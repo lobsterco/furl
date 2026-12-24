@@ -1071,6 +1071,28 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
+	if len(paths) > 0 {
+		for _, fp := range paths {
+			matched := false
+			for _, e := range res.entries {
+				if pathMatchesArg(fp, e.Path) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, ch := range res.changes {
+					if pathMatchesArg(fp, ch.Path) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				return "", fmt.Errorf("repo: path %q did not match any tracked or working-tree file", fp)
+			}
+		}
+	}
 	if len(res.collisions) > 0 && !opts.OverwriteUnmaterialized {
 		return "", fmt.Errorf("repo: %d path(s) exist remotely outside the active view and differ locally: %s (run `furl fetch` or pass --overwrite-unmaterialized)",
 			len(res.collisions), strings.Join(res.collisions, ", "))

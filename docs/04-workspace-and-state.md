@@ -80,7 +80,7 @@ PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ```
 
-`WAL` + `busy_timeout = 5000` is mandatory so parallel agent checkouts calling `furl status` / `furl snap` concurrently never fail with `SQLITE_BUSY`.
+`WAL` + `busy_timeout = 5000` is mandatory so parallel agent checkouts calling `furl status` / `furl commit` concurrently never fail with `SQLITE_BUSY`.
 
 ### Exact DDL
 
@@ -190,7 +190,17 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 ---
 
-## 7. Acceptance Tests
+## 7. Platform Caveats
+
+- **Self-update:** `furl update` and release assets support `darwin` and `linux` (`amd64`/`arm64`) only; other OS/arch combinations are rejected.
+- **Copy-on-write reflinks:** macOS uses `clonefile` (APFS) and Linux uses `FICLONE` (Btrfs/XFS); unsupported platforms/filesystems fall back to buffered copy.
+- **Stat cache:** inode validation is implemented on macOS/Linux; other platforms report inode `0` (`stat_other.go`), so a rewrite with unchanged size/mtime is less distinguishable on cache hits.
+- **`furl watch --exec`:** hooks execute through `sh -c` (PATH-resolved shell) on Unix-like systems; they inherit environment variables but not interactive shell state.
+- **Shell integration:** `furl shell-init` supports `zsh`, `bash`, and `fish` only. Other shells can still run `furl cd` and change to its printed path manually.
+
+---
+
+## 8. Acceptance Tests
 
 1. **Concurrent SQLite access:** Spawn 8 goroutines simultaneously updating `stat_cache` and `chunk_cache` in the same `state.db` under `-race`; assert zero `SQLITE_BUSY` errors.
 2. **Stat cache fast path:** Snapshot a 10 MiB file, run `status` again, verify the file is not re-read (can assert via cached entry match or file read counter).

@@ -136,6 +136,24 @@ func (r *Repo) FetchPaths(ctx context.Context, paths, views []string, allPaths, 
 	if err != nil {
 		return 0, err
 	}
+	if len(paths) > 0 && !allPaths {
+		for _, p := range paths {
+			p = strings.Trim(strings.TrimSpace(p), "/")
+			if p == "" || p == "." {
+				continue
+			}
+			matched := false
+			for _, e := range entries {
+				if pathMatchesArg(p, e.Path) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return 0, fmt.Errorf("repo: path %q did not match any tracked file", p)
+			}
+		}
+	}
 
 	var toWrite []manifest.Entry
 	matched := false
@@ -213,8 +231,13 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 	var (
 		dirty    []string
 		toRemove []removeItem
+		matched  bool
 	)
 	for _, e := range entries {
+		if !pathMatchesArg(target, e.Path) {
+			continue
+		}
+		matched = true
 		if !oldMatcher.Match(e.Path) || newMatcher.Match(e.Path) {
 			continue
 		}
@@ -236,6 +259,9 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 			}
 		}
 		toRemove = append(toRemove, removeItem{path: e.Path, abs: abs})
+	}
+	if !matched {
+		return 0, fmt.Errorf("repo: path %q did not match any tracked file", target)
 	}
 	if len(dirty) > 0 {
 		sort.Strings(dirty)
@@ -322,7 +348,7 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 		return 0, fmt.Errorf("repo: refusing to remove modified files: %v (pass --force to discard)", dirty)
 	}
 	if removed == 0 {
-		return 0, fmt.Errorf("repo: %q did not match any tracked file", target)
+		return 0, fmt.Errorf("repo: path %q did not match any tracked file", target)
 	}
 	for _, item := range toRemove {
 		removeFileAndEmptyParents(r.Dir, item.abs)

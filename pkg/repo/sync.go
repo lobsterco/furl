@@ -305,6 +305,13 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	return nil
 }
 
+// PushOptions configures remote tag handling during a push.
+type PushOptions struct {
+	// ForceTags overwrites remote tags whose snapshot differs from the local
+	// tag. Without it, such conflicts fail the push instead of being ignored.
+	ForceTags bool
+}
+
 // Push copies local objects to the default remote and fast-forwards the remote branch.
 func (r *Repo) Push(ctx context.Context) error {
 	return r.PushTo(ctx, "")
@@ -316,13 +323,18 @@ func (r *Repo) Push(ctx context.Context) error {
 // migrations (`clone s3://... && remote add r2 r2://... && push r2`) work in
 // one command.
 func (r *Repo) PushTo(ctx context.Context, remoteName string) error {
+	return r.PushToOptions(ctx, remoteName, PushOptions{})
+}
+
+// PushToOptions is PushTo with explicit push behavior options.
+func (r *Repo) PushToOptions(ctx context.Context, remoteName string, opts PushOptions) error {
 	if r.Info.Branch == "" {
 		return fmt.Errorf("repo: cannot push a detached checkout; run `furl branch create <name>` then `furl branch switch <name>` first")
 	}
 	if err := r.ensureNoPendingMerge("push"); err != nil {
 		return err
 	}
-	return r.pushBranchTo(ctx, r.Info.Branch, remoteName)
+	return r.pushBranchTo(ctx, r.Info.Branch, remoteName, opts)
 }
 
 // PushBranchTo pushes the named local branch to the named remote ("" means the
@@ -335,7 +347,7 @@ func (r *Repo) PushBranchTo(ctx context.Context, branch, remoteName string) erro
 	if err := r.ensureBranchNotMerging(branch, "push"); err != nil {
 		return err
 	}
-	return r.pushBranchTo(ctx, branch, remoteName)
+	return r.pushBranchTo(ctx, branch, remoteName, PushOptions{})
 }
 
 func pushStateMetaKey(remoteName string, rc workspace.RemoteConfig) string {
@@ -367,7 +379,7 @@ func (r *Repo) recordPushSuccess(remoteName string, rc workspace.RemoteConfig) {
 	_ = r.DB.PutMeta(pushStateMetaKey(remoteName, rc), strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
 }
 
-func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) error {
+func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts PushOptions) error {
 	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
 		return err
@@ -404,6 +416,11 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 	var checkStore store.Store = r.Content
 	if dst != r.Remote {
 		checkStore = &layered{local: &layered{local: r.Local, remote: dst}, remote: r.Remote}
+	}
+	if !opts.ForceTags {
+		if tagErr := checkTagPushConflicts(ctx, r.Local, dst); tagErr != nil {
+			return tagErr
+		}
 	}
 
 	var (
@@ -512,7 +529,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 					return evErr
 				}
 			}
-			if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+			if tagErr := syncTagsForPush(ctx, r.Local, dst, opts.ForceTags); tagErr != nil {
 				return fmt.Errorf("repo: push tags: %w", tagErr)
 			}
 			r.recordPushSuccess(dstName, rc)
@@ -523,7 +540,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string) erro
 		}
 		if remoteRef, etag, readErr := manifest.ReadRef(ctx, dst, branch); readErr == nil {
 			if remoteRef.Snapshot == localRef.Snapshot {
-				if tagErr := syncMissingTags(ctx, r.Local, dst); tagErr != nil {
+				if tagErr := syncTagsForPush(ctx, r.Local, dst, opts.ForceTags); tagErr != nil {
 					return fmt.Errorf("repo: push tags: %w", tagErr)
 				}
 				r.recordPushSuccess(dstName, rc)
