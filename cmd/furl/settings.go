@@ -135,6 +135,7 @@ func cmdIdentitySet(args []string) error {
 	boolFlag(fs, &signOn, "S", "sign", false, "sign commits automatically by default")
 	fs.BoolVar(&signOff, "no-sign", false, "do not sign commits automatically by default")
 	allowedSigners := fs.String("allowed-signers", "", "path to OpenSSH allowed_signers file")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -190,10 +191,15 @@ func cmdIdentitySet(args []string) error {
 	if err != nil {
 		return err
 	}
+	updatedKeys := make([]string, 0, len(updates))
 	for _, kv := range updates {
 		if err := furlconfig.Set(target, kv[0], kv[1]); err != nil {
 			return err
 		}
+		updatedKeys = append(updatedKeys, kv[0])
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"scope": scope, "target": target, "updated": updatedKeys})
 	}
 	fmt.Printf("updated %s identity in %s\n", scope, target)
 	return nil
@@ -208,6 +214,7 @@ func cmdIdentityUnset(args []string) error {
 	unsetKey := fs.Bool("signing-key", false, "unset SSH signing key override")
 	unsetSign := fs.Bool("sign", false, "unset automatic commit signing override")
 	unsetAllowed := fs.Bool("allowed-signers", false, "unset allowed_signers override")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -249,6 +256,9 @@ func cmdIdentityUnset(args []string) error {
 		if ok {
 			removed++
 		}
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"scope": scope, "target": target, "keys": keys, "removed": removed})
 	}
 	fmt.Printf("unset %d %s identity setting(s) in %s\n", removed, scope, target)
 	return nil
@@ -353,6 +363,7 @@ func cmdIgnoreSet(args []string) error {
 	fs.BoolVar(&gitOn, "gitignore", false, "honor .gitignore files alongside .furlignore")
 	fs.BoolVar(&gitOff, "no-gitignore", false, "do not honor .gitignore files")
 	excludesFile := fs.String("excludes-file", "", "path to global excludes file")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -387,10 +398,15 @@ func cmdIgnoreSet(args []string) error {
 	if err != nil {
 		return err
 	}
+	updatedKeys := make([]string, 0, len(updates))
 	for _, kv := range updates {
 		if err := furlconfig.Set(target, kv[0], kv[1]); err != nil {
 			return err
 		}
+		updatedKeys = append(updatedKeys, kv[0])
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"scope": scope, "target": target, "updated": updatedKeys})
 	}
 	fmt.Printf("updated %s ignore settings in %s\n", scope, target)
 	return nil
@@ -402,6 +418,7 @@ func cmdIgnoreUnset(args []string) error {
 	boolFlag(fs, &global, "g", "global", false, "remove from ~/.config/furl/config.toml instead of .furl/local.toml")
 	unsetGit := fs.Bool("gitignore", false, "unset respect_gitignore override")
 	unsetExcludes := fs.Bool("excludes-file", false, "unset excludes_file override")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -432,6 +449,9 @@ func cmdIgnoreUnset(args []string) error {
 		if ok {
 			removed++
 		}
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"scope": scope, "target": target, "keys": keys, "removed": removed})
 	}
 	fmt.Printf("unset %d %s ignore setting(s) in %s\n", removed, scope, target)
 	return nil

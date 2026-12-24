@@ -95,13 +95,22 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
 
 ### P1 / scriptability and friction
 
-7. **Exit codes / scriptability** — merge conflicts/partial resolve now exit
-   nonzero (done); `commit` with nothing to do still exits 0; no
-   `status --porcelain`/`-s`; no JSON output for several commands.
-8. **No-match success** — `ls/tree` on a typo path, `evict` with no matches,
-   and `commit <msg> <typo-path>` still return success/empty output. `fetch`
-   positional paths and history path selections now error when they match
-   nothing.
+7. **Exit codes / scriptability** — **DONE** on `fix/scriptability-exit-codes`:
+   merge conflicts/partial resolve already exited nonzero; `commit` with nothing
+   to do now exits nonzero (`nothing to commit`, with
+   `{"nothing_to_commit":true}` under `--json`); `status --short`/`-s` and
+   `--porcelain` emit sorted `<code> <path>` lines (`A`/`M`/`D`/`C`, unresolved
+   merge conflicts as `U`; conflicts with `--json` error). Added `--json` output
+   to remaining core commands: `init`, `clone`, `push`, `pull`, `commit`,
+   `fetch`, `evict`, `rm`, `restore`, `tree`, branch create/new/switch/drop/
+   delete/rm, tag create/rm, remote add/set/rename/rm/default, key gen/add/rm,
+   identity set/unset, ignore set/unset, and git hooks install/rm. `cat` stays
+   raw file output; `cd`/`shell-init` stay shell-oriented.
+8. **No-match success** — `ls/tree` on a typo path and `evict` with no matches
+   still return success/empty output. `fetch` positional paths and history path
+   selections now error when they match nothing. `commit <msg> <typo-path>` now
+   exits nonzero through the clean-tree `nothing to commit` path, but still
+   lacks a specific path-no-match error.
 9. **`reset -f` semantics** — refuses a repo with only untracked files unless
    `-f`; `-f` then leaves untracked files in place despite the prompt saying
    it discards uncommitted working-tree changes.
