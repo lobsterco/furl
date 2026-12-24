@@ -1117,6 +1117,7 @@ func cmdBranch(args []string) error {
 func cmdBranchList(args []string) error {
 	fs := newFlagSet("branch")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	noDirty := fs.Bool("no-dirty", false, "skip scanning checkouts for dirty state (faster)")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1130,7 +1131,7 @@ func cmdBranchList(args []string) error {
 	}
 	defer r.Close()
 
-	branches, err := r.Branches(commandContext())
+	branches, err := r.BranchesWithOptions(commandContext(), repo.BranchListOptions{SkipDirty: *noDirty})
 	if err != nil {
 		return err
 	}

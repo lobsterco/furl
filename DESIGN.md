@@ -73,7 +73,7 @@ furl clean [--cache | --remote] [--older-than 24h] [--dry-run] [--json]
 furl key [gen | add <pub|file> | ls | rm <id|label>]
 furl watch [--since <id>] [--cursor <file>] [--interval 5s] [--once] [--json]
 
-furl branch [--json]
+furl branch [--json] [--no-dirty]
 furl branch create <name> [--from <ref>]
 furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>] [--all-paths]
 furl branch cd [name] [-n <new>] [--view <name>] [--only <glob,...>] [--all-paths]

@@ -1577,6 +1577,18 @@ func TestBlackBoxBranchSafetyErrors(t *testing.T) {
 	dirtyOut := mustFurl(t, bin, dir, nil, "branch", "new", "dirty")
 	dirtyDir := strings.TrimSpace(dirtyOut)
 	writeDemoFile(t, dirtyDir, "dirty.txt", "wip\n")
+	dirtyJSON := mustFurl(t, bin, dir, nil, "branch", "--json")
+	if !strings.Contains(dirtyJSON, `"dirty":true`) {
+		t.Fatalf("branch --json should report dirty worktree: %s", dirtyJSON)
+	}
+	fastJSON := mustFurl(t, bin, dir, nil, "branch", "--no-dirty", "--json")
+	if strings.Contains(fastJSON, `"dirty":`) {
+		t.Fatalf("branch --no-dirty --json should omit dirty state: %s", fastJSON)
+	}
+	lsFastJSON := mustFurl(t, bin, dir, nil, "branch", "ls", "--no-dirty", "--json")
+	if strings.Contains(lsFastJSON, `"dirty":`) {
+		t.Fatalf("branch ls --no-dirty --json should omit dirty state: %s", lsFastJSON)
+	}
 	if _, stderr, err := runFurl(t, bin, dir, nil, "branch", "switch", "dirty", "--drop"); err == nil || !strings.Contains(stderr, "uncommitted") {
 		t.Fatalf("switch --drop on dirty worktree should fail, err=%v stderr=%s", err, stderr)
 	}

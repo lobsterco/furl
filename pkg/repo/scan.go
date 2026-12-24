@@ -86,10 +86,63 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	if err != nil {
 		return nil, err
 	}
+	matchesFilter := func(p string) bool {
+		if len(filterPaths) == 0 {
+			return true
+		}
+		for _, fp := range filterPaths {
+			if pathMatchesArg(fp, p) {
+				return true
+			}
+		}
+		return false
+	}
+	// Status queries with a path filter do not need to carry forward entries
+	// outside that scope or descend into unrelated directories. Keep a full
+	// parent map for statusMergeInfo (merge conflicts are not path-filtered).
 	parentByPath := make(map[string]manifest.Entry, len(parentEntries))
-	parentDirSet := make(map[string]struct{})
 	for _, e := range parentEntries {
 		parentByPath[e.Path] = e
+	}
+	pruneToFilters := len(filterPaths) > 0 && !needEntries
+	if pruneToFilters {
+		filtered := parentEntries[:0]
+		for _, e := range parentEntries {
+			if matchesFilter(e.Path) {
+				filtered = append(filtered, e)
+			}
+		}
+		parentEntries = filtered
+	}
+	filterAllowsDir := func(dir string) bool {
+		if !pruneToFilters || dir == "" {
+			return true
+		}
+		for _, fp := range filterPaths {
+			fp = strings.TrimSuffix(fp, "/")
+			if fp == "" {
+				return true
+			}
+			if idx := strings.IndexAny(fp, "*?"); idx >= 0 {
+				prefix := fp[:idx]
+				if slash := strings.LastIndexByte(prefix, '/'); slash >= 0 {
+					prefix = prefix[:slash]
+				} else {
+					prefix = ""
+				}
+				if prefix == "" || dir == prefix || strings.HasPrefix(dir, prefix+"/") || strings.HasPrefix(prefix, dir+"/") {
+					return true
+				}
+				continue
+			}
+			if dir == fp || strings.HasPrefix(fp, dir+"/") || strings.HasPrefix(dir, fp+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	parentDirSet := make(map[string]struct{})
+	for _, e := range parentEntries {
 		for dir := e.Path; ; {
 			i := strings.LastIndexByte(dir, '/')
 			if i < 0 {
@@ -117,18 +170,6 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	matchesFilter := func(p string) bool {
-		if len(filterPaths) == 0 {
-			return true
-		}
-		for _, fp := range filterPaths {
-			if pathMatchesArg(fp, p) {
-				return true
-			}
-		}
-		return false
 	}
 
 	// Prefetch local caches once up front so the tree walk does in-memory map
@@ -267,6 +308,9 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 					if de.IsDir() {
 						switch rel {
 						case ".git", ".furl/cache", ".furl/local-store", ".furl/work", ".furl/merge", ".furl/locks":
+							continue
+						}
+						if !filterAllowsDir(rel) {
 							continue
 						}
 						if scope.MayPrune(rel) {

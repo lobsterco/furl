@@ -181,7 +181,7 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 | Command | Behavior |
 |---|---|
-| `furl branch` | Lists all local + known remote branches alongside head snapshot, dirty flag (if checked out), and active checkout directory path. |
+| `furl branch [--json] [--no-dirty]` | Lists all local + known remote branches alongside head snapshot, dirty flag (if checked out), and active checkout directory path. Dirty checks for checked-out worktrees run in bounded parallel; `--no-dirty` skips them for fast listing. |
 | `furl branch create <name> [--from <ref>]` | Creates local branch `<name>` pointing to `<ref>` (default current HEAD) without creating a worktree. Refuses names that exist locally, on the default remote, or in a live checkout. |
 | `furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>]` | Creates branch `<name>` and an immutable worktree at `<repo_root>/.furl/work/<name>`, registers it in `checkouts`, materializes files matching the view (CoW reflinks where `file_hash` matches), and prints the directory path. Refuses existing local/remote names, live checkouts, and non-empty target directories. |
 | `furl branch switch <branch\|snap> [--drop [--force]] [-y] [--view <name>]` | Primary checkout only. Refuses dirty trees; updates files in-place (only paths whose `file_hash` changed within view scope). Refuses a branch open in a worktree unless `--drop` removes that clean worktree (keeping the ref); `--force` requires `--drop`, discards only that target worktree’s changes, and prompts unless `-y/--yes` is passed. |
