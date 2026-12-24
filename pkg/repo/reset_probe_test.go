@@ -389,3 +389,29 @@ func TestRecordScannedEntryAndSameFinalEntryTreatEmptyKindAsFile(t *testing.T) {
 		t.Fatalf("expected 0 changes/collisions when parent Kind is empty and disk Kind is 'file', got changes=%+v collisions=%v", out.changes, out.collisions)
 	}
 }
+
+func TestResetForceRemovesUntrackedFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writeFile(t, dir, "a.txt", []byte("a\n"))
+	snap := mustSnap(t, r, "base")
+	writeFile(t, dir, "untracked.txt", []byte("scratch\n"))
+	if _, err := r.Reset(ctx, snap, false, false); err == nil || !strings.Contains(err.Error(), "uncommitted") {
+		t.Fatalf("reset over untracked-only tree should require --force, got %v", err)
+	}
+	res, err := r.Reset(ctx, snap, false, true)
+	if err != nil {
+		t.Fatalf("forced reset: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "untracked.txt")); !os.IsNotExist(err) {
+		t.Fatalf("untracked file survived forced reset: err=%v", err)
+	}
+	if res.Discarded != 1 {
+		t.Fatalf("discarded = %d, want 1 untracked file", res.Discarded)
+	}
+}

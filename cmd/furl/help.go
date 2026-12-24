@@ -150,11 +150,12 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"push": {
-		Synopsis: "furl push [remote]",
-		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes. Pass a remote name to push/mirror to a non-default remote.",
+		Synopsis: "furl push [remote] [--force-tags]",
+		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes. Pass a remote name to push/mirror to a non-default remote. New local tags are added; if a local tag points at a different snapshot than the remote tag, push fails unless --force-tags is passed (or the remote tag is removed with `furl tag rm <name> --remote`).",
 		Examples: []string{
 			"furl push                        # push to default remote (origin)",
 			"furl push r2                     # push/mirror to named remote 'r2'",
+			"furl push --force-tags           # overwrite remote tags moved locally with --force",
 		},
 	},
 	"pull": {
@@ -291,7 +292,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"reset": {
 		Synopsis: "furl reset <ref> [--soft] [-f|--force] [-y|--yes] [--json]",
-		Summary:  "Move the current local branch ref to <ref> (such as `remote/main` or an earlier commit hash). By default updates the working tree (requiring a clean tree unless -f/--force is given); pass --soft to keep working-tree files on disk intact. Prompts for confirmation unless -y/--yes is passed.",
+		Summary:  "Move the current local branch ref to <ref> (such as `remote/main` or an earlier commit hash). By default updates the working tree (requiring a clean tree unless -f/--force is given; --force also removes untracked files); pass --soft to keep working-tree files on disk intact. Prompts for confirmation unless -y/--yes is passed.",
 		Examples: []string{
 			"furl reset remote/main                 # rewind local main back to remote/main",
 			"furl reset HEAD~1                      # step back one commit",
@@ -301,7 +302,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"tag": {
 		Synopsis: "furl tag [ls|create|rm] [flags]",
-		Summary:  "List, create, and delete repository tags. Tags are stored as one packed ref map, so listing and syncing thousands of tags takes one object read. `furl tag <name> [ref]` is shorthand for `furl tag create <name> [ref]` when <name> is not one of ls, create, rm, or help. Tags are pushed/pulled without overwriting existing tags on either side.",
+		Summary:  "List, create, and delete repository tags. Tags are stored as one packed ref map, so listing and syncing thousands of tags takes one object read. `furl tag <name> [ref]` is shorthand for `furl tag create <name> [ref]` when <name> is not one of ls, create, rm, or help. Pulls/clones never overwrite existing local tags; push adds missing tags and fails on remote/local conflicts unless --force-tags is passed. `furl tag rm --remote` deletes a tag on a remote.",
 		Examples: []string{
 			"furl tag                                  # list local tags (alias: furl tag ls)",
 			"furl tag create v1.0                      # tag HEAD as v1.0",
@@ -332,11 +333,13 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"tag rm": {
-		Synopsis: "furl tag rm <name>",
-		Summary:  "Delete a local tag ref (aliases: remove, delete).",
+		Synopsis: "furl tag rm <name> [--remote [name]]",
+		Summary:  "Delete a local tag ref (aliases: remove, delete), or delete the tag on a remote with --remote [name].",
 		Examples: []string{
 			"furl tag rm v1.0",
 			"furl tag delete v1.0",
+			"furl tag rm v1.0 --remote",
+			"furl tag rm v1.0 --remote origin",
 		},
 	},
 	"check": {

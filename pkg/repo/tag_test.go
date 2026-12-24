@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,7 +186,8 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 	}
 
 	// Bob commits snapB, moves local v1.0 to snapB, adds v2, and pushes.
-	// Remote v1.0 must remain snapA (never silently overwritten).
+	// The conflicting remote tag must fail the push loudly and leave the remote
+	// unchanged; restoring the local tag to snapA lets v2 push normally.
 	writeFile(t, bobDir, "b.txt", []byte("b\n"))
 	snapB := mustSnap(t, bob, "b")
 	if got, err := bob.CreateTag(ctx, "v1.0", "", true); err != nil || got != snapB {
@@ -194,8 +196,22 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 	if got, err := bob.CreateTag(ctx, "v2", "", false); err != nil || got != snapB {
 		t.Fatalf("bob CreateTag v2 = (%s, %v), want (%s, nil)", got, err, snapB)
 	}
+	if err := bob.Push(ctx); err == nil || !strings.Contains(err.Error(), "remote tag(s) differ") {
+		t.Fatalf("bob Push tag conflict err = %v, want remote tag conflict", err)
+	}
+	rtags, err = bob.RemoteTags(ctx, "")
+	if err != nil {
+		t.Fatalf("RemoteTags after conflicted push: %v", err)
+	}
+	rm = tagsByName(t, rtags)
+	if len(rtags) != 2 || rm["v1.0"].Snapshot != snapA || rm["release/v1"].Snapshot != snapA {
+		t.Fatalf("remote tags after conflicted push = %+v", rtags)
+	}
+	if got, err := bob.CreateTag(ctx, "v1.0", snapA, true); err != nil || got != snapA {
+		t.Fatalf("bob restore local v1.0 = (%s, %v), want (%s, nil)", got, err, snapA)
+	}
 	if err := bob.Push(ctx); err != nil {
-		t.Fatalf("bob Push: %v", err)
+		t.Fatalf("bob Push after resolving tag conflict: %v", err)
 	}
 	rtags, err = bob.RemoteTags(ctx, "")
 	if err != nil {
@@ -203,15 +219,18 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 	}
 	rm = tagsByName(t, rtags)
 	if rm["v1.0"].Snapshot != snapA {
-		t.Fatalf("remote v1.0 overwritten: got %s, want %s", rm["v1.0"].Snapshot, snapA)
+		t.Fatalf("remote v1.0 changed: got %s, want %s", rm["v1.0"].Snapshot, snapA)
 	}
 	if rm["v2"].Snapshot != snapB || rm["release/v1"].Snapshot != snapA {
 		t.Fatalf("remote tags after bob push = %+v", rtags)
 	}
+	if _, err := bob.CreateTag(ctx, "keep-local", snapB, false); err != nil {
+		t.Fatalf("bob CreateTag keep-local: %v", err)
+	}
 
-	// Alice advances and pushes two new tags. Bob has a local "from-alice"
-	// at snapA beforehand; pull must fetch the new remote tag but never clobber
-	// Bob's existing local tags (v1.0 stays snapB, from-alice stays snapA).
+	// Alice advances and pushes two new tags. Bob has local tags "keep-local"
+	// and "from-alice" beforehand; pull must fetch the new remote tag but never
+	// clobber Bob's existing local tags.
 	if _, err := alice.Pull(ctx); err != nil {
 		t.Fatalf("alice Pull: %v", err)
 	}
@@ -235,8 +254,8 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("bob Tags after pull: %v", err)
 	}
 	bm = tagsByName(t, btags)
-	if bm["v1.0"].Snapshot != snapB {
-		t.Fatalf("local v1.0 clobbered by pull: got %s, want %s", bm["v1.0"].Snapshot, snapB)
+	if bm["keep-local"].Snapshot != snapB {
+		t.Fatalf("local keep-local clobbered by pull: got %s, want %s", bm["keep-local"].Snapshot, snapB)
 	}
 	if bm["from-alice"].Snapshot != snapA {
 		t.Fatalf("local from-alice clobbered by pull: got %s, want %s", bm["from-alice"].Snapshot, snapA)
@@ -334,4 +353,63 @@ func mustSnapshotManifest(t *testing.T, r *Repo, snap string) string {
 		t.Fatal(err)
 	}
 	return obj.Manifest
+}
+
+func TestPushForceTagsAndDeleteRemoteTag(t *testing.T) {
+	ctx := context.Background()
+	remoteURI := "file://" + filepath.Join(t.TempDir(), "remote")
+	aliceDir := t.TempDir()
+	alice, err := Init(aliceDir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+	writeFile(t, aliceDir, "a.txt", []byte("a\n"))
+	snapA := mustSnap(t, alice, "a")
+	if _, err := alice.CreateTag(ctx, "v1", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	bobDir := t.TempDir()
+	bob, err := Clone(ctx, remoteURI, bobDir, "main", view.FullSpec(), "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.Close()
+	writeFile(t, bobDir, "b.txt", []byte("b\n"))
+	snapB := mustSnap(t, bob, "b")
+	if got, err := bob.CreateTag(ctx, "v1", "", true); err != nil || got != snapB {
+		t.Fatalf("bob force v1 = (%s, %v), want (%s, nil)", got, err, snapB)
+	}
+	if err := bob.Push(ctx); err == nil || !strings.Contains(err.Error(), "force-tags") {
+		t.Fatalf("bob Push conflict err = %v, want force-tags guidance", err)
+	}
+	if err := bob.PushToOptions(ctx, "", PushOptions{ForceTags: true}); err != nil {
+		t.Fatalf("bob Push --force-tags: %v", err)
+	}
+	rtags, err := bob.RemoteTags(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rm := tagsByName(t, rtags); len(rtags) != 1 || rm["v1"].Snapshot != snapB {
+		t.Fatalf("remote tags after --force-tags = %+v", rtags)
+	}
+	if err := bob.DeleteRemoteTag(ctx, "v1", ""); err != nil {
+		t.Fatalf("DeleteRemoteTag: %v", err)
+	}
+	rtags, err = bob.RemoteTags(ctx, "")
+	if err != nil || len(rtags) != 0 {
+		t.Fatalf("remote tags after delete = %+v err=%v", rtags, err)
+	}
+	if err := bob.DeleteRemoteTag(ctx, "v1", ""); err == nil || !strings.Contains(err.Error(), "no such remote tag") {
+		t.Fatalf("second DeleteRemoteTag err = %v", err)
+	}
+	// Local tag remains after deleting the remote copy.
+	if btags, err := bob.Tags(ctx); err != nil || len(btags) != 1 || btags[0].Name != "v1" {
+		t.Fatalf("local tags after remote delete = %+v err=%v", btags, err)
+	}
+	_ = snapA
 }

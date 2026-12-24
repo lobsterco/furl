@@ -1751,6 +1751,7 @@ func resolveMergePatternsAtRoot(args []string) ([]string, error) {
 
 func cmdPush(args []string) error {
 	fs := newFlagSet("push")
+	forceTags := fs.Bool("force-tags", false, "overwrite remote tags whose snapshot differs from local")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -1770,7 +1771,7 @@ func cmdPush(args []string) error {
 	defer r.Close()
 	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
-	if err := r.PushTo(ctx, remoteName); err != nil {
+	if err := r.PushToOptions(ctx, remoteName, repo.PushOptions{ForceTags: *forceTags}); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "direct pushes are disabled") {
 			branch := r.Info.Branch
 			if branch == "" {
@@ -2273,6 +2274,9 @@ func cmdLS(args []string) error {
 		if err != nil {
 			return err
 		}
+		if prefix != "" && len(files) == 0 {
+			return fmt.Errorf("repo: path %q did not match any tracked file", prefix)
+		}
 		if *asJSON {
 			return json.NewEncoder(os.Stdout).Encode(files)
 		}
@@ -2288,6 +2292,9 @@ func cmdLS(args []string) error {
 	entries, err := r.ListDir(commandContext(), *ref, prefix)
 	if err != nil {
 		return err
+	}
+	if prefix != "" && len(entries) == 0 {
+		return fmt.Errorf("repo: path %q did not match any tracked entry", prefix)
 	}
 	if *asJSON {
 		return json.NewEncoder(os.Stdout).Encode(entries)
@@ -2332,6 +2339,9 @@ func cmdTree(args []string) error {
 	files, err := r.ListFiles(commandContext(), *ref, prefix)
 	if err != nil {
 		return err
+	}
+	if prefix != "" && len(files) == 0 {
+		return fmt.Errorf("repo: path %q did not match any tracked file", prefix)
 	}
 	if *asJSON {
 		out := files
@@ -2622,7 +2632,7 @@ func cmdReset(args []string) error {
 		prompt = fmt.Sprintf("Soft-reset branch %q ref from %s to %s (keeps files on disk)?",
 			preview.Branch, short(preview.From), short(preview.To))
 	case preview.WasDirty && force:
-		prompt = fmt.Sprintf("Reset branch %q from %s to %s and DISCARD uncommitted working-tree changes?",
+		prompt = fmt.Sprintf("Reset branch %q from %s to %s and DISCARD uncommitted working-tree changes (including untracked files)?",
 			preview.Branch, short(preview.From), short(preview.To))
 	default:
 		prompt = fmt.Sprintf("Reset branch %q from %s to %s (updates working tree)?",
@@ -2659,7 +2669,7 @@ func cmdReset(args []string) error {
 	} else {
 		fmt.Printf("  %s\n", p.dim("working tree updated to match "+short(res.To)))
 		if res.Discarded > 0 {
-			fmt.Printf("  %s\n", p.yellow(fmt.Sprintf("discarded %d uncommitted modification(s)", res.Discarded)))
+			fmt.Printf("  %s\n", p.yellow(fmt.Sprintf("discarded %d uncommitted change(s)", res.Discarded)))
 		}
 	}
 	return nil

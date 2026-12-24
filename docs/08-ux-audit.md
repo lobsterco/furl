@@ -106,21 +106,24 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
    delete/rm, tag create/rm, remote add/set/rename/rm/default, key gen/add/rm,
    identity set/unset, ignore set/unset, and git hooks install/rm. `cat` stays
    raw file output; `cd`/`shell-init` stay shell-oriented.
-8. **No-match success** — `ls/tree` on a typo path and `evict` with no matches
-   still return success/empty output. `fetch` positional paths and history path
-   selections now error when they match nothing. `commit <msg> <typo-path>` now
-   exits nonzero through the clean-tree `nothing to commit` path, but still
-   lacks a specific path-no-match error.
-9. **`reset -f` semantics** — refuses a repo with only untracked files unless
-   `-f`; `-f` then leaves untracked files in place despite the prompt saying
-   it discards uncommitted working-tree changes.
-10. **Tag force/push semantics** — local `tag --force` moves a tag, but `push`
-    silently keeps the old remote tag; no remote tag deletion command.
+8. **No-match success** — **DONE** on `fix/cli-friction-bundle`: `ls`/`tree`
+   on missing explicit paths error, `fetch` paths/history selections error,
+   `evict` errors when no tracked path matches, and `commit <msg> <typo-path>`
+   errors with a specific path-no-match message.
+9. **`reset -f` semantics** — **DONE** on `fix/cli-friction-bundle`: forced
+   reset now removes untracked files as the prompt states (in addition to
+   restoring tracked modified/deleted files), and counts them in `discarded`.
+10. **Tag force/push semantics** — **DONE** on `fix/cli-friction-bundle`:
+    `push` adds missing remote tags but fails loudly when a remote tag points at
+    a different snapshot than the local tag; `push --force-tags` overwrites
+    those conflicts, and `furl tag rm <name> --remote [name]` deletes a remote
+    tag explicitly (local tag remains).
 11. **`merge --to` path resolution** — **DONE**: `--resolve` paths/globs with
     `--to` now resolve relative to the target checkout root.
-12. **Docs stale command names** — docs still mention `fork/switch/drop/snap/
-    unfurl/shed` in places; sparse collision/fetch docs need consistency with
-    the implemented behavior.
+12. **Docs stale command names** — **DONE** on `fix/cli-friction-bundle`:
+    replaced legacy `snap`/`unfurl`/`shed`/fork wording with `commit`/`fetch`/
+    `evict`/worktree terminology across docs, DESIGN, ROADMAP, and AGENTS, and
+    aligned sparse-view docs with current fetch/evict semantics.
 13. **Destructive confirmation / `--yes` audit** — fix all in one PR. Keep the
     split clear: `-f/--force` authorizes an otherwise-refused destructive
     action; `-y/--yes` bypasses confirmation and is required non-interactively
@@ -141,9 +144,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     checkout, and can hash files after a state-cache wipe.
 15. **Path-scoped `status <subdir>`** — walks the whole tree before filtering
     files; directories could be pruned for the filter.
-16. **Platform caveats undocumented** — `furl update` darwin/linux only,
-    `watch --exec` uses `sh -c`, `shell-init` only zsh/bash/fish, non-unix
-    reflink/stat-cache fallbacks.
+16. **Platform caveats undocumented** — **DONE** on
+    `fix/cli-friction-bundle`: added `docs/04` platform caveats covering
+    darwin/linux-only self-update, `sh -c` watch hooks, zsh/bash/fish
+    shell-init, non-Unix reflink fallbacks, and stat-cache inode limitations.
 17. **Hub auth error hints** — 401/403 errors do not mention `furl hub login`.
 18. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
     one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a

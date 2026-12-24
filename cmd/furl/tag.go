@@ -165,19 +165,40 @@ func cmdTagCreate(args []string) error {
 
 func cmdTagRM(args []string) error {
 	fs := newFlagSet("tag rm")
+	remote := fs.String("remote", "", "delete on a remote instead of local (--remote [name])")
 	asJSON := fs.Bool("json", false, "emit JSON")
-	pos, err := parseArgs(fs, args)
+	pos, err := parseArgs(fs, normalizeTagRemoteArgs(args))
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
 		return fmt.Errorf("tag rm requires a tag name")
 	}
+	remoteSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "remote" {
+			remoteSet = true
+		}
+	})
 	r, err := open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	if remoteSet {
+		if err := r.DeleteRemoteTag(commandContext(), pos[0], *remote); err != nil {
+			return err
+		}
+		if *asJSON {
+			return emitJSON(map[string]any{"tag": pos[0], "deleted": true, "remote": *remote})
+		}
+		if *remote == "" {
+			fmt.Printf("deleted remote tag %s\n", pos[0])
+		} else {
+			fmt.Printf("deleted remote tag %s on %s\n", pos[0], *remote)
+		}
+		return nil
+	}
 	if err := r.DeleteTag(commandContext(), pos[0]); err != nil {
 		return err
 	}
