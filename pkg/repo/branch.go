@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/view"
+	"golang.org/x/sync/errgroup"
 )
 
 // BranchInfo describes one branch and where it is checked out locally.
@@ -26,10 +28,22 @@ type BranchInfo struct {
 	Current  bool     `json:"current,omitempty"`
 }
 
+// BranchListOptions configures branch listing. SkipDirty avoids scanning every
+// checkout for uncommitted changes, which is much faster on large workspaces or
+// immediately after a state-cache wipe.
+type BranchListOptions struct {
+	SkipDirty bool
+}
+
 // Branches lists local and remote branches with their local checkouts. A
 // branch may be checked out in more than one directory (the primary root and
 // worktrees), so every directory is reported.
 func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
+	return r.BranchesWithOptions(ctx, BranchListOptions{})
+}
+
+// BranchesWithOptions is Branches with explicit listing options.
+func (r *Repo) BranchesWithOptions(ctx context.Context, opts BranchListOptions) ([]BranchInfo, error) {
 	refs, err := manifest.ListBranches(ctx, r.Local)
 	if err != nil {
 		return nil, err
@@ -49,36 +63,75 @@ func (r *Repo) Branches(ctx context.Context) ([]BranchInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	byBranch := map[string][]workspace.CheckoutRow{}
-	for _, row := range rows {
-		byBranch[row.Branch] = append(byBranch[row.Branch], row)
+	rowDirty := make([]bool, len(rows))
+	if !opts.SkipDirty {
+		limit := runtime.GOMAXPROCS(0)
+		if limit > 4 {
+			limit = 4
+		}
+		if limit < 1 {
+			limit = 1
+		}
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(limit)
+		for i := range rows {
+			row := &rows[i]
+			fi, statErr := os.Stat(row.DirPath)
+			if statErr != nil || !fi.IsDir() {
+				continue
+			}
+			co, loadErr := workspace.LoadCheckoutFile(row.DirPath)
+			if loadErr != nil {
+				continue
+			}
+			idx, rowCopy, infoCopy := i, *row, *co
+			g.Go(func() error {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				// Reuse the parent repo's stores/DB/config instead of reopening a
+				// full Repo (and remote/cipher) for every checkout.
+				sub := &Repo{
+					RepoRoot: r.RepoRoot,
+					Dir:      rowCopy.DirPath,
+					Cfg:      r.Cfg,
+					Info:     infoCopy,
+					Local:    r.Local,
+					Remote:   r.Remote,
+					Content:  r.Content,
+					DB:       r.DB,
+					Cache:    r.Cache,
+					Cipher:   r.Cipher,
+				}
+				dirty, dirtyErr := sub.isDirty(gctx)
+				if dirtyErr != nil {
+					return dirtyErr
+				}
+				rowDirty[idx] = dirty
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+	}
+	byBranch := map[string][]int{}
+	for i := range rows {
+		row := rows[i]
+		byBranch[row.Branch] = append(byBranch[row.Branch], i)
 	}
 
 	var out []BranchInfo
 	for name, ref := range refs {
 		info := BranchInfo{Name: name, Snapshot: ref.Snapshot}
-		for _, row := range byBranch[name] {
+		for _, idx := range byBranch[name] {
+			row := rows[idx]
 			info.Dirs = append(info.Dirs, row.DirPath)
 			if samePath(row.DirPath, r.Dir) {
 				info.Current = true
 			}
-			fi, statErr := os.Stat(row.DirPath)
-			if statErr != nil || !fi.IsDir() {
-				continue
-			}
-			if co, loadErr := workspace.LoadCheckoutFile(row.DirPath); loadErr == nil {
-				sub, openErr := openRepo(co.RepoRoot, row.DirPath, *co)
-				if openErr != nil {
-					return nil, openErr
-				}
-				dirty, dirtyErr := sub.isDirty(ctx)
-				_ = sub.Close()
-				if dirtyErr != nil {
-					return nil, dirtyErr
-				}
-				if dirty {
-					info.Dirty = true
-				}
+			if rowDirty[idx] {
+				info.Dirty = true
 			}
 		}
 		sort.Strings(info.Dirs)

@@ -372,9 +372,10 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"branch": {
 		Synopsis: "furl branch [ls|create|new|cd|switch|drop|delete] [flags]",
-		Summary:  "List branches and active worktrees, or manage branch refs and immutable worktrees (1 branch = at most 1 worktree; only the primary checkout can switch).",
+		Summary:  "List branches and active worktrees, or manage branch refs and immutable worktrees (1 branch = at most 1 worktree; only the primary checkout can switch). Branch listing checks dirty worktrees in parallel; pass --no-dirty to skip those scans for faster output.",
 		Examples: []string{
 			"furl branch                      # list branches & worktrees",
+			"furl branch --no-dirty           # fast list without dirty-state scans",
 			"furl branch create exp-1         # create branch ref only (no worktree)",
 			"furl branch new exp-1            # create branch + CoW worktree",
 			"furl branch cd exp-1             # print/jump to branch worktree",
@@ -1179,6 +1180,9 @@ func printCommandHelpTo(w io.Writer, name string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	if name == "branch" || name == "key" || name == "remote" || name == "identity" || name == "ignore" {
 		fs.Bool("json", false, "emit JSON")
+	}
+	if name == "branch" {
+		fs.Bool("no-dirty", false, "skip dirty-state scans")
 	}
 	if name == "tag" {
 		fs.String("remote", "", "list tags on a remote instead of local (optional name)")
