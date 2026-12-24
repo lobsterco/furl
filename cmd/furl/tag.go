@@ -126,6 +126,7 @@ func cmdTagCreate(args []string) error {
 	fs := newFlagSet("tag create")
 	var force bool
 	boolFlag(fs, &force, "f", "force", false, "move an existing tag to the new target")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -155,12 +156,16 @@ func cmdTagCreate(args []string) error {
 	if force {
 		action = "set"
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"tag": name, "action": action, "snapshot": snap})
+	}
 	fmt.Printf("%s tag %s -> %s\n", action, name, short(snap))
 	return nil
 }
 
 func cmdTagRM(args []string) error {
 	fs := newFlagSet("tag rm")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -175,6 +180,9 @@ func cmdTagRM(args []string) error {
 	defer r.Close()
 	if err := r.DeleteTag(commandContext(), pos[0]); err != nil {
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"tag": pos[0], "deleted": true})
 	}
 	fmt.Printf("deleted tag %s\n", pos[0])
 	return nil

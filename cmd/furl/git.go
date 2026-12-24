@@ -242,6 +242,7 @@ func cmdGitHooks(args []string) error {
 		push := fs.Bool("push", false, "also install a pre-push hook to run `furl push`")
 		var force bool
 		boolFlag(fs, &force, "f", "force", false, "overwrite existing non-furl Git hooks")
+		asJSON := fs.Bool("json", false, "emit JSON")
 		pos, err := parseArgs(fs, rest)
 		if err != nil {
 			return err
@@ -257,12 +258,16 @@ func cmdGitHooks(args []string) error {
 		if err != nil {
 			return err
 		}
+		if *asJSON {
+			return emitJSON(map[string]any{"installed": installed})
+		}
 		fmt.Printf("installed git hook(s): %s\n", strings.Join(installed, ", "))
 		return nil
 	case "rm", "remove":
 		fs := newFlagSet("git hooks")
 		var yes bool
 		boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+		asJSON := fs.Bool("json", false, "emit JSON")
 		pos, err := parseArgs(fs, rest)
 		if err != nil {
 			return err
@@ -285,6 +290,9 @@ func cmdGitHooks(args []string) error {
 			}
 		}
 		if managedCount == 0 {
+			if *asJSON {
+				return emitJSON(map[string]any{"removed": []string{}})
+			}
 			fmt.Println("no furl-managed git hooks installed")
 			return nil
 		}
@@ -294,6 +302,9 @@ func cmdGitHooks(args []string) error {
 		removed, err := gitbridge.RemoveHooks(wd)
 		if err != nil {
 			return err
+		}
+		if *asJSON {
+			return emitJSON(map[string]any{"removed": removed})
 		}
 		fmt.Printf("removed git hook(s): %s\n", strings.Join(removed, ", "))
 		return nil

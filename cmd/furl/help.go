@@ -167,7 +167,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"status": {
 		Synopsis: "furl status [paths...] [flags]",
-		Summary:  "Show uncommitted working-tree changes, active sparse view, and any in-progress merge conflicts (with base/theirs paths). Paths resolve relative to the current directory.",
+		Summary:  "Show uncommitted working-tree changes, active sparse view, and any in-progress merge conflicts (with base/theirs paths). Paths resolve relative to the current directory. Pass --short/-s or --porcelain for machine-readable `<code> <path>` lines (A/M/D/C/U).",
 		Examples: []string{
 			"furl status",
 			"furl status .                # scope to current subdirectory",
@@ -176,7 +176,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"commit": {
 		Synopsis: "furl commit <message> [paths...] [flags]",
-		Summary:  "Record a snapshot of the working tree (no staging area). Pass paths to commit only selected files/directories while leaving other edits on disk.",
+		Summary:  "Record a snapshot of the working tree (no staging area). Pass paths to commit only selected files/directories while leaving other edits on disk. A clean-tree no-op exits nonzero with `nothing to commit`.",
 		Examples: []string{
 			`furl commit "tune learning rate" -k lr=3e-4`,
 			`furl commit -S "signed checkpoint"           # sign with SSH key / ssh-agent`,

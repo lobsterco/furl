@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -69,6 +70,12 @@ func signalExitCode(sig os.Signal) int {
 		return 128 + int(s)
 	}
 	return 130
+}
+
+func emitJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func main() {
@@ -499,6 +506,7 @@ func cmdInit(args []string) error {
 	noGitignore := fs.Bool("no-gitignore", false, "do not honor .gitignore files alongside .furlignore")
 	alongsideGit := fs.Bool("alongside-git", false, "add .furl/ to enclosing .git/info/exclude for Git coexistence")
 	boolFlag(fs, &sign, "S", "sign", false, "require SSH-signed commits in this repository")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	var recipients stringList
 	fs.Var(&recipients, "recipient", "age1... or ssh-ed25519/ssh-rsa public key or .pub file (repeatable)")
 	pos, err := parseArgs(fs, args)
@@ -549,6 +557,24 @@ func cmdInit(args []string) error {
 	}
 	defer r.Close()
 	abs, _ := filepath.Abs(".")
+	gitExcludeAdded := false
+	if *alongsideGit {
+		added, err := gitbridge.EnsureGitExclude(r.RepoRoot)
+		if err != nil {
+			return err
+		}
+		gitExcludeAdded = added
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"path":              abs,
+			"remote":            remote,
+			"branch":            r.Info.Branch,
+			"encrypted":         r.Cipher != nil,
+			"signing_required":  r.Cfg.RequireSigned,
+			"git_exclude_added": gitExcludeAdded,
+		})
+	}
 	fmt.Printf("initialized furl repository at %s\n", abs)
 	if r.Cipher != nil {
 		fmt.Println("encryption: enabled (xchacha20poly1305 + age)")
@@ -559,14 +585,8 @@ func cmdInit(args []string) error {
 	if remote != "" {
 		fmt.Printf("remote: %s\n", remote)
 	}
-	if *alongsideGit {
-		added, err := gitbridge.EnsureGitExclude(r.RepoRoot)
-		if err != nil {
-			return err
-		}
-		if added {
-			fmt.Println("git coexistence: added .furl/ to .git/info/exclude")
-		}
+	if gitExcludeAdded {
+		fmt.Println("git coexistence: added .furl/ to .git/info/exclude")
 	}
 	return nil
 }
@@ -583,6 +603,7 @@ func cmdClone(args []string) error {
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
 	noProbe := fs.Bool("no-probe", false, "skip the conditional-write probe")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -615,6 +636,15 @@ func cmdClone(args []string) error {
 	}
 	defer r.Close()
 	abs, _ := filepath.Abs(dir)
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"remote": remote,
+			"path":   abs,
+			"branch": r.Info.Branch,
+			"view":   r.Info.View.Describe(),
+			"head":   r.Info.Head,
+		})
+	}
 	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, r.Info.Branch, r.Info.View.Describe())
 	return nil
 }
@@ -662,9 +692,15 @@ func defaultCloneDir(remote string) (string, error) {
 func cmdStatus(args []string) error {
 	fs := newFlagSet("status")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var porcelain bool
+	boolFlag(fs, &porcelain, "s", "short", false, "machine-readable one-line status (<code> <path>)")
+	fs.BoolVar(&porcelain, "porcelain", false, "alias for --short")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	if *asJSON && porcelain {
+		return fmt.Errorf("status: --json cannot be combined with --short/--porcelain")
 	}
 	r, err := open()
 	if err != nil {
@@ -684,6 +720,37 @@ func cmdStatus(args []string) error {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(res)
+	}
+	if porcelain {
+		conflicts := map[string]struct{}{}
+		if res.Merge != nil {
+			for _, c := range res.Merge.Conflicts {
+				if !c.Resolved {
+					conflicts[c.Path] = struct{}{}
+				}
+			}
+		}
+		type porcelainLine struct {
+			code string
+			path string
+		}
+		lines := make([]porcelainLine, 0, len(res.Changes)+len(conflicts))
+		for _, c := range res.Changes {
+			code := porcelainStatus(c.Status)
+			if _, ok := conflicts[c.Path]; ok {
+				code = "U"
+				delete(conflicts, c.Path)
+			}
+			lines = append(lines, porcelainLine{code: code, path: c.Path})
+		}
+		for p := range conflicts {
+			lines = append(lines, porcelainLine{code: "U", path: p})
+		}
+		sort.Slice(lines, func(i, j int) bool { return lines[i].path < lines[j].path })
+		for _, line := range lines {
+			fmt.Printf("%s %s\n", line.code, line.path)
+		}
+		return nil
 	}
 	pal := stdoutPalette()
 	header := fmt.Sprintf("on %s", pal.bold(res.Branch))
@@ -747,6 +814,21 @@ func cmdStatus(args []string) error {
 	return nil
 }
 
+func porcelainStatus(status string) string {
+	switch status {
+	case repo.StatusAdded:
+		return "A"
+	case repo.StatusModified:
+		return "M"
+	case repo.StatusDeleted:
+		return "D"
+	case repo.StatusCollision:
+		return "C"
+	default:
+		return "?"
+	}
+}
+
 func displayMergeArtifactPath(checkoutDir, abs string) string {
 	if rel, err := filepath.Rel(checkoutDir, abs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		return filepath.ToSlash(rel)
@@ -765,6 +847,7 @@ func cmdCommit(args []string) error {
 	boolFlag(fs, &signFlag, "S", "sign", false, "sign this commit with your SSH key")
 	noSign := fs.Bool("no-sign", false, "do not sign this commit (overrides commit.sign config)")
 	signingKey := fs.String("signing-key", "", "SSH signing key path or public key override")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -819,10 +902,21 @@ func cmdCommit(args []string) error {
 	})
 	if err != nil {
 		if err == repo.ErrNothingToDo {
-			fmt.Println("nothing to commit")
-			return nil
+			if *asJSON {
+				_ = emitJSON(map[string]any{
+					"branch":            r.Info.Branch,
+					"nothing_to_commit": true,
+				})
+			}
+			return fmt.Errorf("nothing to commit")
 		}
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"branch": r.Info.Branch,
+			"commit": hash,
+		})
 	}
 	label := r.Info.Branch
 	if label == "" {
@@ -1063,6 +1157,7 @@ func cmdBranchList(args []string) error {
 func cmdBranchCreate(args []string) error {
 	fs := newFlagSet("branch create")
 	from := fs.String("from", "", "optional source ref (default HEAD)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1078,6 +1173,17 @@ func cmdBranchCreate(args []string) error {
 	if err := r.CreateBranch(commandContext(), pos[0], *from); err != nil {
 		return err
 	}
+	if *asJSON {
+		source := *from
+		if source == "" {
+			source = "HEAD"
+		}
+		snapshot, err := r.ResolveRef(commandContext(), source)
+		if err != nil {
+			return err
+		}
+		return emitJSON(map[string]any{"branch": pos[0], "from": source, "snapshot": snapshot})
+	}
 	fmt.Printf("created branch %s\n", pos[0])
 	return nil
 }
@@ -1090,6 +1196,7 @@ func cmdBranchNew(args []string) error {
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
 	allPaths := fs.Bool("all-paths", false, "materialize every path, ignoring default.view")
 	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1112,6 +1219,9 @@ func cmdBranchNew(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"branch": name, "path": path})
+	}
 	fmt.Println(path)
 	return nil
 }
@@ -1125,6 +1235,7 @@ func cmdBranchSwitch(args []string) error {
 	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
 	drop := fs.Bool("drop", false, "remove a clean worktree currently owning the target branch before switching")
 	force := fs.Bool("force", false, "with --drop, discard uncommitted changes in that target worktree")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1146,6 +1257,13 @@ func cmdBranchSwitch(args []string) error {
 	if err := r.SwitchWithOptions(commandContext(), pos[0], specFromFlags(views, only, *allPaths), repo.SwitchOptions{Drop: *drop, Force: *force}); err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"branch":   r.Info.Branch,
+			"detached": r.Info.Branch == "",
+			"head":     r.Info.Head,
+		})
+	}
 	if r.Info.Branch == "" {
 		fmt.Printf("detached at %s\n", short(r.Info.Head))
 		return nil
@@ -1159,6 +1277,7 @@ func cmdBranchDrop(args []string) error {
 	var force, yes bool
 	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in the worktree")
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (with --force)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1180,6 +1299,9 @@ func cmdBranchDrop(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"branch": pos[0], "removed": removed})
+	}
 	fmt.Printf("dropped %s\n", removed)
 	return nil
 }
@@ -1189,6 +1311,7 @@ func cmdBranchDelete(args []string) error {
 	var force, yes bool
 	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in any removed worktree")
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1212,6 +1335,9 @@ func cmdBranchDelete(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"branch": pos[0], "removed": removed})
+	}
 	if removed == "branch "+pos[0] {
 		fmt.Printf("deleted branch %s\n", pos[0])
 	} else {
@@ -1226,6 +1352,7 @@ func cmdBranchRM(args []string) error {
 	boolFlag(fs, &deleteBranch, "D", "delete-branch", false, "also delete the local branch ref (alias for `branch delete`)")
 	boolFlag(fs, &force, "f", "force", false, "discard uncommitted changes in the removed worktree")
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt (required non-interactively with -D or -f)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1252,6 +1379,9 @@ func cmdBranchRM(args []string) error {
 	removed, err := r.Drop(commandContext(), pos[0], deleteBranch, force)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"branch": pos[0], "removed": removed, "delete_branch": deleteBranch})
 	}
 	fmt.Printf("removed %s\n", removed)
 	return nil
@@ -1621,6 +1751,7 @@ func resolveMergePatternsAtRoot(args []string) ([]string, error) {
 
 func cmdPush(args []string) error {
 	fs := newFlagSet("push")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1657,6 +1788,17 @@ func cmdPush(args []string) error {
 		return err
 	}
 	doneProgress()
+	remoteLabel := remoteName
+	if remoteLabel == "" {
+		remoteLabel = r.Cfg.DefaultRemote
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"branch": r.Info.Branch,
+			"head":   r.Info.Head,
+			"remote": remoteLabel,
+		})
+	}
 	if remoteName != "" {
 		fmt.Printf("pushed %s to %s\n", r.Info.Branch, remoteName)
 	} else {
@@ -1680,6 +1822,7 @@ func formatProtectedBranchHint(branch, remoteRef string, p cliPalette) string {
 
 func cmdPull(args []string) error {
 	fs := newFlagSet("pull")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1703,6 +1846,18 @@ func cmdPull(args []string) error {
 		return err
 	}
 	doneProgress()
+	if *asJSON {
+		remoteLabel := remoteName
+		if remoteLabel == "" {
+			remoteLabel = r.Cfg.DefaultRemote
+		}
+		return emitJSON(map[string]any{
+			"branch":  r.Info.Branch,
+			"head":    r.Info.Head,
+			"remote":  remoteLabel,
+			"message": msg,
+		})
+	}
 	fmt.Println(msg)
 	return nil
 }
@@ -1785,6 +1940,7 @@ func cmdRemoteAdd(args []string) error {
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
 	var setDefault bool
 	boolFlag(fs, &setDefault, "d", "default", false, "make this the default remote")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1801,6 +1957,19 @@ func cmdRemoteAdd(args []string) error {
 	if err := r.AddRemote(commandContext(), pos[0], rc, setDefault); err != nil {
 		return err
 	}
+	if *asJSON {
+		stored, _, ok := r.Cfg.LookupRemote(pos[0])
+		if !ok {
+			return fmt.Errorf("repo: remote %q missing after add", pos[0])
+		}
+		return emitJSON(map[string]any{
+			"name":       pos[0],
+			"uri":        stored.URI,
+			"endpoint":   stored.Endpoint,
+			"path_style": stored.PathStyle,
+			"default":    r.Cfg.DefaultRemote == pos[0],
+		})
+	}
 	fmt.Printf("added remote %s (%s)\n", pos[0], pos[1])
 	return nil
 }
@@ -1812,6 +1981,7 @@ func cmdRemoteSet(args []string) error {
 	noPathStyle := fs.Bool("no-path-style", false, "disable path-style S3 addressing")
 	var setDefault bool
 	boolFlag(fs, &setDefault, "d", "default", false, "make this the default remote")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1850,13 +2020,26 @@ func cmdRemoteSet(args []string) error {
 	if err := r.UpdateRemote(commandContext(), pos[0], upd); err != nil {
 		return err
 	}
-	rc, _, _ := r.Cfg.LookupRemote(pos[0])
+	rc, _, ok := r.Cfg.LookupRemote(pos[0])
+	if !ok {
+		return fmt.Errorf("repo: remote %q missing after update", pos[0])
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"name":       pos[0],
+			"uri":        rc.URI,
+			"endpoint":   rc.Endpoint,
+			"path_style": rc.PathStyle,
+			"default":    r.Cfg.DefaultRemote == pos[0],
+		})
+	}
 	fmt.Printf("updated remote %s (%s)\n", pos[0], rc.URI)
 	return nil
 }
 
 func cmdRemoteRename(args []string) error {
 	fs := newFlagSet("remote rename")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1872,6 +2055,9 @@ func cmdRemoteRename(args []string) error {
 	if err := r.RenameRemote(pos[0], pos[1]); err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"old": pos[0], "new": pos[1]})
+	}
 	fmt.Printf("renamed remote %s -> %s\n", pos[0], pos[1])
 	return nil
 }
@@ -1880,6 +2066,7 @@ func cmdRemoteRM(args []string) error {
 	fs := newFlagSet("remote rm")
 	var yes bool
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1903,12 +2090,16 @@ func cmdRemoteRM(args []string) error {
 	if err := r.RemoveRemote(pos[0]); err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"name": pos[0], "removed": true})
+	}
 	fmt.Printf("removed remote %s\n", pos[0])
 	return nil
 }
 
 func cmdRemoteDefault(args []string) error {
 	fs := newFlagSet("remote default")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -1923,6 +2114,9 @@ func cmdRemoteDefault(args []string) error {
 	defer r.Close()
 	if err := r.SetDefaultRemote(commandContext(), pos[0]); err != nil {
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"default": pos[0]})
 	}
 	fmt.Printf("default remote is now %s\n", pos[0])
 	return nil
@@ -2117,6 +2311,7 @@ func cmdTree(args []string) error {
 	fs := newFlagSet("tree")
 	ref := fs.String("ref", "", "ref to inspect (default HEAD)")
 	depth := fs.Int("depth", 0, "maximum directory depth (0 = unlimited)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2137,6 +2332,25 @@ func cmdTree(args []string) error {
 	files, err := r.ListFiles(commandContext(), *ref, prefix)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		out := files
+		if *depth > 0 {
+			baseSegments := 0
+			if prefix != "" {
+				baseSegments = strings.Count(prefix, "/") + 1
+			}
+			out = make([]repo.FileListing, 0, len(files))
+			for _, f := range files {
+				if strings.Count(f.Path, "/")+1-baseSegments <= *depth {
+					out = append(out, f)
+				}
+			}
+		}
+		if out == nil {
+			out = []repo.FileListing{}
+		}
+		return emitJSON(out)
 	}
 	label := "."
 	if prefix != "" {
@@ -2159,6 +2373,7 @@ func cmdFetch(args []string) error {
 	allRefs := fs.Bool("all-refs", false, "fetch history for all branches and tags")
 	depth := fs.Int("depth", 1, "history depth in snapshots (0 = all reachable)")
 	metadataOnly := fs.Bool("metadata-only", false, "fetch history metadata without file content")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2218,6 +2433,9 @@ func cmdFetch(args []string) error {
 		if ferr != nil {
 			return ferr
 		}
+		if *asJSON {
+			return emitJSON(rep)
+		}
 		if rep.MetadataOnly {
 			fmt.Printf("fetched history metadata: %d ref(s), %d snapshot(s), %d manifest(s)\n", rep.Refs, rep.Snapshots, rep.Manifests)
 		} else {
@@ -2231,6 +2449,9 @@ func cmdFetch(args []string) error {
 	if ferr != nil {
 		return ferr
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"paths": total})
+	}
 	fmt.Printf("fetched %d path(s)\n", total)
 	return nil
 }
@@ -2239,6 +2460,7 @@ func cmdEvict(args []string) error {
 	fs := newFlagSet("evict")
 	var force bool
 	boolFlag(fs, &force, "f", "force", false, "discard modified files")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2266,6 +2488,9 @@ func cmdEvict(args []string) error {
 		}
 		total += n
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"paths": total})
+	}
 	fmt.Printf("evicted %d path(s)\n", total)
 	return nil
 }
@@ -2274,6 +2499,7 @@ func cmdRM(args []string) error {
 	fs := newFlagSet("rm")
 	var force bool
 	boolFlag(fs, &force, "f", "force", false, "discard modified local files")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2301,6 +2527,9 @@ func cmdRM(args []string) error {
 		}
 		total += n
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{"paths": total})
+	}
 	fmt.Printf("removed %d path(s) (run 'furl commit' to record)\n", total)
 	return nil
 }
@@ -2308,6 +2537,7 @@ func cmdRM(args []string) error {
 func cmdRestore(args []string) error {
 	fs := newFlagSet("restore")
 	from := fs.String("from", "", "source branch or snapshot hash (default HEAD)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2332,6 +2562,13 @@ func cmdRestore(args []string) error {
 	n, err := r.Restore(commandContext(), *from, resolved)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		source := *from
+		if source == "" {
+			source = "HEAD"
+		}
+		return emitJSON(map[string]any{"paths": n, "from": source})
 	}
 	if *from != "" {
 		fmt.Printf("restored %d path(s) from %s\n", n, *from)
@@ -2797,6 +3034,7 @@ func cmdKeyGen(args []string) error {
 	fs := newFlagSet("key gen")
 	var out string
 	stringFlag(fs, &out, "o", "out", "", "output path (default ~/.config/furl/keys.txt)")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	if _, err := parseArgs(fs, args); err != nil {
 		return err
 	}
@@ -2811,6 +3049,9 @@ func cmdKeyGen(args []string) error {
 	pub, err := furlcrypto.GenerateAgeKeyFile(path)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"path": path, "public_key": pub})
 	}
 	fmt.Printf("generated age key at %s\npublic key: %s\n", path, pub)
 	return nil
@@ -2854,6 +3095,7 @@ func cmdKeyAdd(args []string) error {
 	fs := newFlagSet("key add")
 	var label string
 	stringFlag(fs, &label, "l", "label", "", "human-readable label for this key")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2870,6 +3112,14 @@ func cmdKeyAdd(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return emitJSON(map[string]any{
+			"id":         kf.ID,
+			"label":      kf.Label,
+			"recipient":  kf.Recipient,
+			"created_at": kf.CreatedAt,
+		})
+	}
 	fmt.Printf("added key %s (%s)\n", kf.ID, kf.Recipient)
 	return nil
 }
@@ -2879,6 +3129,7 @@ func cmdKeyRM(args []string) error {
 	var force, yes bool
 	boolFlag(fs, &force, "f", "force", false, "allow removing the last remaining key")
 	boolFlag(fs, &yes, "y", "yes", false, "skip confirmation prompt")
+	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -2901,6 +3152,9 @@ func cmdKeyRM(args []string) error {
 	removed, err := r.KeyRemove(commandContext(), target.ID, force)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return emitJSON(map[string]any{"id": removed.ID, "recipient": removed.Recipient, "removed": true})
 	}
 	fmt.Printf("removed key %s (%s)\n", removed.ID, removed.Recipient)
 	fmt.Fprintln(os.Stderr, "note: removing a key blocks future access via the bucket; anyone who previously unlocked the master key can still decrypt already-copied ciphertext.")

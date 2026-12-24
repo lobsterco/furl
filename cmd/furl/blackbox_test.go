@@ -1662,3 +1662,170 @@ func TestDefaultCloneDirAndBlackBoxCloneCreatesSubdir(t *testing.T) {
 		t.Fatalf("clone leaked .furl/ into current directory! err=%v", err)
 	}
 }
+
+func TestBlackBoxScriptabilityPorcelainAndJSON(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initOut := mustFurl(t, bin, dir, nil, "init", "--json")
+	var initRes map[string]any
+	if err := json.Unmarshal([]byte(initOut), &initRes); err != nil || initRes["path"] == "" {
+		t.Fatalf("init --json invalid: %v\n%s", err, initOut)
+	}
+	writeDemoFile(t, dir, "a.txt", "a1\n")
+	writeDemoFile(t, dir, "b.txt", "b1\n")
+	writeDemoFile(t, dir, "sub/x.txt", "x1\n")
+	commitOut := mustFurl(t, bin, dir, nil, "commit", "base", "--json")
+	var commitRes struct {
+		Branch string `json:"branch"`
+		Commit string `json:"commit"`
+	}
+	if err := json.Unmarshal([]byte(commitOut), &commitRes); err != nil || commitRes.Branch != "main" || commitRes.Commit == "" {
+		t.Fatalf("commit --json = %s err=%v", commitOut, err)
+	}
+
+	// Clean commit must exit nonzero while keeping JSON parseable.
+	noopOut, noopErr, err := runFurl(t, bin, dir, nil, "commit", "noop", "--json")
+	if err == nil {
+		t.Fatalf("clean commit succeeded; stdout=%q stderr=%q", noopOut, noopErr)
+	}
+	var noopRes struct {
+		NothingToCommit bool `json:"nothing_to_commit"`
+	}
+	if jerr := json.Unmarshal([]byte(noopOut), &noopRes); jerr != nil || !noopRes.NothingToCommit {
+		t.Fatalf("noop commit JSON = %q err=%v", noopOut, jerr)
+	}
+	_, noopHumanErr, err := runFurl(t, bin, dir, nil, "commit", "noop")
+	if err == nil || !strings.Contains(noopHumanErr, "nothing to commit") {
+		t.Fatalf("clean human commit err=%v stderr=%q", err, noopHumanErr)
+	}
+
+	// status --short / --porcelain machine lines.
+	writeDemoFile(t, dir, "a.txt", "a2\n")
+	if err := os.Remove(filepath.Join(dir, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeDemoFile(t, dir, "c.txt", "c1\n")
+	shortOut := mustFurl(t, bin, dir, nil, "status", "--short")
+	longOut := mustFurl(t, bin, dir, nil, "status", "--porcelain")
+	minusSOut := mustFurl(t, bin, dir, nil, "status", "-s")
+	wantStatus := "M a.txt\nD b.txt\nA c.txt\n"
+	for name, got := range map[string]string{"--short": shortOut, "--porcelain": longOut, "-s": minusSOut} {
+		if got != wantStatus {
+			t.Fatalf("status %s = %q, want %q", name, got, wantStatus)
+		}
+	}
+	if _, _, err := runFurl(t, bin, dir, nil, "status", "--short", "--json"); err == nil {
+		t.Fatal("status --short --json succeeded, want conflict error")
+	}
+
+	tagOut := mustFurl(t, bin, dir, nil, "tag", "create", "v1", "--json")
+	var tagRes struct {
+		Tag      string `json:"tag"`
+		Snapshot string `json:"snapshot"`
+	}
+	if err := json.Unmarshal([]byte(tagOut), &tagRes); err != nil || tagRes.Tag != "v1" || tagRes.Snapshot == "" {
+		t.Fatalf("tag create --json = %s err=%v", tagOut, err)
+	}
+	if out := mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "--json"); !strings.Contains(out, `"deleted": true`) {
+		t.Fatalf("tag rm --json = %s", out)
+	}
+
+	treeOut := mustFurl(t, bin, dir, nil, "tree", "--json")
+	var treeFiles []repo.FileListing
+	if err := json.Unmarshal([]byte(treeOut), &treeFiles); err != nil || len(treeFiles) == 0 {
+		t.Fatalf("tree --json = %s err=%v", treeOut, err)
+	}
+	treePaths := func(files []repo.FileListing) map[string]bool {
+		out := map[string]bool{}
+		for _, f := range files {
+			out[f.Path] = true
+		}
+		return out
+	}
+	allPaths := treePaths(treeFiles)
+	if !allPaths["a.txt"] || !allPaths["sub/x.txt"] {
+		t.Fatalf("tree --json missing expected paths: %+v", treeFiles)
+	}
+	depthOut := mustFurl(t, bin, dir, nil, "tree", "--json", "--depth", "1")
+	var depthFiles []repo.FileListing
+	if err := json.Unmarshal([]byte(depthOut), &depthFiles); err != nil {
+		t.Fatalf("tree --json --depth 1 invalid: %v\n%s", err, depthOut)
+	}
+	depthPaths := treePaths(depthFiles)
+	if !depthPaths["a.txt"] || depthPaths["sub/x.txt"] {
+		t.Fatalf("tree --json --depth 1 paths = %+v", depthFiles)
+	}
+	subOut := mustFurl(t, bin, dir, nil, "tree", "sub", "--json")
+	var subFiles []repo.FileListing
+	if err := json.Unmarshal([]byte(subOut), &subFiles); err != nil {
+		t.Fatalf("tree sub --json invalid: %v\n%s", err, subOut)
+	}
+	if len(subFiles) != 1 || subFiles[0].Path != "sub/x.txt" {
+		t.Fatalf("tree sub --json = %+v", subFiles)
+	}
+	subDepthOut := mustFurl(t, bin, dir, nil, "tree", "sub", "--json", "--depth", "1")
+	var subDepthFiles []repo.FileListing
+	if err := json.Unmarshal([]byte(subDepthOut), &subDepthFiles); err != nil {
+		t.Fatalf("tree sub --json --depth 1 invalid: %v\n%s", err, subDepthOut)
+	}
+	if len(subDepthFiles) != 1 || subDepthFiles[0].Path != "sub/x.txt" {
+		t.Fatalf("tree sub --json --depth 1 = %+v", subDepthFiles)
+	}
+	branchOut := mustFurl(t, bin, dir, nil, "branch", "create", "exp", "--json")
+	if !strings.Contains(branchOut, `"branch": "exp"`) {
+		t.Fatalf("branch create --json = %s", branchOut)
+	}
+	remoteDir := filepath.Join(tmp, "remote")
+	remoteOut := mustFurl(t, bin, dir, nil, "remote", "add", "backup", "file://"+remoteDir, "--json")
+	if !strings.Contains(remoteOut, `"name": "backup"`) {
+		t.Fatalf("remote add --json = %s", remoteOut)
+	}
+}
+
+func TestBlackBoxPorcelainConflictOrderingAndCollision(t *testing.T) {
+	bin := furlBinary(t)
+	tmp := t.TempDir()
+
+	// Collision code C: a local file outside a sparse view differs from HEAD.
+	collDir := filepath.Join(tmp, "collision")
+	if err := os.MkdirAll(collDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, collDir, nil, "init")
+	writeDemoFile(t, collDir, "a.txt", "base\n")
+	writeDemoFile(t, collDir, "sub/x.txt", "x\n")
+	mustFurl(t, bin, collDir, nil, "commit", "base")
+	sparseDir := strings.TrimSpace(mustFurl(t, bin, collDir, nil, "branch", "new", "sparse", "--only", "sub/**"))
+	writeDemoFile(t, sparseDir, "a.txt", "local-collision\n")
+	collOut := mustFurl(t, bin, sparseDir, nil, "status", "--short")
+	if collOut != "C a.txt\n" {
+		t.Fatalf("collision porcelain = %q, want %q", collOut, "C a.txt\n")
+	}
+
+	// U unresolved conflict + M change must be sorted globally by path.
+	mergeDir := filepath.Join(tmp, "merge")
+	if err := os.MkdirAll(mergeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFurl(t, bin, mergeDir, nil, "init")
+	writeDemoFile(t, mergeDir, "a.txt", "base\n")
+	writeDemoFile(t, mergeDir, "z.txt", "zbase\n")
+	mustFurl(t, bin, mergeDir, nil, "commit", "base")
+	expDir := strings.TrimSpace(mustFurl(t, bin, mergeDir, nil, "branch", "new", "exp"))
+	writeDemoFile(t, expDir, "a.txt", "theirs\n")
+	mustFurl(t, bin, expDir, nil, "commit", "exp")
+	writeDemoFile(t, mergeDir, "a.txt", "ours\n")
+	mustFurl(t, bin, mergeDir, nil, "commit", "main")
+	if _, _, err := runFurl(t, bin, mergeDir, nil, "merge", "exp"); err == nil {
+		t.Fatal("conflicted merge succeeded")
+	}
+	writeDemoFile(t, mergeDir, "z.txt", "zlocal\n")
+	mergeOut := mustFurl(t, bin, mergeDir, nil, "status", "--short")
+	if mergeOut != "U a.txt\nM z.txt\n" {
+		t.Fatalf("merge porcelain = %q, want %q", mergeOut, "U a.txt\nM z.txt\n")
+	}
+}
