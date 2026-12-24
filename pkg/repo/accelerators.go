@@ -47,7 +47,9 @@ func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.
 		if !ok {
 			return chunk.Location{}, false
 		}
-		return lc.Location, lc.Location.PackHash != ""
+		// Match lookupChunk: ok means a pack_index row exists. Callers such as
+		// BuildLeafChunkLocs still require a non-empty PackHash.
+		return lc.Location, true
 	}
 }
 

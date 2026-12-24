@@ -17,13 +17,15 @@ func TestBatchedLookupChunkMatchesIndividualLookup(t *testing.T) {
 	}
 	defer r.Close()
 
-	mk := func() []byte {
+	mk := func(seed int64) []byte {
 		b := make([]byte, 700<<10)
-		_, _ = rand.New(rand.NewSource(7)).Read(b)
+		_, _ = rand.New(rand.NewSource(seed)).Read(b)
 		return b
 	}
-	writeFile(t, dir, "a.bin", mk())
-	writeFile(t, dir, "b.bin", mk())
+	// a.bin and b.bin share chunks; c.bin adds distinct chunk hashes.
+	writeFile(t, dir, "a.bin", mk(7))
+	writeFile(t, dir, "b.bin", mk(7))
+	writeFile(t, dir, "c.bin", mk(8))
 	mustSnap(t, r, "base")
 
 	head, err := r.HeadManifest(ctx)
