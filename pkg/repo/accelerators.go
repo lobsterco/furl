@@ -59,6 +59,9 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	if built == nil {
 		return nil
 	}
+	if u, ok := writeSt.(interface{ Unsynced() store.Store }); ok {
+		writeSt = u.Unsynced()
+	}
 	if entries == nil && len(built.Root.Entries) > 0 {
 		entries = built.Root.Entries
 	}
@@ -67,7 +70,13 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	if err := manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher); err != nil {
 		return err
 	}
+	keyExists, _ := writeSt.(interface{ Has(string) bool })
 	writeLeaf := func(hash string, entries []manifest.Entry) error {
+		if keyExists != nil &&
+			keyExists.Has(manifest.LeafAcceleratorKey(hash)) &&
+			keyExists.Has(manifest.ChunkLocsKey(hash)) {
+			return nil
+		}
 		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
 		if acc == nil {
 			return nil
@@ -125,6 +134,9 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 func writeAncestorsSidecar(ctx context.Context, st store.Store, snapHash string, snap *manifest.Snapshot, cipher *furlcrypto.Cipher) error {
 	if snap == nil || len(snap.Ancestors) == 0 {
 		return nil
+	}
+	if u, ok := st.(interface{ Unsynced() store.Store }); ok {
+		st = u.Unsynced()
 	}
 	return manifest.WriteAncestorsSealed(ctx, st, &manifest.AncestorList{
 		Version:   manifest.AncestorListVersion,

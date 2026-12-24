@@ -44,6 +44,11 @@ func NewLocalFS(root string) (*LocalFS, error) {
 	return &LocalFS{root: abs, lockf: filepath.Join(locks, "global.lock"), mu: &sync.Mutex{}}, nil
 }
 
+// Unsynced returns a Store view that skips per-object fsync on PutIfAbsent.
+// Used for derived, additive sidecars (dirs/locs/accelerators/ancestors) whose
+// loss or corruption falls back to canonical objects or backfill.
+func (s *LocalFS) Unsynced() Store { return s.WithoutSync() }
+
 // WithoutSync returns a view of s that skips per-object fsync on PutIfAbsent
 // while preserving atomic temp-file rename visibility and full fsync durability
 // on CompareAndSwap (mutable refs). Intended for bulk content-addressed imports

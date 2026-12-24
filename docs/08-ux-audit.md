@@ -167,17 +167,34 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
 19. **Status/commit performance vs Git** — **DONE** on
     `perf/status-commit-profile`: reran `scripts/bench-workloads -ops -ops-cold`
     on 5,000 small files and profiled in-process `status`/`commit` with pprof.
-    Findings: warm `status` is filesystem-walk dominated (CPU ~85% in
+    Findings: warm `status` was filesystem-walk dominated (CPU ~85% in
     lstat/readdir/open, <4% SQLite, ~1% manifest decode) with ~11ms CLI
     startup overhead; cold `status` spends ~92% in `os.Open`/reads re-hashing
     files after the stat cache is wiped; one-file `commit` was dominated by the
     parallel full-tree walk plus sequential accelerator rebuilding, where
     `writeManifestAccelerators` issued one SQLite `ChunkLocationWithSource`
-    query per chunk for every leaf (~21% of commit CPU / ~24% cumulative).
-    Fixed by resolving all entry chunk locations in batched SQLite queries
+    query per chunk for every leaf (~21% of commit CPU / ~24% cumulative) and
+    local metadata writes paid one `File.Sync()`/`F_FULLFSYNC` (~4.4ms each on
+    macOS) for every derived sidecar.
+    Fixes: (a) resolve all entry chunk locations in batched SQLite queries
     (`batchedLookupChunk`, reusing `ChunkLocationsWithSource`) for commit and
-    stack-sync manifests. In-process commit dropped from ~127ms to ~68ms;
-    remaining commit time is filesystem scanning and process startup overhead.
+    stack-sync manifests; (b) on Darwin, read directory metadata in bulk with
+    `getattrlistbulk` (`readScanDirBulk`), replacing readdir_r plus one lstat
+    per file with one syscall per directory batch (fallback to
+    `os.ReadDir`/`DirEntry.Info`/`os.Lstat` on other platforms or unsupported
+    filesystems); (c) write derived/additive sidecars (dirs, locs/accelerators,
+    ancestors) through an unsynced local-store view, since readers fall back
+    to canonical objects if they are lost/corrupt; (d) skip rebuilding leaf
+    accelerators whose v1/v2 sidecars already exist; (e) avoid joining per-file
+    absolute paths on the cached status path. Canonical pack/index/manifest/
+    snapshot/ref/checkout writes keep full fsync.
+    Measurements on the 5k small-files harness (warm repeated medians):
+    warm `status` in-process ~11.8ms -> ~8.4ms (~29% faster), CLI ~26.2ms ->
+    ~23.8ms (startup ~11ms remains); cold status ~95-100ms unchanged (file
+    opens/reads are unavoidable without a stat cache); CLI one-file `commit`
+    ~144ms -> ~94ms (~35% faster; Git ~17.6ms), with ~31ms remaining in
+    canonical-object F_FULLFSYNCs on macOS plus metadata serialization and
+    startup.
 
 ---
 

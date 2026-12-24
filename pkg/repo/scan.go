@@ -3,7 +3,6 @@ package repo
 import (
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -262,7 +261,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 					return
 				}
 
-				dirEntries, rerr := os.ReadDir(job.abs)
+				dirEntries, rerr := readScanDir(job.abs)
 				if rerr != nil {
 					setErr(rerr)
 					qMu.Lock()
@@ -276,7 +275,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 				if job.rel != "" {
 					hasGit, hasFurl := false, false
 					for _, de := range dirEntries {
-						switch de.Name() {
+						switch de.name {
 						case ".gitignore":
 							hasGit = true
 						case ".furlignore":
@@ -298,14 +297,15 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 				}
 
 				var childDirs []dirJob
-				for _, de := range dirEntries {
-					name := de.Name()
+				for i := range dirEntries {
+					de := &dirEntries[i]
+					name := de.name
 					rel := name
 					if job.rel != "" {
 						rel = job.rel + "/" + name
 					}
-					abs := filepath.Join(job.abs, name)
-					if de.IsDir() {
+					if de.isDir {
+						abs := filepath.Join(job.abs, name)
 						switch rel {
 						case ".git", ".furl/cache", ".furl/local-store", ".furl/work", ".furl/merge", ".furl/locks":
 							continue
@@ -332,13 +332,13 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 						}
 					}
 
-					entry, staged, ferr := r.fastEntryForFile(ctx, rel, abs, de, w != nil, cachedStats, knownChunks, &out.stats)
+					entry, staged, ferr := r.fastEntryForFile(ctx, rel, job.abs, name, de, w != nil, cachedStats, knownChunks, &out.stats)
 					if ferr != nil {
 						setErr(ferr)
 						break
 					}
 					if !staged {
-						workerStages[idx] = append(workerStages[idx], stageTask{rel: rel, abs: abs})
+						workerStages[idx] = append(workerStages[idx], stageTask{rel: rel, abs: filepath.Join(job.abs, name)})
 						continue
 					}
 					out.onDisk = append(out.onDisk, rel)
@@ -530,23 +530,20 @@ func recordScannedEntry(
 // sequentially into PackWriter.
 func (r *Repo) fastEntryForFile(
 	ctx context.Context,
-	rel, abs string,
-	de fs.DirEntry,
+	rel, dirAbs, name string,
+	de *scanDirEntry,
 	staging bool,
 	cachedStats map[string]workspace.StatRow,
 	knownChunks map[string]struct{},
 	statsOut *[]workspace.StatRow,
 ) (manifest.Entry, bool, error) {
-	info, err := de.Info()
+	meta, err := de.fileMeta(dirAbs, name)
 	if err != nil {
 		return manifest.Entry{}, false, err
 	}
-	mode := uint32(0o644)
-	if info.Mode()&0o111 != 0 {
-		mode = 0o755
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(abs)
+	mode := meta.mode
+	if meta.isSymlink {
+		target, err := os.Readlink(filepath.Join(dirAbs, name))
 		if err != nil {
 			return manifest.Entry{}, false, err
 		}
@@ -561,9 +558,9 @@ func (r *Repo) fastEntryForFile(
 		}, true, nil
 	}
 
-	mtime := info.ModTime().UnixNano()
-	size := info.Size()
-	inode := workspace.FileInode(info)
+	mtime := meta.mtimeNS
+	size := meta.size
+	inode := meta.inode
 
 	if cached, ok := cachedStats[rel]; ok && cached.MtimeNS == mtime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
 		if !staging {
@@ -598,7 +595,7 @@ func (r *Repo) fastEntryForFile(
 	}
 
 	// Uncached file during status: hash in parallel and record stat row.
-	f, err := os.Open(abs)
+	f, err := os.Open(filepath.Join(dirAbs, name))
 	if err != nil {
 		return manifest.Entry{}, false, err
 	}

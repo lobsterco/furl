@@ -5,7 +5,9 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 )
 
 func TestBatchedLookupChunkMatchesIndividualLookup(t *testing.T) {
@@ -56,5 +58,41 @@ func TestBatchedLookupChunkMatchesIndividualLookup(t *testing.T) {
 	}
 	if _, ok := lookup("0000000000000000000000000000000000000000000000000000000000000000"); ok {
 		t.Fatal("missing chunk hash should not resolve")
+	}
+}
+
+func TestWriteManifestAcceleratorsSkipsExistingLeafSidecars(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := manifest.Entry{Path: "a.txt", Kind: "file", Mode: 0o644, FileHash: "fh", Chunks: []string{"c1"}}
+	built := &manifest.Built{
+		Root:     manifest.Manifest{Version: 1, Kind: manifest.KindRoot, TotalFiles: 1},
+		RootHash: "root-hash",
+		Leaves: []manifest.Leaf{{
+			Hash:     "leaf-hash",
+			Manifest: manifest.Manifest{Version: 1, Kind: manifest.KindLeaf, Entries: []manifest.Entry{entry}},
+		}},
+	}
+	calls := 0
+	lookup := func(h string) (chunk.Location, bool) {
+		calls++
+		return chunk.Location{PackHash: "pack", Offset: 1, StoredLen: 2, RawLen: 3}, h == "c1"
+	}
+	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, lookup); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("first write calls = %d, want 1", calls)
+	}
+	// Second write must see both existing sidecars and skip the leaf without
+	// invoking lookup again.
+	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, func(string) (chunk.Location, bool) {
+		t.Fatal("lookup called for leaf with existing sidecars")
+		return chunk.Location{}, false
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

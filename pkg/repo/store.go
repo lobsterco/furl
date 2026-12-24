@@ -48,6 +48,24 @@ func (l *layered) PutIfAbsent(ctx context.Context, key string, r io.Reader) (str
 	return l.local.PutIfAbsent(ctx, key, r)
 }
 
+// Unsynced returns a layered view whose local writes skip per-object fsync.
+// Callers must only use it for derived, fallback-safe objects.
+func (l *layered) Unsynced() store.Store {
+	out := *l
+	if u, ok := l.local.(interface{ Unsynced() store.Store }); ok {
+		out.local = u.Unsynced()
+	}
+	return &out
+}
+
+// Has reports whether key exists in the local layer without reading it.
+func (l *layered) Has(key string) bool {
+	if h, ok := l.local.(interface{ Has(string) bool }); ok {
+		return h.Has(key)
+	}
+	return false
+}
+
 func (l *layered) CompareAndSwap(ctx context.Context, key string, expectedETag string, r io.Reader) (string, error) {
 	return l.local.CompareAndSwap(ctx, key, expectedETag, r)
 }
