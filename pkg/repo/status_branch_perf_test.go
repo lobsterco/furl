@@ -57,10 +57,12 @@ func TestStatusPathPrunesUnrelatedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	writeFile(t, dir, "top.txt", []byte("top\n"))
 	writeFile(t, dir, "sub/a.txt", []byte("a\n"))
 	writeFile(t, dir, "sub/deep/b.txt", []byte("b\n"))
 	writeFile(t, dir, "blocked/x.txt", []byte("x\n"))
 	mustSnap(t, r, "base")
+	writeFile(t, dir, "top.txt", []byte("changed\n"))
 	writeFile(t, dir, "sub/a.txt", []byte("changed\n"))
 	writeFile(t, dir, "sub/deep/b.txt", []byte("changed\n"))
 
@@ -80,5 +82,28 @@ func TestStatusPathPrunesUnrelatedDirectories(t *testing.T) {
 			st.Changes[1].Path != "sub/deep/b.txt" || st.Changes[1].Status != StatusModified {
 			t.Fatalf("StatusPaths(%v) changes = %+v", filter, st.Changes)
 		}
+	}
+
+	if err := os.Chmod(blocked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A leading-wildcard pattern cannot derive a static directory prefix, so
+	// the walk stays conservative; matching must still be exact.
+	st, err := r.StatusPaths(ctx, []string{"*.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Changes) != 1 || st.Changes[0].Path != "top.txt" || st.Changes[0].Status != StatusModified {
+		t.Fatalf("StatusPaths(*.txt) changes = %+v", st.Changes)
+	}
+	st, err = r.StatusPaths(ctx, []string{"**/*.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Changes) != 3 ||
+		st.Changes[0].Path != "sub/a.txt" ||
+		st.Changes[1].Path != "sub/deep/b.txt" ||
+		st.Changes[2].Path != "top.txt" {
+		t.Fatalf("StatusPaths(**/*.txt) changes = %+v", st.Changes)
 	}
 }
