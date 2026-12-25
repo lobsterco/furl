@@ -17,11 +17,50 @@ func (r *Repo) lookupChunk(hash string) (chunk.Location, bool) {
 	return loc, ok
 }
 
+// batchedLookupChunk resolves all entry chunks in batched SQLite queries instead
+// of one query per chunk. Accelerator rebuilds otherwise issue one lookup per
+// chunk in the manifest on every commit.
+func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.Location, bool) {
+	seen := make(map[string]struct{})
+	hashes := make([]string, 0)
+	for _, e := range entries {
+		for _, h := range e.Chunks {
+			if h == "" {
+				continue
+			}
+			if _, ok := seen[h]; ok {
+				continue
+			}
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+	}
+	if len(hashes) == 0 {
+		return r.lookupChunk
+	}
+	located, err := r.DB.ChunkLocationsWithSource(hashes)
+	if err != nil {
+		return r.lookupChunk
+	}
+	return func(hash string) (chunk.Location, bool) {
+		lc, ok := located[hash]
+		if !ok {
+			return chunk.Location{}, false
+		}
+		// Match lookupChunk: ok means a pack_index row exists. Callers such as
+		// BuildLeafChunkLocs still require a non-empty PackHash.
+		return lc.Location, true
+	}
+}
+
 // writeManifestAccelerators persists the immutable dirs/ and dual-write leaf
 // accelerator/locs sidecars for built using lookup to resolve chunk locations.
 func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
 	if built == nil {
 		return nil
+	}
+	if u, ok := writeSt.(interface{ Unsynced() store.Store }); ok {
+		writeSt = u.Unsynced()
 	}
 	if entries == nil && len(built.Root.Entries) > 0 {
 		entries = built.Root.Entries
@@ -31,7 +70,13 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	if err := manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher); err != nil {
 		return err
 	}
+	keyExists, _ := writeSt.(interface{ Has(string) bool })
 	writeLeaf := func(hash string, entries []manifest.Entry) error {
+		if keyExists != nil &&
+			keyExists.Has(manifest.LeafAcceleratorKey(hash)) &&
+			keyExists.Has(manifest.ChunkLocsKey(hash)) {
+			return nil
+		}
 		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
 		if acc == nil {
 			return nil
@@ -89,6 +134,9 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 func writeAncestorsSidecar(ctx context.Context, st store.Store, snapHash string, snap *manifest.Snapshot, cipher *furlcrypto.Cipher) error {
 	if snap == nil || len(snap.Ancestors) == 0 {
 		return nil
+	}
+	if u, ok := st.(interface{ Unsynced() store.Store }); ok {
+		st = u.Unsynced()
 	}
 	return manifest.WriteAncestorsSealed(ctx, st, &manifest.AncestorList{
 		Version:   manifest.AncestorListVersion,

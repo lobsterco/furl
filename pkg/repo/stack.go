@@ -824,7 +824,7 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	if err != nil {
 		return "", nil, err
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, built, mergedEntries, r.Cipher, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, mergedEntries, r.Cipher, r.batchedLookupChunk(mergedEntries)); err != nil {
 		return "", nil, err
 	}
 	cfg := r.Config()
