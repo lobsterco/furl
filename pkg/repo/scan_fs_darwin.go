@@ -21,7 +21,6 @@ const (
 	attrCmnReturnedAttrs   = 0x80000000
 	attrFileDataLength     = 0x00000200
 	sysGetattrlistbulk     = 461
-	fsOptPackInvalidAttrs  = 0x00000008
 	darwinObjTypeRegular   = 1
 	darwinObjTypeDirectory = 2
 	darwinObjTypeSymlink   = 5
@@ -92,10 +91,13 @@ func readScanDirBulk(abs string) ([]scanDirEntry, error) {
 			uintptr(unsafe.Pointer(&al)),
 			uintptr(unsafe.Pointer(&buf[0])),
 			uintptr(len(buf)),
-			fsOptPackInvalidAttrs,
+			0,
 			0,
 		)
-		if errno == syscall.ERANGE && len(buf) < 1<<20 {
+		if errno == syscall.ERANGE {
+			if len(buf) >= 1<<20 {
+				return nil, errBulkFallback
+			}
 			buf = make([]byte, len(buf)*2)
 			*bufp = buf
 			continue
@@ -195,8 +197,7 @@ func readScanDirBulk(abs string) ([]scanDirEntry, error) {
 			}
 			_ = field
 			if !haveName {
-				off = start + groupLen
-				continue
+				return nil, errBulkFallback
 			}
 			if nameRefOff < start || nameRefOff+int(nameRefLen) > start+groupLen {
 				return nil, errBulkFallback
@@ -207,15 +208,18 @@ func readScanDirBulk(abs string) ([]scanDirEntry, error) {
 				off = start + groupLen
 				continue
 			}
-			ent := scanDirEntry{name: name}
-			if haveType {
-				ent.isDir = objType == darwinObjTypeDirectory
-				ent.isLink = objType == darwinObjTypeSymlink
+			if !haveType {
+				// Without OBJTYPE we cannot tell directories from files without a
+				// per-entry lstat; fall back to the generic directory reader.
+				return nil, errBulkFallback
 			}
+			ent := scanDirEntry{name: name}
+			ent.isDir = objType == darwinObjTypeDirectory
+			ent.isLink = objType == darwinObjTypeSymlink
 			switch {
-			case haveType && ent.isDir:
+			case ent.isDir:
 				ent.ready = true
-			case haveType && (objType == darwinObjTypeRegular || objType == darwinObjTypeSymlink) &&
+			case (objType == darwinObjTypeRegular || objType == darwinObjTypeSymlink) &&
 				haveTime && haveMask && haveID && haveDataLen:
 				mode := uint32(0o644)
 				if accessMask&0o111 != 0 {
