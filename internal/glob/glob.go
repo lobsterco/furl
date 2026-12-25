@@ -60,3 +60,43 @@ func Match(pattern, path string) bool {
 	}
 	return re.MatchString(path)
 }
+
+// LiteralPrefix returns the leading literal bytes that every path matched by
+// pattern must start with. An empty result means the pattern can match paths
+// under any prefix (for example, one beginning with a wildcard).
+func LiteralPrefix(pattern string) string {
+	p := strings.Trim(pattern, " \t\r\n\v\f")
+	if i := strings.IndexAny(p, "*?"); i >= 0 {
+		return p[:i]
+	}
+	return p
+}
+
+// RangeIntersectsPrefix reports whether the inclusive byte-wise path range
+// [first,last] could contain a string starting with prefix. Empty prefix
+// intersects every range. The result is conservative: it may return true for a
+// range containing no such string, but never false when one exists.
+func RangeIntersectsPrefix(first, last, prefix string) bool {
+	if first > last {
+		return true
+	}
+	if prefix == "" {
+		return true
+	}
+	if last < prefix {
+		return false
+	}
+	upper := prefixUpperBound(prefix)
+	return upper == "" || first < upper
+}
+
+func prefixUpperBound(prefix string) string {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return ""
+}

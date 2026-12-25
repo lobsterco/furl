@@ -197,18 +197,44 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     startup.
 
 20. **Streaming sorted scan + view-aware manifest loading** — **OPEN** on
-    `perf/streaming-view-scan`. Baseline benchmark harness added
-    (`pkg/repo/scan_view_bench_test.go`; 20k total files, 200-file `src/**`
-    sparse view):
+    `perf/streaming-view-scan` (streaming scan foundation landed):
+    `pkg/repo` now scans with a sorted 3-way streaming merge over (1) a
+    recursive DFS filesystem walker that sorts each directory with Git-style
+    `name/` ordering, (2) a path-ordered manifest `EntryStream` that loads one
+    leaf page at a time and supports lazy `Lookup` for skipped leaves, and
+    (3) a stat-cache stream in `(checkout_id, path)` primary-key order. No full
+    parent slice/map or stat-cache map is materialized; `statusMergeInfo` only
+    loads the full head map while a merge is pending. Status scans skip manifest
+    leaves that cannot intersect the active view or path filter, while on-disk
+    paths outside the view lazily resolve parent entries in skipped leaves so
+    collision/unchanged semantics stay exact; pending overrides protect their
+    leaves from skipping. Commit and diff also use the streaming merge
+    (`needEntries` loads every leaf) and stage chunks sequentially in sorted
+    path order.
+    Benchmark harness: `pkg/repo/scan_view_bench_test.go` (20k total files,
+    200-file `src/**` sparse view);
     `CGO_ENABLED=0 mise exec -- go test -run '^$' -bench '^BenchmarkScan$' -benchmem -benchtime=5x -count=3 ./pkg/repo`
     (sizes via `FURL_BENCH_TOTAL_FILES`/`FURL_BENCH_VIEW_FILES`).
-    Baseline medians: Full/Status ~20.8ms/51MB/264k allocs,
-    SparseView/Status ~8.0ms/40MB/83k allocs, PathScoped/Status
-    ~18.1ms/43MB/222k allocs, Full/Commit ~133ms/172MB/673k allocs,
-    SparseView/Commit ~92ms/135MB/412k allocs. Plan: sorted 3-way streaming
-    merge (filesystem/manifest/stat-cache by path), view-aware manifest leaf
-    skipping designed into the stream, parent page-ref reuse for commit, and
-    incremental dir-index patching.
+    Before (`52dedfb`) -> after medians:
+    - Full/Status: ~21.0ms / 50.9MB / 264k allocs ->
+      ~42.7ms / 33.7MB / 264k allocs
+    - SparseView/Status: ~7.2ms / 40.0MB / 83k allocs ->
+      ~0.75ms / 0.67MB / 4.1k allocs
+    - PathScoped/Status: ~17.3ms / 42.9MB / 222k allocs ->
+      ~10.2ms / 7.1MB / 143k allocs
+    - Full/Commit: ~128ms / 171.8MB / 673k allocs ->
+      ~152.9ms / 146.6MB / 673k allocs
+    - SparseView/Commit: ~92.1ms / 135.0MB / 412k allocs ->
+      ~99.5ms / 127.1MB / 411k allocs
+    Memory drops across all scenarios (full status ~34%, sparse status ~98%,
+    path-scoped status ~84%, commits ~15%/6%), and sparse/path-scoped status is
+    dramatically faster. Remaining: the sorted DFS is single-threaded, so
+    full-view status/commit pay ~1.2-2x wall time for sequential readdir;
+    commit loads every parent leaf (no view-aware skip or parent page-ref
+    reuse) and still rebuilds full entries/accelerators; incremental dir-index
+    patching, parallel/prefetched sorted directory reads, and a lower-overhead
+    ordered stat scan (the `ORDER BY path` index walk costs ~5-7ms more than the
+    old rowid scan on 20k rows) remain.
 
 ---
 

@@ -77,8 +77,17 @@ func HasDefaultView(root string) bool {
 }
 
 type rule struct {
-	re      *regexp.Regexp
-	include bool
+	re            *regexp.Regexp
+	include       bool
+	literalPrefix string
+}
+
+func compileRule(pattern string, include bool) (rule, error) {
+	re, err := glob.Compile(pattern)
+	if err != nil {
+		return rule{}, err
+	}
+	return rule{re: re, include: include, literalPrefix: glob.LiteralPrefix(pattern)}, nil
 }
 
 // Matcher evaluates a ViewSpec against repo-relative paths.
@@ -161,11 +170,11 @@ func compileRules(root, name string, seen map[string]bool) ([]rule, error) {
 			include = false
 			line = strings.TrimPrefix(line, "!")
 		}
-		re, err := glob.Compile(line)
+		r, err := compileRule(line, include)
 		if err != nil {
 			return nil, fmt.Errorf("view: %s: %w", name, err)
 		}
-		out = append(out, rule{re: re, include: include})
+		out = append(out, r)
 	}
 	return out, nil
 }
@@ -181,18 +190,18 @@ func NewMatcher(root string, spec ViewSpec) (*Matcher, error) {
 		m.rules = append(m.rules, rules...)
 	}
 	for _, p := range spec.Include {
-		re, err := glob.Compile(p)
+		r, err := compileRule(p, true)
 		if err != nil {
 			return nil, err
 		}
-		m.rules = append(m.rules, rule{re: re, include: true})
+		m.rules = append(m.rules, r)
 	}
 	for _, p := range spec.Exclude {
-		re, err := glob.Compile(p)
+		r, err := compileRule(p, false)
 		if err != nil {
 			return nil, err
 		}
-		m.rules = append(m.rules, rule{re: re, include: false})
+		m.rules = append(m.rules, r)
 	}
 	for _, raw := range spec.Rules {
 		include := true
@@ -201,11 +210,11 @@ func NewMatcher(root string, spec ViewSpec) (*Matcher, error) {
 			include = false
 			pat = strings.TrimPrefix(pat, "!")
 		}
-		re, err := glob.Compile(pat)
+		r, err := compileRule(pat, include)
 		if err != nil {
 			return nil, err
 		}
-		m.rules = append(m.rules, rule{re: re, include: include})
+		m.rules = append(m.rules, r)
 	}
 	return m, nil
 }
@@ -241,6 +250,39 @@ func (m *Matcher) Match(path string) bool {
 
 // IsFull reports whether the scope covers the whole repository.
 func (m *Matcher) IsFull() bool { return m == nil || (m.full && len(m.rules) == 0) }
+
+// MayMatchRange reports whether any path in the inclusive byte-wise range
+// [first,last] could be materialized by this matcher. It is conservative: it
+// may return true for a range that contains no matching path, but never false
+// when a matching path exists. Callers use it to skip manifest leaf pages that
+// cannot affect a sparse checkout, so false negatives are correctness bugs.
+func (m *Matcher) MayMatchRange(first, last string) bool {
+	if m == nil || first > last {
+		return true
+	}
+	// A full baseline materializes unmatched paths too, so only an exact proof
+	// that every path in the range is excluded could skip a leaf. Stay
+	// conservative rather than analyzing ordered exclude-only rules.
+	if m.full {
+		return true
+	}
+	// Tracked view definitions are always materialized regardless of rules.
+	if first <= ".furl/views" && ".furl/views" <= last {
+		return true
+	}
+	if glob.RangeIntersectsPrefix(first, last, ".furl/views/") {
+		return true
+	}
+	for _, r := range m.rules {
+		if !r.include {
+			continue
+		}
+		if glob.RangeIntersectsPrefix(first, last, r.literalPrefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // ListViews returns the named views defined in the repository.
 func ListViews(root string) ([]string, error) {

@@ -160,3 +160,89 @@ func TestMatcherAlwaysIncludesViewDefinitionFiles(t *testing.T) {
 		t.Fatal("data/secret/x should be excluded by code view")
 	}
 }
+
+func TestMayMatchRangeConservative(t *testing.T) {
+	root := t.TempDir()
+	sparse, err := NewMatcher(root, ViewSpec{Include: []string{"src/**"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sparse.MayMatchRange("data/a", "data/z") {
+		t.Fatal("data range cannot match src/**")
+	}
+	if !sparse.MayMatchRange("src/a", "src/z") {
+		t.Fatal("src range must match src/**")
+	}
+	if !sparse.MayMatchRange("a", "z") {
+		t.Fatal("range spanning src/ must conservatively match")
+	}
+	if sparse.MayMatchRange("t", "z") {
+		t.Fatal("range after src/ cannot match src/**")
+	}
+	if !sparse.MayMatchRange(".furl/views/a.view", ".furl/views/z.view") {
+		t.Fatal("view definition range must match")
+	}
+
+	exact, err := NewMatcher(root, ViewSpec{Include: []string{"README.md"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exact.MayMatchRange("data/a", "data/z") {
+		t.Fatal("data range cannot match README.md")
+	}
+	if !exact.MayMatchRange("README.md", "README.md") {
+		t.Fatal("exact range must match README.md")
+	}
+
+	full, err := NewMatcher(root, FullSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !full.MayMatchRange("data/a", "data/z") {
+		t.Fatal("full matcher must match every range")
+	}
+	var nilMatcher *Matcher
+	if !nilMatcher.MayMatchRange("a", "b") {
+		t.Fatal("nil matcher must match every range")
+	}
+}
+
+func TestMayMatchRangeNeverMissesMatchedPath(t *testing.T) {
+	root := t.TempDir()
+	specs := []ViewSpec{
+		{Include: []string{"src/**"}},
+		{Include: []string{"**/*.go"}},
+		{Include: []string{"src/**"}, Exclude: []string{"!src/gen/**"}},
+		{Include: []string{"README.md", "docs/*.md"}},
+		{Full: true, Exclude: []string{"data/**"}},
+	}
+	paths := []string{
+		".furl/views/a.view", ".furl/views/z.view", "README.md",
+		"data/a", "data/z", "docs/a.md", "docs/z.md", "src/a.go",
+		"src/gen/x.go", "src/z.go", "t", "z",
+	}
+	for i, spec := range specs {
+		m, err := NewMatcher(root, spec)
+		if err != nil {
+			t.Fatalf("spec %d: %v", i, err)
+		}
+		for _, p := range paths {
+			if !m.Match(p) {
+				continue
+			}
+			for _, lo := range paths {
+				if lo > p {
+					continue
+				}
+				for _, hi := range paths {
+					if hi < p {
+						continue
+					}
+					if !m.MayMatchRange(lo, hi) {
+						t.Fatalf("spec %d: MayMatchRange(%q,%q) = false but %q matches", i, lo, hi, p)
+					}
+				}
+			}
+		}
+	}
+}
