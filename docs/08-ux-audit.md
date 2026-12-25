@@ -196,6 +196,20 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     canonical-object F_FULLFSYNCs on macOS plus metadata serialization and
     startup.
 
+20. **Streaming sorted scan + view-aware manifest loading** — **OPEN** on
+    `perf/streaming-view-scan`. Baseline benchmark harness added
+    (`pkg/repo/scan_view_bench_test.go`; 20k total files, 200-file `src/**`
+    sparse view):
+    `CGO_ENABLED=0 mise exec -- go test -run '^$' -bench '^BenchmarkScan$' -benchmem -benchtime=5x -count=3 ./pkg/repo`
+    (sizes via `FURL_BENCH_TOTAL_FILES`/`FURL_BENCH_VIEW_FILES`).
+    Baseline medians: Full/Status ~20.8ms/51MB/264k allocs,
+    SparseView/Status ~8.0ms/40MB/83k allocs, PathScoped/Status
+    ~18.1ms/43MB/222k allocs, Full/Commit ~133ms/172MB/673k allocs,
+    SparseView/Commit ~92ms/135MB/412k allocs. Plan: sorted 3-way streaming
+    merge (filesystem/manifest/stat-cache by path), view-aware manifest leaf
+    skipping designed into the stream, parent page-ref reuse for commit, and
+    incremental dir-index patching.
+
 ---
 
 ## Historical deep dive: old `furl merge` behavior (fixed)
