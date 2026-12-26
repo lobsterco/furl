@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
@@ -18,6 +19,7 @@ import (
 // still resolve on-disk paths outside the view (collision detection and
 // tracked-file override persistence).
 type EntryStream struct {
+	mu       sync.Mutex
 	ctx      context.Context
 	st       store.Store
 	cipher   *furlcrypto.Cipher
@@ -58,6 +60,8 @@ func NewEntryStream(ctx context.Context, st store.Store, m *Manifest, cipher *fu
 // Next advances to the next entry in path order. It returns false at the end of
 // the manifest or on error; call Err to distinguish the two.
 func (s *EntryStream) Next() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.done || s.err != nil {
 		return false
 	}
@@ -109,14 +113,24 @@ func (s *EntryStream) Next() bool {
 }
 
 // Entry returns the entry most recently returned by Next.
-func (s *EntryStream) Entry() Entry { return s.cur }
+func (s *EntryStream) Entry() Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cur
+}
 
 // Err returns the first iteration error, if any.
-func (s *EntryStream) Err() error { return s.err }
+func (s *EntryStream) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
 
 // Lookup resolves a single path out of band. It works for paths in skipped leaf
 // pages as well as unskipped pages and caches the last lazily loaded leaf.
 func (s *EntryStream) Lookup(path string) (Entry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.err != nil {
 		return Entry{}, false, s.err
 	}

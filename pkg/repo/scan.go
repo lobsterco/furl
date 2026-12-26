@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -179,30 +180,87 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 	}
 
-	entries := manifest.NewEntryStream(ctx, r.Content, head, r.Cipher, skipLeaf)
-	parent := &entryCursor{stream: entries}
+	const scanStreamBatch = 256
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	var prodWG sync.WaitGroup
+	var stopOnce sync.Once
+	stopProducers := func() {
+		stopOnce.Do(func() {
+			cancelScan()
+			prodWG.Wait()
+		})
+	}
+	defer stopProducers()
+
+	entries := manifest.NewEntryStream(scanCtx, r.Content, head, r.Cipher, skipLeaf)
+	entryCh := make(chan []manifest.Entry, 4)
+	prodWG.Add(1)
+	go func() {
+		defer prodWG.Done()
+		defer close(entryCh)
+		batch := make([]manifest.Entry, 0, scanStreamBatch)
+		for entries.Next() {
+			batch = append(batch, entries.Entry())
+			if len(batch) == cap(batch) {
+				select {
+				case entryCh <- batch:
+					batch = make([]manifest.Entry, 0, scanStreamBatch)
+				case <-scanCtx.Done():
+					return
+				}
+			}
+		}
+		if len(batch) > 0 {
+			select {
+			case entryCh <- batch:
+			case <-scanCtx.Done():
+			}
+		}
+	}()
+	parent := &entryCursor{ch: entryCh, stream: entries}
 
 	// Prefetch local caches before opening the stat stream: the database has a
 	// single connection, so no other query may run while the stream is open.
-	statStream, err := r.DB.OpenStatStream(ctx, r.checkoutID())
+	statStream, err := r.DB.OpenStatStream(scanCtx, r.checkoutID())
 	if err != nil {
 		return nil, err
 	}
-	streamClosed := false
-	closeStream := func() error {
-		if streamClosed {
-			return nil
-		}
-		streamClosed = true
-		return statStream.Close()
-	}
-	defer func() {
-		if !streamClosed {
+	statCh := make(chan []workspace.StatRow, 4)
+	statErrCh := make(chan error, 1)
+	prodWG.Add(1)
+	go func() {
+		defer prodWG.Done()
+		defer func() {
+			if err := statStream.Err(); err != nil {
+				select {
+				case statErrCh <- err:
+				default:
+				}
+			}
 			_ = statStream.Close()
+			close(statCh)
+		}()
+		batch := make([]workspace.StatRow, 0, scanStreamBatch)
+		for statStream.Next() {
+			batch = append(batch, statStream.Row())
+			if len(batch) == cap(batch) {
+				select {
+				case statCh <- batch:
+					batch = make([]workspace.StatRow, 0, scanStreamBatch)
+				case <-scanCtx.Done():
+					return
+				}
+			}
+		}
+		if len(batch) > 0 {
+			select {
+			case statCh <- batch:
+			case <-scanCtx.Done():
+			}
 		}
 	}()
 	stats := workspace.NewStatBuffer()
-	stat := &statCursor{stream: statStream}
+	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream}
 
 	out := &scanWorkerOut{}
 	handleParentOnly := func(e manifest.Entry) {
@@ -233,7 +291,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 	}
 
-	walker := newScanWalker(ctx, scanWalkOptions{
+	walker := newScanWalker(scanCtx, scanWalkOptions{
 		rootDir:         r.Dir,
 		rootScope:       ignore.RootScope(),
 		pruneToFilters:  pruneToFilters,
@@ -244,16 +302,45 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 			if pruneToFilters {
 				match = matchesFilter
 			}
-			return manifest.HasPathPrefixMatchingSealed(ctx, r.Content, head, dir+"/", r.Cipher, match)
+			return manifest.HasPathPrefixMatchingSealed(scanCtx, r.Content, head, dir+"/", r.Cipher, match)
 		},
 	})
+	fsCh := make(chan []scanFSEntry, 4)
+	prodWG.Add(1)
+	go func() {
+		defer prodWG.Done()
+		defer close(fsCh)
+		batch := make([]scanFSEntry, 0, scanStreamBatch)
+		for {
+			fe, ok := walker.Next()
+			if !ok {
+				break
+			}
+			batch = append(batch, fe)
+			if len(batch) == cap(batch) {
+				select {
+				case fsCh <- batch:
+					batch = make([]scanFSEntry, 0, scanStreamBatch)
+				case <-scanCtx.Done():
+					return
+				}
+			}
+		}
+		if len(batch) > 0 {
+			select {
+			case fsCh <- batch:
+			case <-scanCtx.Done():
+			}
+		}
+	}()
+	fs := &fsCursor{ch: fsCh, walker: walker}
 
 	for {
-		fe, ok := walker.Next()
+		fe, ok, ferr := fs.next()
+		if ferr != nil {
+			return nil, ferr
+		}
 		if !ok {
-			if err := walker.Err(); err != nil {
-				return nil, err
-			}
 			break
 		}
 		rel := fe.rel
@@ -305,9 +392,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		out.changes = append(out.changes, StatusEntry{Path: ov.Path, Status: StatusAdded})
 	}
 
-	if err := closeStream(); err != nil {
-		return nil, err
-	}
+	stopProducers()
 	if rows := stats.Rows(); len(rows) > 0 {
 		if err := r.DB.FlushStats(rows); err != nil {
 			return nil, err
@@ -329,37 +414,43 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	return res, nil
 }
 
-// entryCursor iterates the parent manifest in path order, yielding one leaf at
-// a time and keeping lookahead for the sorted merge.
+// entryCursor iterates the parent manifest batches in path order, keeping
+// lookahead for the sorted merge.
 type entryCursor struct {
+	ch     <-chan []manifest.Entry
+	batch  []manifest.Entry
+	idx    int
 	stream *manifest.EntryStream
 	cur    manifest.Entry
 	valid  bool
 	done   bool
-	err    error
 }
 
 func (c *entryCursor) peek() (manifest.Entry, bool, error) {
-	if c.err != nil {
-		return manifest.Entry{}, false, c.err
-	}
 	if c.valid {
 		return c.cur, true, nil
 	}
 	if c.done {
 		return manifest.Entry{}, false, nil
 	}
-	if c.stream.Next() {
-		c.cur = c.stream.Entry()
-		c.valid = true
-		return c.cur, true, nil
+	for {
+		if c.idx < len(c.batch) {
+			c.cur = c.batch[c.idx]
+			c.idx++
+			c.valid = true
+			return c.cur, true, nil
+		}
+		batch, ok := <-c.ch
+		if !ok {
+			c.done = true
+			if err := c.stream.Err(); err != nil {
+				return manifest.Entry{}, false, err
+			}
+			return manifest.Entry{}, false, nil
+		}
+		c.batch = batch
+		c.idx = 0
 	}
-	c.done = true
-	if err := c.stream.Err(); err != nil {
-		c.err = err
-		return manifest.Entry{}, false, err
-	}
-	return manifest.Entry{}, false, nil
 }
 
 func (c *entryCursor) next() { c.valid = false }
@@ -400,9 +491,45 @@ func (c *entryCursor) parentFor(rel string, handle func(manifest.Entry)) (manife
 	return manifest.Entry{}, false, nil
 }
 
+// fsCursor consumes batches from the sorted filesystem walker producer.
+type fsCursor struct {
+	ch     <-chan []scanFSEntry
+	batch  []scanFSEntry
+	idx    int
+	walker *scanWalker
+	done   bool
+}
+
+func (c *fsCursor) next() (scanFSEntry, bool, error) {
+	if c.done {
+		return scanFSEntry{}, false, nil
+	}
+	for {
+		if c.idx < len(c.batch) {
+			fe := c.batch[c.idx]
+			c.idx++
+			return fe, true, nil
+		}
+		batch, ok := <-c.ch
+		if !ok {
+			c.done = true
+			if err := c.walker.Err(); err != nil {
+				return scanFSEntry{}, false, err
+			}
+			return scanFSEntry{}, false, nil
+		}
+		c.batch = batch
+		c.idx = 0
+	}
+}
+
 // statCursor streams stat-cache rows in primary-key (path) order to match the
 // sorted filesystem walk.
 type statCursor struct {
+	ch     <-chan []workspace.StatRow
+	batch  []workspace.StatRow
+	idx    int
+	errCh  <-chan error
 	stream *workspace.StatStream
 	cur    workspace.StatRow
 	valid  bool
@@ -419,15 +546,28 @@ func (c *statCursor) rowFor(rel string) (workspace.StatRow, bool, error) {
 			if c.done {
 				return workspace.StatRow{}, false, nil
 			}
-			if !c.stream.Next() {
-				c.done = true
-				if err := c.stream.Err(); err != nil {
-					c.err = err
-					return workspace.StatRow{}, false, err
+			if c.idx >= len(c.batch) {
+				batch, ok := <-c.ch
+				if !ok {
+					c.done = true
+					select {
+					case err := <-c.errCh:
+						if err != nil {
+							c.err = err
+							return workspace.StatRow{}, false, err
+						}
+					default:
+					}
+					return workspace.StatRow{}, false, nil
 				}
-				return workspace.StatRow{}, false, nil
+				c.batch = batch
+				c.idx = 0
+				if len(batch) == 0 {
+					continue
+				}
 			}
-			c.cur = c.stream.Row()
+			c.cur = c.batch[c.idx]
+			c.idx++
 			c.valid = true
 		}
 		if c.cur.Path < rel {

@@ -228,13 +228,19 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
       ~99.5ms / 127.1MB / 411k allocs
     Memory drops across all scenarios (full status ~34%, sparse status ~98%,
     path-scoped status ~84%, commits ~15%/6%), and sparse/path-scoped status is
-    dramatically faster. Remaining: the sorted DFS is single-threaded, so
-    full-view status/commit pay ~1.2-2x wall time for sequential readdir;
-    commit loads every parent leaf (no view-aware skip or parent page-ref
-    reuse) and still rebuilds full entries/accelerators; incremental dir-index
-    patching, parallel/prefetched sorted directory reads, and a lower-overhead
-    ordered stat scan (the `ORDER BY path` index walk costs ~5-7ms more than the
-    old rowid scan on 20k rows) remain.
+    dramatically faster. Follow-up pipelining landed: the sorted walker,
+    manifest `EntryStream`, and stat stream run as bounded batch producers
+    feeding the merge, so their wall times overlap rather than sum (the stat
+    producer remains the sole SQLite user while its stream is open). Updated
+    medians: Full/Status ~22.2ms / 41MB; SparseView/Status ~0.61ms / 0.9MB;
+    PathScoped/Status ~12.0ms / 9.3MB; Full/Commit ~127ms / 156MB;
+    SparseView/Commit ~96ms / 126MB.
+    Remaining: parallel directory-frame prefetch, flushing all view-related
+    work into commit (parent page-ref reuse + view-aware commit leaf skipping +
+    incremental dir-index patching), slimming status stat rows (drop
+    `chunks_json`/unused columns), and narrowing `KnownChunks`/staged-chunk
+    validation. The sorted DFS is still single-threaded, and commit still loads
+    every parent leaf.
 
 ---
 
