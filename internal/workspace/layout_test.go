@@ -281,7 +281,7 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 	if err := slim.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(slimRows) != 3 || slimRows[0].Path != "a.go" || slimRows[0].FileHash != "ha" || slimRows[2].MtimeNS != 7 {
+	if len(slimRows) != 3 || slimRows[0].Path != "a.go" || slimRows[0].FileHash != "ha" || slimRows[2].FileHash != "hz" || slimRows[2].MtimeNS != 1 {
 		t.Fatalf("slim StatStream rows = %+v", slimRows)
 	}
 	for _, r := range slimRows {
