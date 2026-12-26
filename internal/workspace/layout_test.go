@@ -267,6 +267,28 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 	if len(rows) != 3 || rows[0].FileHash != "ha" || rows[2].ChunksJSON != `["cz"]` {
 		t.Fatalf("StatStream rows = %+v", rows)
 	}
+	slim, err := db.OpenStatStreamSlim(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slimRows []StatRow
+	for slim.Next() {
+		slimRows = append(slimRows, slim.Row())
+	}
+	if err := slim.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := slim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(slimRows) != 3 || slimRows[0].Path != "a.go" || slimRows[0].FileHash != "ha" || slimRows[2].MtimeNS != 7 {
+		t.Fatalf("slim StatStream rows = %+v", slimRows)
+	}
+	for _, r := range slimRows {
+		if r.ChunksJSON != "" || r.CheckoutID != "" {
+			t.Fatalf("slim StatStream should omit chunks/checkout: %+v", r)
+		}
+	}
 
 	empty, err := db.OpenStatStream(ctx, "missing")
 	if err != nil {

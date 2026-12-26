@@ -231,14 +231,16 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     dramatically faster. Follow-up pipelining landed: the sorted walker,
     manifest `EntryStream`, and stat stream run as bounded batch producers
     feeding the merge, so their wall times overlap rather than sum (the stat
-    producer remains the sole SQLite user while its stream is open). Updated
-    medians: Full/Status ~22.2ms / 41MB; SparseView/Status ~0.61ms / 0.9MB;
-    PathScoped/Status ~12.0ms / 9.3MB; Full/Commit ~127ms / 156MB;
-    SparseView/Commit ~96ms / 126MB.
+    producer remains the sole SQLite user while its stream is open). Status/diff
+    use a slim stat query without `chunks_json`/`checkout_id`, and producer
+    batch slices are pooled/reused. Latest medians: Full/Status ~20.9ms / 33MB /
+    224k allocs; SparseView/Status ~0.59ms / 0.85MB / 3.8k allocs;
+    PathScoped/Status ~9.4ms / 5.0MB / 103k allocs; Full/Commit ~126ms / 150MB;
+    SparseView/Commit ~97ms / 120-129MB.
     Remaining: parallel directory-frame prefetch, flushing all view-related
     work into commit (parent page-ref reuse + view-aware commit leaf skipping +
-    incremental dir-index patching), slimming status stat rows (drop
-    `chunks_json`/unused columns), and narrowing `KnownChunks`/staged-chunk
+    incremental dir-index patching), reducing manifest JSON decode allocations
+    (~25-34% of status objects), and narrowing `KnownChunks`/staged-chunk
     validation. The sorted DFS is still single-threaded, and commit still loads
     every parent leaf.
 

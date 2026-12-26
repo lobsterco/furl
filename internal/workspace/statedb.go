@@ -203,6 +203,7 @@ FROM stat_cache WHERE checkout_id = ?`, checkoutID)
 // must Close the stream before issuing another query or write.
 type StatStream struct {
 	rows   *sql.Rows
+	slim   bool
 	cur    StatRow
 	ok     bool
 	err    error
@@ -211,13 +212,30 @@ type StatStream struct {
 
 // OpenStatStream opens a path-ordered stream over one checkout's stat cache.
 func (d *DB) OpenStatStream(ctx context.Context, checkoutID string) (*StatStream, error) {
-	rows, err := d.sql.QueryContext(ctx, `
+	return d.openStatStream(ctx, checkoutID, false)
+}
+
+// OpenStatStreamSlim opens a path-ordered stat stream without chunks_json or
+// checkout_id for callers (status/diff) that only need stat metadata and the
+// file hash.
+func (d *DB) OpenStatStreamSlim(ctx context.Context, checkoutID string) (*StatStream, error) {
+	return d.openStatStream(ctx, checkoutID, true)
+}
+
+func (d *DB) openStatStream(ctx context.Context, checkoutID string, slim bool) (*StatStream, error) {
+	query := `
 SELECT checkout_id, path, mtime_ns, size, inode, mode, file_hash, chunks_json
-FROM stat_cache WHERE checkout_id = ? ORDER BY path`, checkoutID)
+FROM stat_cache WHERE checkout_id = ? ORDER BY path`
+	if slim {
+		query = `
+SELECT path, mtime_ns, size, inode, mode, file_hash
+FROM stat_cache WHERE checkout_id = ? ORDER BY path`
+	}
+	rows, err := d.sql.QueryContext(ctx, query, checkoutID)
 	if err != nil {
 		return nil, err
 	}
-	return &StatStream{rows: rows}, nil
+	return &StatStream{rows: rows, slim: slim}, nil
 }
 
 // Next advances the stream to the next row. It returns false at end of stream
@@ -235,7 +253,13 @@ func (s *StatStream) Next() bool {
 		return false
 	}
 	var r StatRow
-	if err := s.rows.Scan(&r.CheckoutID, &r.Path, &r.MtimeNS, &r.Size, &r.Inode, &r.Mode, &r.FileHash, &r.ChunksJSON); err != nil {
+	var err error
+	if s.slim {
+		err = s.rows.Scan(&r.Path, &r.MtimeNS, &r.Size, &r.Inode, &r.Mode, &r.FileHash)
+	} else {
+		err = s.rows.Scan(&r.CheckoutID, &r.Path, &r.MtimeNS, &r.Size, &r.Inode, &r.Mode, &r.FileHash, &r.ChunksJSON)
+	}
+	if err != nil {
 		s.ok = false
 		s.err = err
 		return false

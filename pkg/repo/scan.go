@@ -39,6 +39,40 @@ type scanResult struct {
 	knownChunks      map[string]struct{}
 }
 
+const scanStreamBatch = 256
+
+type scanBatch[T any] struct {
+	items []T
+}
+
+type scanBatchPool[T any] struct {
+	pool sync.Pool
+}
+
+func (p *scanBatchPool[T]) get() *scanBatch[T] {
+	if v := p.pool.Get(); v != nil {
+		b := v.(*scanBatch[T])
+		b.items = b.items[:0]
+		return b
+	}
+	return &scanBatch[T]{items: make([]T, 0, scanStreamBatch)}
+}
+
+func (p *scanBatchPool[T]) put(b *scanBatch[T]) {
+	if b == nil || cap(b.items) != scanStreamBatch {
+		return
+	}
+	clear(b.items)
+	b.items = b.items[:0]
+	p.pool.Put(b)
+}
+
+var (
+	scanEntryBatchPool scanBatchPool[manifest.Entry]
+	scanStatBatchPool  scanBatchPool[workspace.StatRow]
+	scanFSBatchPool    scanBatchPool[scanFSEntry]
+)
+
 // IsIgnored reports whether a repo-relative path (file or directory) is ignored
 // by the active .furlignore, .gitignore, and global exclude rules.
 func (r *Repo) IsIgnored(relPath string) (bool, error) {
@@ -180,7 +214,6 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 	}
 
-	const scanStreamBatch = 256
 	scanCtx, cancelScan := context.WithCancel(ctx)
 	var prodWG sync.WaitGroup
 	var stopOnce sync.Once
@@ -193,44 +226,55 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	defer stopProducers()
 
 	entries := manifest.NewEntryStream(scanCtx, r.Content, head, r.Cipher, skipLeaf)
-	entryCh := make(chan []manifest.Entry, 4)
+	entryCh := make(chan *scanBatch[manifest.Entry], 4)
 	prodWG.Add(1)
 	go func() {
 		defer prodWG.Done()
 		defer close(entryCh)
-		batch := make([]manifest.Entry, 0, scanStreamBatch)
+		batch := scanEntryBatchPool.get()
 		for entries.Next() {
-			batch = append(batch, entries.Entry())
-			if len(batch) == cap(batch) {
+			batch.items = append(batch.items, entries.Entry())
+			if len(batch.items) == cap(batch.items) {
 				select {
 				case entryCh <- batch:
-					batch = make([]manifest.Entry, 0, scanStreamBatch)
+					batch = scanEntryBatchPool.get()
 				case <-scanCtx.Done():
+					scanEntryBatchPool.put(batch)
 					return
 				}
 			}
 		}
-		if len(batch) > 0 {
+		if len(batch.items) > 0 {
 			select {
 			case entryCh <- batch:
 			case <-scanCtx.Done():
+				scanEntryBatchPool.put(batch)
 			}
+		} else {
+			scanEntryBatchPool.put(batch)
 		}
 	}()
-	parent := &entryCursor{ch: entryCh, stream: entries}
+	parent := &entryCursor{ch: entryCh, stream: entries, pool: &scanEntryBatchPool}
 
 	// Prefetch local caches before opening the stat stream: the database has a
 	// single connection, so no other query may run while the stream is open.
-	statStream, err := r.DB.OpenStatStream(scanCtx, r.checkoutID())
+	var statStream *workspace.StatStream
+	if w == nil {
+		statStream, err = r.DB.OpenStatStreamSlim(scanCtx, r.checkoutID())
+	} else {
+		statStream, err = r.DB.OpenStatStream(scanCtx, r.checkoutID())
+	}
 	if err != nil {
 		return nil, err
 	}
-	statCh := make(chan []workspace.StatRow, 4)
+	statCh := make(chan *scanBatch[workspace.StatRow], 4)
 	statErrCh := make(chan error, 1)
 	prodWG.Add(1)
 	go func() {
 		defer prodWG.Done()
+		var batch *scanBatch[workspace.StatRow]
 		defer func() {
+			scanStatBatchPool.put(batch)
 			if err := statStream.Err(); err != nil {
 				select {
 				case statErrCh <- err:
@@ -240,27 +284,33 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 			_ = statStream.Close()
 			close(statCh)
 		}()
-		batch := make([]workspace.StatRow, 0, scanStreamBatch)
+		batch = scanStatBatchPool.get()
 		for statStream.Next() {
-			batch = append(batch, statStream.Row())
-			if len(batch) == cap(batch) {
+			batch.items = append(batch.items, statStream.Row())
+			if len(batch.items) == cap(batch.items) {
+				sent := batch
+				batch = nil
 				select {
-				case statCh <- batch:
-					batch = make([]workspace.StatRow, 0, scanStreamBatch)
+				case statCh <- sent:
+					batch = scanStatBatchPool.get()
 				case <-scanCtx.Done():
+					scanStatBatchPool.put(sent)
 					return
 				}
 			}
 		}
-		if len(batch) > 0 {
+		if len(batch.items) > 0 {
+			sent := batch
+			batch = nil
 			select {
-			case statCh <- batch:
+			case statCh <- sent:
 			case <-scanCtx.Done():
+				scanStatBatchPool.put(sent)
 			}
 		}
 	}()
 	stats := workspace.NewStatBuffer()
-	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream}
+	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream, pool: &scanStatBatchPool}
 
 	out := &scanWorkerOut{}
 	handleParentOnly := func(e manifest.Entry) {
@@ -305,35 +355,39 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 			return manifest.HasPathPrefixMatchingSealed(scanCtx, r.Content, head, dir+"/", r.Cipher, match)
 		},
 	})
-	fsCh := make(chan []scanFSEntry, 4)
+	fsCh := make(chan *scanBatch[scanFSEntry], 4)
 	prodWG.Add(1)
 	go func() {
 		defer prodWG.Done()
 		defer close(fsCh)
-		batch := make([]scanFSEntry, 0, scanStreamBatch)
+		batch := scanFSBatchPool.get()
 		for {
 			fe, ok := walker.Next()
 			if !ok {
 				break
 			}
-			batch = append(batch, fe)
-			if len(batch) == cap(batch) {
+			batch.items = append(batch.items, fe)
+			if len(batch.items) == cap(batch.items) {
 				select {
 				case fsCh <- batch:
-					batch = make([]scanFSEntry, 0, scanStreamBatch)
+					batch = scanFSBatchPool.get()
 				case <-scanCtx.Done():
+					scanFSBatchPool.put(batch)
 					return
 				}
 			}
 		}
-		if len(batch) > 0 {
+		if len(batch.items) > 0 {
 			select {
 			case fsCh <- batch:
 			case <-scanCtx.Done():
+				scanFSBatchPool.put(batch)
 			}
+		} else {
+			scanFSBatchPool.put(batch)
 		}
 	}()
-	fs := &fsCursor{ch: fsCh, walker: walker}
+	fs := &fsCursor{ch: fsCh, walker: walker, pool: &scanFSBatchPool}
 
 	for {
 		fe, ok, ferr := fs.next()
@@ -417,10 +471,11 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 // entryCursor iterates the parent manifest batches in path order, keeping
 // lookahead for the sorted merge.
 type entryCursor struct {
-	ch     <-chan []manifest.Entry
-	batch  []manifest.Entry
+	ch     <-chan *scanBatch[manifest.Entry]
+	batch  *scanBatch[manifest.Entry]
 	idx    int
 	stream *manifest.EntryStream
+	pool   *scanBatchPool[manifest.Entry]
 	cur    manifest.Entry
 	valid  bool
 	done   bool
@@ -434,11 +489,15 @@ func (c *entryCursor) peek() (manifest.Entry, bool, error) {
 		return manifest.Entry{}, false, nil
 	}
 	for {
-		if c.idx < len(c.batch) {
-			c.cur = c.batch[c.idx]
+		if c.batch != nil && c.idx < len(c.batch.items) {
+			c.cur = c.batch.items[c.idx]
 			c.idx++
 			c.valid = true
 			return c.cur, true, nil
+		}
+		if c.batch != nil {
+			c.pool.put(c.batch)
+			c.batch = nil
 		}
 		batch, ok := <-c.ch
 		if !ok {
@@ -493,10 +552,11 @@ func (c *entryCursor) parentFor(rel string, handle func(manifest.Entry)) (manife
 
 // fsCursor consumes batches from the sorted filesystem walker producer.
 type fsCursor struct {
-	ch     <-chan []scanFSEntry
-	batch  []scanFSEntry
+	ch     <-chan *scanBatch[scanFSEntry]
+	batch  *scanBatch[scanFSEntry]
 	idx    int
 	walker *scanWalker
+	pool   *scanBatchPool[scanFSEntry]
 	done   bool
 }
 
@@ -505,10 +565,18 @@ func (c *fsCursor) next() (scanFSEntry, bool, error) {
 		return scanFSEntry{}, false, nil
 	}
 	for {
-		if c.idx < len(c.batch) {
-			fe := c.batch[c.idx]
+		if c.batch != nil && c.idx < len(c.batch.items) {
+			fe := c.batch.items[c.idx]
 			c.idx++
+			if c.idx == len(c.batch.items) {
+				c.pool.put(c.batch)
+				c.batch = nil
+			}
 			return fe, true, nil
+		}
+		if c.batch != nil {
+			c.pool.put(c.batch)
+			c.batch = nil
 		}
 		batch, ok := <-c.ch
 		if !ok {
@@ -526,11 +594,12 @@ func (c *fsCursor) next() (scanFSEntry, bool, error) {
 // statCursor streams stat-cache rows in primary-key (path) order to match the
 // sorted filesystem walk.
 type statCursor struct {
-	ch     <-chan []workspace.StatRow
-	batch  []workspace.StatRow
+	ch     <-chan *scanBatch[workspace.StatRow]
+	batch  *scanBatch[workspace.StatRow]
 	idx    int
 	errCh  <-chan error
 	stream *workspace.StatStream
+	pool   *scanBatchPool[workspace.StatRow]
 	cur    workspace.StatRow
 	valid  bool
 	done   bool
@@ -546,7 +615,11 @@ func (c *statCursor) rowFor(rel string) (workspace.StatRow, bool, error) {
 			if c.done {
 				return workspace.StatRow{}, false, nil
 			}
-			if c.idx >= len(c.batch) {
+			if c.batch == nil || c.idx >= len(c.batch.items) {
+				if c.batch != nil {
+					c.pool.put(c.batch)
+					c.batch = nil
+				}
 				batch, ok := <-c.ch
 				if !ok {
 					c.done = true
@@ -562,11 +635,13 @@ func (c *statCursor) rowFor(rel string) (workspace.StatRow, bool, error) {
 				}
 				c.batch = batch
 				c.idx = 0
-				if len(batch) == 0 {
+				if len(batch.items) == 0 {
+					c.pool.put(c.batch)
+					c.batch = nil
 					continue
 				}
 			}
-			c.cur = c.batch[c.idx]
+			c.cur = c.batch.items[c.idx]
 			c.idx++
 			c.valid = true
 		}
