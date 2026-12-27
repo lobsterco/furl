@@ -138,6 +138,10 @@ func (p *manifestJSONParser) parseInt() (int64, bool) {
 		if c < '0' || c > '9' {
 			break
 		}
+		if p.pos == start && c == '0' && p.pos+1 < len(d) && d[p.pos+1] >= '0' && d[p.pos+1] <= '9' {
+			// JSON forbids leading zeros (e.g. 007).
+			return 0, false
+		}
 		if v > (math.MaxUint64-9)/10 {
 			return 0, false
 		}
@@ -170,7 +174,15 @@ func (p *manifestJSONParser) parseNullableInt() (int64, bool) {
 }
 
 func (p *manifestJSONParser) parseUint32() (uint32, bool) {
-	v, ok := p.parseNullableInt()
+	if p.consumeNull() {
+		return 0, true
+	}
+	p.skipWS()
+	// encoding/json rejects any sign on unsigned fields, including -0.
+	if p.pos < len(p.data) && (p.data[p.pos] == '-' || p.data[p.pos] == '+') {
+		return 0, false
+	}
+	v, ok := p.parseInt()
 	if !ok || v < 0 || v > math.MaxUint32 {
 		return 0, false
 	}

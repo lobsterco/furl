@@ -60,6 +60,13 @@ func TestFastDecodeManifestParity(t *testing.T) {
 		if !reflect.DeepEqual(dec, ref) {
 			t.Fatalf("Decode != reference")
 		}
+		aliased, err := decodeManifest(append([]byte(nil), data...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(aliased, ref) {
+			t.Fatalf("aliased decodeManifest != reference")
+		}
 	}
 
 	// Arbitrary key order and whitespace are still handled by the fast path.
@@ -111,6 +118,31 @@ func TestFastDecodeFallbacksMatchEncodingJSON(t *testing.T) {
 		{
 			name: "float number",
 			data: `{"version":1,"kind":"leaf","entries":[{"path":"a","mode":420,"size":1.5,"file_hash":"h"}]}`,
+			fast: false,
+		},
+		{
+			name: "leading zero mode",
+			data: `{"version":1,"kind":"leaf","entries":[{"path":"a","mode":007,"size":1,"file_hash":"h"}]}`,
+			fast: false,
+		},
+		{
+			name: "leading zero size",
+			data: `{"version":1,"kind":"leaf","entries":[{"path":"a","mode":420,"size":007,"file_hash":"h"}]}`,
+			fast: false,
+		},
+		{
+			name: "leading zero version",
+			data: `{"version":01,"kind":"leaf"}`,
+			fast: false,
+		},
+		{
+			name: "negative zero unsigned mode",
+			data: `{"version":1,"kind":"leaf","entries":[{"path":"a","mode":-0,"size":1,"file_hash":"h"}]}`,
+			fast: false,
+		},
+		{
+			name: "negative leading zero total_bytes",
+			data: `{"version":1,"kind":"leaf","total_bytes":-01}`,
 			fast: false,
 		},
 		{
@@ -187,6 +219,9 @@ func FuzzDecodeManifestFast(f *testing.F) {
 		`{"version":1,"kind":"leaf","entries":null}`,
 		`{"version":1,"kind":"leaf","entries":[{"path":"a","mode":-1}]}`,
 		`{"version":1,"kind":"leaf","entries":[{"path":"a","chunks":["x",]}]}`,
+		`{"version":1,"kind":"leaf","entries":[{"path":"a","mode":007,"size":1,"file_hash":"h"}]}`,
+		`{"version":1,"kind":"leaf","entries":[{"path":"a","mode":-0,"size":1,"file_hash":"h"}]}`,
+		`{"version":1,"kind":"leaf","total_bytes":-01}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
@@ -204,6 +239,10 @@ func FuzzDecodeManifestFast(f *testing.F) {
 		}
 		if !reflect.DeepEqual(got, &ref) {
 			t.Fatalf("Decode != encoding/json\n got=%#v\n ref=%#v", got, ref)
+		}
+		aliased, aerr := decodeManifest(data)
+		if aerr != nil || !reflect.DeepEqual(aliased, &ref) {
+			t.Fatalf("aliased decodeManifest mismatch: %v %#v", aerr, aliased)
 		}
 	})
 }

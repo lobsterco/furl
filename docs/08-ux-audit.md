@@ -281,9 +281,9 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     a zero-copy fast decoder for canonical manifest JSON (string views into the
     decompressed buffer, exact-size entries/chunk arenas, `encoding/json`
     fallback on escapes/unknown fields/duplicates/invalid UTF-8; fuzzed
-    against encoding/json). That cut 20k status 84k → 1.4k allocs, commit
-    233k → 70k allocs, and harness diff ~126ms → ~90ms without changing the
-    wire format. Remaining: if cold clone/profile still shows decode/zstd
+    against encoding/json). That cut 20k status 84k → 1.4k allocs (224k → 1.4k
+    since main), commit 233k → 70k (673k since main), and harness diff
+    ~126ms → ~90ms without changing the wire format. Remaining: if cold clone/profile still shows decode/zstd
     overhead, define a fast-deserializing additive binary entry sidecar (e.g.
     `entries/v1-<leafHash>.zst` or v3 accelerator) with canonical JSON
     manifests kept for compatibility, or a versioned clean-slate binary leaf
