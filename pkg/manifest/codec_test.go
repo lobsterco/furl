@@ -117,6 +117,66 @@ func TestBinaryDirIndexRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBinaryDirIndexRejectsHugeCountsBeforeAllocation(t *testing.T) {
+	// Header with dirCount = 0xFFFFFFFF but only tiny trailing body; decode must
+	// reject before make(map, dirCount) can allocate.
+	hdr := make([]byte, dirIndexHeaderSize)
+	copy(hdr[:8], dirIndexFormatMagic)
+	hdr[8] = codecVersion
+	hdr[36], hdr[37], hdr[38], hdr[39] = 0xff, 0xff, 0xff, 0xff
+	body := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0} // three empty strings
+	if _, err := decodeDirIndexBinary(append(hdr, body...)); err == nil {
+		t.Fatal("huge dirCount accepted")
+	}
+}
+
+func FuzzDecodeDirIndexBinary(f *testing.F) {
+	idx := BuildDirIndex("mh", []Entry{{Path: "a.txt", Mode: 0o644, Size: 1, FileHash: "h"}})
+	seed, _ := encodeDirIndex(idx)
+	f.Add(seed)
+	f.Add([]byte("FURLDIRM"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, err := decodeDirIndexBinary(data)
+		if err != nil {
+			return
+		}
+		again, err := encodeDirIndex(got)
+		if err != nil {
+			t.Fatalf("re-encode failed: %v", err)
+		}
+		got2, err := decodeDirIndexBinary(again)
+		if err != nil || !reflect.DeepEqual(got, got2) {
+			t.Fatalf("fuzz roundtrip mismatch: %v", err)
+		}
+	})
+}
+
+func FuzzDecodeLeafAcceleratorBinary(f *testing.F) {
+	acc := &LeafAccelerator{
+		Version: LeafAcceleratorVersion, Hash: "leaf",
+		Packs:   []string{"p1"},
+		Chunks:  map[string]CompactLoc{"c1": {PackIdx: 0, Offset: 1, StoredLen: 2, RawLen: 3}},
+		Entries: []Entry{{Path: "a", Mode: 0o644, Size: 1, FileHash: "h", Chunks: []string{"c1"}}},
+	}
+	seed, _ := encodeLeafAccelerator(acc)
+	f.Add(seed)
+	f.Add([]byte("FURLLOCA"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, err := decodeLeafAcceleratorBinary(data)
+		if err != nil {
+			return
+		}
+		again, err := encodeLeafAccelerator(got)
+		if err != nil {
+			t.Fatalf("re-encode failed: %v", err)
+		}
+		got2, err := decodeLeafAcceleratorBinary(again)
+		if err != nil || !reflect.DeepEqual(got, got2) {
+			t.Fatalf("fuzz roundtrip mismatch: %v", err)
+		}
+	})
+}
+
 func TestBinaryLeafAcceleratorRoundTrip(t *testing.T) {
 	acc := &LeafAccelerator{
 		Version: LeafAcceleratorVersion,

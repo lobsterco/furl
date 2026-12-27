@@ -196,7 +196,7 @@ corrupt.
   file bytes).
 - **`locs/v2-<leafHash>.zst`:** binary combined leaf accelerator v1: leaf
   `entries` + chunk locations in one GET (entry lookup and range resolution).
-  AAD is `locs:v2:<hash>`. The legacy v1 locs sidecar is gone.
+  AAD is `locs:v2:<hash>`. The legacy v1 locs sidecar is deprecated and still dual-written pending the follow-up cleanup.
 - **`logs/<anchorSnapshot>.zst`:** compact JSON commit-log window of up to 50
   first-parent commit summaries starting at `anchorSnapshot` (newest first),
   plus `next`. AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot

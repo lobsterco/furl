@@ -155,7 +155,7 @@ func Decode(data []byte) (*Manifest, error) {
 	return decodeManifestBinary(bytes.Clone(data))
 }
 
-// Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical JSON.
+// Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical binary encoding.
 func hashOf(m Manifest, cipher *furlcrypto.Cipher) (string, error) {
 	b, err := Encode(m)
 	if err != nil {

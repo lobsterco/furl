@@ -548,6 +548,12 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 	if !ok {
 		return nil, fmt.Errorf("manifest: truncated dir index")
 	}
+	// Validate the attacker-controlled count before using it as a map hint:
+	// make(map, hugeHint) eagerly allocates buckets and could OOM on a tiny
+	// malicious object. Each dir record needs at least a 4-byte path length.
+	if uint64(dirCount) > uint64(r.remaining()/4+1) {
+		return nil, fmt.Errorf("manifest: impossible dir count")
+	}
 	idx := &DirIndex{
 		Version:        codecVersion,
 		ManifestHash:   manifestHash,
@@ -578,16 +584,13 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 			idx.Views[i] = v
 		}
 	}
-	if uint64(dirCount) > uint64(r.remaining()/4+1) {
-		return nil, fmt.Errorf("manifest: impossible dir count")
-	}
 	for i := uint32(0); i < dirCount; i++ {
 		dir, ok := r.str()
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid dir path")
 		}
 		childCount, ok := r.u32()
-		if !ok || uint64(childCount) > uint64(r.remaining()/4+1) {
+		if !ok || uint64(childCount) > uint64(r.remaining()/dirChildHeaderSize+1) {
 			return nil, fmt.Errorf("manifest: invalid child count")
 		}
 		var children []DirChild
@@ -704,7 +707,10 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 	if !ok1 || !ok2 || !ok3 {
 		return nil, fmt.Errorf("manifest: truncated leaf accelerator counts")
 	}
-	if uint64(packCount) > uint64(r.remaining()/4+1) || uint64(chunkCount) > uint64(r.remaining()/4+1) || uint64(entryCount) > uint64(r.remaining()/entryHeaderSize+1) {
+	// Each chunk record needs at least its 4-byte key length + pack_idx(u32) +
+	// offset/stored/raw (3*i64) + compression(u8) = 33 bytes.
+	const minAccelChunkRecord = 33
+	if uint64(packCount) > uint64(r.remaining()/4+1) || uint64(chunkCount) > uint64(r.remaining()/minAccelChunkRecord+1) || uint64(entryCount) > uint64(r.remaining()/entryHeaderSize+1) {
 		return nil, fmt.Errorf("manifest: impossible leaf accelerator counts")
 	}
 	packs := make([]string, packCount)
