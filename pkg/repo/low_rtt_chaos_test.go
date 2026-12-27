@@ -200,7 +200,7 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			locsKeys := []string{manifest.LeafAcceleratorKey(snapObj.Manifest), manifest.ChunkLocsKey(snapObj.Manifest)}
+			locsKeys := []string{manifest.LeafAcceleratorKey(snapObj.Manifest)}
 			for _, locsKey := range locsKeys {
 				if _, _, err := raw.Get(ctx, locsKey); err != nil {
 					t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
@@ -239,84 +239,6 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestChaosLogToleratesMissingHashAndTamperedAncestorsSidecar(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	r, err := Init(dir, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-
-	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const commits = 12
-	legacyHashes := []string{r.Info.Head}
-	prev := r.Info.Head
-	for i := 1; i < commits; i++ {
-		snap := manifest.Snapshot{
-			Version:   1,
-			Parents:   []string{prev},
-			Manifest:  baseSnap.Manifest,
-			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
-			Author:    "Legacy <legacy@example.com>",
-			Message:   fmt.Sprintf("legacy %d", i),
-		}
-		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
-		if werr != nil {
-			t.Fatal(werr)
-		}
-		legacyHashes = append(legacyHashes, h)
-		prev = h
-	}
-	r.Info.Head = prev
-
-	writeSidecar := func(anc []string) {
-		t.Helper()
-		if derr := r.Local.Delete(ctx, manifest.AncestorsKey(prev)); derr != nil && !errors.Is(derr, store.ErrNotFound) {
-			t.Fatalf("delete ancestors sidecar: %v", derr)
-		}
-		if werr := manifest.WriteAncestorsSealed(ctx, r.Content, &manifest.AncestorList{
-			Version:   manifest.AncestorListVersion,
-			Snapshot:  prev,
-			Ancestors: anc,
-		}, r.Cipher); werr != nil {
-			t.Fatalf("write ancestors sidecar: %v", werr)
-		}
-	}
-	assertTrueChain := func(label string) {
-		t.Helper()
-		entries, lerr := r.Log(ctx, 30)
-		if lerr != nil {
-			t.Fatalf("%s: Log: %v", label, lerr)
-		}
-		if len(entries) != len(legacyHashes) {
-			t.Fatalf("%s: Log returned %d entries, want %d", label, len(entries), len(legacyHashes))
-		}
-		for i, e := range entries {
-			want := legacyHashes[len(legacyHashes)-1-i]
-			if e.Hash != want {
-				t.Fatalf("%s: Log[%d].Hash = %s, want %s", label, i, e.Hash, want)
-			}
-		}
-	}
-
-	t.Run("missing_hash", func(t *testing.T) {
-		writeSidecar([]string{strings.Repeat("e", 64), legacyHashes[commits-2]})
-		assertTrueChain("missing_hash")
-	})
-	t.Run("tampered_valid_hashes", func(t *testing.T) {
-		writeSidecar([]string{legacyHashes[3], legacyHashes[4], legacyHashes[5]})
-		assertTrueChain("tampered_valid_hashes")
-	})
-	t.Run("self_cycle", func(t *testing.T) {
-		writeSidecar([]string{prev, legacyHashes[commits-2]})
-		assertTrueChain("self_cycle")
-	})
 }
 
 func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *testing.T) {

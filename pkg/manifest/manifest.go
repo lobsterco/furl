@@ -604,7 +604,7 @@ func EntriesAndChunkLocsSealed(ctx context.Context, st store.Store, m *Manifest,
 			locsKeys := make([]string, 0, len(m.Pages)*2)
 			for i, p := range m.Pages {
 				leafKeys[i] = "manifests/" + p.Hash + ".zst"
-				locsKeys = append(locsKeys, ChunkLocsKey(p.Hash), LeafAcceleratorKey(p.Hash))
+				locsKeys = append(locsKeys, LeafAcceleratorKey(p.Hash))
 			}
 			_ = pf.PrefetchGetURLs(ctx, leafKeys)
 			_ = pf.PrefetchGetURLs(ctx, locsKeys)

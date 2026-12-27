@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
-	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
@@ -23,35 +22,32 @@ type BackfillOptions struct {
 	Remote       bool     // target the remote bucket instead of local storage
 	RemoteName   string   // optional named remote (implies Remote=true)
 	AllSnapshots bool     // upgrade every snapshot instead of branch/tag tips
-	Objects      []string // subset of dirs,locs,ancestors (nil/empty = all)
+	Objects      []string // subset of dirs,locs,logs (nil/empty = all)
 	DryRun       bool
 	Concurrency  int // default 8
 }
 
 // BackfillReport summarizes one backfill run.
 type BackfillReport struct {
-	Target           string   `json:"target"`
-	DryRun           bool     `json:"dry_run,omitempty"`
-	Snapshots        int      `json:"snapshots"`
-	Manifests        int      `json:"manifests"`
-	DirsWritten      int      `json:"dirs_written"`
-	DirsPresent      int      `json:"dirs_present"`
-	LocsWritten      int      `json:"locs_written"`
-	LocsPresent      int      `json:"locs_present"`
-	AncestorsWritten int      `json:"ancestors_written"`
-	AncestorsPresent int      `json:"ancestors_present"`
-	LogsWritten      int      `json:"logs_written"`
-	LogsPresent      int      `json:"logs_present"`
-	DurationMS       int64    `json:"duration_ms"`
-	Errors           []string `json:"errors,omitempty"`
+	Target      string   `json:"target"`
+	DryRun      bool     `json:"dry_run,omitempty"`
+	Snapshots   int      `json:"snapshots"`
+	Manifests   int      `json:"manifests"`
+	DirsWritten int      `json:"dirs_written"`
+	DirsPresent int      `json:"dirs_present"`
+	LocsWritten int      `json:"locs_written"`
+	LocsPresent int      `json:"locs_present"`
+	LogsWritten int      `json:"logs_written"`
+	LogsPresent int      `json:"logs_present"`
+	DurationMS  int64    `json:"duration_ms"`
+	Errors      []string `json:"errors,omitempty"`
 }
 
 const backfillWorkerConcurrency = 8
 
-// Backfill batch-adds/upgrades accelerator sidecars (dirs v1, combined v2
-// leaf+chunk-location accelerators with v1 dual-write, ancestors sidecars, and
-// compact commit-log window chunks). It is idempotent and
-// safe to run concurrently or resume after interruption.
+// Backfill batch-adds/upgrades derived accumulator sidecars (dir indexes,
+// combined leaf accelerators, and compact commit-log window chunks). It is
+// idempotent and safe to run concurrently or resume after interruption.
 func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillReport, error) {
 	started := time.Now()
 	opts = normalizeBackfillOptions(opts)
@@ -124,7 +120,6 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 	// 2. List existing sidecar keys once per prefix.
 	existingDirs := map[string]struct{}{}
 	existingLocs := map[string]struct{}{}
-	existingAncestors := map[string]struct{}{}
 	existingLogs := map[string]struct{}{}
 	if want["dirs"] {
 		if infos, lerr := target.List(ctx, "dirs/"); lerr != nil {
@@ -144,15 +139,6 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			}
 		}
 	}
-	if want["ancestors"] {
-		if infos, lerr := target.List(ctx, "ancestors/"); lerr != nil {
-			return nil, lerr
-		} else {
-			for _, info := range infos {
-				existingAncestors[info.Key] = struct{}{}
-			}
-		}
-	}
 	if want["logs"] {
 		if infos, lerr := target.List(ctx, "logs/"); lerr != nil {
 			return nil, lerr
@@ -164,13 +150,8 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 	}
 
 	// 3. Read target snapshots in bounded parallel batches, collecting unique
-	// manifest roots and legacy snapshots that need ancestor sidecars.
+	// manifest roots.
 	manifestSet := map[string]struct{}{}
-	type legacySnap struct {
-		hash string
-		snap *manifest.Snapshot
-	}
-	var legacy []legacySnap
 	for start := 0; start < len(snapHashes); start += 256 {
 		end := start + 256
 		if end > len(snapHashes) {
@@ -202,18 +183,13 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			addErr("read snapshots: %v", werr)
 			continue
 		}
-		for i, h := range hashes {
+		for i := range hashes {
 			s := snaps[i]
 			if s == nil {
 				continue
 			}
 			if s.Manifest != "" {
 				manifestSet[s.Manifest] = struct{}{}
-			}
-			if want["ancestors"] && len(s.Ancestors) == 0 {
-				if _, ok := existingAncestors[manifest.AncestorsKey(h)]; !ok {
-					legacy = append(legacy, legacySnap{hash: h, snap: s})
-				}
 			}
 		}
 	}
@@ -242,7 +218,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		chunkLookup = func(string) (chunk.Location, bool) { return chunk.Location{}, false }
 	}
 
-	// 5. Upgrade every unique manifest root (dirs + dual-write leaf accelerators).
+	// 5. Upgrade every unique manifest root (dirs + leaf accelerators).
 	manifestHashes := make([]string, 0, len(manifestSet))
 	for mh := range manifestSet {
 		manifestHashes = append(manifestHashes, mh)
@@ -271,7 +247,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		missingLeaf := make([]string, 0, len(leafHashes))
 		if want["locs"] {
 			for _, lh := range leafHashes {
-				if !hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) || !hasKey(existingLocs, manifest.ChunkLocsKey(lh)) {
+				if !hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) {
 					missingLeaf = append(missingLeaf, lh)
 				}
 			}
@@ -282,7 +258,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			}
 			if want["locs"] {
 				for _, lh := range leafHashes {
-					if hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) && hasKey(existingLocs, manifest.ChunkLocsKey(lh)) {
+					if hasKey(existingLocs, manifest.LeafAcceleratorKey(lh)) {
 						rep.LocsPresent++
 					}
 				}
@@ -362,10 +338,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		if want["locs"] {
 			for _, lh := range leafHashes {
 				locV2Key := manifest.LeafAcceleratorKey(lh)
-				locV1Key := manifest.ChunkLocsKey(lh)
-				needV2 := !hasKey(existingLocs, locV2Key)
-				needV1 := !hasKey(existingLocs, locV1Key)
-				if !needV2 && !needV1 {
+				if hasKey(existingLocs, locV2Key) {
 					rep.LocsPresent++
 					continue
 				}
@@ -382,27 +355,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 				if opts.DryRun {
 					rep.LocsWritten++
 					existingLocs[locV2Key] = struct{}{}
-					existingLocs[locV1Key] = struct{}{}
 					continue
 				}
-				if needV2 {
-					putKeys = append(putKeys, locV2Key)
-				}
-				if needV1 {
-					putKeys = append(putKeys, locV1Key)
-				}
-				lhKey := locV2Key
-				tasks = append(tasks, writeTask{kind: "locs", key: lhKey, run: func() error {
-					if needV2 {
-						if err := manifest.WriteLeafAcceleratorSealed(ctx, target, acc, r.Cipher); err != nil && !isAlreadyExists(err) {
-							return err
-						}
-					}
-					if needV1 {
-						locs := &manifest.LeafChunkLocs{Version: manifest.ChunkLocsVersion, Hash: acc.Hash, Packs: acc.Packs, Chunks: acc.Chunks}
-						if err := manifest.WriteLeafChunkLocsSealed(ctx, target, locs, r.Cipher); err != nil && !isAlreadyExists(err) {
-							return err
-						}
+				putKeys = append(putKeys, locV2Key)
+				tasks = append(tasks, writeTask{kind: "locs", key: locV2Key, run: func() error {
+					if err := manifest.WriteLeafAcceleratorSealed(ctx, target, acc, r.Cipher); err != nil && !isAlreadyExists(err) {
+						return err
 					}
 					repMu.Lock()
 					rep.LocsWritten++
@@ -410,7 +368,6 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 					return nil
 				}})
 				existingLocs[locV2Key] = struct{}{}
-				existingLocs[locV1Key] = struct{}{}
 			}
 		}
 		if needDirs {
@@ -452,36 +409,6 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 				})
 			}
 			_ = g.Wait()
-		}
-	}
-
-	// 6. Optional ancestors sidecars for legacy snapshots lacking embedded hints.
-	if want["ancestors"] {
-		for _, ls := range legacy {
-			key := manifest.AncestorsKey(ls.hash)
-			if hasKey(existingAncestors, key) {
-				rep.AncestorsPresent++
-				continue
-			}
-			anc := buildLegacyAncestors(ctx, target, ls.snap, r.Cipher)
-			if len(anc) == 0 {
-				continue
-			}
-			if opts.DryRun {
-				rep.AncestorsWritten++
-				existingAncestors[key] = struct{}{}
-				continue
-			}
-			if err := manifest.WriteAncestorsSealed(ctx, target, &manifest.AncestorList{
-				Version:   manifest.AncestorListVersion,
-				Snapshot:  ls.hash,
-				Ancestors: anc,
-			}, r.Cipher); err != nil && !isAlreadyExists(err) {
-				addErr("write ancestors %s: %v", ls.hash, err)
-				continue
-			}
-			rep.AncestorsWritten++
-			existingAncestors[key] = struct{}{}
 		}
 	}
 
@@ -577,7 +504,7 @@ func normalizeBackfillOptions(opts BackfillOptions) BackfillOptions {
 		opts.Concurrency = backfillWorkerConcurrency
 	}
 	if len(opts.Objects) == 0 {
-		opts.Objects = []string{"dirs", "locs", "ancestors", "logs"}
+		opts.Objects = []string{"dirs", "locs", "logs"}
 	}
 	var cleaned []string
 	seen := map[string]bool{}
@@ -598,9 +525,9 @@ func normalizeBackfillOptions(opts BackfillOptions) BackfillOptions {
 func ValidateBackfillObjects(objs []string) error {
 	for _, o := range normalizeBackfillOptions(BackfillOptions{Objects: objs}).Objects {
 		switch o {
-		case "dirs", "locs", "ancestors", "logs":
+		case "dirs", "locs", "logs":
 		default:
-			return fmt.Errorf("unknown backfill target %q (allowed: dirs, locs, ancestors, logs)", o)
+			return fmt.Errorf("unknown backfill target %q (allowed: dirs, locs, logs)", o)
 		}
 	}
 	return nil
@@ -613,30 +540,4 @@ func hasKey(set map[string]struct{}, key string) bool {
 
 func isAlreadyExists(err error) bool {
 	return err != nil && (errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrPreconditionFailed))
-}
-
-func buildLegacyAncestors(ctx context.Context, st store.Store, snap *manifest.Snapshot, cipher *furlcrypto.Cipher) []string {
-	if len(snap.Ancestors) > 0 {
-		return snap.Ancestors
-	}
-	if len(snap.Parents) == 0 || snap.Parents[0] == "" {
-		return nil
-	}
-	cur := snap.Parents[0]
-	out := []string{cur}
-	seen := map[string]bool{cur: true}
-	for len(out) < manifest.MaxSnapshotAncestors {
-		ps, err := manifest.ReadSnapshotSealed(ctx, st, cur, cipher)
-		if err != nil || len(ps.Parents) == 0 || ps.Parents[0] == "" {
-			break
-		}
-		next := ps.Parents[0]
-		if seen[next] {
-			break
-		}
-		seen[next] = true
-		out = append(out, next)
-		cur = next
-	}
-	return out
 }

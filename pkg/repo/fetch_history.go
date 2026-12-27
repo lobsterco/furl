@@ -397,9 +397,6 @@ func (f *historyFetcher) loadSnapshot(ctx context.Context, hash string) (*manife
 	if err != nil {
 		return nil, err
 	}
-	if _, err := f.copyObject(ctx, manifest.AncestorsKey(hash), false); err != nil {
-		return nil, err
-	}
 	if _, err := f.copyObject(ctx, manifest.CommitLogChunkKey(hash), false); err != nil {
 		return nil, err
 	}
@@ -443,9 +440,6 @@ func (f *historyFetcher) processTree(ctx context.Context, snapHash string, snap 
 
 func (f *historyFetcher) processEntriesForLeaf(ctx context.Context, leafHash string, entries []manifest.Entry) error {
 	if _, err := f.copyObject(ctx, manifest.LeafAcceleratorKey(leafHash), false); err != nil {
-		return err
-	}
-	if _, err := f.copyObject(ctx, manifest.ChunkLocsKey(leafHash), false); err != nil {
 		return err
 	}
 	var locs map[string]chunk.Location

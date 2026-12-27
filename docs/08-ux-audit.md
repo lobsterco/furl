@@ -294,9 +294,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     snapshots/refs/tags/logs stay JSON. On `BenchmarkScan` 20k:
     Full/Status 19.8ms/20.8MB/1.1k -> **16.3ms/15.4MB/1.1k allocs**;
     Full/Commit 87ms/64MB/6.9k -> **74.7ms/60MB/6.2k**;
-    SparseView/Commit 61ms -> **40.9ms**. Remaining clean-start cleanup:
-    remove v1 `locs/` dual-write/fallback + ancestors sidecar + loose tag
-    fallback + legacy backfill flags, then reset prod/dev buckets.
+    SparseView/Commit 61ms -> **40.9ms**. Clean-start legacy removal also
+    landed: v1 JSON `locs/` dual-write/fallback, `ancestors/` snapshot
+    sidecars, and loose `refs/tags/<name>` readers are gone; backfill targets
+    dirs/locs/logs only. Next: reset prod/dev buckets and local state.
 23. **Cold working-tree hashing** — **DONE** on `perf/cold-parallel-scan`
     (stacked on #117). Cold `status` (cleared stat cache) was 85% raw syscalls
     with `open` ~59%, single-threaded. Cache-miss file reads/hashes now run in

@@ -1190,9 +1190,6 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
-	if err := writeAncestorsSidecar(ctx, r.Content, snapHash, &snap, r.Cipher); err != nil {
-		return "", err
-	}
 
 	if err := r.advanceBranch(ctx, snapHash, manifestHash); err != nil {
 		return "", err
@@ -1388,7 +1385,6 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 	if limitReached() || len(tipSnap.Parents) == 0 {
 		return out, nil
 	}
-	curHash := cur
 	curSnap := tipSnap
 	next := tipSnap.Parents[0]
 
@@ -1401,11 +1397,6 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 			break
 		}
 		chain := curSnap.Ancestors
-		if len(chain) == 0 {
-			if anc, aerr := manifest.ReadAncestorsSealed(ctx, r.Content, curHash, r.Cipher); aerr == nil {
-				chain = anc
-			}
-		}
 		if len(chain) > 0 {
 			n := len(chain)
 			if opts.Limit > 0 {
@@ -1453,7 +1444,6 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 						return nil, err
 					}
 					progressed = true
-					curHash = h
 					curSnap = snaps[i]
 					if len(snaps[i].Parents) == 0 {
 						next = ""
@@ -1469,7 +1459,7 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 				}
 			}
 		}
-		// Legacy snapshots without embedded hints / broken hint fallback.
+		// Fallback for snapshots without embedded ancestor hints.
 		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, next, r.Cipher)
 		if err != nil {
 			return nil, err
@@ -1479,7 +1469,6 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 		if err := includeSnap(h, snap); err != nil {
 			return nil, err
 		}
-		curHash = h
 		curSnap = snap
 		if len(snap.Parents) == 0 {
 			break

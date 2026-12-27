@@ -590,7 +590,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 
-	// 5c. Write dirs/, locs/, and ancestors/ sidecars for imported branch and
+	// 5c. Write dirs/ and locs/ sidecars for imported branch and
 	// tag tip manifests so fresh clones avoid a full tree walk on browse/cat.
 	lookup := func(hash string) (chunk.Location, bool) {
 		loc, _, ok, err := r.DB.ChunkLocationWithSource(hash)
@@ -625,7 +625,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	tipManifest := func(gitSHA string) string {
 		return manifestByGit[gitSHA]
 	}
-	// Sidecars (dirs/locs/ancestors and commit-log chunks) only need rebuilding
+	// Sidecars (dirs/locs and commit-log chunks) only need rebuilding
 	// for refs whose tip is new or changed. Rebuilding them for every unchanged
 	// tag on incremental mirror runs caused hundreds of serial remote snapshot
 	// sign-get round trips per import.
@@ -637,7 +637,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		return !existing.refTipAlreadyPresent(kind, name, snapHash)
 	}
 	uniqueTipManifests := map[string]struct{}{}
-	uniqueTipAncestors := map[string][]string{}
 	for _, b := range branchNames {
 		if !needTipSidecars("branch", b, selectedBranches[b]) {
 			continue
@@ -645,9 +644,6 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		sha := selectedBranches[b]
 		if mh := tipManifest(sha); mh != "" {
 			uniqueTipManifests[mh] = struct{}{}
-		}
-		if len(furlAncestors[sha]) > 0 {
-			uniqueTipAncestors[gitToFurl[sha]] = furlAncestors[sha]
 		}
 	}
 	for _, tg := range tagNames {
@@ -658,22 +654,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		if mh := tipManifest(sha); mh != "" {
 			uniqueTipManifests[mh] = struct{}{}
 		}
-		if len(furlAncestors[sha]) > 0 {
-			uniqueTipAncestors[gitToFurl[sha]] = furlAncestors[sha]
-		}
 	}
 	for mh := range uniqueTipManifests {
 		if err := repo.WriteAcceleratorsForManifest(ctx, r.Content, bulkLocal, mh, r.Cipher, lookup); err != nil {
 			return nil, fmt.Errorf("gitbridge: write accelerators for %s: %w", mh, err)
-		}
-	}
-	for furlHash, anc := range uniqueTipAncestors {
-		if err := manifest.WriteAncestorsSealed(ctx, bulkLocal, &manifest.AncestorList{
-			Version:   manifest.AncestorListVersion,
-			Snapshot:  furlHash,
-			Ancestors: anc,
-		}, r.Cipher); err != nil {
-			return nil, fmt.Errorf("gitbridge: write ancestors for %s: %w", furlHash, err)
 		}
 	}
 

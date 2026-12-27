@@ -16,12 +16,11 @@ manifests/<blake3>.zst        # immutable Prolly manifest roots & leaves
 snapshots/<blake3>.json       # immutable snapshot records
 refs/branches/<name>          # mutable branch ref (CAS via CompareAndSwap)
 refs/tags.pack                # one packed, zstd-compressed JSON map of all tags (CAS)
-refs/tags/<name>              # legacy loose tag ref, read-only fallback (migrated on write)
 ```
 
 Branch names may contain `/` (e.g., `refs/branches/exp/run-14`). Validate ref names to reject empty segments, `.`, `..`, whitespace, control characters, and leading/trailing `/`.
 
-Tags are stored as a single mutable `refs/tags.pack` object: zstd-compressed JSON mapping tag names to their refs, updated with `CompareAndSwap` (first creation uses `PutIfAbsent`). Reading all tags is one `Get`; tag create/delete/push reads the whole map and CAS-writes it once (retrying on contention). Repositories written by older clients may still have loose `refs/tags/<name>` JSON objects; readers fall back to them only when `refs/tags.pack` is absent, and the first successful pack write merges those loose tags into the pack. The old loose objects are left in place (deleting N objects would add N round trips) and are ignored once the pack exists. The pack is authoritative: an old client writing loose tags afterwards is not overlaid. Until that first migration write, a single-tag read on a legacy repo must list and fetch all loose tag objects.
+Tags are stored as a single mutable `refs/tags.pack` object: zstd-compressed JSON mapping tag names to their refs, updated with `CompareAndSwap` (first creation uses `PutIfAbsent`). Reading all tags is one `Get`; tag create/delete/push reads the whole map and CAS-writes it once (retrying on contention). Loose `refs/tags/<name>` objects are no longer read or written (clean-start format).
 
 ---
 

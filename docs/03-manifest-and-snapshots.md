@@ -27,9 +27,9 @@ and are summarized here.
 - **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v1
   (`magic "FURLDIRM"`, version 1) with totals, view paths, optional readme
   entry, and sorted directory/child records. Same validation/zero-copy rules.
-- **Leaf accelerators** (`locs/v2-<leafHash>.zst`): Binary leaf accelerator v1
+- **Leaf accelerators** (`locs/<leafHash>.zst`): Binary leaf accelerator v1
   (`magic "FURLLOCA"`, version 1) containing hash, sorted pack hashes, sorted
-  chunk-location records, and Entry records. AAD is `locs:v2:<hash>`.
+  chunk-location records, and Entry records. AAD is `locs:<hash>`.
 - **Snapshots** (`snapshots/<hash>.json`): Uncompressed canonical JSON
   (`encoding/json.Marshal` of `Snapshot`; `meta` keys sorted by Go's map
   marshaling). Signatures are over this JSON payload, so snapshots stay JSON.
@@ -187,29 +187,28 @@ Walk `Parents` breadth-first from `descendant` to verify whether `ancestor` is r
 ## 5. Accelerator Sidecars (Derived, Additive)
 
 Accelerators are immutable, content-addressed sidecars that never participate in
-manifest/snapshot hashes. Readers prefer new formats where applicable and fall
-back to legacy sidecars or canonical manifest/index traversal when absent or
-corrupt.
+manifest/snapshot hashes. Readers fall back to canonical manifest/index
+traversal when a sidecar is absent or corrupt.
 
 - **`dirs/<manifestHash>.zst`:** binary `DirIndex` v1 for zero-manifest-walk
   tree browsing (directory tree metadata + README entry/leaf pointers, never
   file bytes).
-- **`locs/v2-<leafHash>.zst`:** binary combined leaf accelerator v1: leaf
+- **`locs/<leafHash>.zst`:** binary combined leaf accelerator v1: leaf
   `entries` + chunk locations in one GET (entry lookup and range resolution).
-  AAD is `locs:v2:<hash>`. The legacy v1 locs sidecar is deprecated and still dual-written pending the follow-up cleanup.
+  AAD is `locs:<hash>`. The legacy v1 JSON locs sidecar is gone.
 - **`logs/<anchorSnapshot>.zst`:** compact JSON commit-log window of up to 50
   first-parent commit summaries starting at `anchorSnapshot` (newest first),
   plus `next`. AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot
   reads.
 
 Encrypted repos seal each sidecar under the repository cipher with the AAD
-above. Manifests, dirs, and leaf accelerators are binary-only (no JSON fallback).
-Legacy transition code still present in the tree for a follow-up cleanup:
-v1 `locs/` dual-write/read fallback in backfill/fetch paths, `ancestors/`
-sidecar reads/writes for old snapshots, and loose `refs/tags/<name>` reads.
+above. Manifests, dirs, and leaf accelerators are binary-only (no JSON
+fallback). Legacy transition code is gone: no v1 JSON locs dual-write/fallback,
+no `ancestors/` snapshot sidecars (hints stay embedded in snapshots), and no
+loose `refs/tags/<name>` reads — tags live only in `refs/tags.pack`.
 
-`furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,ancestors] [--dry-run] [--jobs N] [--json]`
-batch-adds or upgrades these sidecars for an existing repo/bucket. It is
+`furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,logs] [--dry-run] [--jobs N] [--json]`
+batch-adds or upgrades these sidecars (dirs, binary leaf accelerators, logs) for an existing repo/bucket. It is
 idempotent/resumable, writes only missing keys via `PutIfAbsent` with batch PUT
 presigning, never rewrites canonical VCS objects, and skips existing tags/keys.
 By default it targets branch/tag tip snapshots; `--all-snapshots` walks every

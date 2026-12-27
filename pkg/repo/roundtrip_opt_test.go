@@ -123,9 +123,6 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		if acc == nil || len(acc.Entries) == 0 {
 			t.Fatalf("empty leaf accelerator %s", lh)
 		}
-		if _, _, err := raw.Get(ctx, manifest.ChunkLocsKey(lh)); err != nil {
-			t.Fatalf("v1 locs sidecar for %s: %v", lh, err)
-		}
 	}
 
 	// Idempotent second run: nothing written, everything reported present.
@@ -169,56 +166,6 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if err := ValidateBackfillObjects([]string{"bogus"}); err == nil {
 		t.Fatal("expected unknown backfill target error")
 	}
-}
-
-func TestBackfillLegacyAncestorsSidecar(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	r, err := Init(dir, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	writeFile(t, dir, "a.txt", []byte("one\n"))
-	s1 := mustSnap(t, r, "c1")
-	writeFile(t, dir, "a.txt", []byte("two\n"))
-	s2 := mustSnap(t, r, "c2")
-	s2Obj, err := manifest.ReadSnapshotSealed(ctx, r.Content, s2, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Create an unreferenced legacy snapshot (no embedded Ancestors field)
-	// whose parent is s1 and is included by --all-snapshots discovery.
-	legacy := manifest.Snapshot{
-		Version:   1,
-		Parents:   []string{s1},
-		Manifest:  s2Obj.Manifest,
-		Author:    "Legacy <legacy@example.com>",
-		Message:   "legacy snapshot",
-		CreatedAt: s2Obj.CreatedAt,
-	}
-	legacyHash, err := manifest.WriteSnapshot(ctx, r.Local, legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manifest.ReadAncestors(ctx, r.Local, legacyHash); err == nil {
-		t.Fatal("legacy snapshot unexpectedly has ancestors sidecar before backfill")
-	}
-	rep, err := r.Backfill(ctx, BackfillOptions{AllSnapshots: true, Objects: []string{"ancestors"}})
-	if err != nil {
-		t.Fatalf("Backfill ancestors: %v", err)
-	}
-	if len(rep.Errors) != 0 || rep.AncestorsWritten == 0 {
-		t.Fatalf("ancestors backfill report = %+v", rep)
-	}
-	anc, err := manifest.ReadAncestors(ctx, r.Local, legacyHash)
-	if err != nil {
-		t.Fatalf("ReadAncestors legacy: %v", err)
-	}
-	if len(anc) == 0 || anc[0] != s1 {
-		t.Fatalf("legacy ancestors = %v, want first parent %s", anc, s1)
-	}
-	_ = s2
 }
 
 func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
@@ -579,13 +526,10 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 		if len(acc.Entries) != len(leaf.Manifest.Entries) {
 			t.Fatalf("leaf accelerator entries = %d, want %d", len(acc.Entries), len(leaf.Manifest.Entries))
 		}
-		if _, _, err := r.Local.Get(ctx, manifest.ChunkLocsKey(leaf.Hash)); err != nil {
-			t.Fatalf("v1 locs sidecar for leaf %s: %v", leaf.Hash, err)
-		}
 	}
 }
 
-func TestCommitDualWritesV1AndV2Accelerators(t *testing.T) {
+func TestCommitWritesBinaryAccelerators(t *testing.T) {
 	ctx := context.Background()
 	p := storetest.AcquireOrLocal(t)
 	raw := storetest.Open(t, ctx, p)
@@ -605,10 +549,8 @@ func TestCommitDualWritesV1AndV2Accelerators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Old readers (furl <=0.6.2 / current deployed Hub) read only v1 keys.
 	for _, key := range []string{
 		manifest.DirIndexKey(snapObj.Manifest),
-		manifest.ChunkLocsKey(snapObj.Manifest),
 		manifest.LeafAcceleratorKey(snapObj.Manifest),
 	} {
 		if _, _, err := raw.Get(ctx, key); err != nil {
@@ -830,8 +772,7 @@ func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
 	orphan := strings.Repeat("f", 64)
 	orphanKeys := []string{
 		manifest.DirIndexKey(orphan),
-		manifest.ChunkLocsKey(orphan),
-		manifest.AncestorsKey(orphan),
+		manifest.LeafAcceleratorKey(orphan),
 		manifest.CommitLogChunkKey(orphan),
 	}
 	for _, k := range orphanKeys {

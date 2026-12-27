@@ -9,11 +9,9 @@ import (
 	"io"
 	"runtime"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/pkg/store"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -22,7 +20,6 @@ const (
 	// TagPackKey stores every tag ref in one zstd-compressed JSON object.
 	TagPackKey = "refs/tags.pack"
 
-	legacyTagPrefix   = "refs/tags/"
 	maxTagPackRetries = 256
 )
 
@@ -41,16 +38,11 @@ type tagWire struct {
 	UpdatedBy string `json:"u,omitempty"`
 }
 
-// tagState is the effective tag map plus the storage version needed for CAS.
-// When the packed object does not exist yet, tags may have come from legacy
-// loose refs/tags/<name> objects. Those are read once and merged into the
-// pack; they are intentionally not deleted because removing N loose objects
-// would add N object-store round trips to a one-GET/one-PUT migration.
+// tagState is the packed tag map plus the pack ETag used for CAS (empty when
+// the pack does not exist yet).
 type tagState struct {
-	tags        map[string]Ref
-	etag        string
-	packed      bool
-	legacyETags map[string]string
+	tags map[string]Ref
+	etag string
 }
 
 func encodeTagPack(tags map[string]Ref) ([]byte, error) {
@@ -99,76 +91,25 @@ func decodeTagPack(data []byte) (map[string]Ref, error) {
 	return tags, nil
 }
 
-// readTagState returns the effective tags map. The packed object is
-// authoritative when present (one Get). Older repositories that only have
-// loose refs/tags/<name> objects fall back to listing and reading them.
+// readTagState returns the packed tag map (empty when the pack does not exist).
 func readTagState(ctx context.Context, st store.Store) (*tagState, error) {
 	rc, etag, err := st.Get(ctx, TagPackKey)
-	if err == nil {
-		data, readErr := io.ReadAll(rc)
-		_ = rc.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		tags, decErr := decodeTagPack(data)
-		if decErr != nil {
-			return nil, decErr
-		}
-		return &tagState{tags: tags, etag: etag, packed: true}, nil
+	if errors.Is(err, store.ErrNotFound) {
+		return &tagState{tags: map[string]Ref{}}, nil
 	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
-
-	infos, err := st.List(ctx, legacyTagPrefix)
 	if err != nil {
 		return nil, err
 	}
-	if pf := store.AsGetPrefetcher(st); pf != nil && len(infos) > 1 {
-		keys := make([]string, len(infos))
-		for i, info := range infos {
-			keys[i] = info.Key
-		}
-		_ = pf.PrefetchGetURLs(ctx, keys)
+	data, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if readErr != nil {
+		return nil, readErr
 	}
-	state := &tagState{
-		tags:        make(map[string]Ref, len(infos)),
-		legacyETags: make(map[string]string, len(infos)),
+	tags, decErr := decodeTagPack(data)
+	if decErr != nil {
+		return nil, decErr
 	}
-	var mu sync.Mutex
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(128)
-	for _, info := range infos {
-		info := info
-		name := info.Key[len(legacyTagPrefix):]
-		if err := store.ValidateRefName(name); err != nil {
-			return nil, fmt.Errorf("manifest: invalid legacy tag key %q: %w", info.Key, err)
-		}
-		g.Go(func() error {
-			rc, tagETag, err := st.Get(gctx, info.Key)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return nil
-				}
-				return err
-			}
-			var r Ref
-			decErr := json.NewDecoder(rc).Decode(&r)
-			_ = rc.Close()
-			if decErr != nil {
-				return fmt.Errorf("manifest: decode tag %s: %w", name, decErr)
-			}
-			mu.Lock()
-			state.tags[name] = r
-			state.legacyETags[name] = tagETag
-			mu.Unlock()
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-	return state, nil
+	return &tagState{tags: tags, etag: etag}, nil
 }
 
 func (s *tagState) write(ctx context.Context, st store.Store) (string, error) {
@@ -176,7 +117,7 @@ func (s *tagState) write(ctx context.Context, st store.Store) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.packed {
+	if s.etag != "" {
 		return st.CompareAndSwap(ctx, TagPackKey, s.etag, bytes.NewReader(wire))
 	}
 	return st.PutIfAbsent(ctx, TagPackKey, bytes.NewReader(wire))
@@ -213,8 +154,7 @@ func mutateTagPack(ctx context.Context, st store.Store, fn func(*tagState) (bool
 	return "", fmt.Errorf("manifest: tags kept changing; retry")
 }
 
-// ReadTag loads a tag ref and its storage ETag. With packed tags the ETag is
-// the whole pack object's ETag; with legacy loose tags it is the tag object's.
+// ReadTag loads a tag ref and the pack ETag used for CAS.
 func ReadTag(ctx context.Context, st store.Store, tag string) (*Ref, string, error) {
 	if err := store.ValidateRefName(tag); err != nil {
 		return nil, "", err
@@ -227,11 +167,7 @@ func ReadTag(ctx context.Context, st store.Store, tag string) (*Ref, string, err
 	if !ok {
 		return nil, "", store.ErrNotFound
 	}
-	etag := state.etag
-	if !state.packed {
-		etag = state.legacyETags[tag]
-	}
-	return &ref, etag, nil
+	return &ref, state.etag, nil
 }
 
 // WriteTag atomically updates a tag ref. An empty expectedETag creates the tag
@@ -257,15 +193,8 @@ func WriteTag(ctx context.Context, st store.Store, tag string, r Ref, expectedET
 	if err != nil {
 		return "", err
 	}
-	if state.packed {
-		if state.etag != expectedETag {
-			return "", store.ErrPreconditionFailed
-		}
-	} else {
-		currentETag, exists := state.legacyETags[tag]
-		if !exists || currentETag != expectedETag {
-			return "", store.ErrPreconditionFailed
-		}
+	if state.etag != expectedETag {
+		return "", store.ErrPreconditionFailed
 	}
 	state.tags[tag] = r
 	newETag, err := state.write(ctx, st)
@@ -353,8 +282,7 @@ func ListTagNames(ctx context.Context, st store.Store) ([]string, error) {
 	return names, nil
 }
 
-// ListTags returns every tag ref in the store, reading the packed object with
-// one Get when present or falling back to legacy loose refs.
+// ListTags returns every tag ref in the store from the packed object (one Get).
 func ListTags(ctx context.Context, st store.Store) (map[string]Ref, error) {
 	state, err := readTagState(ctx, st)
 	if err != nil {
@@ -383,10 +311,6 @@ func CopyMissingTags(ctx context.Context, src, dst store.Store) error {
 				state.tags[name] = ref
 				changed = true
 			}
-		}
-		// A first write on a legacy destination also compacts its loose tags.
-		if !changed && !state.packed && len(state.tags) > 0 {
-			return true, nil
 		}
 		return changed, nil
 	})

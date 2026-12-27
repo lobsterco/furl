@@ -80,66 +80,37 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 	}
 }
 
-func TestTagPackLegacyLooseFallbackAndMigration(t *testing.T) {
+func TestTagPackIgnoresLooseRefs(t *testing.T) {
 	ctx := context.Background()
 	lf, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := Ref{Snapshot: "legacy-snap", Manifest: "legacy-man", UpdatedAt: time.Unix(42, 0).UTC(), UpdatedBy: "old"}
-	raw, err := json.Marshal(legacy)
+	loose := Ref{Snapshot: "loose-snap", Manifest: "loose-man", UpdatedAt: time.Unix(42, 0).UTC(), UpdatedBy: "old"}
+	raw, err := json.Marshal(loose)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyETag, err := lf.PutIfAbsent(ctx, "refs/tags/old", bytes.NewReader(raw))
-	if err != nil {
+	if _, err := lf.PutIfAbsent(ctx, "refs/tags/old", bytes.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
-	got, gotETag, err := ReadTag(ctx, lf, "old")
-	if err != nil || got.Snapshot != legacy.Snapshot || gotETag != legacyETag {
-		t.Fatalf("legacy ReadTag = %+v etag=%q err=%v (want etag %q)", got, gotETag, err, legacyETag)
+	if _, _, err := ReadTag(ctx, lf, "old"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("loose-only tag should not be visible: %v", err)
 	}
 	tags, err := ListTags(ctx, lf)
-	if err != nil || len(tags) != 1 || tags["old"].Snapshot != legacy.Snapshot {
-		t.Fatalf("legacy ListTags = %+v err=%v", tags, err)
+	if err != nil || len(tags) != 0 {
+		t.Fatalf("ListTags with loose-only tag = %+v err=%v", tags, err)
 	}
-
-	// First write merges legacy loose tags into the pack. The old loose
-	// objects are intentionally left in place (deleting N of them would add N
-	// object-store round trips); the pack is now authoritative.
 	newRef := Ref{Snapshot: "new-snap", UpdatedAt: time.Unix(43, 0).UTC()}
 	if err := PutTag(ctx, lf, "new", newRef, false); err != nil {
 		t.Fatal(err)
 	}
 	tags, err = ListTags(ctx, lf)
-	if err != nil || len(tags) != 2 || tags["old"].Snapshot != legacy.Snapshot || tags["new"].Snapshot != newRef.Snapshot {
-		t.Fatalf("migrated ListTags = %+v err=%v", tags, err)
-	}
-	if _, _, err := lf.Get(ctx, "refs/tags/old"); err != nil {
-		t.Fatalf("legacy loose object should be left in place: %v", err)
+	if err != nil || len(tags) != 1 || tags["new"].Snapshot != newRef.Snapshot {
+		t.Fatalf("ListTags after write = %+v err=%v", tags, err)
 	}
 	if _, _, err := lf.Get(ctx, "refs/tags/new"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("new tag unexpectedly written loose: %v", err)
-	}
-	moved := Ref{Snapshot: "moved-snap", UpdatedAt: time.Unix(44, 0).UTC()}
-	if err := PutTag(ctx, lf, "old", moved, true); err != nil {
-		t.Fatal(err)
-	}
-	if got, _, err := ReadTag(ctx, lf, "old"); err != nil || got.Snapshot != moved.Snapshot {
-		t.Fatalf("pack should override stale loose object, got %+v err=%v", got, err)
-	}
-
-	// Once the pack exists it is authoritative: a loose object written by an
-	// old client is not read (one-Get reads cannot list for an overlay).
-	if _, err := lf.PutIfAbsent(ctx, "refs/tags/ghost", bytes.NewReader(raw)); err != nil {
-		t.Fatal(err)
-	}
-	tags, err = ListTags(ctx, lf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := tags["ghost"]; ok {
-		t.Fatalf("loose tag written after pack appeared was read: %+v", tags)
 	}
 }
 

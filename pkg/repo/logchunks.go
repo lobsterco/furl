@@ -21,7 +21,6 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 	entries := make([]manifest.CommitLogEntry, 0, pageSize)
 	entries = append(entries, manifest.CommitLogEntry{Hash: anchor, Snapshot: *anchorSnap})
 	seen := map[string]struct{}{anchor: {}}
-	curHash := anchor
 	curSnap := anchorSnap
 	next := ""
 	if len(anchorSnap.Parents) > 0 {
@@ -33,11 +32,6 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 			break
 		}
 		chain := curSnap.Ancestors
-		if len(chain) == 0 {
-			if anc, aerr := manifest.ReadAncestorsSealed(ctx, readSt, curHash, cipher); aerr == nil {
-				chain = anc
-			}
-		}
 		if len(chain) > 0 {
 			need := pageSize - len(entries)
 			n := len(chain)
@@ -80,7 +74,6 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 				}
 				seen[h] = struct{}{}
 				entries = append(entries, manifest.CommitLogEntry{Hash: h, Snapshot: *snaps[i]})
-				curHash = h
 				curSnap = snaps[i]
 				progressed = true
 				if len(snaps[i].Parents) == 0 {
@@ -105,7 +98,6 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 		}
 		seen[next] = struct{}{}
 		entries = append(entries, manifest.CommitLogEntry{Hash: next, Snapshot: *snap})
-		curHash = next
 		curSnap = snap
 		if len(snap.Parents) == 0 {
 			next = ""
