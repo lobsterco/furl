@@ -134,6 +134,20 @@ the file-backed `.furl/state/` cache implementation on `perf/binary-caches`.
 | Full/Commit | 128 ms / 673k | 102.7 ms / 293k |
 | SparseView/Commit | 101 ms / 411k | 75 ms / 229k |
 
+After arena + zero-copy manifest decode (`perf/manifest-fast-decode`, 20k files
+/ 200-file view, 5x, same host):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Status | 22.5 ms / 224k allocs | 20.0 ms / 1.4k allocs |
+| SparseView/Status | 0.59 ms / 3.7k | 0.51 ms / 383 allocs |
+| PathScoped/Status | 9.5 ms / 103k | 1.46 ms / 357 allocs |
+| Full/Commit | 128 ms / 673k | 101 ms / 70k allocs |
+| SparseView/Commit | 101 ms / 411k | 72 ms / 68k allocs |
+
+Harness profiles on the 20k fixture also dropped diff from ~126 ms to ~90 ms
+and commit from ~123 ms to ~75 ms after the fast manifest decoder.
+
 50k files / 500-file view (`BenchmarkScan`, 3x, same worktree comparison):
 
 | operation | before | after |

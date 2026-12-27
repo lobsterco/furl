@@ -273,14 +273,22 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     comparison against a `origin/main` worktree: Full/Status 22.5→22.1ms
     (224k→124k allocs), PathScoped/Status 9.5→1.65ms, Full/Commit
     128→102.7ms (673k→293k), SparseView/Commit 101→75ms.
-22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision).
-    Binary in-bucket manifests for cold-start decode speed is separate from
-    storage size/wire time. Profile fresh clone/local-store rebuild first; if
-    manifest zstd+JSON decode is a material share, define a fast-deserializing
-    additive binary entry sidecar (e.g. `entries/v1-<leafHash>.zst` or v3
-    accelerator) with canonical JSON manifests kept for compatibility, or a
-    versioned clean-slate binary leaf format given there are no users yet;
-    `furl-hub` and docs/03 contracts must move together.
+22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision;
+    local decode fast path landed on `perf/manifest-fast-decode`). Binary
+    in-bucket manifests for cold-start decode speed is separate from storage
+    size/wire time. Profiling showed manifest zstd+JSON decode was 65–95% of
+    remaining allocations across status/diff/commit, so `pkg/manifest` now has
+    a zero-copy fast decoder for canonical manifest JSON (string views into the
+    decompressed buffer, exact-size entries/chunk arenas, `encoding/json`
+    fallback on escapes/unknown fields/duplicates/invalid UTF-8; fuzzed
+    against encoding/json). That cut 20k status 84k → 1.4k allocs, commit
+    233k → 70k allocs, and harness diff ~126ms → ~90ms without changing the
+    wire format. Remaining: if cold clone/profile still shows decode/zstd
+    overhead, define a fast-deserializing additive binary entry sidecar (e.g.
+    `entries/v1-<leafHash>.zst` or v3 accelerator) with canonical JSON
+    manifests kept for compatibility, or a versioned clean-slate binary leaf
+    format given there are no users yet; `furl-hub` and docs/03 contracts move
+    together.
 
 ---
 

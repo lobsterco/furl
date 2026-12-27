@@ -156,11 +156,21 @@ func Encode(m Manifest) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// Decode parses a manifest.
+// Decode parses a manifest. Decoded strings are independent of data.
 func Decode(data []byte) (*Manifest, error) {
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
+	return decodeManifest(bytes.Clone(data))
+}
+
+// decodeManifest parses a manifest whose decoded strings may alias data. Hot
+// callers such as LoadSealed pass a freshly decompressed buffer.
+func decodeManifest(data []byte) (*Manifest, error) {
+	m, ok := decodeManifestFast(data)
+	if !ok {
+		var ref Manifest
+		if err := json.Unmarshal(data, &ref); err != nil {
+			return nil, err
+		}
+		m = &ref
 	}
 	if m.Version != Version {
 		return nil, fmt.Errorf("manifest: unsupported version %d", m.Version)
@@ -182,7 +192,7 @@ func Decode(data []byte) (*Manifest, error) {
 			}
 		}
 	}
-	return &m, nil
+	return m, nil
 }
 
 // Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical JSON.
@@ -558,7 +568,7 @@ func LoadSealed(ctx context.Context, st store.Store, hash string, cipher *furlcr
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
 	}
-	return Decode(plain)
+	return decodeManifest(plain)
 }
 
 // Entries returns the full tracked set for a manifest, loading leaves as needed.

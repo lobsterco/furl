@@ -3,7 +3,7 @@ package repo
 import (
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/lobsterco/furl/internal/glob"
@@ -124,8 +124,14 @@ func (w *scanWalker) loadFrame(rel, abs string, parentScope *manifest.IgnoreScop
 			scope = nextScope
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return scanEntryLess(&entries[i], &entries[j])
+	slices.SortFunc(entries, func(a, b scanDirEntry) int {
+		if scanEntryLess(&a, &b) {
+			return -1
+		}
+		if scanEntryLess(&b, &a) {
+			return 1
+		}
+		return 0
 	})
 	return scanWalkFrame{rel: rel, abs: abs, scope: scope, entries: entries}, nil
 }
