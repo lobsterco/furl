@@ -336,6 +336,26 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     -> **87ms / 6.9k allocs / 64MB**; SparseView/Commit 72ms / 68k -> 61ms /
     4.9k; matrix one-file commit 80 -> 76ms, batch64 126 -> 100ms, delete32
     119 -> 78ms, file<->dir 99 -> 67ms; harness one-file commit ~78 -> ~64ms.
+26. **Working-tree diff** — **DONE** on `perf/diff-direct-entries`.
+    Profiling a 5k one-change working-tree diff showed ~25ms in-process:
+    scan 5.5ms, build working manifest 0.9ms, **persist 2 leaves + root to a
+    temp `LocalFS` 15–21ms** (three canonical fsyncs), diff manifests 2ms.
+    Diff now compares the scan entries directly against the left-side entries
+    via `manifest.DiffEntries`, removing the throwaway manifest encode,
+    compression, temp store, fsyncs, and temp-dir cleanup. In-process 5k
+    `diff --stat` 25.2 -> **3.7ms**, `diff` 25.9 -> **4.7ms**; CLI 41.3 ->
+    **18.3ms** (`--stat`) and 41.4 -> **19.7ms** (`diff`); deep-files (7k dirs)
+    `--stat` 171.9 -> **103.1ms** (remaining cost is directory walk). A
+    follow-up captures `FileChange`s during the scan when the left ref is HEAD
+    (no second left-manifest decode) and replaces the cold-scan goroutine-per-
+    file fan-out with a bounded per-batch worker pool: cold status 40.1 ->
+    **32.9ms**, cold diff 40.0 -> **33.1ms**. Note:
+    a naive clean-tree early return from scan changes is invalid when the left
+    ref isn't HEAD (e.g. `furl diff remote/main`), so the direct compare still
+    runs for those non-HEAD left refs. The direct merge also avoids per-unchanged-entry Entry copies
+    (`DiffEntries` allocs ~1KB/run instead of ~1MB); small diff total allocs
+    dropped ~8.6MB -> ~7.4MB/iter. Next diff targets: deep-tree directory walk
+    and CLI startup/init.
 
 ---
 

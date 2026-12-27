@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -424,6 +425,112 @@ func TestDiffWorkingTreeAndStat(t *testing.T) {
 	}
 	if len(stat.Files) != 1 || len(stat.Files[0].Sections) != 0 {
 		t.Fatalf("stat diff should carry no sections: %+v", stat.Files)
+	}
+}
+
+func TestDiffWorkingTreeAddedDeletedAndMode(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "keep.txt", []byte("keep\n"))
+	writeFile(t, dir, "delete.txt", []byte("gone\n"))
+	writeFile(t, dir, "mod.txt", []byte("before\n"))
+	writeFile(t, dir, "mode.txt", []byte("same\n"))
+	mustSnap(t, r, "base")
+	clean, err := r.Diff(ctx, DiffOptions{Stat: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clean.Files) != 0 {
+		t.Fatalf("clean working-tree diff = %+v, want empty", clean.Files)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "delete.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "mod.txt", []byte("after\n"))
+	if err := os.Chmod(filepath.Join(dir, "mode.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "new.txt", []byte("new\n"))
+
+	stat, err := r.Diff(ctx, DiffOptions{Stat: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, f := range stat.Files {
+		got[f.Path] = f.Status
+	}
+	want := map[string]string{
+		"delete.txt": "deleted",
+		"mode.txt":   "modified",
+		"mod.txt":    "modified",
+		"new.txt":    "added",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("working-tree stat diff = %v, want %v", got, want)
+	}
+}
+
+func TestScanCapturedFileChangesMatchDirectDiff(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	r, err := Init(dir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "keep.txt", []byte("keep\n"))
+	writeFile(t, dir, "delete.txt", []byte("gone\n"))
+	writeFile(t, dir, "mod.txt", []byte("before\n"))
+	writeFile(t, dir, "mode.txt", []byte("same\n"))
+	writeFile(t, dir, "link-target.txt", []byte("target\n"))
+	if err := os.Symlink("link-target.txt", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mustSnap(t, r, "base")
+	head, headHash, err := r.manifestAndHash(ctx, r.Info.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromEntries, err := manifest.EntriesSealed(ctx, r.Content, head, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = headHash
+
+	if err := os.Remove(filepath.Join(dir, "delete.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "mod.txt", []byte("after\n"))
+	if err := os.Chmod(filepath.Join(dir, "mode.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "new.txt", []byte("new\n"))
+	if err := os.Remove(filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("new.txt", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := r.scan(ctx, nil, nil, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := manifest.DiffEntries(fromEntries, res.entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(res.fileChanges, want) {
+		t.Fatalf("captured fileChanges mismatch:\ngot  %+v\nwant %+v", res.fileChanges, want)
 	}
 }
 

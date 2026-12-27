@@ -228,7 +228,7 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 			continue
 		}
 		delete(newByPath, path)
-		if differs(oldE, newE) {
+		if EntriesDiffer(oldE, newE) {
 			o, n := oldE, newE
 			out = append(out, FileChange{Path: path, Kind: ChangeModified, Old: &o, New: &n})
 		}
@@ -241,12 +241,60 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 	return out, nil
 }
 
-func differs(a, b Entry) bool {
+// EntriesDiffer reports whether two entries differ for diff purposes: kind,
+// mode, content hash, symlink target, or size.
+func EntriesDiffer(a, b Entry) bool {
 	return a.NormalizedKind() != b.NormalizedKind() ||
 		a.Mode != b.Mode ||
 		a.FileHash != b.FileHash ||
 		a.LinkTarget != b.LinkTarget ||
 		a.Size != b.Size
+}
+
+// DiffEntries compares two path-sorted entry slices directly, mirroring
+// DiffManifestsSealed without requiring either side to be encoded/persisted as
+// a manifest object. Both slices must be strictly sorted by path.
+func DiffEntries(a, b []Entry) ([]FileChange, error) {
+	if err := validateSortedUnique("old", a); err != nil {
+		return nil, err
+	}
+	if err := validateSortedUnique("new", b); err != nil {
+		return nil, err
+	}
+	var out []FileChange
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		switch {
+		case j >= len(b) || (i < len(a) && a[i].Path < b[j].Path):
+			e := a[i]
+			out = append(out, FileChange{Path: e.Path, Kind: ChangeDeleted, Old: &e})
+			i++
+		case i >= len(a) || b[j].Path < a[i].Path:
+			e := b[j]
+			out = append(out, FileChange{Path: e.Path, Kind: ChangeAdded, New: &e})
+			j++
+		default:
+			if EntriesDiffer(a[i], b[j]) {
+				o, n := a[i], b[j]
+				out = append(out, FileChange{Path: o.Path, Kind: ChangeModified, Old: &o, New: &n})
+			}
+			i++
+			j++
+		}
+	}
+	return out, nil
+}
+
+func validateSortedUnique(label string, entries []Entry) error {
+	for i := 1; i < len(entries); i++ {
+		switch {
+		case entries[i].Path == entries[i-1].Path:
+			return fmt.Errorf("manifest: duplicate path %q in %s entries", entries[i].Path, label)
+		case entries[i].Path < entries[i-1].Path:
+			return fmt.Errorf("manifest: %s entries not sorted by path (%q after %q)", label, entries[i].Path, entries[i-1].Path)
+		}
+	}
+	return nil
 }
 
 // ValidateUnique is a convenience used by callers assembling entries.

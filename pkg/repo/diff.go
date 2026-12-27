@@ -15,7 +15,6 @@ import (
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/diff"
 	"github.com/lobsterco/furl/pkg/manifest"
-	"github.com/lobsterco/furl/pkg/store"
 )
 
 const (
@@ -147,54 +146,46 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 		return nil, err
 	}
 
-	var (
-		toManifest *manifest.Manifest
-		toHash     string
-		diffStore  store.Store = r.Content
-	)
+	var changes []manifest.FileChange
 	if toWorking {
-		res, err := r.scan(ctx, nil, nil, true, false)
+		// When diffing against HEAD, scan already reconciles the working tree
+		// against those exact parent entries, so capture each FileChange during
+		// the scan instead of re-decoding the whole left manifest afterward.
+		// Other left refs (e.g. remote/main) need a separate entry comparison.
+		capture := fromSnap == r.Info.Head
+		res, err := r.scan(ctx, nil, nil, true, false, capture)
 		if err != nil {
 			return nil, err
 		}
-		built, err := manifest.BuildWithCipher(res.entries, r.Cipher)
-		if err != nil {
-			return nil, err
-		}
-		toManifest = &built.Root
-		toHash = built.RootHash
-		if len(built.Leaves) > 0 {
-			// Never persist uncommitted working-tree manifests into
-			// r.Content/.furl/local-store: `furl push` would upload them.
-			// Persist leaves into an ephemeral store layered over r.Content.
-			tmpDir, err := os.MkdirTemp("", "furl-diff-manifests-*")
+		if capture {
+			changes = res.fileChanges
+		} else {
+			// Compare the scan result directly against the left-side entries. This
+			// avoids encoding/persisting a throwaway working-tree manifest (and its
+			// per-object fsyncs) just to diff it: uncommitted manifests must never
+			// land in r.Content/.furl/local-store, and no temp store is needed.
+			fromEntries, err := manifest.EntriesSealed(ctx, r.Content, fromManifest, r.Cipher)
 			if err != nil {
 				return nil, err
 			}
-			defer func() { _ = os.RemoveAll(tmpDir) }()
-			tmpStore, err := store.NewLocalFS(tmpDir)
+			changes, err = manifest.DiffEntries(fromEntries, res.entries)
 			if err != nil {
 				return nil, err
 			}
-			if _, err := manifest.PersistAllSealed(ctx, tmpStore, built, r.Cipher); err != nil {
-				return nil, err
-			}
-			diffStore = &layered{local: tmpStore, remote: r.Content}
 		}
 	} else {
 		toSnap, err := r.resolveSnapshot(ctx, opts.To)
 		if err != nil {
 			return nil, err
 		}
-		toManifest, toHash, err = r.manifestAndHash(ctx, toSnap)
+		toManifest, toHash, err := r.manifestAndHash(ctx, toSnap)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	changes, err := manifest.DiffManifestsSealed(ctx, diffStore, fromManifest, toManifest, fromHash, toHash, r.Cipher)
-	if err != nil {
-		return nil, err
+		changes, err = manifest.DiffManifestsSealed(ctx, r.Content, fromManifest, toManifest, fromHash, toHash, r.Cipher)
+		if err != nil {
+			return nil, err
+		}
 	}
 	changes = filterChanges(changes, opts.Paths)
 
