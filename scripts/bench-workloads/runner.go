@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -601,7 +602,15 @@ func runCombined(ctx context.Context, dir string, env []string, bin string, args
 
 func furlEnv() []string { return []string{"FURL_NO_PROGRESS=1"} }
 func gitEnv() []string {
-	return []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+	return []string{
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Furl Bench",
+		"GIT_AUTHOR_EMAIL=bench@furl.invalid",
+		"GIT_COMMITTER_NAME=Furl Bench",
+		"GIT_COMMITTER_EMAIL=bench@furl.invalid",
+	}
 }
 
 func errStatus(err error, out string) string {
@@ -672,6 +681,18 @@ func estimateFixtureBytes(cfg config, scenario string) int64 {
 		return int64(cfg.EncryptSmallFiles)*1000 + int64(cfg.EncryptBigMB)*mb
 	case "duplicate-overflow":
 		return int64(cfg.OverflowGroups) * int64(cfg.OverflowCopies) * int64(cfg.OverflowMB) * mb
+	case "wide-files":
+		return int64(cfg.WideFiles) * 1000
+	case "deep-files":
+		return int64(cfg.DeepFiles) * 1000
+	case "skewed-files":
+		return int64(cfg.SkewedFiles) * 1000
+	case "unicode-files":
+		return int64(cfg.UnicodeFiles) * 1000
+	case "ignored-heavy":
+		return int64(cfg.IgnoredTracked+cfg.IgnoredFiles) * 1000
+	case "chunk-heavy":
+		return int64(cfg.ChunkHeavyFiles)*1000 + int64(cfg.ChunkHeavyMB)*mb
 	}
 	return 0
 }
@@ -701,41 +722,137 @@ func cleanupRemote(ctx context.Context, srcDir string) (int, error) {
 
 func opsAllowed(scenario string) bool {
 	switch scenario {
-	case "views", "view-huge", "large-fetch", "encrypted":
+	case "large-fetch", "encrypted":
 		return false
 	}
 	return true
 }
 
-func findFirstEditableFile(root string) (string, error) {
-	var found string
+type opsTarget struct {
+	tool    string
+	variant string
+	dest    string
+}
+
+func opsTargets(cfg config, scDir string, existingRows []row) []opsTarget {
+	rowOK := func(variant string) bool {
+		for _, r := range existingRows {
+			if r.Variant == variant && r.Status == "ok" {
+				return true
+			}
+		}
+		return false
+	}
+	hasViews := false
+	for _, r := range existingRows {
+		if r.Variant == "furl-full" {
+			hasViews = true
+		}
+	}
+	var out []opsTarget
+	furlPick := ""
+	if !cfg.SkipFurl {
+		for _, prefer := range []string{"furl", "furl-default"} {
+			if rowOK(prefer) {
+				furlPick = prefer
+				break
+			}
+		}
+		if furlPick == "" {
+			for _, r := range existingRows {
+				if r.Tool == "furl" && r.Status == "ok" && !strings.HasPrefix(r.Variant, "furl-fetch") {
+					furlPick = r.Variant
+					break
+				}
+			}
+		}
+		if furlPick != "" {
+			out = append(out, opsTarget{tool: "furl", variant: furlPick, dest: filepath.Join(scDir, "out", furlPick)})
+		}
+	}
+	if !cfg.SkipGit {
+		gitPick := ""
+		if hasViews && furlPick == "furl-default" && rowOK("git-sparse-default") {
+			gitPick = "git-sparse-default"
+		} else if rowOK("git-depth1") {
+			gitPick = "git-depth1"
+		}
+		if gitPick != "" {
+			out = append(out, opsTarget{tool: "git", variant: gitPick, dest: filepath.Join(scDir, "out", gitPick)})
+		}
+	}
+	return out
+}
+
+// readIgnoredRules reads simple .gitignore directory/suffix rules so benchmark
+// mutation selection skips ignored paths in ignored-heavy fixtures.
+func readIgnoredRules(root string) (map[string]bool, []string) {
+	skipDirs := map[string]bool{}
+	var skipSuffixes []string
+	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		return skipDirs, nil
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "/")
+		switch {
+		case strings.HasSuffix(line, "/**"):
+			skipDirs[strings.TrimSuffix(line, "/**")] = true
+		case strings.HasSuffix(line, "/"):
+			skipDirs[strings.TrimSuffix(line, "/")] = true
+		case strings.HasPrefix(line, "*.") && !strings.ContainsAny(line[2:], "/*?["):
+			skipSuffixes = append(skipSuffixes, line[1:])
+		}
+	}
+	return skipDirs, skipSuffixes
+}
+
+func findEditableFiles(root string, limit int) ([]string, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	skipDirs, skipSuffixes := readIgnoredRules(root)
+	var out []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
 			return nil
 		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
+			if rel == "." {
+				return nil
+			}
 			name := d.Name()
-			if name == ".git" || name == ".furl" {
+			if skipDirs[rel] || skipDirs[name] || strings.HasPrefix(name, ".") {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if found != "" || !d.Type().IsRegular() {
+		if len(out) >= limit {
+			return fs.SkipAll
+		}
+		if strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.") {
 			return nil
 		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr == nil {
-			found = rel
+		for _, suffix := range skipSuffixes {
+			if strings.HasSuffix(d.Name(), suffix) {
+				return nil
+			}
+		}
+		if d.Type().IsRegular() {
+			out = append(out, rel)
 		}
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	if found == "" {
-		return "", fmt.Errorf("no editable file under %s", root)
-	}
-	return found, nil
+	return out, err
 }
 
 func appendToFile(path string) error {
@@ -750,112 +867,168 @@ func appendToFile(path string) error {
 	return f.Close()
 }
 
-func runOpsSuite(ctx context.Context, cfg config, furlBin, scDir, remoteURI, scenario string, existingRows []row) []row {
-	if !opsAllowed(scenario) {
-		return nil
-	}
-	bysVariant := map[string]row{}
-	for _, r := range existingRows {
-		bysVariant[r.Variant] = r
-	}
-	var out []row
-	appendRow := func(r row) { out = append(out, r) }
-	runStatus := func(tool, variant, dest string, statusArgs []string, bin string, env []string, setup func()) {
-		r := row{Scenario: scenario, Variant: variant, Tool: tool}
-		if setup != nil {
-			setup()
-		}
-		dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, env, bin, statusArgs...)
-		r.Seconds = dur.Seconds()
-		r.MaxRSSMiB = rss
-		if err != nil {
-			r.Status = errStatus(err, msg)
-		} else {
-			r.Status = "ok"
-		}
-		fillDestStats(&r, dest)
-		appendRow(r)
-	}
-	runMutate := func(tool, variant, dest string, cmds ...[]string) {
-		r := row{Scenario: scenario, Variant: variant, Tool: tool}
-		rel, err := findFirstEditableFile(dest)
-		if err != nil {
-			r.Status = "error: " + err.Error()
-			appendRow(r)
-			return
-		}
-		if err := appendToFile(filepath.Join(dest, rel)); err != nil {
-			r.Status = "error: " + err.Error()
-			appendRow(r)
-			return
-		}
-		var allOut string
-		var allErr error
+func runOpsTarget(ctx context.Context, cfg config, furlBin, scenario string, t opsTarget, out *[]row) {
+	bin := binFor(t.tool, furlBin, cfg.GitBin)
+	env := cmdsEnv(t.tool)
+	appendRow := func(r row) { *out = append(*out, r) }
+	runCmd := func(label string, cmds ...[]string) {
+		r := row{Scenario: scenario, Variant: t.tool + "-" + label, Tool: t.tool}
 		total := time.Duration(0)
 		maxRSS := 0.0
+		var lastOut string
+		var runErr error
 		for _, args := range cmds {
-			sub := make([]string, len(args))
-			copy(sub, args)
-			if tool == "git" {
-				// no substitutions needed
-			}
-			dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, cmdsEnv(tool), binFor(tool, furlBin, cfg.GitBin), sub...)
+			dur, msg, rss, err := runSingle(ctx, cfg.Timeout, t.dest, env, bin, args...)
 			total += dur
 			if rss > maxRSS {
 				maxRSS = rss
 			}
-			allOut = msg
+			lastOut = msg
 			if err != nil {
-				allErr = err
+				runErr = err
 				break
 			}
 		}
 		r.Seconds = total.Seconds()
 		r.MaxRSSMiB = maxRSS
-		if allErr != nil {
-			r.Status = errStatus(allErr, allOut)
+		if runErr != nil {
+			r.Status = errStatus(runErr, lastOut)
 		} else {
 			r.Status = "ok"
 		}
-		fillDestStats(&r, dest)
+		fillDestStats(&r, t.dest)
 		appendRow(r)
 	}
-	runPush := func(tool, variant, dest string, args []string, bin string, env []string) {
-		r := row{Scenario: scenario, Variant: variant, Tool: tool}
-		dur, msg, rss, err := runSingle(ctx, cfg.Timeout, dest, env, bin, args...)
-		r.Seconds = dur.Seconds()
-		r.MaxRSSMiB = rss
-		if err != nil {
-			r.Status = errStatus(err, msg)
-		} else {
-			r.Status = "ok"
+	commitCmds := func(msg string) [][]string {
+		if t.tool == "git" {
+			return [][]string{{"add", "-A"}, {"commit", "-qm", msg}}
 		}
-		fillDestStats(&r, dest)
-		appendRow(r)
+		return [][]string{{"commit", msg}}
 	}
-	if !cfg.SkipFurl {
-		if fr, ok := bysVariant["furl"]; ok && fr.Status == "ok" {
-			dest := filepath.Join(scDir, "out", "furl")
-			runStatus("furl", "furl-status", dest, []string{"status"}, furlBin, furlEnv(), nil)
-			if cfg.OpsCold {
-				runStatus("furl", "furl-status-cold", dest, []string{"status"}, furlBin, furlEnv(), func() {
-					if db, derr := workspace.OpenState(dest); derr == nil {
-						_, _ = db.SQL().Exec(`DELETE FROM stat_cache`)
-						_ = db.Close()
-					}
-				})
+	commitUntimed := func(msg string) bool {
+		if t.tool == "git" {
+			if _, err := runCombined(ctx, t.dest, env, bin, "add", "-A"); err != nil {
+				return false
 			}
-			runMutate("furl", "furl-commit", dest, []string{"commit", "bench edit"})
-			runPush("furl", "furl-push", dest, []string{"push"}, furlBin, furlEnv())
+			_, err := runCombined(ctx, t.dest, env, bin, "commit", "-qm", msg)
+			return err == nil
+		}
+		_, err := runCombined(ctx, t.dest, env, bin, "commit", msg)
+		return err == nil
+	}
+	statusArgs := []string{"status"}
+	if t.tool == "git" {
+		statusArgs = []string{"status", "--porcelain"}
+	}
+
+	// Warm status and cold stat-cache status (furl only).
+	runCmd("status", statusArgs)
+	if t.tool == "furl" && cfg.OpsCold {
+		if db, derr := workspace.OpenState(t.dest); derr == nil {
+			_, _ = db.SQL().Exec(`DELETE FROM stat_cache`)
+			_ = db.Close()
+		}
+		runCmd("status-cold", []string{"status"})
+	}
+
+	limit := cfg.OpsDirtyFiles
+	if cfg.OpsDeleteFiles > limit {
+		limit = cfg.OpsDeleteFiles
+	}
+	// Keep one extra file aside so a survivor exists for the trailing diff ops.
+	files, ferr := findEditableFiles(t.dest, limit+1)
+	if ferr != nil || len(files) == 0 {
+		runCmd("push", []string{"push"})
+		return
+	}
+	survivor := files[len(files)-1]
+	if len(files) > 1 {
+		files = files[:len(files)-1]
+	} else {
+		survivor = files[0]
+	}
+
+	// One-file edit commit (keeps the original ops row name).
+	if err := appendToFile(filepath.Join(t.dest, filepath.FromSlash(files[0]))); err == nil {
+		runCmd("commit", commitCmds("bench edit")...)
+	}
+
+	// Dirty-heavy status and batch commit.
+	dirtyFiles := files
+	if len(dirtyFiles) > cfg.OpsDirtyFiles {
+		dirtyFiles = dirtyFiles[:cfg.OpsDirtyFiles]
+	}
+	if len(dirtyFiles) > 0 {
+		for _, rel := range dirtyFiles {
+			_ = appendToFile(filepath.Join(t.dest, filepath.FromSlash(rel)))
+		}
+		runCmd("status-dirty", statusArgs)
+		for _, rel := range dirtyFiles {
+			_ = appendToFile(filepath.Join(t.dest, filepath.FromSlash(rel)))
+		}
+		runCmd("commit-dirty", commitCmds("bench dirty commit")...)
+	}
+
+	// Delete-heavy commit.
+	deleteFiles := files
+	if len(deleteFiles) > cfg.OpsDeleteFiles {
+		deleteFiles = deleteFiles[:cfg.OpsDeleteFiles]
+	}
+	if len(deleteFiles) > 0 {
+		removed := 0
+		for _, rel := range deleteFiles {
+			if err := os.Remove(filepath.Join(t.dest, filepath.FromSlash(rel))); err == nil {
+				removed++
+			}
+		}
+		if removed > 0 {
+			runCmd("commit-delete", commitCmds("bench delete commit")...)
 		}
 	}
-	if !cfg.SkipGit {
-		if gr, ok := bysVariant["git-depth1"]; ok && gr.Status == "ok" {
-			dest := filepath.Join(scDir, "out", "git-depth1")
-			runStatus("git", "git-status", dest, []string{"status", "--porcelain"}, cfg.GitBin, gitEnv(), nil)
-			runMutate("git", "git-commit", dest, []string{"commit", "-aqm", "bench edit"})
-			runPush("git", "git-push", dest, []string{"push", "-q"}, cfg.GitBin, gitEnv())
+
+	// File <-> directory transition commits inside the materialized view.
+	relDir := path.Dir(files[0])
+	relBase := path.Join(relDir, "ops-transition")
+	absBase := filepath.Join(t.dest, filepath.FromSlash(relBase))
+	if err := os.WriteFile(absBase, []byte("transition file\n"), 0o644); err == nil && commitUntimed("transition setup") {
+		if err := os.Remove(absBase); err == nil {
+			if err := os.MkdirAll(absBase, 0o755); err == nil {
+				if err := os.WriteFile(filepath.Join(absBase, "child.txt"), []byte("transition dir child\n"), 0o644); err == nil {
+					runCmd("commit-filetodir", commitCmds("bench file to dir")...)
+				}
+			}
 		}
+		if err := os.RemoveAll(absBase); err == nil {
+			if err := os.WriteFile(absBase, []byte("transition file again\n"), 0o644); err == nil {
+				runCmd("commit-dirtofile", commitCmds("bench dir to file")...)
+			}
+		}
+	}
+
+	// Incremental push after the extra commits.
+	runCmd("push", []string{"push"})
+
+	// Working-tree diff on a one-file edit of a path that survived deletes.
+	if err := appendToFile(filepath.Join(t.dest, filepath.FromSlash(survivor))); err == nil {
+		runCmd("diff-stat", []string{"diff", "--stat"})
+		runCmd("diff", []string{"diff"})
+	}
+
+	// Log listing parity.
+	if t.tool == "git" {
+		runCmd("log", []string{"log", "-n", "20", "--oneline"})
+	} else {
+		runCmd("log", []string{"log", "-n", "20"})
+	}
+}
+
+func runOpsSuite(ctx context.Context, cfg config, furlBin, scDir, remoteURI, scenario string, existingRows []row) []row {
+	if !opsAllowed(scenario) {
+		return nil
+	}
+	var out []row
+	for _, t := range opsTargets(cfg, scDir, existingRows) {
+		runOpsTarget(ctx, cfg, furlBin, scenario, t, &out)
 	}
 	return out
 }

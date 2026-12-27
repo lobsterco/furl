@@ -24,6 +24,12 @@ network story.
 | `view-huge` | huge small-file tree + excluded weights, default/weights views | sparse-view metadata overhead on very large trees |
 | `encrypted` | encrypted small tree + large binary | cipher/decryption and encrypted streaming overhead |
 | `duplicate-overflow` | shared unique large content above the carry cap | cross-batch carry overflow and fallback behavior |
+| `wide-files` | thousands of files in one flat directory | readdir/bulk metadata, single-leaf manifest skew |
+| `deep-files` | thousands of files under 16-level directory chains | deep walk, long paths, manifest ancestor pages |
+| `skewed-files` | 80% of files in one giant directory + one-file modules | skewed leaf splitting and small-directory overhead |
+| `unicode-files` | long Unicode file and directory names | UTF-8 path handling, sorting, metadata pages |
+| `ignored-heavy` | tracked tree plus many `.gitignore`-ignored files | ignore-rule pruning and status cleanliness |
+| `chunk-heavy` | small tree plus one large multi-chunk binary file | chunking, stat cache for many-chunk files |
 
 ## Fair comparisons
 
@@ -38,9 +44,13 @@ network story.
   This is the line-rate/disk-rate ceiling for that remote.
 * Both tools run as real subprocesses; timings include process startup, remote
   access, and working-tree writes. Peak RSS comes from child `rusage`.
-* `-ops` reuses the existing clone destination to time `status`, one-file
-  `commit`, and incremental `push` for furl and Git; `-ops-cold` additionally
-  clears furl's stat cache before a second status measurement.
+* `-ops` reuses the existing clone destination to time, for furl and Git:
+  warm `status`, one-file `commit`, dirty-heavy `status` and batch `commit`
+  (`-ops-dirty-files`), delete-heavy `commit` (`-ops-delete-files`),
+  file↔directory transition commits, incremental `push`, working-tree `diff`
+  (`diff` and `diff --stat`), and `log`. `-ops-cold` additionally clears furl's
+  stat cache before a second status measurement. View scenarios pair
+  `furl-default` with `git-sparse-default` for ops.
 
 ## Usage
 
@@ -59,8 +69,11 @@ mise exec -- go run ./scripts/bench-workloads \
 # full clone toggle and larger small-file tree
 mise exec -- go run ./scripts/bench-workloads -scenarios small-files -small-files 20000 -git-full
 
-# post-clone operations: warm status, cold furl status, one-file commit, push
+# post-clone operations: warm/cold status, dirty/delete/transition commits, diff, log, push
 mise exec -- go run ./scripts/bench-workloads -scenarios million-files -million-files 100000 -ops -ops-cold
+
+# pathological tree shapes and git comparisons
+mise exec -- go run ./scripts/bench-workloads -quick -scenarios wide-files,deep-files,skewed-files,unicode-files,ignored-heavy,chunk-heavy -ops -ops-cold
 ```
 
 Run `go run ./scripts/bench-workloads -h` for all size/count knobs. Local
