@@ -186,6 +186,18 @@ State-cache micro-benchmarks (`internal/workspace`, 10k rows, 3x):
 | `BenchmarkPackLookupBatch` (1k lookups) | 0.34 ms / 0.8 MB / 28 allocs |
 | `BenchmarkKnownChunks` (10k keys) | 0.39 ms / 1.0 MB / 56 allocs |
 
+Commit path (`perf/commit-path`, 20k files, 5x):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Commit | 106 ms / 70k allocs / 120 MB | 87 ms / 6.9k allocs / 64 MB |
+| SparseView/Commit | 72 ms / 68k / 93 MB | 61 ms / 4.9k / 45 MB |
+| Matrix one-file commit | 80 ms | 76 ms |
+| Matrix batch-64 commit | 126 ms | 100 ms |
+| Matrix delete-32 commit | 119 ms | 78 ms |
+| Matrix file↔dir commit | 99 ms | 67 ms |
+| 20k harness one-file commit | ~78 ms | ~64 ms |
+
 During suite bring-up the ignored-tree case exposed repeated manifest prefix
 lookups for nested ignored directories: `IgnoredHeavy` measured **149.9 ms /
 236 MB / 882k allocs** before memoizing `parentContainsDir`; with the
