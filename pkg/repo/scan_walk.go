@@ -45,13 +45,14 @@ type scanWalker struct {
 	ctx         context.Context
 	opts        scanWalkOptions
 	stack       []scanWalkFrame
+	arena       *scanArena
 	rootStarted bool
 	done        bool
 	err         error
 }
 
 func newScanWalker(ctx context.Context, opts scanWalkOptions) *scanWalker {
-	return &scanWalker{ctx: ctx, opts: opts}
+	return &scanWalker{ctx: ctx, opts: opts, arena: newScanArena()}
 }
 
 func (w *scanWalker) Err() error { return w.err }
@@ -100,7 +101,7 @@ func scanEntryLess(a, b *scanDirEntry) bool {
 }
 
 func (w *scanWalker) loadFrame(rel, abs string, parentScope *manifest.IgnoreScope, isRoot bool) (scanWalkFrame, error) {
-	entries, err := readScanDir(abs)
+	entries, err := readScanDirArena(abs, w.arena)
 	if err != nil {
 		return scanWalkFrame{}, err
 	}
@@ -160,7 +161,7 @@ func (w *scanWalker) Next() (scanFSEntry, bool) {
 		name := de.name
 		rel := name
 		if top.rel != "" {
-			rel = top.rel + "/" + name
+			rel = w.arena.joinPath(top.rel, name)
 		}
 		if de.isDir {
 			switch rel {

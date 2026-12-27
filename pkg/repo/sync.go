@@ -262,7 +262,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		source = workspace.DefaultRemoteName
 	}
 	// Chunk locations are not needed before bytes can start flowing: the
-	// materializer uses the in-memory map directly and the pack_index rows are
+	// materializer uses the in-memory map directly and the pack index entries are
 	// inserted asynchronously while files/chunks transfer.
 	var bgWG sync.WaitGroup
 	var locErr error

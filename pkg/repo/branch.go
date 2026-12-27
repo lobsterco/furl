@@ -894,14 +894,18 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 			}
 			res.Discarded += n
 		}
+		var untrackedDeleted []string
 		for _, p := range untracked {
 			abs, aerr := safeJoinRepo(r.Dir, p)
 			if aerr != nil {
 				return nil, aerr
 			}
 			removeFileAndEmptyParents(r.Dir, abs)
-			_ = r.DB.DeleteStat(r.checkoutID(), p)
+			untrackedDeleted = append(untrackedDeleted, p)
 			res.Discarded++
+		}
+		if len(untrackedDeleted) > 0 {
+			_ = r.DB.DeleteStats(r.checkoutID(), untrackedDeleted)
 		}
 	}
 

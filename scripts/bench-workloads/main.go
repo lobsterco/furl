@@ -127,7 +127,7 @@ func parseFlags() (config, error) {
 	fs.BoolVar(&cfg.GitSparse, "git-sparse", true, "for views, also measure git partial + sparse checkout")
 	fs.BoolVar(&cfg.DirectBlob, "direct-blob", true, "for big-single, measure raw blob download via the same remote store")
 	fs.BoolVar(&cfg.Ops, "ops", false, "also benchmark warm status, one-file commit, and incremental push after clone")
-	fs.BoolVar(&cfg.OpsCold, "ops-cold", false, "with -ops, also measure a cold furl status after clearing stat_cache")
+	fs.BoolVar(&cfg.OpsCold, "ops-cold", false, "with -ops, also measure a cold furl status after clearing the local stat cache")
 	fs.BoolVar(&cfg.CleanupRemote, "cleanup-remote", false, "delete all remote objects under each scenario prefix after measuring (use with -remote)")
 	fs.IntVar(&cfg.MaxTotalMB, "max-total-mb", 2048, "refuse to generate a workload whose fixture exceeds this many MiB (0 disables guard)")
 	fs.DurationVar(&cfg.Timeout, "timeout", 30*time.Minute, "per-command timeout")

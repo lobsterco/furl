@@ -806,7 +806,7 @@ func (r *Repo) MaterializeHead(ctx context.Context, branch, snapHash string) err
 }
 
 // fetchChunk resolves one chunk through the local cache, then the stores,
-// healing stale pack_index rows that point at pruned packs.
+// healing stale pack index entries that point at pruned packs.
 func (r *Repo) fetchChunk(ctx context.Context, hash string) ([]byte, error) {
 	if data, ok := r.getVerifiedCachedChunk(hash); ok {
 		return data, nil

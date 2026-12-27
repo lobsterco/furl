@@ -659,3 +659,48 @@ func TestPackIndexRandomizedOpsAgainstModel(t *testing.T) {
 		check(step)
 	}
 }
+
+func TestStringArenaSpansBlocks(t *testing.T) {
+	a := &stringArena{blockSize: 4}
+	first := a.alloc(3)
+	if cap(first) != 3 || len(first) != 3 {
+		t.Fatalf("first slice cap=%d len=%d", cap(first), len(first))
+	}
+	for i := range first {
+		first[i] = fmt.Sprintf("first-%d", i)
+	}
+	// Only one slot remains in the block, so a 4-item allocation must move to a
+	// new block and leave the first slice intact.
+	second := a.alloc(4)
+	for i := range second {
+		second[i] = fmt.Sprintf("second-%d", i)
+	}
+	if cap(second) != 4 {
+		t.Fatalf("second cap=%d", cap(second))
+	}
+	oversized := a.alloc(9)
+	for i := range oversized {
+		oversized[i] = fmt.Sprintf("oversized-%d", i)
+	}
+	if cap(oversized) != 9 {
+		t.Fatalf("oversized cap=%d", cap(oversized))
+	}
+	for i, want := range []string{"first-0", "first-1", "first-2"} {
+		if first[i] != want {
+			t.Fatalf("first[%d] = %q, want %q", i, first[i], want)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if second[i] != fmt.Sprintf("second-%d", i) {
+			t.Fatalf("second[%d] = %q", i, second[i])
+		}
+	}
+	for i := 0; i < 9; i++ {
+		if oversized[i] != fmt.Sprintf("oversized-%d", i) {
+			t.Fatalf("oversized[%d] = %q", i, oversized[i])
+		}
+	}
+	if got := a.alloc(0); got != nil {
+		t.Fatalf("zero alloc = %v", got)
+	}
+}

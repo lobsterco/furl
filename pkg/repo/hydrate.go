@@ -27,6 +27,8 @@ func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entr
 		return nil
 	}
 	var existing []string
+	// A nil map on load failure preserves entryForFile's per-path GetStat fallback.
+	cachedStats, _ := r.DB.LoadStats(r.checkoutID())
 	for _, e := range toWrite {
 		abs, err := safeJoinRepo(r.Dir, e.Path)
 		if err != nil {
@@ -54,7 +56,7 @@ func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entr
 			existing = append(existing, e.Path)
 			continue
 		}
-		disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+		disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 		if ferr != nil || disk.FileHash != e.FileHash || disk.NormalizedKind() != e.NormalizedKind() || disk.Mode != e.Mode {
 			existing = append(existing, e.Path)
 		}
@@ -233,6 +235,10 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		toRemove []removeItem
 		matched  bool
 	)
+	var cachedStats map[string]workspace.StatRow
+	if !force {
+		cachedStats, _ = r.DB.LoadStats(r.checkoutID())
+	}
 	for _, e := range entries {
 		if !pathMatchesArg(target, e.Path) {
 			continue
@@ -249,7 +255,7 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 			continue
 		}
 		if !force {
-			disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+			disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 			if ferr != nil {
 				return 0, ferr
 			}
@@ -267,9 +273,13 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		sort.Strings(dirty)
 		return 0, fmt.Errorf("repo: refusing to evict modified files: %v (pass --force to discard)", dirty)
 	}
+	removedPaths := make([]string, 0, len(toRemove))
 	for _, item := range toRemove {
 		removeFileAndEmptyParents(r.Dir, item.abs)
-		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+		removedPaths = append(removedPaths, item.path)
+	}
+	if len(removedPaths) > 0 {
+		_ = r.DB.DeleteStats(r.checkoutID(), removedPaths)
 	}
 	removed := len(toRemove)
 
@@ -314,6 +324,10 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 		pending  []string
 		removed  int
 	)
+	var cachedStats map[string]workspace.StatRow
+	if !force {
+		cachedStats, _ = r.DB.LoadStats(r.checkoutID())
+	}
 	for _, e := range entries {
 		if !pathMatchesArg(target, e.Path) {
 			continue
@@ -325,7 +339,7 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 			}
 			if _, statErr := os.Lstat(abs); statErr == nil {
 				if !force {
-					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 					if ferr != nil {
 						return 0, ferr
 					}
@@ -350,9 +364,13 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 	if removed == 0 {
 		return 0, fmt.Errorf("repo: path %q did not match any tracked file", target)
 	}
+	removedPaths := make([]string, 0, len(toRemove))
 	for _, item := range toRemove {
 		removeFileAndEmptyParents(r.Dir, item.abs)
-		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+		removedPaths = append(removedPaths, item.path)
+	}
+	if len(removedPaths) > 0 {
+		_ = r.DB.DeleteStats(r.checkoutID(), removedPaths)
 	}
 	for _, p := range pending {
 		r.setPendingOverride(workspace.ManifestOverride{Path: p, Deleted: true})

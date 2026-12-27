@@ -207,7 +207,7 @@ func (d *DB) GetStat(checkoutID, path string) (*StatRow, bool, error) {
 		if !ok {
 			return nil
 		}
-		row := statRowFromView(rec, checkoutID, false, true)
+		row := statRowFromView(rec, checkoutID, false, true, nil)
 		out = &row
 		found = true
 		return nil
@@ -223,12 +223,13 @@ func (d *DB) LoadStats(checkoutID string) (map[string]StatRow, error) {
 	out := map[string]StatRow{}
 	err := d.withRead(func() error {
 		view := d.loadStatView(checkoutID)
+		arena := &stringArena{blockSize: 2048}
 		for {
 			rec, ok := view.next()
 			if !ok {
 				break
 			}
-			row := statRowFromView(rec, checkoutID, false, true)
+			row := statRowFromView(rec, checkoutID, false, true, arena)
 			out[row.Path] = row
 		}
 		return nil
@@ -243,6 +244,7 @@ func (d *DB) LoadStats(checkoutID string) (map[string]StatRow, error) {
 type StatStream struct {
 	view   *statSnapshotView
 	slim   bool
+	chunks stringArena
 	cur    StatRow
 	ok     bool
 	closed bool
@@ -268,7 +270,7 @@ func (d *DB) openStatStream(checkoutID string, slim bool) (*StatStream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &StatStream{view: view, slim: slim}, nil
+	return &StatStream{view: view, slim: slim, chunks: stringArena{blockSize: 2048}}, nil
 }
 
 // Next advances the stream to the next row.
@@ -282,7 +284,7 @@ func (s *StatStream) Next() bool {
 		s.ok = false
 		return false
 	}
-	s.cur = statRowFromView(rec, s.view.checkoutID, s.slim, !s.slim)
+	s.cur = statRowFromView(rec, s.view.checkoutID, s.slim, !s.slim, &s.chunks)
 	s.ok = true
 	return true
 }

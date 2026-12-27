@@ -82,14 +82,14 @@ type ViewSpec struct {
 2. Update checkout `ViewSpec` (add `--view` to `Views`, or add `<path|glob>` to `Include` and prune conflicting `Exclude` entries).
 3. Download missing chunks for newly included files concurrently (using local cache first, then remote pack range reads).
 4. Materialize files onto disk (refuse to overwrite an existing untracked local file with different content unless `--force`).
-5. Update `stat_cache` and persist updated `checkout.json` + `checkouts` row.
+5. Update the stat cache and persist updated `checkout.json` + `checkouts` row.
 
 ### `furl evict <path|glob> [--force]`
 
 1. Match currently materialized files against `<path|glob>`.
-2. **Safety check:** For every matched file, verify it matches HEAD (unmodified) using `stat_cache` / hash check. If any matched file has uncommitted local modifications and `--force` is not set, abort cleanly listing the dirty paths.
+2. **Safety check:** For every matched file, verify it matches HEAD (unmodified) using the stat cache / hash check. If any matched file has uncommitted local modifications and `--force` is not set, abort cleanly listing the dirty paths.
 3. Delete the local files from the working directory (and prune empty parent directories if desired).
-4. Update `ViewSpec` (remove exact duplicates from `Include`, append a chronological `!<path|glob>` rule so the eviction survives future fetches, and remove dropped entries from `stat_cache`).
+4. Update `ViewSpec` (remove exact duplicates from `Include`, append a chronological `!<path|glob>` rule so the eviction survives future fetches, and remove dropped entries from the stat cache).
 5. **History untouched:** Evicted files remain in the HEAD snapshot and will be carried forward untouched by future `furl commit` calls.
 
 ---
