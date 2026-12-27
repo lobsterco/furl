@@ -27,6 +27,7 @@ func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entr
 		return nil
 	}
 	var existing []string
+	cachedStats, _ := r.DB.LoadStats(r.checkoutID())
 	for _, e := range toWrite {
 		abs, err := safeJoinRepo(r.Dir, e.Path)
 		if err != nil {
@@ -54,7 +55,7 @@ func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entr
 			existing = append(existing, e.Path)
 			continue
 		}
-		disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+		disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 		if ferr != nil || disk.FileHash != e.FileHash || disk.NormalizedKind() != e.NormalizedKind() || disk.Mode != e.Mode {
 			existing = append(existing, e.Path)
 		}
@@ -233,6 +234,10 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		toRemove []removeItem
 		matched  bool
 	)
+	var cachedStats map[string]workspace.StatRow
+	if !force {
+		cachedStats, _ = r.DB.LoadStats(r.checkoutID())
+	}
 	for _, e := range entries {
 		if !pathMatchesArg(target, e.Path) {
 			continue
@@ -249,7 +254,7 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 			continue
 		}
 		if !force {
-			disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+			disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 			if ferr != nil {
 				return 0, ferr
 			}
@@ -314,6 +319,10 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 		pending  []string
 		removed  int
 	)
+	var cachedStats map[string]workspace.StatRow
+	if !force {
+		cachedStats, _ = r.DB.LoadStats(r.checkoutID())
+	}
 	for _, e := range entries {
 		if !pathMatchesArg(target, e.Path) {
 			continue
@@ -325,7 +334,7 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 			}
 			if _, statErr := os.Lstat(abs); statErr == nil {
 				if !force {
-					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, nil, nil)
+					disk, ferr := r.entryForFile(ctx, e.Path, abs, nil, nil, cachedStats, nil)
 					if ferr != nil {
 						return 0, ferr
 					}

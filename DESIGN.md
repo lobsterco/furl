@@ -39,7 +39,7 @@ For step-by-step implementation order and agent rules, see [`ROADMAP.md`](ROADMA
 ## 3. High-Level Data Flow
 
 ```text
-Working Dir(s) ──(stat_cache + FastCDC + zstd)──► .pack + .idx ──(PutIfAbsent)──► S3 / LocalFS
+Working Dir(s) ──(local stat cache + FastCDC + zstd)──► .pack + .idx ──(PutIfAbsent)──► S3 / LocalFS
      ▲                                                                                 │
      │ CoW reflinks + shared LRU cache                          Prolly manifest + Ref CAS
      └────────────────────(coalesced GetRange)─────────────────────────────────────────┘
