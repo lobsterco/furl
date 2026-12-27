@@ -218,6 +218,26 @@ lookups for nested ignored directories: `IgnoredHeavy` measured **149.9 ms /
 236 MB / 882k allocs** before memoizing `parentContainsDir`; with the
 top-down prefix cache it is 8.66 ms / 12.7 MB / 73k allocs.
 
+### Working-tree diff (`perf/diff-direct-entries`)
+
+One modified file in a 5k-file fixture (warm stat cache, Apple M4 Max 16 CPU).
+Before: working-tree diff built and persisted a throwaway manifest (2 leaves +
+root) to a temp `LocalFS`, paying canonical fsyncs and temp-dir cleanup.
+After: `manifest.DiffEntries` compares scan entries directly against the
+left-side entries.
+
+| measurement | before | after |
+| --- | ---: | ---: |
+| in-process `diff --stat` | 25.2 ms | **4.8 ms** |
+| in-process `diff` | 25.9 ms | **6.0 ms** |
+| CLI `diff --stat` (5k small-files) | 40.5 ms | **19.8 ms** |
+| CLI `diff` (5k small-files) | 41.4 ms | **21.4 ms** |
+| CLI `diff --stat` (5k deep-files, ~7k dirs) | 175.9 ms | **107.9 ms** |
+
+The deep-files remainder is dominated by ~7k `readScanDirBulk` directory
+opens (Git's `diff` baseline skips untracked scanning, so it is not directly
+equivalent there). Full-diff and `--stat` outputs are byte-identical.
+
 ### CLI/Git comparison (`scripts/bench-workloads -ops -ops-cold`)
 
 Default scenario sizes (5,000 files except `unicode-files` 2,000,
