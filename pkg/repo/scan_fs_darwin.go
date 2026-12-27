@@ -5,6 +5,7 @@ package repo
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -111,6 +112,9 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 		count := int(n)
 		if count == 0 {
 			break
+		}
+		if cap(out)-len(out) < count {
+			out = slices.Grow(out, count)
 		}
 		off := 0
 		for i := 0; i < count; i++ {
