@@ -403,7 +403,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 	// Reuse the last successful push timestamp for this exact remote identity:
 	// direct metadata uploads only send objects created since then, and config
 	// is only uploaded on the first push rather than idempotently re-PUT every
-	// time. A wiped state.db or changed remote URI simply falls back to full
+	// time. A wiped .furl/state/ or changed remote URI simply falls back to full
 	// idempotent uploads.
 	rc, _, _ := r.Cfg.LookupRemote(dstName)
 	lastPush := r.lastPushTime(dstName, rc)

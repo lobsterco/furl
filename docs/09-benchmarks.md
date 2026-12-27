@@ -7,7 +7,7 @@ remote workloads. It has three layers, each targeting a different question:
    allocations for status, diff, and commit across pathological tree shapes,
    view scopes, and stat-cache states. Use this for before/after comparisons of
    `pkg/repo`, `pkg/manifest`, and `internal/workspace` changes (including the
-   planned SQLite removal in `docs/08` item #21).
+   file-backed state-cache replacement in `docs/08` item #21).
 2. **`scripts/bench-workloads`** — end-to-end subprocess workloads comparing
    furl against Git (and raw object downloads) for clone/checkout plus
    post-clone operations (`-ops`): warm/cold status, one-file commit,
@@ -70,6 +70,10 @@ ignored trees, and chunk-heavy files).
 ## CLI / Git workload harness
 
 ```sh
+# state-cache micro-benchmarks (stat stream, pack lookups, KnownChunks)
+CGO_ENABLED=0 mise exec -- go test -run '^$' \
+  -bench '^Benchmark(StatStream|PackLookupBatch|KnownChunks)$' -benchmem ./internal/workspace
+
 # fast smoke pass of every scenario with ops
 CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -quick -ops -ops-cold
 
@@ -96,29 +100,50 @@ dirty-heavy `status` + batch `commit` (`-ops-dirty-files`), delete-heavy
 with `git-sparse-default`; see `scripts/bench-workloads/README.md` for the
 full scenario table.
 
-## Baseline (state.db local cache)
+## State cache baseline vs binary caches
 
-Recorded on Apple M4 Max (16 CPUs), Go 1.27.3, `CGO_ENABLED=0`, before the
-SQLite removal in `docs/08` item #21.
+Recorded on Apple M4 Max (16 CPUs), Go 1.27.3, `CGO_ENABLED=0`. The "before"
+column is the SQLite `state.db` implementation (`docs/08` item #21); "after" is
+the file-backed `.furl/state/` cache implementation on `perf/binary-caches`.
 
 `BenchmarkScanMatrix`, 10k files / 200-file `src` view, 3x iterations,
 `balanced` shape:
 
-| operation | ns/op | B/op | allocs/op |
+| operation | before (`state.db`) | after (`.furl/state/`) | allocs before → after |
 | --- | ---: | ---: | ---: |
-| Status/Full | 12.1 ms | 17.0 MB | 112k |
-| Status/PathScoped/Narrow | 5.64 ms | 4.2 MB | 57k |
-| Status/PathScoped/Wide | 11.6 ms | 17.1 MB | 112k |
-| Status/SparseView | 1.43 ms | 2.0 MB | 8.0k |
-| Diff/WorkingTreeOneChange | 65.0 ms | 78.9 MB | 175k |
-| Status/Cold | 140.5 ms | 38.6 MB | 343k |
-| Commit/OneFile | 95.5 ms | 114.4 MB | 345k |
-| Commit/Batch64 | 122.5 ms | 144.8 MB | 356k |
-| Commit/Delete32 | 93.0 ms | 103.5 MB | 347k |
-| Commit/FileDirTransition | 87.4 ms | 96.5 MB | 338k |
-| Status/DirtyHeavy | 13.2 ms | 18.2 MB | 113k |
+| Status/Full | 12.1 ms | 11.2 ms | 112k → 62k |
+| Status/PathScoped/Narrow | 5.64 ms | 2.05 ms | 57k → 7.0k |
+| Status/PathScoped/Wide | 11.6 ms | 10.8 ms | 112k → 62k |
+| Status/SparseView | 1.43 ms | 1.42 ms | 8.0k → 7.0k |
+| Diff/WorkingTreeOneChange | 65.0 ms | 67.4 ms | 175k → 125k |
+| Status/Cold | 140.5 ms | 145.4 ms | 343k → 183k |
+| Commit/OneFile | 95.5 ms | 85.2 ms | 345k → 156k |
+| Commit/Batch64 | 122.5 ms | 112.8 ms | 356k → 166k |
+| Commit/Delete32 | 93.0 ms | 88.4 ms | 347k → 157k |
+| Commit/FileDirTransition | 87.4 ms | 78.1 ms | 338k → 149k |
+| Status/DirtyHeavy | 13.2 ms | 12.9 ms | 113k → 63k |
 
-Shape effect on warm `Status/Full` and `Status/PathScoped/Narrow`:
+`BenchmarkScan` (20k files / 200-file view, 5x, same host, compared against an
+`origin/main` worktree):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Status | 22.5 ms / 224k allocs | 22.1 ms / 124k allocs |
+| SparseView/Status | 0.59 ms | 0.54 ms |
+| PathScoped/Status | 9.5 ms / 103k | 1.65 ms / 2.7k |
+| Full/Commit | 128 ms / 673k | 102.7 ms / 293k |
+| SparseView/Commit | 101 ms / 411k | 75 ms / 229k |
+
+50k files / 500-file view (`BenchmarkScan`, 3x, same worktree comparison):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Status | 57.0 ms / 858 MB / 561k allocs | 54.0 ms / 809 MB / 310k allocs |
+| PathScoped/Status | 25.6 ms / 264k allocs | 4.98 ms / 13.8k allocs |
+| Full/Commit | 297 ms / 1.68M allocs | 211 ms / 734k allocs |
+| SparseView/Commit | 243 ms / 1.03M allocs | 164 ms / 571k allocs |
+
+Shape effect on warm `Status/Full` and `Status/PathScoped/Narrow` (after):
 
 | shape | Full | PathScoped/Narrow |
 | --- | ---: | ---: |
@@ -130,13 +155,22 @@ Shape effect on warm `Status/Full` and `Status/PathScoped/Narrow`:
 
 Extras (`FURL_BENCH_EXTRAS_FILES=5000`, `FURL_BENCH_CHUNK_MB=8`, 3x):
 
-| benchmark | ns/op | B/op | allocs/op |
-| --- | ---: | ---: | ---: |
-| IgnoredHeavy (5k tracked + 5k ignored) | 8.66 ms | 12.7 MB | 73k |
-| ChunkHeavy/Status (200 files + 8 MB) | 0.39 ms | 354 KB | 2.5k |
-| ChunkHeavy/StatusCold | 10.5 ms | 1.1 MB | 7.3k |
-| ChunkHeavy/CommitOneFile | 30.0 ms | 6.8 MB | 8.4k |
-| FullWorktree/Status | 6.27 ms | 8.4 MB | 56k |
+| benchmark | before (`state.db`) | after (`.furl/state/`) |
+| --- | --- | --- |
+| IgnoredHeavy (5k tracked + 5k ignored) | 8.66 ms / 73k allocs | 8.39 ms / 48k allocs |
+| ChunkHeavy/Status (200 files + 8 MB) | 0.39 ms / 2.5k | 0.42 ms / 1.5k |
+| ChunkHeavy/StatusCold | 10.5 ms / 7.3k | 12.5 ms / 4.1k |
+| ChunkHeavy/CommitOneFile | 30.0 ms / 8.4k | 33.3 ms / 4.4k |
+| FullWorktree/Status | 6.27 ms / 56k | 6.14 ms / 31k |
+
+State-cache micro-benchmarks (`internal/workspace`, 10k rows, 3x):
+
+| benchmark | result |
+| --- | ---: |
+| `BenchmarkStatStream/10k` | 0.56 ms / 2.1 MB / 24 allocs |
+| `BenchmarkStatStream/10k+1kLog` | 0.72 ms / 2.4 MB / 41 allocs |
+| `BenchmarkPackLookupBatch` (1k lookups) | 0.34 ms / 0.8 MB / 28 allocs |
+| `BenchmarkKnownChunks` (10k keys) | 0.39 ms / 1.0 MB / 56 allocs |
 
 During suite bring-up the ignored-tree case exposed repeated manifest prefix
 lookups for nested ignored directories: `IgnoredHeavy` measured **149.9 ms /
@@ -162,4 +196,4 @@ local `file://` remote, real CLI subprocesses (startup included), one run:
 `-ops` also records dirty-heavy status/commit, delete-heavy commit, file↔dir
 transition commits, push, `diff --stat`, and `log` rows for both tools; pass
 `-json` to capture the full report. Re-run this matrix after each local-cache
-or scan change and compare against these state.db baselines.
+or scan change and compare against these baselines.

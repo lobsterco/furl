@@ -279,9 +279,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 		case op == 9:
 			// Chaos test: wipe state.db and chunk cache completely, reopen, verify zero data loss!
 			_ = r.Close()
-			_ = os.Remove(workspace.StatePath(primaryDir))
-			_ = os.Remove(workspace.StatePath(primaryDir) + "-wal")
-			_ = os.Remove(workspace.StatePath(primaryDir) + "-shm")
+			_ = os.RemoveAll(workspace.StatePath(primaryDir))
 			_ = os.RemoveAll(workspace.CacheDir(primaryDir))
 
 			reopened, err := Open(ob.dir)

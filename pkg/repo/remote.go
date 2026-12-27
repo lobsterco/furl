@@ -254,7 +254,7 @@ func (r *Repo) SetRemoteURL(ctx context.Context, name string, rc workspace.Remot
 }
 
 // RenameRemote renames an existing remote in .furl/repo.json and updates
-// local state.db pack source and watch cursor references.
+// local state cache pack source and watch cursor references.
 func (r *Repo) RenameRemote(oldName, newName string) error {
 	if err := workspace.ValidateRemoteName(newName); err != nil {
 		return err
@@ -425,7 +425,7 @@ func (r *Repo) storeForSource(ctx context.Context, source string) store.Store {
 	return r.Content
 }
 
-// syncIndexesFromRemote ingests pack indexes from a named remote into state.db
+// syncIndexesFromRemote ingests pack indexes from a named remote into .furl/state/
 // tagged with its canonical remote name (e.g. "origin", "r2", "backup").
 func (r *Repo) syncIndexesFromRemote(ctx context.Context, st store.Store, remoteName string) error {
 	if st == nil {

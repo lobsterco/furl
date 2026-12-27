@@ -153,10 +153,11 @@ func TestClonePipelinedMaterializationFetchesSharedChunksOnce(t *testing.T) {
 	if rangeStore.repeat {
 		t.Fatal("materialization requested the same pack range more than once")
 	}
-	var uniqueChunks int64
-	if err := cloned.DB.SQL().QueryRow(`SELECT COUNT(*) FROM pack_index`).Scan(&uniqueChunks); err != nil {
+	known, err := cloned.DB.KnownChunks()
+	if err != nil {
 		t.Fatal(err)
 	}
+	uniqueChunks := int64(len(known))
 	if uniqueChunks == 0 {
 		t.Fatal("expected pack_index rows after clone")
 	}

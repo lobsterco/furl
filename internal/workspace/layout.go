@@ -1,5 +1,5 @@
 // Package workspace owns the local on-disk layout: the shared .furl cache,
-// the SQLite state database, chunk caching, and copy-on-write checkouts.
+// the local file-backed state cache, chunk caching, and copy-on-write checkouts.
 package workspace
 
 import (
@@ -269,8 +269,8 @@ func RepoConfigPath(repoRoot string) string { return filepath.Join(Dir(repoRoot)
 // CheckoutPath is <dir>/.furl/checkout.json.
 func CheckoutPath(dir string) string { return filepath.Join(dir, ".furl", "checkout.json") }
 
-// StatePath is the shared SQLite database.
-func StatePath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "state.db") }
+// StatePath is the shared local state cache directory.
+func StatePath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "state") }
 
 // StackPath is .furl/stack.json: strictly local branch parent metadata, never
 // tracked in snapshots or uploaded to a remote store.

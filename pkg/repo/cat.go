@@ -348,7 +348,7 @@ func (r *Repo) fetchChunkForLeaf(ctx context.Context, hash, locHash string, side
 
 // scanIndexesForChunk scans every index object visible through r.Content
 // (local + remote, compacted c-* first) for a live pack holding hash. It
-// recovers chunks whose state.db location points at a pruned pack when no
+// recovers chunks whose .furl/state/ location points at a pruned pack when no
 // uningested index will arrive to re-point the row, repairing the cached
 // location via UpsertChunkLocation for subsequent reads.
 func (r *Repo) scanIndexesForChunk(ctx context.Context, hash string, deadPacks map[string]struct{}) ([]byte, bool, error) {
