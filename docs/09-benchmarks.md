@@ -242,6 +242,21 @@ The deep-files remainder is dominated by ~7k `readScanDirBulk` directory
 opens (Git's `diff` baseline skips untracked scanning, so it is not directly
 equivalent there). Full-diff and `--stat` outputs are byte-identical.
 
+### Commit small wins (`perf/commit-small-wins`)
+
+One-file commit on a 5k-file fixture, in-process, Apple M4 Max/16 CPU:
+
+| measurement | before | after |
+| --- | ---: | ---: |
+| one-file commit | 54.9 ms | **45.1 ms** |
+| allocations per commit | 29.4 MB | **24.5 MB** |
+
+Work: accelerator chunk lookup scoped to leaves being written; dir index and
+leaf accelerator built concurrently; zstd encoders pooled across pack/index
+writers; binary-encoder buffers pre-sized; pack/index/verify overlapped with
+manifest load+build; manifest persistence overlapped with derived accelerator
+construction. Canonical fsyncs are unchanged.
+
 ### CLI/Git comparison (`scripts/bench-workloads -ops -ops-cold`)
 
 Default scenario sizes (5,000 files except `unicode-files` 2,000,

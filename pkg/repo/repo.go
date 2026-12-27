@@ -517,7 +517,7 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, built, nil, r.Cipher, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, nil, r.Cipher, staticAccelLookup(r.lookupChunk)); err != nil {
 		return "", err
 	}
 	cfg := r.Config()
@@ -1061,6 +1061,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
+	defer w.Close()
 
 	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized, false)
 	if err != nil {
@@ -1118,23 +1119,41 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		}
 	}
 
-	if err := w.Flush(ctx); err != nil {
-		return "", err
+	// Pack/index writes and manifest loading/build are independent; overlap
+	// them, then wait for both before writing canonical manifest state.
+	var (
+		prevBuilt *manifest.Built
+		built     *manifest.Built
+		packErr   error
+		buildErr  error
+	)
+	var prepWG sync.WaitGroup
+	prepWG.Add(2)
+	go func() {
+		defer prepWG.Done()
+		if err := w.Flush(ctx); err != nil {
+			packErr = err
+			return
+		}
+		if err := r.indexLocalPacks(ctx, w.Packs()); err != nil {
+			packErr = err
+			return
+		}
+		packErr = r.verifyStaged(ctx, w, res.knownChunks, res.entries)
+	}()
+	go func() {
+		defer prepWG.Done()
+		if headSnap != nil && headSnap.Manifest != "" {
+			prevBuilt, _ = manifest.LoadBuiltSealed(ctx, r.Content, headSnap.Manifest, r.Cipher)
+		}
+		built, buildErr = manifest.BuildIncrementalWithCipher(res.entries, prevBuilt, r.Cipher)
+	}()
+	prepWG.Wait()
+	if packErr != nil {
+		return "", packErr
 	}
-	if err := r.indexLocalPacks(ctx, w.Packs()); err != nil {
-		return "", err
-	}
-	if err := r.verifyStaged(ctx, w, res.knownChunks, res.entries); err != nil {
-		return "", err
-	}
-
-	var prevBuilt *manifest.Built
-	if headSnap != nil && headSnap.Manifest != "" {
-		prevBuilt, _ = manifest.LoadBuiltSealed(ctx, r.Content, headSnap.Manifest, r.Cipher)
-	}
-	built, err := manifest.BuildIncrementalWithCipher(res.entries, prevBuilt, r.Cipher)
-	if err != nil {
-		return "", err
+	if buildErr != nil {
+		return "", buildErr
 	}
 	writtenManifests := make(map[string]struct{})
 	if prevBuilt != nil {
@@ -1147,12 +1166,29 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 			writtenManifests[prevBuilt.RootHash] = struct{}{}
 		}
 	}
-	manifestHash, err := manifest.PersistAllSealedKnown(ctx, r.Content, built, r.Cipher, writtenManifests)
-	if err != nil {
-		return "", err
+	// Manifest persistence is canonical; derived accelerators are unsynced and
+	// independent, so overlap their CPU/encoding with the manifest write.
+	var (
+		manifestHash string
+		persistErr   error
+		accelErr     error
+	)
+	var persistWG sync.WaitGroup
+	persistWG.Add(2)
+	go func() {
+		defer persistWG.Done()
+		manifestHash, persistErr = manifest.PersistAllSealedKnown(ctx, r.Content, built, r.Cipher, writtenManifests)
+	}()
+	go func() {
+		defer persistWG.Done()
+		accelErr = writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.batchedLookupChunk)
+	}()
+	persistWG.Wait()
+	if persistErr != nil {
+		return "", persistErr
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, built, res.entries, r.Cipher, r.batchedLookupChunk(res.entries)); err != nil {
-		return "", err
+	if accelErr != nil {
+		return "", accelErr
 	}
 
 	cfg := r.Config()

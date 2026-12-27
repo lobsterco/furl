@@ -608,7 +608,7 @@ func TestCatFallsBackAfterCoalescedWindowFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeManifestAccelerators(ctx, r.Content, built, entries, nil, r.lookupChunk); err != nil {
+	if err := writeManifestAccelerators(ctx, r.Content, built, entries, nil, staticAccelLookup(r.lookupChunk)); err != nil {
 		t.Fatal(err)
 	}
 	snapHash, err := manifest.WriteSnapshot(ctx, r.Content, manifest.Snapshot{

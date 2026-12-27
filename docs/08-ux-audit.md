@@ -357,6 +357,22 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     dropped ~8.6MB -> ~7.4MB/iter. Next diff targets: deep-tree directory walk
     and CLI startup/init.
 
+27. **Commit micro-optimizations** — **DONE** on `perf/commit-small-wins`.
+    One-file commit profiling (5k fixture, in-process) was 55ms with ~29MB
+    allocated per commit. Changes without changing durability:
+    (a) `writeManifestAccelerators` now resolves chunk locations only for
+    leaves whose accelerator is actually being written (instead of all entries)
+    and builds dir index + leaf accelerator concurrently; (b) `PackWriter` and
+    index encoding reuse pooled zstd encoders (`Close()` returns the encoder);
+    (c) manifest/dir-index/leaf-accelerator binary encoders pre-size buffers
+    for real entry sizes instead of growing repeatedly; (d) commit overlaps
+    pack flush/index/verify with previous-manifest load + incremental build,
+    and overlaps canonical manifest persistence with derived accelerator
+    builds. In-process one-file commit 54.9 -> **45.1ms** (~18%) and
+    allocations ~29.4MB -> ~24.5MB/commit; the seven canonical fsyncs (pack, index, manifest leaf/root, snapshot, ref, checkout) remain unchanged.
+    Next: deep-directory walk (#2) and checkout/fsync concurrency only if we
+    accept a durability/locking design change.
+
 ---
 
 ## Historical deep dive: old `furl merge` behavior (fixed)

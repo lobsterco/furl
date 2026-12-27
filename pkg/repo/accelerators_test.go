@@ -81,17 +81,17 @@ func TestWriteManifestAcceleratorsSkipsExistingLeafSidecars(t *testing.T) {
 		calls++
 		return chunk.Location{PackHash: "pack", Offset: 1, StoredLen: 2, RawLen: 3}, h == "c1"
 	}
-	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, lookup); err != nil {
+	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, staticAccelLookup(lookup)); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
 		t.Fatalf("first write calls = %d, want 1", calls)
 	}
 	// Second write must see both existing sidecars and skip the leaf without
-	// invoking lookup again.
-	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, func(string) (chunk.Location, bool) {
+	// invoking the lookup factory again.
+	if err := writeManifestAccelerators(ctx, st, built, []manifest.Entry{entry}, nil, func([]manifest.Entry) func(string) (chunk.Location, bool) {
 		t.Fatal("lookup called for leaf with existing sidecars")
-		return chunk.Location{}, false
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}

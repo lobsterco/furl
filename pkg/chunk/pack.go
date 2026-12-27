@@ -77,16 +77,51 @@ func NewPackWriter(st store.Store) (*PackWriter, error) {
 	return NewPackWriterWithCipher(st, nil)
 }
 
+// zstdEncoderPool reuses single-threaded chunk/encoder state across short-lived
+// pack writers and index writes; zstd encoder setup otherwise allocates
+// ~2.5 MiB per call.
+var zstdEncoderPool = sync.Pool{
+	New: func() any {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+		if err != nil {
+			return nil
+		}
+		return enc
+	},
+}
+
+func acquireZstdEncoder() (*zstd.Encoder, error) {
+	if enc, _ := zstdEncoderPool.Get().(*zstd.Encoder); enc != nil {
+		return enc, nil
+	}
+	return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+}
+
+func releaseZstdEncoder(enc *zstd.Encoder) {
+	if enc != nil {
+		zstdEncoderPool.Put(enc)
+	}
+}
+
 // NewPackWriterWithCipher creates a pack writer that optionally seals chunks
 // and pack footers using cipher (nil = plaintext).
 func NewPackWriterWithCipher(st store.Store, cipher *furlcrypto.Cipher) (*PackWriter, error) {
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
+	enc, err := acquireZstdEncoder()
 	if err != nil {
 		return nil, err
 	}
 	w := &PackWriter{st: st, cipher: cipher, enc: enc, threshold: TargetPackBytes, seenAll: make(map[string]struct{})}
 	w.reset()
 	return w, nil
+}
+
+// Close releases the writer's pooled compressor. The writer must not be used
+// after Close.
+func (w *PackWriter) Close() {
+	if w != nil && w.enc != nil {
+		releaseZstdEncoder(w.enc)
+		w.enc = nil
+	}
 }
 
 // Has reports whether the writer has staged this chunk, either in the pack it

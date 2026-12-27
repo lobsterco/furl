@@ -231,6 +231,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	if err != nil {
 		return nil, err
 	}
+	defer pw.Close()
 
 	// Avoid per-object fsync stalls across tens of thousands of immutable
 	// manifests and snapshots; packs, pack indexes, and refs remain fsynced.
