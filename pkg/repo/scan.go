@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+
+	"golang.org/x/sync/errgroup"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -313,7 +316,13 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 
 	out := &scanWorkerOut{}
 	if needEntries && len(filterPaths) == 0 && head != nil && head.TotalFiles > 0 {
-		out.entries = make([]manifest.Entry, 0, head.TotalFiles+len(overrides))
+		// TotalFiles is advisory metadata from a possibly corrupt/hostile root
+		// manifest; cap the preallocation hint so a bogus count cannot OOM.
+		capHint := head.TotalFiles
+		if capHint > 1<<16 {
+			capHint = 1 << 16
+		}
+		out.entries = make([]manifest.Entry, 0, capHint+len(overrides))
 	}
 	handleParentOnly := func(e manifest.Entry) {
 		if !matchesFilter(e.Path) {
@@ -429,6 +438,94 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	}()
 	fs := &fsCursor{ch: fsCh, walker: walker, pool: &scanFSBatchPool}
 
+	type scanPending struct {
+		rel       string
+		dirAbs    string
+		name      string
+		meta      scanFileMeta
+		cached    workspace.StatRow
+		hasCached bool
+		parent    manifest.Entry
+		inParent  bool
+	}
+	const scanReadBatch = 128
+	// Opening/hashing files saturates directory metadata locks quickly; 4
+	// workers is the measured sweet spot on APFS (16 workers regressed badly),
+	// while 2-4 workers still overlap opens/reads on slower filesystems.
+	readWorkers := runtime.GOMAXPROCS(0)
+	if readWorkers > 4 {
+		readWorkers = 4
+	}
+	if readWorkers < 1 {
+		readWorkers = 1
+	}
+	var pending []scanPending
+	pending = make([]scanPending, 0, scanReadBatch)
+	flushPending := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		type scanResult struct {
+			entry manifest.Entry
+			row   *workspace.StatRow
+		}
+		results := make([]scanResult, len(pending))
+		runOne := func(i int) error {
+			j := pending[i]
+			var cachedPtr *workspace.StatRow
+			if j.hasCached {
+				c := j.cached
+				cachedPtr = &c
+			}
+			entry, row, err := r.scanFileEntry(scanCtx, j.rel, j.dirAbs, j.name, j.meta, nil, cachedPtr, nil)
+			if err != nil {
+				return err
+			}
+			results[i] = scanResult{entry: entry, row: row}
+			return nil
+		}
+		if len(pending) == 1 || readWorkers == 1 {
+			for i := range pending {
+				if err := runOne(i); err != nil {
+					return err
+				}
+			}
+		} else {
+			g, gctx := errgroup.WithContext(scanCtx)
+			g.SetLimit(readWorkers)
+			for i := range pending {
+				i := i
+				g.Go(func() error {
+					j := pending[i]
+					var cachedPtr *workspace.StatRow
+					if j.hasCached {
+						c := j.cached
+						cachedPtr = &c
+					}
+					entry, row, err := r.scanFileEntry(gctx, j.rel, j.dirAbs, j.name, j.meta, nil, cachedPtr, nil)
+					if err != nil {
+						return err
+					}
+					results[i] = scanResult{entry: entry, row: row}
+					return nil
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return err
+			}
+		}
+		for i := range pending {
+			j := pending[i]
+			res := results[i]
+			if res.row != nil {
+				stats.Add(*res.row)
+			}
+			recordScannedEntryWithParent(j.rel, res.entry, j.parent, j.inParent, matcher, needEntries, overwriteUnmaterialized, out)
+		}
+		pending = pending[:0]
+		return nil
+	}
+
 	for {
 		fe, ok, ferr := fs.next()
 		if ferr != nil {
@@ -453,14 +550,45 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		if hasCached {
 			cachedPtr = &cached
 		}
-		entry, err := r.scanFileEntry(ctx, rel, fe.dirAbs, fe.name, &fe.de, w, cachedPtr, knownChunks, stats)
+		meta, err := fe.de.fileMeta(fe.dirAbs, fe.name)
 		if err != nil {
 			return nil, err
+		}
+		if w == nil && !meta.isSymlink && !scanStatMatches(cachedPtr, meta) {
+			if _, has := overrides[rel]; has {
+				delete(overrides, rel)
+			}
+			pending = append(pending, scanPending{
+				rel:       rel,
+				dirAbs:    fe.dirAbs,
+				name:      fe.name,
+				meta:      meta,
+				cached:    cached,
+				hasCached: hasCached,
+				parent:    parentEntry,
+				inParent:  inParent,
+			})
+			if len(pending) == scanReadBatch {
+				if err := flushPending(); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		entry, statRow, err := r.scanFileEntry(ctx, rel, fe.dirAbs, fe.name, meta, w, cachedPtr, knownChunks)
+		if err != nil {
+			return nil, err
+		}
+		if statRow != nil {
+			stats.Add(*statRow)
 		}
 		if _, has := overrides[rel]; has {
 			delete(overrides, rel)
 		}
 		recordScannedEntryWithParent(rel, entry, parentEntry, inParent, matcher, needEntries, overwriteUnmaterialized, out)
+	}
+	if err := flushPending(); err != nil {
+		return nil, err
 	}
 
 	// Drain parent-only entries after the filesystem stream ends.
@@ -789,24 +917,24 @@ func recordScannedEntryWithParent(
 // verifies cached chunks are already known in the writer or local indexes and
 // otherwise re-reads the file to stage missing chunks. When w == nil it hashes
 // uncached files and buffers a stat row.
+func scanStatMatches(cached *workspace.StatRow, meta scanFileMeta) bool {
+	return cached != nil && cached.MtimeNS == meta.mtimeNS && cached.Size == meta.size &&
+		cached.Inode == meta.inode && cached.Mode == meta.mode
+}
+
 func (r *Repo) scanFileEntry(
 	ctx context.Context,
 	rel, dirAbs, name string,
-	de *scanDirEntry,
+	meta scanFileMeta,
 	w *chunk.PackWriter,
 	cached *workspace.StatRow,
 	knownChunks map[string]struct{},
-	statsOut *workspace.StatBuffer,
-) (manifest.Entry, error) {
-	meta, err := de.fileMeta(dirAbs, name)
-	if err != nil {
-		return manifest.Entry{}, err
-	}
+) (manifest.Entry, *workspace.StatRow, error) {
 	mode := meta.mode
 	if meta.isSymlink {
 		target, err := os.Readlink(filepath.Join(dirAbs, name))
 		if err != nil {
-			return manifest.Entry{}, err
+			return manifest.Entry{}, nil, err
 		}
 		sum := chunk.HashBytes([]byte(target))
 		return manifest.Entry{
@@ -816,7 +944,7 @@ func (r *Repo) scanFileEntry(
 			Size:       0,
 			FileHash:   chunk.Hex(sum),
 			LinkTarget: target,
-		}, nil
+		}, nil, nil
 	}
 
 	mtime := meta.mtimeNS
@@ -825,14 +953,14 @@ func (r *Repo) scanFileEntry(
 
 	if cached != nil && cached.MtimeNS == mtime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
 		if w == nil {
-			// Status only compares FileHash/Kind/Mode; skip JSON unmarshal of ChunksJSON.
+			// Status only compares FileHash/Kind/Mode; skip chunk parsing.
 			return manifest.Entry{
 				Path:     rel,
 				Kind:     "file",
 				Mode:     mode,
 				Size:     size,
 				FileHash: cached.FileHash,
-			}, nil
+			}, nil, nil
 		}
 		cachedChunks := cached.Chunks
 		allKnown := true
@@ -846,18 +974,18 @@ func (r *Repo) scanFileEntry(
 			}
 		}
 		if allKnown {
-			return entryFromCache(cached, rel, mode, size, cachedChunks), nil
+			return entryFromCache(cached, rel, mode, size, cachedChunks), nil, nil
 		}
 		// The stat cache knows chunk hashes, but a previous `furl status`
 		// computed them without staging bytes. Re-read to stage chunks.
 	}
 
 	if err := ctx.Err(); err != nil {
-		return manifest.Entry{}, err
+		return manifest.Entry{}, nil, err
 	}
 	f, err := os.Open(filepath.Join(dirAbs, name))
 	if err != nil {
-		return manifest.Entry{}, err
+		return manifest.Entry{}, nil, err
 	}
 	defer f.Close()
 
@@ -883,14 +1011,14 @@ func (r *Repo) scanFileEntry(
 	}
 	fileHash, total, err := chunk.ChunkReader(f, r.chunkOptions(), sink)
 	if err != nil {
-		return manifest.Entry{}, err
+		return manifest.Entry{}, nil, err
 	}
 	fileHashHex := chunk.Hex(fileHash)
 	statSize := total
 	if w != nil {
 		statSize = size
 	}
-	statsOut.Add(workspace.StatRow{
+	row := workspace.StatRow{
 		CheckoutID: r.checkoutID(),
 		Path:       rel,
 		MtimeNS:    mtime,
@@ -899,9 +1027,9 @@ func (r *Repo) scanFileEntry(
 		Mode:       mode,
 		FileHash:   fileHashHex,
 		Chunks:     hashes,
-	})
+	}
 	if w != nil && total != size {
-		return manifest.Entry{}, fmt.Errorf("repo: %s changed while scanning", rel)
+		return manifest.Entry{}, nil, fmt.Errorf("repo: %s changed while scanning", rel)
 	}
 	return manifest.Entry{
 		Path:     rel,
@@ -910,7 +1038,7 @@ func (r *Repo) scanFileEntry(
 		Size:     statSize,
 		FileHash: fileHashHex,
 		Chunks:   hashes,
-	}, nil
+	}, &row, nil
 }
 
 // entryForFile builds a manifest entry, reusing the stat cache when the file

@@ -58,6 +58,9 @@ func (d *DirIndex) SetReadmeLeafFromPages(pages []PageRef) {
 // BuildDirIndex summarizes entries into a DirIndex keyed by manifestHash.
 // Path segmentation uses substrings/views so the common case allocates no
 // per-segment strings; only the final directory/child containers are built.
+// Returned DirIndex keys/names may alias entries' Path strings, and duplicate
+// input paths are preserved as separate file children; manifests passed by the
+// commit path are unique and already sorted.
 func BuildDirIndex(manifestHash string, entries []Entry) *DirIndex {
 	type dirChildAgg struct {
 		name  string // segment name with trailing slash
