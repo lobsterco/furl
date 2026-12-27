@@ -311,7 +311,9 @@ func encodeManifest(m Manifest) ([]byte, error) {
 	if len(m.Entries) > math.MaxUint32 || len(m.Pages) > math.MaxUint32 || m.TotalFiles < 0 {
 		return nil, fmt.Errorf("manifest: manifest too large")
 	}
-	w := binaryWriter{buf: make([]byte, 0, manifestHeaderSize+len(m.Pages)*64+len(m.Entries)*128)}
+	// Typical file entry encodes to ~190 bytes (64-byte hash + path + one
+	// 64-byte chunk hash); reserve enough to avoid repeated buffer growth.
+	w := binaryWriter{buf: make([]byte, 0, manifestHeaderSize+len(m.Pages)*96+len(m.Entries)*224)}
 	w.rawString(manifestFormatMagic)
 	w.u32(codecVersion)
 	w.u8(kind)
@@ -470,7 +472,11 @@ func encodeDirIndex(idx *DirIndex) ([]byte, error) {
 	if idx.ReadmeEntry != nil {
 		flags |= 1
 	}
-	w := binaryWriter{buf: make([]byte, 0, dirIndexHeaderSize+len(idx.Dirs)*256)}
+	totalChildren := 0
+	for _, children := range idx.Dirs {
+		totalChildren += len(children)
+	}
+	w := binaryWriter{buf: make([]byte, 0, dirIndexHeaderSize+len(idx.Views)*32+len(idx.Dirs)*64+totalChildren*112)}
 	w.rawString(dirIndexFormatMagic)
 	w.u32(codecVersion)
 	w.u32(flags)
@@ -649,7 +655,7 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 		chunkKeys = append(chunkKeys, k)
 	}
 	sort.Strings(chunkKeys)
-	w := binaryWriter{buf: make([]byte, 0, 64+len(packs)*64+len(chunkKeys)*96+len(acc.Entries)*128)}
+	w := binaryWriter{buf: make([]byte, 0, 64+len(packs)*96+len(chunkKeys)*112+len(acc.Entries)*224)}
 	w.rawString(acceleratorFormatMagic)
 	w.u32(codecVersion)
 	w.u32(0)

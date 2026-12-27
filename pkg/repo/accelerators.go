@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"sync"
 
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
@@ -53,9 +54,20 @@ func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.
 	}
 }
 
+// accelLookup resolves chunk locations for the entries that actually need a
+// new leaf accelerator, so callers avoid resolving the whole tree on a
+// one-leaf change.
+type accelLookup func(entries []manifest.Entry) func(string) (chunk.Location, bool)
+
+func staticAccelLookup(lookup func(string) (chunk.Location, bool)) accelLookup {
+	return func([]manifest.Entry) func(string) (chunk.Location, bool) { return lookup }
+}
+
 // writeManifestAccelerators persists the immutable dirs/ and leaf accelerator
-// sidecars for built using lookup to resolve chunk locations.
-func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
+// sidecars for built. lookupFor is invoked only for entries in leaves whose
+// accelerator is not already present. The dir index and leaf accelerators are
+// independent and built concurrently (writes still serialize in the store).
+func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookupFor accelLookup) error {
 	if built == nil {
 		return nil
 	}
@@ -65,31 +77,72 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	if entries == nil && len(built.Root.Entries) > 0 {
 		entries = built.Root.Entries
 	}
-	idx := manifest.BuildDirIndex(built.RootHash, entries)
-	idx.SetReadmeLeafFromPages(built.Root.Pages)
-	if err := manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher); err != nil {
-		return err
+	type pendingLeaf struct {
+		hash    string
+		entries []manifest.Entry
 	}
 	keyExists, _ := writeSt.(interface{ Has(string) bool })
-	writeLeaf := func(hash string, entries []manifest.Entry) error {
-		if keyExists != nil && keyExists.Has(manifest.LeafAcceleratorKey(hash)) {
-			return nil
-		}
-		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
-		if acc == nil {
-			return nil
-		}
-		return manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher)
-	}
+	var pending []pendingLeaf
 	if len(built.Leaves) == 0 {
-		return writeLeaf(built.RootHash, built.Root.Entries)
-	}
-	for _, leaf := range built.Leaves {
-		if err := writeLeaf(leaf.Hash, leaf.Manifest.Entries); err != nil {
-			return err
+		if keyExists == nil || !keyExists.Has(manifest.LeafAcceleratorKey(built.RootHash)) {
+			pending = append(pending, pendingLeaf{hash: built.RootHash, entries: built.Root.Entries})
+		}
+	} else {
+		for _, leaf := range built.Leaves {
+			if keyExists != nil && keyExists.Has(manifest.LeafAcceleratorKey(leaf.Hash)) {
+				continue
+			}
+			pending = append(pending, pendingLeaf{hash: leaf.Hash, entries: leaf.Manifest.Entries})
 		}
 	}
-	return nil
+	var lookupEntries []manifest.Entry
+	if len(pending) == 1 {
+		lookupEntries = pending[0].entries
+	} else if len(pending) > 1 {
+		total := 0
+		for _, p := range pending {
+			total += len(p.entries)
+		}
+		lookupEntries = make([]manifest.Entry, 0, total)
+		for _, p := range pending {
+			lookupEntries = append(lookupEntries, p.entries...)
+		}
+	}
+
+	var (
+		wg      sync.WaitGroup
+		dirErr  error
+		leafErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		idx := manifest.BuildDirIndex(built.RootHash, entries)
+		idx.SetReadmeLeafFromPages(built.Root.Pages)
+		dirErr = manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher)
+	}()
+	if len(pending) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lookup := lookupFor(lookupEntries)
+			for _, p := range pending {
+				acc := manifest.BuildLeafAccelerator(p.hash, p.entries, lookup)
+				if acc == nil {
+					continue
+				}
+				if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
+					leafErr = err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if dirErr != nil {
+		return dirErr
+	}
+	return leafErr
 }
 
 // WriteAcceleratorsForManifest loads an already-persisted manifest from readSt
@@ -103,7 +156,7 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 	}
 	if len(root.Pages) == 0 {
 		built := &manifest.Built{Root: *root, RootHash: manifestHash}
-		return writeManifestAccelerators(ctx, writeSt, built, root.Entries, cipher, lookup)
+		return writeManifestAccelerators(ctx, writeSt, built, root.Entries, cipher, staticAccelLookup(lookup))
 	}
 	built := &manifest.Built{Root: *root, RootHash: manifestHash}
 	var all []manifest.Entry
@@ -115,5 +168,5 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 		built.Leaves = append(built.Leaves, manifest.Leaf{Hash: p.Hash, Manifest: *leaf})
 		all = append(all, leaf.Entries...)
 	}
-	return writeManifestAccelerators(ctx, writeSt, built, all, cipher, lookup)
+	return writeManifestAccelerators(ctx, writeSt, built, all, cipher, staticAccelLookup(lookup))
 }

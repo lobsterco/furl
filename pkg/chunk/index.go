@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/klauspost/compress/zstd"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/zeebo/blake3"
@@ -127,12 +126,12 @@ func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix 
 	if err != nil {
 		return "", err
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	enc, err := acquireZstdEncoder()
 	if err != nil {
 		return "", err
 	}
-	defer enc.Close()
 	wire := enc.EncodeAll(plain, nil)
+	releaseZstdEncoder(enc)
 	if cipher != nil {
 		wire, err = cipher.Seal(furlcrypto.DomainMeta, "index", wire)
 		if err != nil {
