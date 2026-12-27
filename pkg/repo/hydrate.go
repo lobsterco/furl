@@ -272,9 +272,13 @@ func (r *Repo) Evict(ctx context.Context, target string, force bool) (int, error
 		sort.Strings(dirty)
 		return 0, fmt.Errorf("repo: refusing to evict modified files: %v (pass --force to discard)", dirty)
 	}
+	removedPaths := make([]string, 0, len(toRemove))
 	for _, item := range toRemove {
 		removeFileAndEmptyParents(r.Dir, item.abs)
-		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+		removedPaths = append(removedPaths, item.path)
+	}
+	if len(removedPaths) > 0 {
+		_ = r.DB.DeleteStats(r.checkoutID(), removedPaths)
 	}
 	removed := len(toRemove)
 
@@ -359,9 +363,13 @@ func (r *Repo) Remove(ctx context.Context, target string, force bool) (int, erro
 	if removed == 0 {
 		return 0, fmt.Errorf("repo: path %q did not match any tracked file", target)
 	}
+	removedPaths := make([]string, 0, len(toRemove))
 	for _, item := range toRemove {
 		removeFileAndEmptyParents(r.Dir, item.abs)
-		_ = r.DB.DeleteStat(r.checkoutID(), item.path)
+		removedPaths = append(removedPaths, item.path)
+	}
+	if len(removedPaths) > 0 {
+		_ = r.DB.DeleteStats(r.checkoutID(), removedPaths)
 	}
 	for _, p := range pending {
 		r.setPendingOverride(workspace.ManifestOverride{Path: p, Deleted: true})

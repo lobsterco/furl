@@ -473,6 +473,7 @@ func (r *Repo) AbortMerge(ctx context.Context) (*AbortMergeReport, error) {
 	touched := pm.TouchedPaths()
 	sort.Strings(touched)
 	touchedSet := make(map[string]struct{}, len(touched))
+	var restoredStats []string
 	for _, p := range touched {
 		touchedSet[p] = struct{}{}
 		abs, jerr := safeJoinRepo(r.Dir, p)
@@ -485,7 +486,7 @@ func (r *Repo) AbortMerge(ctx context.Context) (*AbortMergeReport, error) {
 			if werr := r.writeEntryFile(ctx, abs, entry); werr != nil {
 				return nil, fmt.Errorf("repo: restore %s: %w", p, werr)
 			}
-			_ = r.DB.DeleteStat(r.checkoutID(), p)
+			restoredStats = append(restoredStats, p)
 			report.Restored = append(report.Restored, p)
 			continue
 		}
@@ -495,6 +496,10 @@ func (r *Repo) AbortMerge(ctx context.Context) (*AbortMergeReport, error) {
 			removeFileAndEmptyParents(r.Dir, abs)
 			report.Removed = append(report.Removed, p)
 		}
+	}
+
+	if len(restoredStats) > 0 {
+		_ = r.DB.DeleteStats(r.checkoutID(), restoredStats)
 	}
 
 	if len(r.Info.PendingOverrides) > 0 {
