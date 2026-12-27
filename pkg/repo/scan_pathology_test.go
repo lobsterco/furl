@@ -302,6 +302,10 @@ func TestScanMatrixIgnoredTreeKeepsTrackedDescendantVisible(t *testing.T) {
 	}
 	for i := 0; i < 20; i++ {
 		writeScanMatrixFile(t, dir, fmt.Sprintf("ignored/mod%02d/untracked.txt", i), []byte("ignored\n"))
+		// Nested ignored directories exercise the cached negative ancestor
+		// short-circuit (ignored/modXX is known untracked, so its descendants
+		// must not trigger more manifest prefix lookups).
+		writeScanMatrixFile(t, dir, fmt.Sprintf("ignored/mod%02d/deep/nested/file-%02d.tmp", i, i), []byte("ignored deep\n"))
 	}
 	if _, err := r.Commit(ctx, "add ignore rule", nil, false); err != nil {
 		t.Fatal(err)
