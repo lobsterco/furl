@@ -27,6 +27,7 @@ func (r *Repo) guardFetchOverwrites(ctx context.Context, toWrite []manifest.Entr
 		return nil
 	}
 	var existing []string
+	// A nil map on load failure preserves entryForFile's per-path GetStat fallback.
 	cachedStats, _ := r.DB.LoadStats(r.checkoutID())
 	for _, e := range toWrite {
 		abs, err := safeJoinRepo(r.Dir, e.Path)
