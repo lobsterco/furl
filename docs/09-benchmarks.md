@@ -148,6 +148,15 @@ After arena + zero-copy manifest decode (`perf/manifest-fast-decode`, 20k files
 Harness profiles on the 20k fixture also dropped diff from ~126 ms to ~90 ms
 and commit from ~123 ms to ~75 ms after the fast manifest decoder.
 
+Cold status (stat cache cleared each iteration) after parallel cache-miss
+hashing (`perf/cold-parallel-scan`, 4-worker batches; warm status unchanged):
+
+| benchmark | before | after |
+| --- | ---: | ---: |
+| 20k harness cold status | ~465 ms/op | ~218 ms/op |
+| Matrix balanced/Status/Cold | 145.4 ms | 89.0 ms |
+| Matrix deep/Status/Cold | 187.9 ms | 171.1 ms |
+
 50k files / 500-file view (`BenchmarkScan`, 3x, same worktree comparison):
 
 | operation | before | after |
