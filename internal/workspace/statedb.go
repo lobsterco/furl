@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -195,6 +196,93 @@ FROM stat_cache WHERE checkout_id = ?`, checkoutID)
 		out[r.Path] = r
 	}
 	return out, rows.Err()
+}
+
+// StatStream iterates cached stat rows for one checkout in path order without
+// loading them into a map. The database has a single connection, so callers
+// must Close the stream before issuing another query or write.
+type StatStream struct {
+	rows   *sql.Rows
+	slim   bool
+	cur    StatRow
+	ok     bool
+	err    error
+	closed bool
+}
+
+// OpenStatStream opens a path-ordered stream over one checkout's stat cache.
+func (d *DB) OpenStatStream(ctx context.Context, checkoutID string) (*StatStream, error) {
+	return d.openStatStream(ctx, checkoutID, false)
+}
+
+// OpenStatStreamSlim opens a path-ordered stat stream without chunks_json or
+// checkout_id for callers (status/diff) that only need stat metadata and the
+// file hash.
+func (d *DB) OpenStatStreamSlim(ctx context.Context, checkoutID string) (*StatStream, error) {
+	return d.openStatStream(ctx, checkoutID, true)
+}
+
+func (d *DB) openStatStream(ctx context.Context, checkoutID string, slim bool) (*StatStream, error) {
+	query := `
+SELECT checkout_id, path, mtime_ns, size, inode, mode, file_hash, chunks_json
+FROM stat_cache WHERE checkout_id = ? ORDER BY path`
+	if slim {
+		query = `
+SELECT path, mtime_ns, size, inode, mode, file_hash
+FROM stat_cache WHERE checkout_id = ? ORDER BY path`
+	}
+	rows, err := d.sql.QueryContext(ctx, query, checkoutID)
+	if err != nil {
+		return nil, err
+	}
+	return &StatStream{rows: rows, slim: slim}, nil
+}
+
+// Next advances the stream to the next row. It returns false at end of stream
+// or on error; Err reports the error.
+func (s *StatStream) Next() bool {
+	if s.closed || s.err != nil {
+		s.ok = false
+		return false
+	}
+	if !s.rows.Next() {
+		s.ok = false
+		if err := s.rows.Err(); err != nil {
+			s.err = err
+		}
+		return false
+	}
+	var r StatRow
+	var err error
+	if s.slim {
+		err = s.rows.Scan(&r.Path, &r.MtimeNS, &r.Size, &r.Inode, &r.Mode, &r.FileHash)
+	} else {
+		err = s.rows.Scan(&r.CheckoutID, &r.Path, &r.MtimeNS, &r.Size, &r.Inode, &r.Mode, &r.FileHash, &r.ChunksJSON)
+	}
+	if err != nil {
+		s.ok = false
+		s.err = err
+		return false
+	}
+	s.cur = r
+	s.ok = true
+	return true
+}
+
+// Row returns the row most recently returned by Next.
+func (s *StatStream) Row() StatRow { return s.cur }
+
+// Err returns the first iteration error, if any.
+func (s *StatStream) Err() error { return s.err }
+
+// Close releases the underlying query rows.
+func (s *StatStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.ok = false
+	return s.rows.Close()
 }
 
 // StatBuffer collects stat-cache rows during a tree walk so they can be

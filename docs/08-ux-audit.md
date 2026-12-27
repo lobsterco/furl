@@ -196,6 +196,83 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     canonical-object F_FULLFSYNCs on macOS plus metadata serialization and
     startup.
 
+20. **Streaming sorted scan + view-aware manifest loading** — **OPEN** on
+    `perf/streaming-view-scan` (streaming scan foundation landed):
+    `pkg/repo` now scans with a sorted 3-way streaming merge over (1) a
+    recursive DFS filesystem walker that sorts each directory with Git-style
+    `name/` ordering, (2) a path-ordered manifest `EntryStream` that loads one
+    leaf page at a time and supports lazy `Lookup` for skipped leaves, and
+    (3) a stat-cache stream in `(checkout_id, path)` primary-key order. No full
+    parent slice/map or stat-cache map is materialized; `statusMergeInfo` only
+    loads the full head map while a merge is pending. Status scans skip manifest
+    leaves that cannot intersect the active view or path filter, while on-disk
+    paths outside the view lazily resolve parent entries in skipped leaves so
+    collision/unchanged semantics stay exact; pending overrides protect their
+    leaves from skipping. Commit and diff also use the streaming merge
+    (`needEntries` loads every leaf) and stage chunks sequentially in sorted
+    path order.
+    Benchmark harness: `pkg/repo/scan_view_bench_test.go` (20k total files,
+    200-file `src/**` sparse view);
+    `CGO_ENABLED=0 mise exec -- go test -run '^$' -bench '^BenchmarkScan$' -benchmem -benchtime=5x -count=3 ./pkg/repo`
+    (sizes via `FURL_BENCH_TOTAL_FILES`/`FURL_BENCH_VIEW_FILES`).
+    Before (`52dedfb`) -> after medians:
+    - Full/Status: ~21.0ms / 50.9MB / 264k allocs ->
+      ~42.7ms / 33.7MB / 264k allocs
+    - SparseView/Status: ~7.2ms / 40.0MB / 83k allocs ->
+      ~0.75ms / 0.67MB / 4.1k allocs
+    - PathScoped/Status: ~17.3ms / 42.9MB / 222k allocs ->
+      ~10.2ms / 7.1MB / 143k allocs
+    - Full/Commit: ~128ms / 171.8MB / 673k allocs ->
+      ~152.9ms / 146.6MB / 673k allocs
+    - SparseView/Commit: ~92.1ms / 135.0MB / 412k allocs ->
+      ~99.5ms / 127.1MB / 411k allocs
+    Memory drops across all scenarios (full status ~34%, sparse status ~98%,
+    path-scoped status ~84%, commits ~15%/6%), and sparse/path-scoped status is
+    dramatically faster. Follow-up pipelining landed: the sorted walker,
+    manifest `EntryStream`, and stat stream run as bounded batch producers
+    feeding the merge, so their wall times overlap rather than sum (the stat
+    producer remains the sole SQLite user while its stream is open). Status/diff
+    use a slim stat query without `chunks_json`/`checkout_id`, and producer
+    batch slices are pooled/reused. Latest medians: Full/Status ~20.9ms / 33MB /
+    224k allocs; SparseView/Status ~0.59ms / 0.85MB / 3.8k allocs;
+    PathScoped/Status ~9.4ms / 5.0MB / 103k allocs; Full/Commit ~126ms / 150MB;
+    SparseView/Commit ~97ms / 120-129MB.
+    Remaining: parallel directory-frame prefetch, flushing all view-related
+    work into commit (parent page-ref reuse + view-aware commit leaf skipping +
+    incremental dir-index patching), reducing manifest JSON decode allocations
+    (~25-34% of status objects), and narrowing `KnownChunks`/staged-chunk
+    validation. The sorted DFS is still single-threaded, and commit still loads
+    every parent leaf.
+21. **Drop SQLite / redesign local caches as local files** — **OPEN** (decided
+    pre-release). Remove `modernc.org/sqlite` and `state.db` entirely, replacing
+    each table with purpose-built `.furl/` cache files:
+    - `checkouts`, `meta`, `ingested_indexes`: tiny JSON documents with atomic
+      temp+rename updates and `flock` serialization (or a small JSON map file),
+    - `stat_cache`: compact binary sorted snapshot per checkout (fixed-width
+      stat header + binary 32-byte file hash + path bytes, optional chunk list
+      stored separately/derived); mmap/read into one slab for zero-allocation
+      streaming; snapshot + append log or path-range chunk files for cheap
+      incremental writes and atomic generation swaps,
+    - `pack_index`: compact binary sorted/hash index (or hash-prefix shards)
+      built from `indexes/*.idx`; local-only/rebuildable; open-addressed slab or
+      binary search, plus `KnownChunks` bitset/set derived from it,
+    - `chunk_cache`: derive LRU/size from cache directory metadata or a small
+      JSON manifest instead of SQLite.
+    Define the cross-process locking/generation/compaction contract explicitly
+    (flock, temp+fsync+rename, checksummed append tails, rebuild-on-corruption)
+    and update `docs/04`, `AGENTS.md`, and dependency approvals. No users yet,
+    so prefer a clean format over migration compatibility. Prototype result:
+    200k stat rows SQLite slim stream ~79ms/45MB/1.0M allocs vs slab ~0.27ms/0
+    allocs; 100k pack lookups SQLite ~200ms/40MB vs sorted slab ~12ms/0 allocs.
+22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision).
+    Binary in-bucket manifests for cold-start decode speed is separate from
+    storage size/wire time. Profile fresh clone/local-store rebuild first; if
+    manifest zstd+JSON decode is a material share, define a fast-deserializing
+    additive binary entry sidecar (e.g. `entries/v1-<leafHash>.zst` or v3
+    accelerator) with canonical JSON manifests kept for compatibility, or a
+    versioned clean-slate binary leaf format given there are no users yet;
+    `furl-hub` and docs/03 contracts must move together.
+
 ---
 
 ## Historical deep dive: old `furl merge` behavior (fixed)

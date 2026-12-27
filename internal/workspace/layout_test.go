@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -216,5 +217,97 @@ func TestLoadStatsAndBatchPackIndex(t *testing.T) {
 	}
 	if _, ok := located["missing"]; ok {
 		t.Fatal("ChunkLocationsWithSource invented a missing hash")
+	}
+}
+
+func TestStatStreamOrderAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := OpenState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpsertCheckout(CheckoutRow{CheckoutID: "c1", DirPath: root, Branch: "main", Head: "h1", ViewJSON: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertCheckout(CheckoutRow{CheckoutID: "c2", DirPath: filepath.Join(root, "fork"), Branch: "exp", Head: "h1", ViewJSON: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FlushStats([]StatRow{
+		{CheckoutID: "c1", Path: "z.go", MtimeNS: 1, Size: 1, Inode: 1, Mode: 0o644, FileHash: "hz", ChunksJSON: `["cz"]`},
+		{CheckoutID: "c1", Path: "a.go", MtimeNS: 2, Size: 2, Inode: 2, Mode: 0o644, FileHash: "ha", ChunksJSON: `["ca"]`},
+		{CheckoutID: "c1", Path: "m.go", MtimeNS: 3, Size: 3, Inode: 3, Mode: 0o644, FileHash: "hm", ChunksJSON: `["cm"]`},
+		{CheckoutID: "c2", Path: "other.go", MtimeNS: 4, Size: 4, Inode: 4, Mode: 0o644, FileHash: "ho", ChunksJSON: `["co"]`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := db.OpenStatStream(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	var rows []StatRow
+	for stream.Next() {
+		row := stream.Row()
+		paths = append(paths, row.Path)
+		rows = append(rows, row)
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(paths), "[a.go m.go z.go]"; got != want {
+		t.Fatalf("StatStream order = %s, want %s", got, want)
+	}
+	if len(rows) != 3 || rows[0].FileHash != "ha" || rows[2].ChunksJSON != `["cz"]` {
+		t.Fatalf("StatStream rows = %+v", rows)
+	}
+	slim, err := db.OpenStatStreamSlim(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slimRows []StatRow
+	for slim.Next() {
+		slimRows = append(slimRows, slim.Row())
+	}
+	if err := slim.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := slim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(slimRows) != 3 || slimRows[0].Path != "a.go" || slimRows[0].FileHash != "ha" || slimRows[2].FileHash != "hz" || slimRows[2].MtimeNS != 1 {
+		t.Fatalf("slim StatStream rows = %+v", slimRows)
+	}
+	for _, r := range slimRows {
+		if r.ChunksJSON != "" || r.CheckoutID != "" {
+			t.Fatalf("slim StatStream should omit chunks/checkout: %+v", r)
+		}
+	}
+
+	empty, err := db.OpenStatStream(ctx, "missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Next() {
+		t.Fatal("StatStream returned rows for an unknown checkout")
+	}
+	if err := empty.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Closing twice is harmless and releases the single DB connection.
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "b.go", MtimeNS: 5, Size: 5, Inode: 5, Mode: 0o644, FileHash: "hb", ChunksJSON: `["cb"]`}); err != nil {
+		t.Fatalf("DB unusable after stream close: %v", err)
 	}
 }

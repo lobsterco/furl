@@ -923,7 +923,7 @@ func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, 
 	if pm := r.Info.PendingMerge; pm != nil {
 		merging = append(merging, workspace.MergeRef{Ref: pm.Ref, Snapshot: pm.Snapshot})
 	}
-	mergeInfo, err := r.statusMergeInfo(ctx, res)
+	mergeInfo, err := r.statusMergeInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -939,7 +939,7 @@ func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, 
 	}, nil
 }
 
-func (r *Repo) statusMergeInfo(ctx context.Context, res *scanResult) (*StatusMerge, error) {
+func (r *Repo) statusMergeInfo(ctx context.Context) (*StatusMerge, error) {
 	pm := r.Info.PendingMerge
 	if pm == nil {
 		return nil, nil
@@ -951,16 +951,11 @@ func (r *Repo) statusMergeInfo(ctx context.Context, res *scanResult) (*StatusMer
 		Message:   pm.Message,
 		Conflicts: make([]StatusMergeConflict, 0, len(pm.Conflicts)),
 	}
-	headEntries := map[string]manifest.Entry(nil)
-	if res != nil {
-		headEntries = res.parentByPath
-	}
-	if headEntries == nil {
-		var err error
-		headEntries, err = r.headEntryMap(ctx)
-		if err != nil {
-			return nil, err
-		}
+	// Pending merges need the full head map to inspect conflict paths. Normal
+	// status scans stream the manifest and skip unrelated leaves instead.
+	headEntries, err := r.headEntryMap(ctx)
+	if err != nil {
+		return nil, err
 	}
 	cachedStats, err := r.DB.LoadStats(r.checkoutID())
 	if err != nil {
