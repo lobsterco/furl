@@ -309,8 +309,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `os.Lstat`, and skips the redundant `Fchmod` when the created mode already
     matches. Write concurrency is capped at 4 independently of network fetch
     concurrency: 16 concurrent file creators thrashed APFS directory metadata
-    (20k-file clone 3.24s → **1.60s**; sequential/GOMAXPROCS=1 was ~? and
-    default 16 was >2x slower). Next: remote object-store clone profile to
+    (20k-file clone 3.24s → **1.60s**; default 16 writers were ~2x slower in
+    the clone harness). Note the 4-writer cap is tuned on APFS and applies to
+    all materialization paths; validate on Linux/NVMe and remote clones.
+    Next: remote object-store clone profile to
     separate network/range-fetch cost from local materialization.
 24. **Commit path allocations/decode** — **DONE** on `perf/commit-path`.
     `LoadBuiltSealed` reuses decompressed canonical plaintext for root/leaves
