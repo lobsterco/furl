@@ -257,6 +257,23 @@ writers; binary-encoder buffers pre-sized; pack/index/verify overlapped with
 manifest load+build; manifest persistence overlapped with derived accelerator
 construction. Canonical fsyncs are unchanged.
 
+### Leaf accelerator v2 (`perf/accel-v2`)
+
+Fresh 5k-file repository through one commit (zstd-compressed objects):
+
+| prefix | v1 sidecars | v2 sidecars |
+| --- | ---: | ---: |
+| `locs/` (2 leaves) | 460 KB | **212 KB** (~54% smaller) |
+| `dirs/` (large dir index) | 22 KB | **10.5 KB** (~52% smaller; total 28→16 KB) |
+| `manifests/` (canonical, unchanged) | 388 KB | 388 KB |
+
+`locs` v2 drops duplicated `Entry` records and varint-encodes location fields;
+`dirs` v2 drops redundant child paths, byte-encodes child kind, and
+varint-encodes counts/size/files. Point reads still issue one leaf-manifest +
+locs pair in parallel; Hub paths that already loaded the manifest now download
+only the compact location table. Canonical `manifests/`, `packs/`, `indexes/`,
+`snapshots/` are unchanged; `logs/` scroll windows remain small JSON.
+
 ### CLI/Git comparison (`scripts/bench-workloads -ops -ops-cold`)
 
 Default scenario sizes (5,000 files except `unicode-files` 2,000,

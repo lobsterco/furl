@@ -14,7 +14,7 @@ import (
 
 // LeafAcceleratorVersion is the logical payload version reported by the
 // decoder (the struct's Version field). The on-disk binary layout version is
-// codecVersion in codec.go (magic "FURLLOCA").
+// acceleratorCodecVersion in codec.go (magic "FURLLOCA").
 const LeafAcceleratorVersion = 2
 
 // CompactLoc is a compact chunk location within a leaf's pack list.
@@ -26,21 +26,23 @@ type CompactLoc struct {
 	Compression uint8 `json:"c"`
 }
 
-// LeafAcceleratorKey returns the content-addressed key for a leaf's combined
-// entries + chunk-location accelerator (binary format in codec.go).
+// LeafAcceleratorKey returns the content-addressed key for a leaf's
+// chunk-location accelerator (binary format in codec.go).
 func LeafAcceleratorKey(hash string) string { return "locs/" + hash + ".zst" }
 
-// LeafAccelerator combines a leaf's entries with their resolved chunk locations.
+// LeafAccelerator maps a leaf's chunks to their resolved pack locations. It
+// intentionally does not duplicate the leaf's Entries; those stay in the
+// canonical manifest leaf.
 type LeafAccelerator struct {
 	Version int                   `json:"version"`
 	Hash    string                `json:"hash"`
 	Packs   []string              `json:"packs"`
 	Chunks  map[string]CompactLoc `json:"chunks,omitempty"`
-	Entries []Entry               `json:"entries,omitempty"`
 }
 
-// BuildLeafAccelerator builds a combined entries+locs accelerator for one leaf
-// (or inline root). Returns nil when there are no entries and no resolved chunks.
+// BuildLeafAccelerator builds a chunk-location accelerator for one leaf (or
+// inline root) from entries plus a chunk lookup. Returns nil when no chunks
+// resolve.
 func BuildLeafAccelerator(hash string, entries []Entry, lookup func(chunkHash string) (chunk.Location, bool)) *LeafAccelerator {
 	if lookup == nil {
 		return nil
@@ -89,7 +91,6 @@ func BuildLeafAccelerator(hash string, entries []Entry, lookup func(chunkHash st
 		Hash:    hash,
 		Packs:   packs,
 		Chunks:  chunks,
-		Entries: append([]Entry(nil), entries...),
 	}
 }
 

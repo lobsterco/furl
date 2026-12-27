@@ -122,7 +122,7 @@ func TestBinaryDirIndexRejectsHugeCountsBeforeAllocation(t *testing.T) {
 	// reject before make(map, dirCount) can allocate.
 	hdr := make([]byte, dirIndexHeaderSize)
 	copy(hdr[:8], dirIndexFormatMagic)
-	hdr[8] = codecVersion
+	hdr[8] = dirIndexCodecVersion
 	hdr[36], hdr[37], hdr[38], hdr[39] = 0xff, 0xff, 0xff, 0xff
 	body := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0} // three empty strings
 	if _, err := decodeDirIndexBinary(append(hdr, body...)); err == nil {
@@ -154,9 +154,8 @@ func FuzzDecodeDirIndexBinary(f *testing.F) {
 func FuzzDecodeLeafAcceleratorBinary(f *testing.F) {
 	acc := &LeafAccelerator{
 		Version: LeafAcceleratorVersion, Hash: "leaf",
-		Packs:   []string{"p1"},
-		Chunks:  map[string]CompactLoc{"c1": {PackIdx: 0, Offset: 1, StoredLen: 2, RawLen: 3}},
-		Entries: []Entry{{Path: "a", Mode: 0o644, Size: 1, FileHash: "h", Chunks: []string{"c1"}}},
+		Packs:  []string{"p1"},
+		Chunks: map[string]CompactLoc{"c1": {PackIdx: 0, Offset: 1, StoredLen: 2, RawLen: 3}},
 	}
 	seed, _ := encodeLeafAccelerator(acc)
 	f.Add(seed)
@@ -186,7 +185,6 @@ func TestBinaryLeafAcceleratorRoundTrip(t *testing.T) {
 			"c1": {PackIdx: 1, Offset: 10, StoredLen: 5, RawLen: 9, Compression: 1},
 			"c2": {PackIdx: 0, Offset: 0, StoredLen: 4, RawLen: 4},
 		},
-		Entries: []Entry{{Path: "a", Mode: 0o644, Size: 1, FileHash: "h", Chunks: []string{"c1"}}},
 	}
 	plain, err := encodeLeafAccelerator(acc)
 	if err != nil {

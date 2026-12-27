@@ -87,8 +87,12 @@ func TestLeafAcceleratorRoundTripAndEntryLookup(t *testing.T) {
 		}
 		return chunk.Location{PackHash: p, Offset: 10, StoredLen: 5, RawLen: 4, Compression: 1}, true
 	}
-	acc := BuildLeafAccelerator("leaf1", entries, lookup)
-	if acc == nil || len(acc.Entries) != 2 || len(acc.Chunks) != 3 {
+	leafHash, err := WriteSealed(ctx, base, Manifest{Version: Version, Kind: KindLeaf, Entries: entries}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := BuildLeafAccelerator(leafHash, entries, lookup)
+	if acc == nil || len(acc.Chunks) != 3 || len(acc.Packs) != 2 {
 		t.Fatalf("BuildLeafAccelerator = %+v", acc)
 	}
 	for _, tc := range []struct {
@@ -103,46 +107,47 @@ func TestLeafAcceleratorRoundTripAndEntryLookup(t *testing.T) {
 			if err := WriteLeafAcceleratorSealed(ctx, st, acc, tc.cipher); err != nil {
 				t.Fatal(err)
 			}
-			got, err := ReadLeafAcceleratorSealed(ctx, st, "leaf1", tc.cipher)
+			got, err := ReadLeafAcceleratorSealed(ctx, st, leafHash, tc.cipher)
 			if err != nil {
 				t.Fatalf("ReadLeafAcceleratorSealed: %v", err)
 			}
-			if len(got.Entries) != 2 || len(got.Chunks) != 3 || len(got.Packs) != 2 {
+			if len(got.Chunks) != 3 || len(got.Packs) != 2 {
 				t.Fatalf("accelerator mismatch: %+v", got)
 			}
 			// ReadLeafChunkLocsSealed resolves chunk locations from the accelerator.
-			locs, err := ReadLeafChunkLocsSealed(ctx, st, "leaf1", tc.cipher)
+			locs, err := ReadLeafChunkLocsSealed(ctx, st, leafHash, tc.cipher)
 			if err != nil {
 				t.Fatalf("ReadLeafChunkLocsSealed: %v", err)
 			}
 			if len(locs) != 3 || locs["chunkB"].PackHash != "pack1" || locs["chunkC"].PackHash != "pack2" {
 				t.Fatalf("fallback locs = %+v", locs)
 			}
-			if _, err := ReadLeafAcceleratorSealed(ctx, st, "leaf1", nil); tc.cipher != nil && err == nil {
+			if _, err := ReadLeafAcceleratorSealed(ctx, st, leafHash, nil); tc.cipher != nil && err == nil {
 				t.Fatal("encrypted accelerator read without cipher should fail")
 			}
 		})
 	}
 
-	// Multi-leaf manifest lookup via accelerator: one GET for the whole leaf.
+	// Leaf accelerator v2 stores locations only: entry lookup fetches the leaf
+	// manifest and locs sidecar together (one parallel RTT wave, 2 GETs).
 	counting := &accelCountingStore{Store: base}
 	if err := WriteLeafAcceleratorSealed(ctx, counting, acc, nil); err != nil {
 		t.Fatal(err)
 	}
 	m := &Manifest{
 		Version: Version, Kind: "root", TotalFiles: 2,
-		Pages: []PageRef{{FirstPath: "a.txt", LastPath: "b.txt", Hash: "leaf1", FileCount: 2}},
+		Pages: []PageRef{{FirstPath: "a.txt", LastPath: "b.txt", Hash: leafHash, FileCount: 2}},
 	}
 	counting.getCount.Store(0)
-	entry, leafHash, locs, err := FindEntryAcceleratedSealed(ctx, counting, m, "rootHash", "b.txt", nil)
+	entry, gotLeafHash, locs, err := FindEntryAcceleratedSealed(ctx, counting, m, "rootHash", "b.txt", nil)
 	if err != nil {
 		t.Fatalf("FindEntryAcceleratedSealed: %v", err)
 	}
-	if entry == nil || entry.Size != 4 || leafHash != "leaf1" || len(locs) != 3 {
-		t.Fatalf("lookup = entry:%+v leaf:%q locs:%d", entry, leafHash, len(locs))
+	if entry == nil || entry.Size != 4 || gotLeafHash != leafHash || len(locs) != 3 {
+		t.Fatalf("lookup = entry:%+v leaf:%q locs:%d", entry, gotLeafHash, len(locs))
 	}
-	if got := counting.getCount.Load(); got != 1 {
-		t.Fatalf("accelerated lookup made %d GETs, want 1", got)
+	if got := counting.getCount.Load(); got != 2 {
+		t.Fatalf("accelerated lookup made %d GETs, want 2 (leaf + locs)", got)
 	}
 
 	// Missing accelerator falls back to the leaf manifest.
