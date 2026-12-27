@@ -290,7 +290,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	// Full clone materializes a working copy of every file; avoid duplicating
 	// thousands of chunks into the optional .furl/cache inode tree during the
 	// initial checkout. Later fetch/restore/cat operations cache as needed.
-	matErr := r.writeEntriesWithSeed(ctx, r.Dir, matcher, entries, "", false, true, locs, source)
+	matErr := r.writeEntriesWithSeed(ctx, r.Dir, matcher, entries, "", false, true, locs, source, true)
 	bgWG.Wait()
 	tagsErr = waitTags()
 	if matErr != nil {
