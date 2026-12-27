@@ -228,7 +228,7 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 			continue
 		}
 		delete(newByPath, path)
-		if differs(oldE, newE) {
+		if EntriesDiffer(oldE, newE) {
 			o, n := oldE, newE
 			out = append(out, FileChange{Path: path, Kind: ChangeModified, Old: &o, New: &n})
 		}
@@ -241,7 +241,9 @@ func DiffManifestsSealed(ctx context.Context, st store.Store, a, b *Manifest, aH
 	return out, nil
 }
 
-func differs(a, b Entry) bool {
+// EntriesDiffer reports whether two entries differ for diff purposes: kind,
+// mode, content hash, symlink target, or size.
+func EntriesDiffer(a, b Entry) bool {
 	return a.NormalizedKind() != b.NormalizedKind() ||
 		a.Mode != b.Mode ||
 		a.FileHash != b.FileHash ||
@@ -272,7 +274,7 @@ func DiffEntries(a, b []Entry) ([]FileChange, error) {
 			out = append(out, FileChange{Path: e.Path, Kind: ChangeAdded, New: &e})
 			j++
 		default:
-			if differs(a[i], b[j]) {
+			if EntriesDiffer(a[i], b[j]) {
 				o, n := a[i], b[j]
 				out = append(out, FileChange{Path: o.Path, Kind: ChangeModified, Old: &o, New: &n})
 			}

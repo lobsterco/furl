@@ -9,8 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"golang.org/x/sync/errgroup"
+	"sync/atomic"
 
 	furlconfig "github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
@@ -36,6 +35,7 @@ const (
 type scanResult struct {
 	entries          []manifest.Entry
 	changes          []StatusEntry
+	fileChanges      []manifest.FileChange
 	collisions       []string
 	addedOutsideView []string
 	knownChunks      map[string]struct{}
@@ -116,7 +116,10 @@ func (r *Repo) IsIgnored(relPath string) (bool, error) {
 // manifest leaf pages that cannot affect the active view or path filter are
 // skipped sequentially, while on-disk paths still resolve their parent entry
 // lazily so collision and unchanged semantics stay exact.
-func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []string, needEntries, overwriteUnmaterialized bool) (*scanResult, error) {
+func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []string, needEntries, overwriteUnmaterialized, collectFileChanges bool) (*scanResult, error) {
+	if collectFileChanges {
+		needEntries = true
+	}
 	head, err := r.HeadManifest(ctx)
 	if err != nil {
 		return nil, err
@@ -314,7 +317,7 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	stats := workspace.NewStatBuffer()
 	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream, pool: &scanStatBatchPool}
 
-	out := &scanWorkerOut{}
+	out := &scanWorkerOut{collectFileChanges: collectFileChanges}
 	if needEntries && len(filterPaths) == 0 && head != nil && head.TotalFiles > 0 {
 		// TotalFiles is advisory metadata from a possibly corrupt/hostile root
 		// manifest; cap the preallocation hint so a bogus count cannot OOM.
@@ -333,18 +336,28 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 		if matcher.Match(e.Path) {
 			out.changes = append(out.changes, StatusEntry{Path: e.Path, Status: StatusDeleted})
+			if out.collectFileChanges {
+				appendDeletedChange(out, e)
+			}
 			return
 		}
 		if ov, has := overrides[e.Path]; has {
 			delete(overrides, e.Path)
 			if ov.Deleted {
 				out.changes = append(out.changes, StatusEntry{Path: e.Path, Status: StatusDeleted})
+				if out.collectFileChanges {
+					appendDeletedChange(out, e)
+				}
 				return
 			}
+			overrideEntry := entryFromOverride(ov)
 			if needEntries {
-				out.entries = append(out.entries, entryFromOverride(ov))
+				out.entries = append(out.entries, overrideEntry)
 			}
 			out.changes = append(out.changes, StatusEntry{Path: e.Path, Status: StatusModified})
+			if out.collectFileChanges {
+				appendModifiedChange(out, e, overrideEntry)
+			}
 			return
 		}
 		if needEntries {
@@ -470,49 +483,22 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 			row   *workspace.StatRow
 		}
 		results := make([]scanResult, len(pending))
-		runOne := func(i int) error {
+		err := runScanPendingBatch(scanCtx, readWorkers, len(pending), func(fctx context.Context, i int) error {
 			j := pending[i]
 			var cachedPtr *workspace.StatRow
 			if j.hasCached {
 				c := j.cached
 				cachedPtr = &c
 			}
-			entry, row, err := r.scanFileEntry(scanCtx, j.rel, j.dirAbs, j.name, j.meta, nil, cachedPtr, nil)
+			entry, row, err := r.scanFileEntry(fctx, j.rel, j.dirAbs, j.name, j.meta, nil, cachedPtr, nil)
 			if err != nil {
 				return err
 			}
 			results[i] = scanResult{entry: entry, row: row}
 			return nil
-		}
-		if len(pending) == 1 || readWorkers == 1 {
-			for i := range pending {
-				if err := runOne(i); err != nil {
-					return err
-				}
-			}
-		} else {
-			g, gctx := errgroup.WithContext(scanCtx)
-			g.SetLimit(readWorkers)
-			for i := range pending {
-				i := i
-				g.Go(func() error {
-					j := pending[i]
-					var cachedPtr *workspace.StatRow
-					if j.hasCached {
-						c := j.cached
-						cachedPtr = &c
-					}
-					entry, row, err := r.scanFileEntry(gctx, j.rel, j.dirAbs, j.name, j.meta, nil, cachedPtr, nil)
-					if err != nil {
-						return err
-					}
-					results[i] = scanResult{entry: entry, row: row}
-					return nil
-				})
-			}
-			if err := g.Wait(); err != nil {
-				return err
-			}
+		})
+		if err != nil {
+			return err
 		}
 		for i := range pending {
 			j := pending[i]
@@ -608,10 +594,14 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		if ov.Deleted {
 			continue
 		}
+		overrideEntry := entryFromOverride(ov)
 		if needEntries {
-			out.entries = append(out.entries, entryFromOverride(ov))
+			out.entries = append(out.entries, overrideEntry)
 		}
 		out.changes = append(out.changes, StatusEntry{Path: ov.Path, Status: StatusAdded})
+		if out.collectFileChanges {
+			appendAddedChange(out, overrideEntry)
+		}
 	}
 
 	stopProducers()
@@ -624,16 +614,77 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	res := &scanResult{
 		entries:          out.entries,
 		changes:          out.changes,
+		fileChanges:      out.fileChanges,
 		collisions:       out.collisions,
 		addedOutsideView: out.addedOutsideView,
 		knownChunks:      knownChunks,
 	}
 	sort.Slice(res.changes, func(i, j int) bool { return res.changes[i].Path < res.changes[j].Path })
+	if collectFileChanges {
+		sort.Slice(res.fileChanges, func(i, j int) bool { return res.fileChanges[i].Path < res.fileChanges[j].Path })
+	}
 	sort.Slice(res.collisions, func(i, j int) bool { return res.collisions[i] < res.collisions[j] })
 	if needEntries {
 		sort.Slice(res.entries, func(i, j int) bool { return res.entries[i].Path < res.entries[j].Path })
 	}
 	return res, nil
+}
+
+// runScanPendingBatch runs run(ctx, i) for i in [0,total) with at most
+// workers concurrent goroutines. It always reports context cancellation from
+// the parent context even when workers exit via the top-of-loop check, so a
+// canceled scan can never return partially-populated results as success.
+func runScanPendingBatch(ctx context.Context, workers, total int, run func(context.Context, int) error) error {
+	if total == 0 {
+		return nil
+	}
+	if workers > total {
+		workers = total
+	}
+	if workers <= 1 || total == 1 {
+		for i := 0; i < total; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := run(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if batchCtx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1)) - 1
+				if i >= total {
+					return
+				}
+				if err := run(batchCtx, i); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	cancel()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // entryCursor iterates the parent manifest batches in path order, keeping
@@ -851,10 +902,30 @@ func entryFromOverride(ov workspace.ManifestOverride) manifest.Entry {
 }
 
 type scanWorkerOut struct {
-	entries          []manifest.Entry
-	changes          []StatusEntry
-	collisions       []string
-	addedOutsideView []string
+	entries            []manifest.Entry
+	changes            []StatusEntry
+	fileChanges        []manifest.FileChange
+	collectFileChanges bool
+	collisions         []string
+	addedOutsideView   []string
+}
+
+func appendAddedChange(out *scanWorkerOut, entry manifest.Entry) {
+	e := entry
+	out.fileChanges = append(out.fileChanges, manifest.FileChange{Path: e.Path, Kind: manifest.ChangeAdded, New: &e})
+}
+
+func appendDeletedChange(out *scanWorkerOut, entry manifest.Entry) {
+	e := entry
+	out.fileChanges = append(out.fileChanges, manifest.FileChange{Path: e.Path, Kind: manifest.ChangeDeleted, Old: &e})
+}
+
+func appendModifiedChange(out *scanWorkerOut, oldEntry, newEntry manifest.Entry) {
+	if !manifest.EntriesDiffer(oldEntry, newEntry) {
+		return
+	}
+	o, n := oldEntry, newEntry
+	out.fileChanges = append(out.fileChanges, manifest.FileChange{Path: o.Path, Kind: manifest.ChangeModified, Old: &o, New: &n})
 }
 
 func recordScannedEntry(
@@ -884,10 +955,13 @@ func recordScannedEntryWithParent(
 			out.collisions = append(out.collisions, rel)
 			out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusCollision})
 			if needEntries {
+				final := parent
 				if overwriteUnmaterialized {
-					out.entries = append(out.entries, entry)
-				} else {
-					out.entries = append(out.entries, parent)
+					final = entry
+				}
+				out.entries = append(out.entries, final)
+				if out.collectFileChanges {
+					appendModifiedChange(out, parent, final)
 				}
 			}
 			return
@@ -898,14 +972,21 @@ func recordScannedEntryWithParent(
 		return
 	}
 
-	switch {
-	case !inParent:
+	if !inParent {
 		out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusAdded})
 		if !materialized {
 			out.addedOutsideView = append(out.addedOutsideView, rel)
 		}
-	case parent.FileHash != entry.FileHash || parent.NormalizedKind() != entry.NormalizedKind() || parent.Mode != entry.Mode:
-		out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusModified})
+		if out.collectFileChanges {
+			appendAddedChange(out, entry)
+		}
+	} else {
+		if parent.FileHash != entry.FileHash || parent.NormalizedKind() != entry.NormalizedKind() || parent.Mode != entry.Mode {
+			out.changes = append(out.changes, StatusEntry{Path: rel, Status: StatusModified})
+		}
+		if out.collectFileChanges {
+			appendModifiedChange(out, parent, entry)
+		}
 	}
 	if needEntries {
 		out.entries = append(out.entries, entry)

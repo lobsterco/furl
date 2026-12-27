@@ -911,7 +911,7 @@ func (r *Repo) Status(ctx context.Context) (*StatusResult, error) {
 
 // StatusPaths returns working-tree status filtered to paths (when non-empty).
 func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, error) {
-	res, err := r.scan(ctx, nil, paths, false, false)
+	res, err := r.scan(ctx, nil, paths, false, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1062,7 +1062,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		return "", err
 	}
 
-	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized)
+	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized, false)
 	if err != nil {
 		return "", err
 	}

@@ -148,22 +148,30 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 
 	var changes []manifest.FileChange
 	if toWorking {
-		res, err := r.scan(ctx, nil, nil, true, false)
+		// When diffing against HEAD, scan already reconciles the working tree
+		// against those exact parent entries, so capture each FileChange during
+		// the scan instead of re-decoding the whole left manifest afterward.
+		// Other left refs (e.g. remote/main) need a separate entry comparison.
+		capture := fromSnap == r.Info.Head
+		res, err := r.scan(ctx, nil, nil, true, false, capture)
 		if err != nil {
 			return nil, err
 		}
-		// Compare the scan result directly against the left-side entries. This
-		// avoids encoding/persisting a throwaway working-tree manifest (and its
-		// per-object fsyncs) just to diff it: uncommitted manifests must never
-		// land in r.Content/.furl/local-store, and no temp store is needed.
-		// Note the left side may be any ref (e.g. remote/main), not only HEAD.
-		fromEntries, err := manifest.EntriesSealed(ctx, r.Content, fromManifest, r.Cipher)
-		if err != nil {
-			return nil, err
-		}
-		changes, err = manifest.DiffEntries(fromEntries, res.entries)
-		if err != nil {
-			return nil, err
+		if capture {
+			changes = res.fileChanges
+		} else {
+			// Compare the scan result directly against the left-side entries. This
+			// avoids encoding/persisting a throwaway working-tree manifest (and its
+			// per-object fsyncs) just to diff it: uncommitted manifests must never
+			// land in r.Content/.furl/local-store, and no temp store is needed.
+			fromEntries, err := manifest.EntriesSealed(ctx, r.Content, fromManifest, r.Cipher)
+			if err != nil {
+				return nil, err
+			}
+			changes, err = manifest.DiffEntries(fromEntries, res.entries)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		toSnap, err := r.resolveSnapshot(ctx, opts.To)

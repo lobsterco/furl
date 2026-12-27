@@ -343,15 +343,18 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     Diff now compares the scan entries directly against the left-side entries
     via `manifest.DiffEntries`, removing the throwaway manifest encode,
     compression, temp store, fsyncs, and temp-dir cleanup. In-process 5k
-    `diff --stat` 25.2 -> **4.8ms**, `diff` 25.9 -> **6.0ms**; CLI 40.5 ->
-    **19.8ms** (`--stat`) and 41.4 -> **21.4ms** (`diff`); deep-files (7k dirs)
-    `--stat` 159.3 -> **94.4ms** (remaining cost is directory walk). Note:
+    `diff --stat` 25.2 -> **3.7ms**, `diff` 25.9 -> **4.7ms**; CLI 41.3 ->
+    **18.3ms** (`--stat`) and 41.4 -> **19.7ms** (`diff`); deep-files (7k dirs)
+    `--stat` 171.9 -> **103.1ms** (remaining cost is directory walk). A
+    follow-up captures `FileChange`s during the scan when the left ref is HEAD
+    (no second left-manifest decode) and replaces the cold-scan goroutine-per-
+    file fan-out with a bounded per-batch worker pool: cold status 40.1 ->
+    **32.9ms**, cold diff 40.0 -> **33.1ms**. Note:
     a naive clean-tree early return from scan changes is invalid when the left
-    ref isn't HEAD (e.g. `furl diff remote/main`), so the direct compare always
-    runs. The direct merge also avoids per-unchanged-entry Entry copies
+    ref isn't HEAD (e.g. `furl diff remote/main`), so the direct compare still
+    runs for those non-HEAD left refs. The direct merge also avoids per-unchanged-entry Entry copies
     (`DiffEntries` allocs ~1KB/run instead of ~1MB); small diff total allocs
-    dropped ~8.6MB -> ~7.4MB/iter. Next diff targets: left-side entry reload
-    (capture scan changes when left ref == HEAD), deep-tree directory walk,
+    dropped ~8.6MB -> ~7.4MB/iter. Next diff targets: deep-tree directory walk
     and CLI startup/init.
 
 ---

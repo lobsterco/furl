@@ -224,15 +224,19 @@ One modified file in a 5k-file fixture (warm stat cache, Apple M4 Max 16 CPU).
 Before: working-tree diff built and persisted a throwaway manifest (2 leaves +
 root) to a temp `LocalFS`, paying canonical fsyncs and temp-dir cleanup.
 After: `manifest.DiffEntries` compares scan entries directly against the
-left-side entries.
+left-side entries; when the left ref is HEAD, `scan` captures the `FileChange`s
+during its existing parent/working merge, and cold cache-miss hashing fans out
+across a bounded per-batch worker pool instead of one goroutine per file.
 
 | measurement | before | after |
 | --- | ---: | ---: |
-| in-process `diff --stat` | 25.2 ms | **4.8 ms** |
-| in-process `diff` | 25.9 ms | **6.0 ms** |
-| CLI `diff --stat` (5k small-files) | 40.5 ms | **19.8 ms** |
-| CLI `diff` (5k small-files) | 41.4 ms | **21.4 ms** |
-| CLI `diff --stat` (5k deep-files, ~7k dirs) | 175.9 ms | **107.9 ms** |
+| in-process `diff --stat` | 25.2 ms | **3.7 ms** |
+| in-process `diff` | 25.9 ms | **4.7 ms** |
+| CLI `diff --stat` (5k small-files) | 41.3 ms | **18.3 ms** |
+| CLI `diff` (5k small-files) | 41.4 ms | **19.7 ms** |
+| CLI `diff --stat` (5k deep-files, ~7k dirs) | 171.9 ms | **103.1 ms** |
+| in-process cold status (stat cache cleared) | 40.1 ms | **32.9 ms** |
+| in-process cold `diff --stat` | 40.0 ms | **33.1 ms** |
 
 The deep-files remainder is dominated by ~7k `readScanDirBulk` directory
 opens (Git's `diff` baseline skips untracked scanning, so it is not directly
