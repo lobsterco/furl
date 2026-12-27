@@ -225,9 +225,10 @@ func BuildWithCipher(entries []Entry, cipher *furlcrypto.Cipher) (*Built, error)
 // reusing leaf hashes (and skipping redundant JSON encoding + BLAKE3 hashing)
 // for any Prolly leaf page whose entries exactly match a leaf in prev.
 func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto.Cipher) (*Built, error) {
-	sorted := make([]Entry, len(entries))
-	copy(sorted, entries)
-	if !entriesAlreadySorted(sorted) {
+	sorted := entries
+	if !entriesAlreadySorted(entries) {
+		sorted = make([]Entry, len(entries))
+		copy(sorted, entries)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 	}
 
@@ -371,27 +372,25 @@ func sumSizes(entries []Entry) int64 {
 	return n
 }
 
-var zstdEncoderPool = sync.Pool{
-	New: func() any {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-		if err != nil {
-			return nil
-		}
-		return enc
-	},
-}
+var (
+	zstdEncoderMu sync.Mutex
+	zstdEncoder   *zstd.Encoder
+)
 
+// compress reuses one persistent encoder. Keeping the encoder (and its
+// ~window-sized history buffer) alive avoids sync.Pool eviction causing a
+// multi-megabyte reallocation on nearly every commit's dir-index compression.
 func compress(data []byte) ([]byte, error) {
-	enc, _ := zstdEncoderPool.Get().(*zstd.Encoder)
-	if enc == nil {
-		var err error
-		enc, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	zstdEncoderMu.Lock()
+	defer zstdEncoderMu.Unlock()
+	if zstdEncoder == nil {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			return nil, err
 		}
+		zstdEncoder = enc
 	}
-	defer zstdEncoderPool.Put(enc)
-	return enc.EncodeAll(data, nil), nil
+	return zstdEncoder.EncodeAll(data, nil), nil
 }
 
 var zstdDecoderPool = sync.Pool{
@@ -517,11 +516,7 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 // plaintext bytes) from persisted manifest objects so incremental builders can
 // reuse unchanged Prolly leaf pages across commits.
 func LoadBuiltSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Built, error) {
-	root, err := LoadSealed(ctx, st, hash, cipher)
-	if err != nil {
-		return nil, err
-	}
-	rootPlain, err := Encode(*root)
+	root, rootPlain, err := loadSealedRaw(ctx, st, hash, cipher)
 	if err != nil {
 		return nil, err
 	}
@@ -531,13 +526,9 @@ func LoadBuiltSealed(ctx context.Context, st store.Store, hash string, cipher *f
 	}
 	built.Leaves = make([]Leaf, 0, len(root.Pages))
 	for _, p := range root.Pages {
-		leaf, lerr := LoadSealed(ctx, st, p.Hash, cipher)
+		leaf, plain, lerr := loadSealedRaw(ctx, st, p.Hash, cipher)
 		if lerr != nil {
 			return nil, lerr
-		}
-		plain, perr := Encode(*leaf)
-		if perr != nil {
-			return nil, perr
 		}
 		built.Leaves = append(built.Leaves, Leaf{Hash: p.Hash, Manifest: *leaf, plain: plain})
 	}
@@ -551,24 +542,35 @@ func Load(ctx context.Context, st store.Store, hash string) (*Manifest, error) {
 
 // LoadSealed reads and optionally decrypts a manifest by hash.
 func LoadSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Manifest, error) {
+	m, _, err := loadSealedRaw(ctx, st, hash, cipher)
+	return m, err
+}
+
+// loadSealedRaw returns both the decoded manifest and its canonical plaintext
+// bytes so incremental builders can reuse leaf plaintext without re-encoding.
+func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Manifest, []byte, error) {
 	rc, _, err := st.Get(ctx, "manifests/"+hash+".zst")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rc.Close()
 	blob, err := readAll(rc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	blob, err = cipher.Open(furlcrypto.DomainMeta, "manifest:"+hash, blob)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt %s: %w", hash, err)
+		return nil, nil, fmt.Errorf("manifest: decrypt %s: %w", hash, err)
 	}
 	plain, err := decompress(blob)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
+		return nil, nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
 	}
-	return decodeManifest(plain)
+	m, err := decodeManifest(plain)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, plain, nil
 }
 
 // Entries returns the full tracked set for a manifest, loading leaves as needed.

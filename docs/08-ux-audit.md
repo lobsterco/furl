@@ -299,6 +299,19 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     balanced/Status/Cold 145ms → 89ms, deep 188ms → 171ms. Next cold targets:
     clone/remote phase profile, then parallel commit staging, and cold file
     open/hash allocation trimming.
+24. **Commit path allocations/decode** — **DONE** on `perf/commit-path`.
+    `LoadBuiltSealed` reuses decompressed canonical plaintext for root/leaves
+    instead of re-marshaling every leaf; `BuildIncrementalWithCipher` avoids
+    copying already-sorted entries; `BuildDirIndex` segments paths with
+    substring views and one combined node map instead of `strings.Split`/
+    `Join` plus nested maps; manifest compression uses one persistent zstd
+    encoder (sync.Pool was GC-evicted, reallocating a ~16MB history nearly
+    every commit); `readAll` reuses LocalFS's already-read bytes instead of
+    double-copying with `io.ReadAll`; scan pre-sizes entries from
+    `TotalFiles`. `BenchmarkScan` 20k Full/Commit 101ms / 70k allocs / 120MB
+    -> **87ms / 6.9k allocs / 64MB**; SparseView/Commit 72ms / 68k -> 61ms /
+    4.9k; matrix one-file commit 80 -> 76ms, batch64 126 -> 100ms, delete32
+    119 -> 78ms, file<->dir 99 -> 67ms; harness one-file commit ~78 -> ~64ms.
 
 ---
 

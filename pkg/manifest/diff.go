@@ -29,7 +29,14 @@ type FileChange struct {
 	New  *Entry
 }
 
-func readAll(r io.Reader) ([]byte, error) { return io.ReadAll(r) }
+func readAll(r io.Reader) ([]byte, error) {
+	if bp, ok := r.(interface{ Bytes() []byte }); ok {
+		if b := bp.Bytes(); b != nil {
+			return b, nil
+		}
+	}
+	return io.ReadAll(r)
+}
 
 // pageView normalizes a manifest into an ordered list of leaves, treating an
 // inlined manifest as a single leaf.

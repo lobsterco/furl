@@ -315,6 +315,15 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream, pool: &scanStatBatchPool}
 
 	out := &scanWorkerOut{}
+	if needEntries && len(filterPaths) == 0 && head != nil && head.TotalFiles > 0 {
+		// TotalFiles is advisory metadata from a possibly corrupt/hostile root
+		// manifest; cap the preallocation hint so a bogus count cannot OOM.
+		capHint := head.TotalFiles
+		if capHint > 1<<16 {
+			capHint = 1 << 16
+		}
+		out.entries = make([]manifest.Entry, 0, capHint+len(overrides))
+	}
 	handleParentOnly := func(e manifest.Entry) {
 		if !matchesFilter(e.Path) {
 			if needEntries {

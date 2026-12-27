@@ -56,27 +56,37 @@ func (d *DirIndex) SetReadmeLeafFromPages(pages []PageRef) {
 }
 
 // BuildDirIndex summarizes entries into a DirIndex keyed by manifestHash.
+// Path segmentation uses substrings/views so the common case allocates no
+// per-segment strings; only the final directory/child containers are built.
+// Returned DirIndex keys/names may alias entries' Path strings, and duplicate
+// input paths are preserved as separate file children; manifests passed by the
+// commit path are unique and already sorted.
 func BuildDirIndex(manifestHash string, entries []Entry) *DirIndex {
-	idx := &DirIndex{
-		Version:      DirIndexVersion,
-		ManifestHash: manifestHash,
-		Dirs:         map[string][]DirChild{},
-	}
-	type dirAgg struct {
+	type dirChildAgg struct {
+		name  string // segment name with trailing slash
 		path  string
 		size  int64
 		files int
 	}
-	dirAggs := map[string]map[string]*dirAgg{}
-	filesByDir := map[string]map[string]DirChild{}
-	ensureDir := func(dir string) {
-		if _, ok := dirAggs[dir]; ok {
-			return
-		}
-		dirAggs[dir] = map[string]*dirAgg{}
-		filesByDir[dir] = map[string]DirChild{}
+	type dirNode struct {
+		dirs  map[string]*dirChildAgg
+		files []DirChild
 	}
-	ensureDir("")
+	idx := &DirIndex{
+		Version:      DirIndexVersion,
+		ManifestHash: manifestHash,
+		Dirs:         make(map[string][]DirChild, 16),
+	}
+	nodes := make(map[string]*dirNode, 16)
+	ensureNode := func(dir string) *dirNode {
+		n := nodes[dir]
+		if n == nil {
+			n = &dirNode{}
+			nodes[dir] = n
+		}
+		return n
+	}
+	ensureNode("")
 
 	readmeRank := func(name string) int {
 		switch strings.ToLower(name) {
@@ -92,47 +102,79 @@ func BuildDirIndex(manifestHash string, entries []Entry) *DirIndex {
 	bestReadmeRank := -1
 	var bestReadme Entry
 
-	for _, e := range entries {
+	for i := range entries {
+		e := &entries[i]
 		idx.TotalFiles++
 		idx.TotalBytes += e.Size
 
 		if strings.HasPrefix(e.Path, ".furl/views/") && strings.HasSuffix(e.Path, ".view") {
-			rest := strings.TrimPrefix(e.Path, ".furl/views/")
+			rest := e.Path[len(".furl/views/"):]
 			if rest != "" && !strings.Contains(rest, "/") {
 				idx.Views = append(idx.Views, e.Path)
 			}
 		}
 
-		segs := strings.Split(e.Path, "/")
-		last := len(segs) - 1
-		dir := strings.Join(segs[:last], "/")
-		name := segs[last]
-		ensureDir(dir)
-		filesByDir[dir][name] = DirChild{
-			Name: name,
+		last := strings.LastIndexByte(e.Path, '/')
+		var dirName, fileName string
+		if last < 0 {
+			dirName = ""
+			fileName = e.Path
+		} else {
+			dirName = e.Path[:last]
+			fileName = e.Path[last+1:]
+		}
+		// Sorted manifest order means each directory's immediate files arrive
+		// in name order; still sort below to keep unsorted direct callers exact.
+		dn := ensureNode(dirName)
+		dn.files = append(dn.files, DirChild{
+			Name: fileName,
 			Path: e.Path,
 			Kind: e.NormalizedKind(),
 			Size: e.Size,
-		}
-		for i := 0; i < last; i++ {
-			ancestor := strings.Join(segs[:i], "/")
-			childName := segs[i]
-			childPath := strings.Join(segs[:i+1], "/")
-			ensureDir(ancestor)
-			agg, ok := dirAggs[ancestor][childName]
-			if !ok {
-				agg = &dirAgg{path: childPath}
-				dirAggs[ancestor][childName] = agg
+		})
+
+		// Walk ancestor directory segments, using path substrings as keys.
+		prev := 0
+		for last >= 0 {
+			cut := strings.IndexByte(e.Path[prev:], '/')
+			if cut < 0 {
+				break
+			}
+			end := prev + cut
+			if end > last {
+				break
+			}
+			childName := e.Path[prev:end]
+			childPath := e.Path[:end]
+			ancestor := ""
+			if prev > 0 {
+				ancestor = e.Path[:prev-1]
+			}
+			an := ensureNode(ancestor)
+			if an.dirs == nil {
+				an.dirs = make(map[string]*dirChildAgg, 4)
+			}
+			agg := an.dirs[childName]
+			if agg == nil {
+				agg = &dirChildAgg{
+					name: e.Path[prev : end+1],
+					path: childPath,
+				}
+				an.dirs[childName] = agg
 			}
 			agg.size += e.Size
 			agg.files++
+			if end == last {
+				break
+			}
+			prev = end + 1
 		}
 
-		if last == 0 && !e.IsSymlink() {
-			if rank := readmeRank(name); rank >= 0 {
+		if last < 0 && !e.IsSymlink() {
+			if rank := readmeRank(fileName); rank >= 0 {
 				if bestReadmeRank < 0 || rank < bestReadmeRank || (rank == bestReadmeRank && e.Path < bestReadme.Path) {
 					bestReadmeRank = rank
-					bestReadme = e
+					bestReadme = *e
 				}
 			}
 		}
@@ -147,31 +189,29 @@ func BuildDirIndex(manifestHash string, entries []Entry) *DirIndex {
 		idx.ReadmeEntry = &re
 	}
 
-	dirNames := make([]string, 0, len(dirAggs))
-	for d := range dirAggs {
+	dirNames := make([]string, 0, len(nodes))
+	for d := range nodes {
 		dirNames = append(dirNames, d)
 	}
 	sort.Strings(dirNames)
 	for _, d := range dirNames {
+		n := nodes[d]
 		var dirsOut []DirChild
-		for name, agg := range dirAggs[d] {
+		for _, agg := range n.dirs {
 			dirsOut = append(dirsOut, DirChild{
-				Name:  name + "/",
+				Name:  agg.name,
 				Path:  agg.path,
 				Kind:  "dir",
 				Size:  agg.size,
 				Files: agg.files,
 			})
 		}
-		var filesOut []DirChild
-		for _, child := range filesByDir[d] {
-			filesOut = append(filesOut, child)
-		}
 		sort.Slice(dirsOut, func(i, j int) bool { return dirsOut[i].Name < dirsOut[j].Name })
-		sort.Slice(filesOut, func(i, j int) bool { return filesOut[i].Name < filesOut[j].Name })
-		children := make([]DirChild, 0, len(dirsOut)+len(filesOut))
+		files := n.files
+		sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+		children := make([]DirChild, 0, len(dirsOut)+len(files))
 		children = append(children, dirsOut...)
-		children = append(children, filesOut...)
+		children = append(children, files...)
 		idx.Dirs[d] = children
 	}
 	return idx
