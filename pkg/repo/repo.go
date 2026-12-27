@@ -265,7 +265,7 @@ func openRepoRaw(repoRoot, dir string, info workspace.CheckoutInfo, allowDeferre
 	if err != nil {
 		return nil, err
 	}
-	cache, err := workspace.NewCache(repoRoot, db, cfg.MaxCacheBytes)
+	cache, err := workspace.NewCache(repoRoot, cfg.MaxCacheBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +354,7 @@ func Open(startDir string) (*Repo, error) {
 }
 
 // syncWorkCheckouts re-discovers the primary checkout and any sibling worktrees
-// under .furl/work/ so wiping state.db rebuilds the full checkout registry.
+// under .furl/work/ so wiping .furl/state/ rebuilds the full checkout registry.
 func (r *Repo) syncWorkCheckouts() {
 	candidates := []string{r.RepoRoot}
 	if entries, err := os.ReadDir(workspace.WorkDir(r.RepoRoot)); err == nil {
@@ -566,12 +566,12 @@ func (r *Repo) HeadManifest(ctx context.Context) (*manifest.Manifest, error) {
 }
 
 // SyncLocalIndexes merges any uningested pack indexes from local-store into
-// state.db without touching the remote store.
+// .furl/state/ without touching the remote store.
 func (r *Repo) SyncLocalIndexes(ctx context.Context) error {
 	return r.syncIndexesFrom(ctx, r.Local, "local")
 }
 
-// SyncIndexes merges new local and default-remote pack indexes into state.db
+// SyncIndexes merges new local and default-remote pack indexes into .furl/state/
 // so chunk lookups stay O(1). Default-remote chunks are tagged with the
 // remote's canonical name so switching default remotes never re-points them.
 func (r *Repo) SyncIndexes(ctx context.Context) error {

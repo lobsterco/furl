@@ -126,7 +126,7 @@ When a push finishes uploading one or more `.pack` files, it writes **one** immu
 
 ### Lookup & Download Flow
 
-1. Client lists `indexes/`, downloads any `.idx` key not yet recorded in local SQLite (`ingested_indexes` table), and inserts all chunk locations into the local `pack_index` table.
+1. Client lists `indexes/`, downloads any `.idx` key not yet recorded in local `ingested.json`, and inserts all chunk locations into the local binary pack index (`pack/index.snap` + `.log`).
 2. To fetch a set of needed chunks (e.g., for `pull`, `fetch`, or `diff`):
    - Resolve each `chunk_hash` → `(pack_hash, offset, stored_len, raw_len, compression)` from local `pack_index`.
    - **Coalesce adjacent ranges** within the same pack if gap ≤ 64 KiB and merged range ≤ 4 MiB (turns 16 small range GETs into 1 S3 GET). The materialization path uses a tighter 16 KiB gap (`materializeCoalesceGap`) for large sparse clone workloads, trading a few more range requests for roughly half the wasted bytes; `chunk.Coalesce` retains the 64 KiB default for other callers.

@@ -5,7 +5,7 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
 ## How to Work Through This Repo
 
 1. **Follow [`ROADMAP.md`](ROADMAP.md) sequentially.** Do not jump ahead to later steps before the current step's acceptance tests pass.
-2. **Read the linked spec doc in `docs/` before writing any package.** Treat the exact byte layouts, JSON field names, SQLite DDL, and error sentinels in `docs/` as binding contracts—do not invent alternative formats or field names.
+2. **Read the linked spec doc in `docs/` before writing any package.** Treat the exact byte layouts, JSON field names, cache file formats, and error sentinels in `docs/` as binding contracts—do not invent alternative formats or field names.
 3. **Keep packages decoupled:**
    - `pkg/store` has zero imports from other `internal/` packages.
    - `pkg/chunk`, `pkg/manifest`, `pkg/view`, and `internal/workspace` do not import `pkg/repo` or `cmd/furl`.
@@ -20,7 +20,7 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
   - `github.com/klauspost/compress` (zstd)
   - `github.com/zeebo/blake3`
   - `github.com/jotfs/fastcdc-go` (or internal FastCDC implementation)
-  - `modernc.org/sqlite`
+  - `modernc.org/sqlite` (SQLite diff adapter only — never for local state caches)
   - `github.com/parquet-go/parquet-go`
   - `golang.org/x/sys` (for APFS `Clonefile` / Linux `FICLONE` reflinks)
   - `golang.org/x/sync` (`errgroup` for bounded concurrency)
@@ -29,8 +29,8 @@ Single-binary, zero-CGo Go version control and workspace snapshot engine backed 
 
 ## Invariants Never to Violate
 
-- **No mutable remote DB:** `.furl/state.db` is strictly local and rebuildable; never upload it to `Store`.
-- **SQLite concurrency:** Always open `state.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
+- **No mutable remote state:** `.furl/state/` (JSON metadata documents, binary stat/pack snapshots + framed logs) and `.furl/cache/` are strictly local and rebuildable; never upload them to `Store`.
+- **State-cache locking:** Every `internal/workspace.DB` operation takes an in-process `RWMutex` plus an advisory `flock` on `.furl/locks/state.lock` (shared for reads, exclusive for writes, 5s timeout). Writers use temp+rename snapshots or CRC-framed append logs; readers tolerate partial log tails, and missing/corrupt snapshots read as empty. State-cache writes skip fsync (advisory); canonical pack/index/manifest/snapshot/ref/checkout writes keep fsync.
 - **No mutable hardlinks:** Use OS CoW reflinks (`clonefile` / `FICLONE`) with buffered copy fallback—never `os.Link` for writable checkout files.
 - **Sparse-snapshot safety:** Files absent on disk outside a checkout's materialized view are carried forward untouched from the parent manifest—never treated as deletions.
 - **Hub / Store / CLI boundary:** `pkg/repo` talks only to `store.Store` (never a second Hub-only VCS protocol), `pkg/store/hub.go` owns the presigned data-plane vs. ref control-plane split, and `furl-hub` (hosted separately in `github.com/lobsterco/furl-hub`) imports `pkg/manifest`, `pkg/chunk`, `pkg/diff`, `pkg/store`, and `pkg/crypto` instead of re-implementing VCS logic. See [`docs/07-hub-and-store-boundary.md`](docs/07-hub-and-store-boundary.md).
@@ -62,7 +62,7 @@ gofmt -l .                                  # must print nothing
 - **Clean merges must apply incoming deletions before incoming writes too.** `furl merge` applies plain incoming changes into the working tree; if an added file `a` is written before `a/b.txt` is deleted, `removeFileAndEmptyParents` prunes the just-written `a` as an empty parent and the auto-commit silently loses it. Mirror `applySnapshot`'s deletions-first ordering.
 - **CLI cancellation flows through `commandContext()`.** `main` owns one SIGINT/SIGTERM root context (first signal graceful exit 130/143 with “press Ctrl-C again”; second signal immediate); command handlers must use `commandContext()` rather than `context.Background()`, and materialization loops must check `ctx` per chunk so partial fresh/temp files are removed on cancellation.
 - **Worktrees are immutable-bound and created atomically.** `branch new`/`EnsureCheckout` must claim the branch ref (create-once) before building in a temp sibling directory and renaming into `.furl/work/<name>`; never `RemoveAll` a shared target on failure. Only the primary checkout may `branch switch`, and `drop`/`delete` must never remove the current checkout or delete a ref still open in another checkout. Per-branch locks under `.furl/locks/` serialize create/new, EnsureCheckout, switch, drop, and delete across processes.
-- **Never prune `.furl` during directory walks.** `.furl/views/**` and `.furl/diff.toml` are tracked inside `.furl/` while runtime subdirectories (`cache`, `local-store`, `work`, `bring`, `merge`, `locks`) are pruned explicitly. `Ignore.MayPrune(".furl")` must always return `false`.
+- **Never prune `.furl` during directory walks.** `.furl/views/**` and `.furl/diff.toml` are tracked inside `.furl/` while runtime subdirectories (`cache`, `local-store`, `state`, `work`, `bring`, `merge`, `locks`) are pruned explicitly. `Ignore.MayPrune(".furl")` must always return `false`.
 - **Never mutate the local ref before checking ancestry in `Pull`.** Check `IsAncestor` first so a diverged `pull` leaves the local ref intact and directs the user to `furl merge remote/<branch>`.
 - **A stat cache is not a store.** `furl status` records chunk hashes without writing pack bytes. If `commit` trusts that cache blindly it produces a manifest pointing at chunks that do not exist. `commit` re-reads such files and `verifyStaged` refuses to write an incomplete snapshot. Keep both.
 - **`flag` stops at the first positional.** Every command uses `parseArgs` so `furl branch new exp-1 --view dev` and `furl branch new --view dev exp-1` behave the same. Do not reintroduce a bare `fs.Parse(args)` in a command that takes positionals.

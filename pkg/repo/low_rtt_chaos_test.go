@@ -159,7 +159,7 @@ func clearColdState(t *testing.T, r *Repo, dir string) {
 		t.Fatal(err)
 	}
 	furlDir := filepath.Join(dir, ".furl")
-	for _, name := range []string{"state.db", "state.db-wal", "state.db-shm", "cache"} {
+	for _, name := range []string{"state", "cache"} {
 		if err := os.RemoveAll(filepath.Join(furlDir, name)); err != nil {
 			t.Fatal(err)
 		}

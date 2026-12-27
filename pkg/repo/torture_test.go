@@ -177,9 +177,7 @@ func TestTortureCorruptionAndStateDBRecovery(t *testing.T) {
 	_ = r.Close()
 
 	// Wipe state.db + cache completely!
-	_ = os.Remove(workspace.StatePath(dir))
-	_ = os.Remove(workspace.StatePath(dir) + "-wal")
-	_ = os.Remove(workspace.StatePath(dir) + "-shm")
+	_ = os.RemoveAll(workspace.StatePath(dir))
 	_ = os.RemoveAll(workspace.CacheDir(dir))
 
 	reopened, err := Open(dir)

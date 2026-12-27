@@ -243,27 +243,36 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     (~25-34% of status objects), and narrowing `KnownChunks`/staged-chunk
     validation. The sorted DFS is still single-threaded, and commit still loads
     every parent leaf.
-21. **Drop SQLite / redesign local caches as local files** — **OPEN** (decided
-    pre-release). Remove `modernc.org/sqlite` and `state.db` entirely, replacing
-    each table with purpose-built `.furl/` cache files:
-    - `checkouts`, `meta`, `ingested_indexes`: tiny JSON documents with atomic
-      temp+rename updates and `flock` serialization (or a small JSON map file),
-    - `stat_cache`: compact binary sorted snapshot per checkout (fixed-width
-      stat header + binary 32-byte file hash + path bytes, optional chunk list
-      stored separately/derived); mmap/read into one slab for zero-allocation
-      streaming; snapshot + append log or path-range chunk files for cheap
-      incremental writes and atomic generation swaps,
-    - `pack_index`: compact binary sorted/hash index (or hash-prefix shards)
-      built from `indexes/*.idx`; local-only/rebuildable; open-addressed slab or
-      binary search, plus `KnownChunks` bitset/set derived from it,
-    - `chunk_cache`: derive LRU/size from cache directory metadata or a small
-      JSON manifest instead of SQLite.
-    Define the cross-process locking/generation/compaction contract explicitly
-    (flock, temp+fsync+rename, checksummed append tails, rebuild-on-corruption)
-    and update `docs/04`, `AGENTS.md`, and dependency approvals. No users yet,
-    so prefer a clean format over migration compatibility. Prototype result:
-    200k stat rows SQLite slim stream ~79ms/45MB/1.0M allocs vs slab ~0.27ms/0
-    allocs; 100k pack lookups SQLite ~200ms/40MB vs sorted slab ~12ms/0 allocs.
+21. **Drop SQLite / redesign local caches as local files** — **DONE** on
+    `perf/binary-caches` (no users yet, so no migration path). `internal/workspace`
+    no longer has a SQLite state database: `.furl/state/` now holds
+    - `checkouts.json`, `meta.json`, `ingested.json`: small JSON documents
+      rewritten atomically (temp+rename) under the state lock,
+    - `stat/<checkout>.snap` + `.log`: per-checkout sorted binary stat snapshot
+      (path-sorted records with stat tuple, 64-byte ASCII hex file hash, inline
+      chunk hash list; offset table footer) plus CRC-framed append log with
+      automatic compaction (`clamp(snapSize/8, 256 KiB, 32 MiB)`), zero-copy
+      string views into one heap buffer, slim stream skips chunk parsing,
+    - `pack/index.snap` + `.log`: sorted binary chunk-location index keyed by
+      hash bytes with offset table, framed append log, streaming
+      rewrite/compaction for deletes/source renames, cached per-process view
+      keyed by file stamps,
+    - `cache/`: chunk cache derived from directory metadata (mtime LRU, scanned
+      only on eviction; no `chunk_cache` table).
+    Every `DB` operation takes an in-process `RWMutex` and an advisory `flock`
+    on `.furl/locks/state.lock` (shared reads, exclusive writes, 5s timeout);
+    state writes skip fsync because they are advisory/rebuildable. Contracts
+    updated in `docs/04`, `docs/05`, `docs/02`, and `AGENTS.md`.
+    `modernc.org/sqlite` remains only for the `pkg/diff` SQLite diff adapter
+    (it does not touch local state).
+    Measured with `docs/09-benchmarks.md` (10k files, balanced shape, 3x):
+    Full/Status 12.1ms/112k → **11.2ms/62k allocs**; PathScoped/Narrow
+    5.64ms/57k → **2.05ms/7k**; Commit/OneFile 95.5ms/345k →
+    **85.2ms/156k**; Commit/Batch64 122.5ms/356k → **112.8ms/166k**;
+    Status/Cold 140.5ms/343k → 145.4ms/183k. In the 20k `BenchmarkScan`
+    comparison against a `origin/main` worktree: Full/Status 22.5→22.1ms
+    (224k→124k allocs), PathScoped/Status 9.5→1.65ms, Full/Commit
+    128→102.7ms (673k→293k), SparseView/Commit 101→75ms.
 22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision).
     Binary in-bucket manifests for cold-start decode speed is separate from
     storage size/wire time. Profile fresh clone/local-store rebuild first; if

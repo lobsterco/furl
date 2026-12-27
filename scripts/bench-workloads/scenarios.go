@@ -142,6 +142,26 @@ func buildFixture(cfg config, scenario, srcDir string) (fixtureInfo, error) {
 		if err == nil {
 			err = writeViews(srcDir, cfg)
 		}
+	case "wide-files":
+		err = writeWideTree(srcDir, "data", cfg.WideFiles, cfg.Seed+110)
+	case "deep-files":
+		err = writeDeepTree(srcDir, "data", cfg.DeepFiles, cfg.Seed+120)
+	case "skewed-files":
+		err = writeSkewedTree(srcDir, "data", cfg.SkewedFiles, cfg.Seed+130)
+	case "unicode-files":
+		err = writeUnicodeTree(srcDir, "data", cfg.UnicodeFiles, cfg.Seed+140)
+	case "ignored-heavy":
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.IgnoredTracked, cfg.Seed+150, 50); err == nil {
+			err = writeTextFile(filepath.Join(srcDir, ".gitignore"), []byte("ignored/**\n*.tmp\n"))
+		}
+		for i := 0; err == nil && i < cfg.IgnoredFiles; i++ {
+			rel := filepath.Join("ignored", fmt.Sprintf("mod%02d", i%50), fmt.Sprintf("f%05d.tmp", i))
+			err = writeTextFile(filepath.Join(srcDir, rel), benchFileBytes(i, cfg.Seed+151))
+		}
+	case "chunk-heavy":
+		if _, _, err = writeSmallTree(srcDir, "src", cfg.ChunkHeavyFiles, cfg.Seed+160, 20); err == nil {
+			err = writeNoiseFile(filepath.Join(srcDir, "weights", "model.bin"), int64(cfg.ChunkHeavyMB)<<20, cfg.Seed+161)
+		}
 	default:
 		return fixtureInfo{}, fmt.Errorf("unknown scenario %q", scenario)
 	}
@@ -167,6 +187,73 @@ func writeMediumFiles(dir string, count int, size int64, seed int64) error {
 	return nil
 }
 
+func benchFileBytes(i int, seed int64) []byte {
+	size := 160 + int((int64(i)*131+seed*17)%1700)
+	b := make([]byte, 0, size)
+	line := fmt.Sprintf("bench file %d seed %d\n", i, seed)
+	for len(b) < size {
+		b = append(b, line...)
+	}
+	return b[:size]
+}
+
+func writeWideTree(root, top string, count int, seed int64) error {
+	dir := filepath.Join(root, top, "flat")
+	for i := 0; i < count; i++ {
+		if err := writeTextFile(filepath.Join(dir, fmt.Sprintf("f%06d.txt", i)), benchFileBytes(i, seed)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeDeepTree(root, top string, count int, seed int64) error {
+	for i := 0; i < count; i++ {
+		parts := []string{root, top}
+		v := i % 1024
+		for level := 0; level < 10; level++ {
+			parts = append(parts, fmt.Sprintf("l%02d", v&1))
+			v >>= 1
+		}
+		for level := 0; level < 6; level++ {
+			parts = append(parts, fmt.Sprintf("deep%d", level))
+		}
+		parts = append(parts, fmt.Sprintf("f%05d.txt", i))
+		if err := writeTextFile(filepath.Join(parts...), benchFileBytes(i, seed)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeSkewedTree(root, top string, count int, seed int64) error {
+	giant := count * 4 / 5
+	for i := 0; i < count; i++ {
+		var p string
+		if i < giant {
+			p = filepath.Join(root, top, "giant", fmt.Sprintf("f%05d.txt", i))
+		} else {
+			p = filepath.Join(root, top, fmt.Sprintf("mod%04d", i-giant), "one.txt")
+		}
+		if err := writeTextFile(p, benchFileBytes(i, seed)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeUnicodeTree(root, top string, count int, seed int64) error {
+	for i := 0; i < count; i++ {
+		rel := filepath.Join(top,
+			fmt.Sprintf("日本語モジュール%02d", i%25),
+			fmt.Sprintf("café-naïve-résumé-%06d-αβγδεζηθικλμνξοπρστυφχψω-long-τμήμα-파일-%05d.txt", i, i))
+		if err := writeTextFile(filepath.Join(root, rel), benchFileBytes(i, seed)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeSmallTree(root, top string, count int, seed int64, dirs int) (int64, int64, error) {
 	if count < 0 {
 		count = 0
@@ -179,13 +266,7 @@ func writeSmallTree(root, top string, count int, seed int64, dirs int) (int64, i
 		sub := filepath.Join(top, fmt.Sprintf("mod%02d", i%dirs))
 		rel := filepath.Join(sub, fmt.Sprintf("f%05d.txt", i))
 		// Deterministic, vaguely source-like, compressible content.
-		size := 160 + int((int64(i)*131+int64(seed)*17)%1700)
-		b := make([]byte, 0, size)
-		line := fmt.Sprintf("bench file %d seed %d\n", i, seed)
-		for len(b) < size {
-			b = append(b, line...)
-		}
-		b = b[:size]
+		b := benchFileBytes(i, seed)
 		if err := writeTextFile(filepath.Join(root, rel), b); err != nil {
 			return 0, 0, err
 		}

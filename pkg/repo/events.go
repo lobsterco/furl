@@ -54,7 +54,7 @@ type WatchCursor struct {
 type WatchOptions struct {
 	RemoteName  string        // optional named remote ("" uses default remote)
 	Since       string        // explicit starting event ID (overrides persisted cursor on first poll)
-	CursorFile  string        // optional file path to persist WatchCursor (defaults to local state.db)
+	CursorFile  string        // optional file path to persist WatchCursor (defaults to local state cache)
 	SkewWindow  time.Duration // clock-skew lookback window (default 30s; negative disables lookback)
 	UseLocal    bool          // poll local-store instead of remote (for local-only testing)
 	Branches    []string      // optional branch glob filters (empty matches all branches)
@@ -183,7 +183,7 @@ func (r *Repo) watchCursorMetaKey(remoteName string) string {
 	return watchMetaKey + ":" + remoteName
 }
 
-// LoadWatchCursor loads the persisted watermark from cursorFile or state.db.
+// LoadWatchCursor loads the persisted watermark from cursorFile or .furl/state/.
 func (r *Repo) LoadWatchCursor(cursorFile string) (WatchCursor, error) {
 	return r.loadWatchCursorFor(cursorFile, "")
 }
@@ -225,7 +225,7 @@ func (r *Repo) loadWatchCursorFor(cursorFile, remoteName string) (WatchCursor, e
 	return cur, nil
 }
 
-// SaveWatchCursor persists the watermark to cursorFile or state.db.
+// SaveWatchCursor persists the watermark to cursorFile or .furl/state/.
 func (r *Repo) SaveWatchCursor(cursorFile string, cur WatchCursor) error {
 	return r.saveWatchCursorFor(cursorFile, "", cur)
 }

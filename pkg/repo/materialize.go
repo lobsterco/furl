@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -140,7 +139,7 @@ func (r *Repo) planChunkFetch(ctx context.Context, entries []manifest.Entry) (*c
 
 // planChunkFetchWithSeed resolves prefetched chunk locations from seed first
 // (clone passes its in-memory leaf locs so materialization never waits on the
-// pack_index SQLite populate), then falls back to the local index/cache as
+// pack index populate), then falls back to the local index/cache as
 // before for any remaining hashes.
 func (r *Repo) planChunkFetchWithSeed(ctx context.Context, entries []manifest.Entry, seed map[string]chunk.Location, seedSource string) (*chunkFetchPlan, error) {
 	plan := &chunkFetchPlan{
@@ -382,7 +381,7 @@ func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.M
 
 // writeEntriesWithSeed is writeEntriesOpts with an optional pre-resolved chunk
 // location map (clone uses the leaf locs read during metadata resolution so
-// materialization can begin before pack_index is flushed to SQLite).
+// materialization can begin before the local pack index cache is flushed).
 func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool, seedLocs map[string]chunk.Location, seededSource string) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
@@ -526,10 +525,6 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		if fi.Mode()&0o111 != 0 {
 			mode = 0o755
 		}
-		chunksJSON, err := json.Marshal(e.Chunks)
-		if err != nil {
-			return
-		}
 		statsMu.Lock()
 		stats = append(stats, workspace.StatRow{
 			CheckoutID: r.checkoutID(),
@@ -539,7 +534,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 			Inode:      workspace.FileInode(fi),
 			Mode:       mode,
 			FileHash:   e.FileHash,
-			ChunksJSON: string(chunksJSON),
+			Chunks:     e.Chunks,
 		})
 		statsMu.Unlock()
 	}

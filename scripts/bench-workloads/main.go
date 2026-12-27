@@ -93,9 +93,19 @@ type config struct {
 	OverflowMB        int
 	EncryptSmallFiles int
 	EncryptBigMB      int
+	WideFiles         int
+	DeepFiles         int
+	SkewedFiles       int
+	UnicodeFiles      int
+	IgnoredTracked    int
+	IgnoredFiles      int
+	ChunkHeavyFiles   int
+	ChunkHeavyMB      int
+	OpsDirtyFiles     int
+	OpsDeleteFiles    int
 }
 
-const allScenarios = "small-files,big-single,big-multi,mixed,tags,views,fragmented,duplicates,large-fetch,million-files,many-tags,view-huge,encrypted,duplicate-overflow"
+const allScenarios = "small-files,big-single,big-multi,mixed,tags,views,fragmented,duplicates,large-fetch,million-files,many-tags,view-huge,encrypted,duplicate-overflow,wide-files,deep-files,skewed-files,unicode-files,ignored-heavy,chunk-heavy"
 
 func parseFlags() (config, error) {
 	var cfg config
@@ -157,6 +167,16 @@ func parseFlags() (config, error) {
 	fs.IntVar(&cfg.OverflowMB, "overflow-mb", 80, "duplicate-overflow scenario per-file MiB (unique bytes exceed 128 MiB carry cap at defaults)")
 	fs.IntVar(&cfg.EncryptSmallFiles, "encrypt-small-files", 500, "encrypted scenario small file count")
 	fs.IntVar(&cfg.EncryptBigMB, "encrypt-big-mb", 128, "encrypted scenario large file MiB")
+	fs.IntVar(&cfg.WideFiles, "wide-files", 5000, "wide-files scenario file count (single flat directory)")
+	fs.IntVar(&cfg.DeepFiles, "deep-files", 5000, "deep-files scenario file count (16-level directories)")
+	fs.IntVar(&cfg.SkewedFiles, "skewed-files", 5000, "skewed-files scenario file count (giant dir + one-file modules)")
+	fs.IntVar(&cfg.UnicodeFiles, "unicode-files", 2000, "unicode-files scenario file count (long unicode paths)")
+	fs.IntVar(&cfg.IgnoredTracked, "ignored-tracked", 2000, "ignored-heavy scenario tracked file count")
+	fs.IntVar(&cfg.IgnoredFiles, "ignored-files", 5000, "ignored-heavy scenario ignored file count")
+	fs.IntVar(&cfg.ChunkHeavyFiles, "chunk-heavy-files", 500, "chunk-heavy scenario small file count")
+	fs.IntVar(&cfg.ChunkHeavyMB, "chunk-heavy-mb", 64, "chunk-heavy scenario large file MiB")
+	fs.IntVar(&cfg.OpsDirtyFiles, "ops-dirty-files", 100, "with -ops, number of files modified for dirty status/commit")
+	fs.IntVar(&cfg.OpsDeleteFiles, "ops-delete-files", 100, "with -ops, number of files deleted for delete-heavy commit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return cfg, err
 	}
@@ -197,6 +217,11 @@ func parseFlags() (config, error) {
 		cfg.ViewHugeFiles, cfg.ViewHugeBigMB = 1000, 16
 		cfg.OverflowGroups, cfg.OverflowCopies, cfg.OverflowMB = 1, 2, 4
 		cfg.EncryptSmallFiles, cfg.EncryptBigMB = 100, 16
+		cfg.WideFiles, cfg.DeepFiles, cfg.SkewedFiles = 200, 200, 200
+		cfg.UnicodeFiles = 100
+		cfg.IgnoredTracked, cfg.IgnoredFiles = 100, 200
+		cfg.ChunkHeavyFiles, cfg.ChunkHeavyMB = 50, 8
+		cfg.OpsDirtyFiles, cfg.OpsDeleteFiles = 20, 20
 	}
 	if cfg.Seed == 0 {
 		cfg.Seed = 1
@@ -218,7 +243,8 @@ func parseScenarios(raw string) ([]string, error) {
 			return parseScenarios(raw)
 		}
 		switch name {
-		case "small-files", "big-single", "big-multi", "mixed", "tags", "views", "fragmented", "duplicates", "large-fetch", "million-files", "many-tags", "view-huge", "encrypted", "duplicate-overflow":
+		case "small-files", "big-single", "big-multi", "mixed", "tags", "views", "fragmented", "duplicates", "large-fetch", "million-files", "many-tags", "view-huge", "encrypted", "duplicate-overflow",
+			"wide-files", "deep-files", "skewed-files", "unicode-files", "ignored-heavy", "chunk-heavy":
 		default:
 			return nil, fmt.Errorf("unknown scenario %q (choose from %s, all)", name, allScenarios)
 		}

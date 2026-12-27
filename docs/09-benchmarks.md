@@ -1,0 +1,199 @@
+# Performance benchmark suite
+
+This suite is the measurement gate for scan, working-tree, local-cache, and
+remote workloads. It has three layers, each targeting a different question:
+
+1. **In-process matrix (`pkg/repo`)** — precise per-operation timing and
+   allocations for status, diff, and commit across pathological tree shapes,
+   view scopes, and stat-cache states. Use this for before/after comparisons of
+   `pkg/repo`, `pkg/manifest`, and `internal/workspace` changes (including the
+   file-backed state-cache replacement in `docs/08` item #21).
+2. **`scripts/bench-workloads`** — end-to-end subprocess workloads comparing
+   furl against Git (and raw object downloads) for clone/checkout plus
+   post-clone operations (`-ops`): warm/cold status, one-file commit,
+   dirty-heavy status/batch commit, delete-heavy commit, file↔directory
+   transition commits, push, diff, and log.
+3. **`internal/perf`** — full operations against a real S3-compatible store
+   (RustFS or `FURL_TEST_STORE_URI`); requires the emulator/remote.
+
+## In-process scan matrix
+
+```sh
+# all shapes, default 10k files / 200-file src view, 3 iterations
+CGO_ENABLED=0 mise exec -- go test -run '^$' -bench '^BenchmarkScanMatrix$' \
+  -benchmem -benchtime=3x -count=1 ./pkg/repo
+
+# one shape / one operation
+FURL_BENCH_MATRIX_SHAPES=deep \
+  CGO_ENABLED=0 mise exec -- go test -run '^$' \
+  -bench '^BenchmarkScanMatrix/deep/Status' -benchmem ./pkg/repo
+
+# extras: ignored-heavy, chunk-heavy, full secondary worktree
+CGO_ENABLED=0 mise exec -- go test -run '^$' -bench '^BenchmarkScanExtras$' \
+  -benchmem -benchtime=3x -count=1 ./pkg/repo
+```
+
+Environment knobs:
+
+- `FURL_BENCH_MATRIX_FILES` (default 10000) — total files per shape.
+- `FURL_BENCH_MATRIX_VIEW_FILES` (default 200) — files under `src/` (sparse
+  view scope); the rest live under `data/`.
+- `FURL_BENCH_MATRIX_SHAPES` — comma-separated subset of
+  `balanced,wide,deep,skewed,unicode`.
+- `FURL_BENCH_EXTRAS_FILES` (default 5000) and `FURL_BENCH_CHUNK_MB`
+  (default 8) apply to `BenchmarkScanExtras`.
+
+Shapes exercised:
+
+| shape | tree |
+| --- | --- |
+| `balanced` | 100 files per directory, split `src/` + `data/` |
+| `wide` | all `data/` files in one flat directory |
+| `deep` | `data/` files under 16-level directory chains |
+| `skewed` | 80% of `data/` in one giant directory + one-file modules |
+| `unicode` | long Unicode directory and file names |
+
+Operations per shape: `Status/Full`, `Status/PathScoped/{Narrow,Wide}`,
+`Status/SparseView` (secondary worktree under `.furl/work/`),
+`Diff/WorkingTreeOneChange`, `Status/Cold` (stat cache cleared every
+iteration), `Commit/{OneFile,Batch64,Delete32,FileDirTransition}`, and
+`Status/DirtyHeavy` (quarter of `src/`, capped at 100 files, modified before
+each scan). Fixture creation runs before timing; mutations are outside the
+timer. Benchmarks are replay-safe across Go's calibration run (`N=1` then
+`N`).
+
+`pkg/repo/scan_pathology_test.go` verifies correctness of the same shapes and
+cases at small scale (clean/cold status, path-scoped filtering, sparse
+worktree isolation, unicode materialization, file↔directory transitions,
+ignored trees, and chunk-heavy files).
+
+## CLI / Git workload harness
+
+```sh
+# state-cache micro-benchmarks (stat stream, pack lookups, KnownChunks)
+CGO_ENABLED=0 mise exec -- go test -run '^$' \
+  -bench '^Benchmark(StatStream|PackLookupBatch|KnownChunks)$' -benchmem ./internal/workspace
+
+# fast smoke pass of every scenario with ops
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -quick -ops -ops-cold
+
+# new pathological scenarios against Git
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads \
+  -scenarios wide-files,deep-files,skewed-files,unicode-files,ignored-heavy,chunk-heavy \
+  -ops -ops-cold
+
+# worst-case single big file
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads \
+  -scenarios big-single -big-single-mb 10240
+
+# real remote (per-scenario prefix; cleans up)
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads \
+  -remote 's3://my-bucket/furl-bench/{scenario}' -cleanup-remote \
+  -scenarios all -json /tmp/furl-bench.json
+```
+
+`-ops` now measures, for both furl and Git on their own clone destinations:
+`status`, `status-cold` (furl only; stat cache cleared), one-file `commit`,
+dirty-heavy `status` + batch `commit` (`-ops-dirty-files`), delete-heavy
+`commit` (`-ops-delete-files`), `commit-filetodir`/`commit-dirtofile`,
+`push`, `diff`/`diff-stat`, and `log`. View scenarios pair `furl-default`
+with `git-sparse-default`; see `scripts/bench-workloads/README.md` for the
+full scenario table.
+
+## State cache baseline vs binary caches
+
+Recorded on Apple M4 Max (16 CPUs), Go 1.27.3, `CGO_ENABLED=0`. The "before"
+column is the SQLite `state.db` implementation (`docs/08` item #21); "after" is
+the file-backed `.furl/state/` cache implementation on `perf/binary-caches`.
+
+`BenchmarkScanMatrix`, 10k files / 200-file `src` view, 3x iterations,
+`balanced` shape:
+
+| operation | before (`state.db`) | after (`.furl/state/`) | allocs before → after |
+| --- | ---: | ---: | ---: |
+| Status/Full | 12.1 ms | 11.2 ms | 112k → 62k |
+| Status/PathScoped/Narrow | 5.64 ms | 2.05 ms | 57k → 7.0k |
+| Status/PathScoped/Wide | 11.6 ms | 10.8 ms | 112k → 62k |
+| Status/SparseView | 1.43 ms | 1.42 ms | 8.0k → 7.0k |
+| Diff/WorkingTreeOneChange | 65.0 ms | 67.4 ms | 175k → 125k |
+| Status/Cold | 140.5 ms | 145.4 ms | 343k → 183k |
+| Commit/OneFile | 95.5 ms | 85.2 ms | 345k → 156k |
+| Commit/Batch64 | 122.5 ms | 112.8 ms | 356k → 166k |
+| Commit/Delete32 | 93.0 ms | 88.4 ms | 347k → 157k |
+| Commit/FileDirTransition | 87.4 ms | 78.1 ms | 338k → 149k |
+| Status/DirtyHeavy | 13.2 ms | 12.9 ms | 113k → 63k |
+
+`BenchmarkScan` (20k files / 200-file view, 5x, same host, compared against an
+`origin/main` worktree):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Status | 22.5 ms / 224k allocs | 22.1 ms / 124k allocs |
+| SparseView/Status | 0.59 ms | 0.54 ms |
+| PathScoped/Status | 9.5 ms / 103k | 1.65 ms / 2.7k |
+| Full/Commit | 128 ms / 673k | 102.7 ms / 293k |
+| SparseView/Commit | 101 ms / 411k | 75 ms / 229k |
+
+50k files / 500-file view (`BenchmarkScan`, 3x, same worktree comparison):
+
+| operation | before | after |
+| --- | ---: | ---: |
+| Full/Status | 57.0 ms / 858 MB / 561k allocs | 54.0 ms / 809 MB / 310k allocs |
+| PathScoped/Status | 25.6 ms / 264k allocs | 4.98 ms / 13.8k allocs |
+| Full/Commit | 297 ms / 1.68M allocs | 211 ms / 734k allocs |
+| SparseView/Commit | 243 ms / 1.03M allocs | 164 ms / 571k allocs |
+
+Shape effect on warm `Status/Full` and `Status/PathScoped/Narrow` (after):
+
+| shape | Full | PathScoped/Narrow |
+| --- | ---: | ---: |
+| balanced | 12.1 ms | 5.64 ms |
+| wide | 14.2 ms | 5.05 ms |
+| deep | 99.8 ms | 6.10 ms |
+| skewed | 33.1 ms | 4.94 ms |
+| unicode | 13.8 ms | 7.75 ms |
+
+Extras (`FURL_BENCH_EXTRAS_FILES=5000`, `FURL_BENCH_CHUNK_MB=8`, 3x):
+
+| benchmark | before (`state.db`) | after (`.furl/state/`) |
+| --- | --- | --- |
+| IgnoredHeavy (5k tracked + 5k ignored) | 8.66 ms / 73k allocs | 8.39 ms / 48k allocs |
+| ChunkHeavy/Status (200 files + 8 MB) | 0.39 ms / 2.5k | 0.42 ms / 1.5k |
+| ChunkHeavy/StatusCold | 10.5 ms / 7.3k | 12.5 ms / 4.1k |
+| ChunkHeavy/CommitOneFile | 30.0 ms / 8.4k | 33.3 ms / 4.4k |
+| FullWorktree/Status | 6.27 ms / 56k | 6.14 ms / 31k |
+
+State-cache micro-benchmarks (`internal/workspace`, 10k rows, 3x):
+
+| benchmark | result |
+| --- | ---: |
+| `BenchmarkStatStream/10k` | 0.56 ms / 2.1 MB / 24 allocs |
+| `BenchmarkStatStream/10k+1kLog` | 0.72 ms / 2.4 MB / 41 allocs |
+| `BenchmarkPackLookupBatch` (1k lookups) | 0.34 ms / 0.8 MB / 28 allocs |
+| `BenchmarkKnownChunks` (10k keys) | 0.39 ms / 1.0 MB / 56 allocs |
+
+During suite bring-up the ignored-tree case exposed repeated manifest prefix
+lookups for nested ignored directories: `IgnoredHeavy` measured **149.9 ms /
+236 MB / 882k allocs** before memoizing `parentContainsDir`; with the
+top-down prefix cache it is 8.66 ms / 12.7 MB / 73k allocs.
+
+### CLI/Git baseline (`scripts/bench-workloads -ops -ops-cold`)
+
+Default scenario sizes (5,000 files except `unicode-files` 2,000,
+`ignored-heavy` 2,000 tracked + 5,000 ignored, `chunk-heavy` 500 files + 64 MB),
+local `file://` remote, real CLI subprocesses (startup included), one run:
+
+| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | diff furl | diff git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small-files | 0.67s | 0.32s | 22 ms | 105 ms | 123 ms | 123 ms | 28 ms | 46 ms | 7.5 ms |
+| wide-files | 0.63s | 0.34s | 22 ms | 342 ms | 96 ms | 115 ms | 39 ms | 56 ms | 8.7 ms |
+| deep-files | 3.30s | 5.28s | 163 ms | 214 ms | 256 ms | 304 ms | 275 ms | 162 ms | 20 ms |
+| skewed-files | 0.69s | 0.36s | 32 ms | 119 ms | 103 ms | 121 ms | 46 ms | 53 ms | 8.8 ms |
+| unicode-files | 0.28s | 0.16s | 19 ms | 48 ms | 50 ms | 94 ms | 26 ms | 25 ms | 5.4 ms |
+| ignored-heavy | 0.27s | 0.14s | 20 ms | 43 ms | 49 ms | 77 ms | 21 ms | 22 ms | 5.3 ms |
+| chunk-heavy | 0.12s | 0.32s | 16 ms | 112 ms | 90 ms | 61 ms | 19 ms | 19 ms | 4.5 ms |
+
+`-ops` also records dirty-heavy status/commit, delete-heavy commit, file↔dir
+transition commits, push, `diff --stat`, and `log` rows for both tools; pass
+`-json` to capture the full report. Re-run this matrix after each local-cache
+or scan change and compare against these baselines.
