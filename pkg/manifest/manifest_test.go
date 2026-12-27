@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -244,9 +243,25 @@ func TestBuildCanonical(t *testing.T) {
 	if a.RootHash != b.RootHash {
 		t.Fatalf("canonical hash mismatch: %s vs %s", a.RootHash, b.RootHash)
 	}
-	out, _ := Encode(a.Root)
-	if !bytes.Contains(out, []byte(`"path":"src/pkg000/file00000.go"`)) {
-		t.Fatalf("unexpected encoding: %s", out[:200])
+	out, err := Encode(a.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) < manifestHeaderSize || string(out[:8]) != manifestFormatMagic {
+		t.Fatalf("unexpected binary encoding header: %q", out[:min(len(out), 16)])
+	}
+	round, err := Decode(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if round.Kind != KindRoot || len(round.Pages) != len(a.Root.Pages) || len(round.Entries) != len(a.Root.Entries) {
+		t.Fatalf("round-trip mismatch: %+v", round)
+	}
+	if len(round.Pages) > 0 && round.Pages[0].FirstPath != a.Root.Pages[0].FirstPath {
+		t.Fatalf("round-trip page mismatch: %+v", round.Pages[0])
+	}
+	if len(round.Entries) > 0 && round.Entries[0].Path != a.Root.Entries[0].Path {
+		t.Fatalf("round-trip entry mismatch: %+v", round.Entries[0])
 	}
 }
 

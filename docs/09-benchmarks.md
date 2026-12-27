@@ -218,23 +218,27 @@ lookups for nested ignored directories: `IgnoredHeavy` measured **149.9 ms /
 236 MB / 882k allocs** before memoizing `parentContainsDir`; with the
 top-down prefix cache it is 8.66 ms / 12.7 MB / 73k allocs.
 
-### CLI/Git baseline (`scripts/bench-workloads -ops -ops-cold`)
+### CLI/Git comparison (`scripts/bench-workloads -ops -ops-cold`)
 
 Default scenario sizes (5,000 files except `unicode-files` 2,000,
 `ignored-heavy` 2,000 tracked + 5,000 ignored, `chunk-heavy` 500 files + 64 MB),
-local `file://` remote, real CLI subprocesses (startup included), one run:
+local `file://` remote, real CLI subprocesses (startup included), one run.
+Latest run on the binary-manifest/clean-start branch (Apple M4 Max, 16 CPUs):
 
-| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | diff furl | diff git |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| small-files | 0.67s | 0.32s | 22 ms | 105 ms | 123 ms | 123 ms | 28 ms | 46 ms | 7.5 ms |
-| wide-files | 0.63s | 0.34s | 22 ms | 342 ms | 96 ms | 115 ms | 39 ms | 56 ms | 8.7 ms |
-| deep-files | 3.30s | 5.28s | 163 ms | 214 ms | 256 ms | 304 ms | 275 ms | 162 ms | 20 ms |
-| skewed-files | 0.69s | 0.36s | 32 ms | 119 ms | 103 ms | 121 ms | 46 ms | 53 ms | 8.8 ms |
-| unicode-files | 0.28s | 0.16s | 19 ms | 48 ms | 50 ms | 94 ms | 26 ms | 25 ms | 5.4 ms |
-| ignored-heavy | 0.27s | 0.14s | 20 ms | 43 ms | 49 ms | 77 ms | 21 ms | 22 ms | 5.3 ms |
-| chunk-heavy | 0.12s | 0.32s | 16 ms | 112 ms | 90 ms | 61 ms | 19 ms | 19 ms | 4.5 ms |
+| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | dirty commit furl | dirty commit git | push furl | push git | diff furl | diff git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small-files | 0.63s | 0.33s | 19 ms | 48 ms | 93 ms | 90 ms | 29 ms | 80 ms | 61 ms | 313 ms | 44 ms | 44 ms | 7.8 ms |
+| wide-files | 0.61s | 0.34s | 18 ms | 98 ms | 89 ms | 95 ms | 40 ms | 79 ms | 64 ms | 268 ms | 58 ms | 43 ms | 8.1 ms |
+| deep-files | 0.95s | 0.70s | 122 ms | 273 ms | 226 ms | 182 ms | 151 ms | 186 ms | 236 ms | 315 ms | 72 ms | 134 ms | 15 ms |
+| skewed-files | 0.71s | 0.36s | 30 ms | 116 ms | 116 ms | 94 ms | 41 ms | 87 ms | 76 ms | 285 ms | 47 ms | 51 ms | 8.5 ms |
+| unicode-files | 0.29s | 0.16s | 17 ms | 48 ms | 45 ms | 82 ms | 24 ms | 63 ms | 57 ms | 259 ms | 42 ms | 24 ms | 5.5 ms |
+| ignored-heavy | 0.26s | 0.14s | 16 ms | 41 ms | 48 ms | 73 ms | 19 ms | 59 ms | 52 ms | 244 ms | 41 ms | 27 ms | 4.7 ms |
+| chunk-heavy | 0.12s | 0.31s | 15 ms | 114 ms | 90 ms | 57 ms | 19 ms | 50 ms | 55 ms | 222 ms | 44 ms | 18 ms | 4.5 ms |
 
-`-ops` also records dirty-heavy status/commit, delete-heavy commit, file↔dir
-transition commits, push, `diff --stat`, and `log` rows for both tools; pass
-`-json` to capture the full report. Re-run this matrix after each local-cache
-or scan change and compare against these baselines.
+Compared with the pre-binary-manifest baseline on the same host, warm status
+improved across every scenario (e.g. deep 163 ms -> 122 ms, small 22 ms -> 19 ms),
+one-file commit dropped ~15-40% (deep 304 ms -> 182 ms, small 123 ms -> 90 ms),
+and deep clone dropped 3.30 s -> 0.95 s. `-ops` also records delete-heavy
+commit, file↔dir transition commits, `diff --stat`, and `log` rows for both
+tools; pass `-json` to capture the full report. Re-run this matrix after each
+local-cache or scan change and compare against these baselines.

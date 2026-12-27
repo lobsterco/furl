@@ -187,7 +187,7 @@ const (
 // makes direct upload safe.
 func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
 	switch prefix {
-	case "manifests/", "snapshots/", "dirs/", "locs/", "ancestors/", "logs/", "keys/":
+	case "manifests/", "snapshots/", "dirs/", "locs/", "logs/", "keys/":
 		return count <= smallMetaDirectLimit && totalBytes <= smallMetaMaxBytes
 	default:
 		return false

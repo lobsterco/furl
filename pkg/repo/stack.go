@@ -852,8 +852,5 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	if err != nil {
 		return "", nil, err
 	}
-	if err := writeAncestorsSidecar(ctx, r.Content, snapHash, &snap, r.Cipher); err != nil {
-		return "", nil, err
-	}
 	return snapHash, nil, nil
 }

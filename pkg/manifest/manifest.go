@@ -5,7 +5,6 @@ package manifest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -145,57 +144,18 @@ func ValidateEntryPath(p string) error {
 	return nil
 }
 
-// Encode renders a manifest as canonical JSON.
+// Encode renders a manifest in the canonical binary format documented in
+// codec.go. The returned bytes are the hash preimage for the manifest hash.
 func Encode(m Manifest) ([]byte, error) {
-	if m.Entries == nil {
-		m.Entries = nil
-	}
-	if m.Pages == nil {
-		m.Pages = nil
-	}
-	return json.Marshal(m)
+	return encodeManifest(m)
 }
 
-// Decode parses a manifest. Decoded strings are independent of data.
+// Decode parses a binary manifest. Decoded strings are independent of data.
 func Decode(data []byte) (*Manifest, error) {
-	return decodeManifest(bytes.Clone(data))
+	return decodeManifestBinary(bytes.Clone(data))
 }
 
-// decodeManifest parses a manifest whose decoded strings may alias data. Hot
-// callers such as LoadSealed pass a freshly decompressed buffer.
-func decodeManifest(data []byte) (*Manifest, error) {
-	m, ok := decodeManifestFast(data)
-	if !ok {
-		var ref Manifest
-		if err := json.Unmarshal(data, &ref); err != nil {
-			return nil, err
-		}
-		m = &ref
-	}
-	if m.Version != Version {
-		return nil, fmt.Errorf("manifest: unsupported version %d", m.Version)
-	}
-	for _, e := range m.Entries {
-		if err := ValidateEntryPath(e.Path); err != nil {
-			return nil, err
-		}
-	}
-	for _, p := range m.Pages {
-		if p.FirstPath != "" {
-			if err := ValidateEntryPath(p.FirstPath); err != nil {
-				return nil, err
-			}
-		}
-		if p.LastPath != "" && p.LastPath != "\xff" {
-			if err := ValidateEntryPath(p.LastPath); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return m, nil
-}
-
-// Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical JSON.
+// Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical binary encoding.
 func hashOf(m Manifest, cipher *furlcrypto.Cipher) (string, error) {
 	b, err := Encode(m)
 	if err != nil {
@@ -566,7 +526,7 @@ func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *fur
 	if err != nil {
 		return nil, nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
 	}
-	m, err := decodeManifest(plain)
+	m, err := decodeManifestBinary(plain)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -641,10 +601,10 @@ func EntriesAndChunkLocsSealed(ctx context.Context, st store.Store, m *Manifest,
 	if len(m.Pages) > 1 {
 		if pf := store.AsGetPrefetcher(st); pf != nil {
 			leafKeys := make([]string, len(m.Pages))
-			locsKeys := make([]string, 0, len(m.Pages)*2)
+			locsKeys := make([]string, 0, len(m.Pages))
 			for i, p := range m.Pages {
 				leafKeys[i] = "manifests/" + p.Hash + ".zst"
-				locsKeys = append(locsKeys, ChunkLocsKey(p.Hash), LeafAcceleratorKey(p.Hash))
+				locsKeys = append(locsKeys, LeafAcceleratorKey(p.Hash))
 			}
 			_ = pf.PrefetchGetURLs(ctx, leafKeys)
 			_ = pf.PrefetchGetURLs(ctx, locsKeys)

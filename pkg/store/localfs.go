@@ -45,7 +45,7 @@ func NewLocalFS(root string) (*LocalFS, error) {
 }
 
 // Unsynced returns a Store view that skips per-object fsync on PutIfAbsent.
-// Used for derived, additive sidecars (dirs/locs/accelerators/ancestors) whose
+// Used for derived, additive sidecars (dirs/locs/accelerators) whose
 // loss or corruption falls back to canonical objects or backfill.
 func (s *LocalFS) Unsynced() Store { return s.WithoutSync() }
 

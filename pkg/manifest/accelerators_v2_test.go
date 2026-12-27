@@ -68,7 +68,7 @@ func (s *accelCountingStore) get(key string) int {
 	return s.gets[key]
 }
 
-func TestLeafAcceleratorV2RoundTripAndEntryLookup(t *testing.T) {
+func TestLeafAcceleratorRoundTripAndEntryLookup(t *testing.T) {
 	ctx := context.Background()
 	base, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
@@ -110,10 +110,10 @@ func TestLeafAcceleratorV2RoundTripAndEntryLookup(t *testing.T) {
 			if len(got.Entries) != 2 || len(got.Chunks) != 3 || len(got.Packs) != 2 {
 				t.Fatalf("accelerator mismatch: %+v", got)
 			}
-			// Legacy locs reader must transparently fall back to the v2 accelerator.
+			// ReadLeafChunkLocsSealed resolves chunk locations from the accelerator.
 			locs, err := ReadLeafChunkLocsSealed(ctx, st, "leaf1", tc.cipher)
 			if err != nil {
-				t.Fatalf("ReadLeafChunkLocsSealed v2 fallback: %v", err)
+				t.Fatalf("ReadLeafChunkLocsSealed: %v", err)
 			}
 			if len(locs) != 3 || locs["chunkB"].PackHash != "pack1" || locs["chunkC"].PackHash != "pack2" {
 				t.Fatalf("fallback locs = %+v", locs)
@@ -145,7 +145,7 @@ func TestLeafAcceleratorV2RoundTripAndEntryLookup(t *testing.T) {
 		t.Fatalf("accelerated lookup made %d GETs, want 1", got)
 	}
 
-	// Missing accelerator falls back to leaf manifest + v1 locs (2 GETs).
+	// Missing accelerator falls back to the leaf manifest.
 	stFallback, _ := store.NewLocalFS(t.TempDir())
 	leafHash2, err := WriteSealed(ctx, stFallback, Manifest{Version: Version, Kind: "leaf", Entries: entries}, nil)
 	if err != nil {

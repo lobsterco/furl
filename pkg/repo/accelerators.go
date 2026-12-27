@@ -48,13 +48,13 @@ func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.
 			return chunk.Location{}, false
 		}
 		// Match lookupChunk: ok means a pack index entry exists. Callers such as
-		// BuildLeafChunkLocs still require a non-empty PackHash.
+		// BuildLeafAccelerator still require a non-empty PackHash.
 		return lc.Location, true
 	}
 }
 
-// writeManifestAccelerators persists the immutable dirs/ and dual-write leaf
-// accelerator/locs sidecars for built using lookup to resolve chunk locations.
+// writeManifestAccelerators persists the immutable dirs/ and leaf accelerator
+// sidecars for built using lookup to resolve chunk locations.
 func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
 	if built == nil {
 		return nil
@@ -72,25 +72,14 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	}
 	keyExists, _ := writeSt.(interface{ Has(string) bool })
 	writeLeaf := func(hash string, entries []manifest.Entry) error {
-		if keyExists != nil &&
-			keyExists.Has(manifest.LeafAcceleratorKey(hash)) &&
-			keyExists.Has(manifest.ChunkLocsKey(hash)) {
+		if keyExists != nil && keyExists.Has(manifest.LeafAcceleratorKey(hash)) {
 			return nil
 		}
 		acc := manifest.BuildLeafAccelerator(hash, entries, lookup)
 		if acc == nil {
 			return nil
 		}
-		if err := manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher); err != nil {
-			return err
-		}
-		locs := &manifest.LeafChunkLocs{
-			Version: manifest.ChunkLocsVersion,
-			Hash:    hash,
-			Packs:   acc.Packs,
-			Chunks:  acc.Chunks,
-		}
-		return manifest.WriteLeafChunkLocsSealed(ctx, writeSt, locs, cipher)
+		return manifest.WriteLeafAcceleratorSealed(ctx, writeSt, acc, cipher)
 	}
 	if len(built.Leaves) == 0 {
 		return writeLeaf(built.RootHash, built.Root.Entries)
@@ -127,20 +116,4 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 		all = append(all, leaf.Entries...)
 	}
 	return writeManifestAccelerators(ctx, writeSt, built, all, cipher, lookup)
-}
-
-// writeAncestorsSidecar persists the ancestors/<snapHash>.zst sidecar when the
-// snapshot carries an ancestor hint.
-func writeAncestorsSidecar(ctx context.Context, st store.Store, snapHash string, snap *manifest.Snapshot, cipher *furlcrypto.Cipher) error {
-	if snap == nil || len(snap.Ancestors) == 0 {
-		return nil
-	}
-	if u, ok := st.(interface{ Unsynced() store.Store }); ok {
-		st = u.Unsynced()
-	}
-	return manifest.WriteAncestorsSealed(ctx, st, &manifest.AncestorList{
-		Version:   manifest.AncestorListVersion,
-		Snapshot:  snapHash,
-		Ancestors: snap.Ancestors,
-	}, cipher)
 }

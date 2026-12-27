@@ -19,7 +19,7 @@ Status of the spike. All nine steps are implemented and covered by tests; the S3
 1. **Module** — `go.mod`, `mise.toml` (Go 1.27.3), `cmd/furl`, zero CGo.
 2. **Store** — `pkg/store`: `Store`, sentinel errors, key/ref validation, atomic `localfs` writes with a global lock, `RunStoreContractTests` (including a 16-goroutine CAS race), and an S3 backend with `If-None-Match` / `If-Match` plus `ProbeConditionalWrites`.
 3. **Chunks** — `pkg/chunk`: gear-hash FastCDC, BLAKE3, zstd-or-raw selection, `"FURLPACK"`/`"KCAPLRUF"` pack framing with a self-describing footer, corruption detection on read, and `.idx` encoding with range coalescing.
-4. **Manifest** — `pkg/manifest`: canonical JSON, inline fast path (≤ 2048 entries), content-defined leaf splitting, leaf-skipping diff, prefix pruning, snapshot/ref/ancestry helpers, and ignore rules.
+4. **Manifest** — `pkg/manifest`: canonical binary, inline fast path (≤ 2048 entries), content-defined leaf splitting, leaf-skipping diff, prefix pruning, snapshot/ref/ancestry helpers, and ignore rules.
 5. **Workspace** — `internal/workspace`: primary vs worktree `.furl/` layout, SQLite DDL with WAL and `busy_timeout`, stat cache, bounded LRU cache, and platform reflink implementations.
 6. **Views** — `pkg/view` + `internal/glob`: `.view` parsing, `@include` with cycle detection, last-match-wins matching, and spec expansion/shrinking.
 7. **Local repo** — `pkg/repo`: scan/status/commit, sparse carry-forward, collision guard, branch/worktree/switch/drop, fetch/evict, log/tree.

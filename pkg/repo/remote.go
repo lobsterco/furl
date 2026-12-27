@@ -584,7 +584,6 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		for _, page := range m.Pages {
 			keys = append(keys,
 				"manifests/"+page.Hash+".zst",
-				manifest.ChunkLocsKey(page.Hash),
 				manifest.LeafAcceleratorKey(page.Hash),
 			)
 		}

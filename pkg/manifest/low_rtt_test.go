@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
 )
@@ -354,163 +353,7 @@ func TestDirIndexRoundTripMatchesAggregate(t *testing.T) {
 	}
 }
 
-func TestLeafChunkLocsRoundTripAndMerklePurity(t *testing.T) {
-	ctx := context.Background()
-	entries := []Entry{
-		{Path: "a.txt", Kind: "file", Size: 5, Chunks: []string{"c1", "c2"}},
-		{Path: "b.txt", Kind: "file", Size: 6, Chunks: []string{"c2", "c3"}},
-	}
-	locMap := map[string]chunk.Location{
-		"c1": {PackHash: "packB", Offset: 100, StoredLen: 10, RawLen: 20, Compression: 1},
-		"c2": {PackHash: "packA", Offset: 50, StoredLen: 11, RawLen: 21, Compression: 0},
-		"c3": {PackHash: "packB", Offset: 120, StoredLen: 12, RawLen: 22, Compression: 2},
-	}
-	lookup := func(h string) (chunk.Location, bool) {
-		l, ok := locMap[h]
-		return l, ok
-	}
-	locs := BuildLeafChunkLocs("leafhash", entries, lookup)
-	if locs == nil {
-		t.Fatal("expected locs")
-	}
-	if locs.Hash != "leafhash" || locs.Version != ChunkLocsVersion {
-		t.Fatalf("unexpected header: %+v", locs)
-	}
-	if want := []string{"packA", "packB"}; !reflect.DeepEqual(locs.Packs, want) {
-		t.Fatalf("Packs=%v want %v (sorted deterministically)", locs.Packs, want)
-	}
-	if got := BuildLeafChunkLocs("empty", []Entry{{Path: "x"}}, lookup); got != nil {
-		t.Fatalf("expected nil locs when no chunks resolve, got %+v", got)
-	}
-
-	for _, tc := range []struct {
-		name   string
-		cipher *furlcrypto.Cipher
-	}{
-		{name: "plain", cipher: nil},
-		{name: "sealed", cipher: testCipher(t)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st, err := store.NewLocalFS(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteLeafChunkLocsSealed(ctx, st, locs, tc.cipher); err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteLeafChunkLocsSealed(ctx, st, locs, tc.cipher); err != nil {
-				t.Fatalf("idempotent write: %v", err)
-			}
-			got, err := ReadLeafChunkLocsSealed(ctx, st, "leafhash", tc.cipher)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got, locMap) {
-				t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", got, locMap)
-			}
-		})
-	}
-
-	// Tamper rejection.
-	cipher := testCipher(t)
-	st, err := store.NewLocalFS(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteLeafChunkLocsSealed(ctx, st, locs, cipher); err != nil {
-		t.Fatal(err)
-	}
-	rc, _, err := st.Get(ctx, ChunkLocsKey("leafhash"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	blob := new(bytes.Buffer)
-	_, _ = blob.ReadFrom(rc)
-	_ = rc.Close()
-	corrupted := append([]byte(nil), blob.Bytes()...)
-	corrupted[len(corrupted)-1] ^= 0xff
-	if err := st.Delete(ctx, ChunkLocsKey("leafhash")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.PutIfAbsent(ctx, ChunkLocsKey("leafhash"), bytes.NewReader(corrupted)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadLeafChunkLocsSealed(ctx, st, "leafhash", cipher); err == nil {
-		t.Fatal("expected tampered sealed locs to fail authentication")
-	}
-
-	// Out-of-bounds PackIdx / hash mismatch rejection.
-	bad := *locs
-	bad.Hash = "leafhash"
-	bad.Chunks = map[string]CompactLoc{
-		"c1": {PackIdx: 9, Offset: 0, StoredLen: 1, RawLen: 1},
-	}
-	verifyBad := func(t *testing.T, bl *LeafChunkLocs, storeHash string) {
-		t.Helper()
-		plain, _ := json.Marshal(bl)
-		z, cerr := compress(plain)
-		if cerr != nil {
-			t.Fatal(cerr)
-		}
-		_ = st.Delete(ctx, ChunkLocsKey(storeHash))
-		if _, perr := st.PutIfAbsent(ctx, ChunkLocsKey(storeHash), bytes.NewReader(z)); perr != nil {
-			t.Fatal(perr)
-		}
-		if _, rerr := ReadLeafChunkLocs(ctx, st, storeHash); rerr == nil {
-			t.Fatal("expected corrupt locs to be rejected")
-		}
-	}
-	verifyBad(t, &bad, "leafhash")
-
-	mismatch := *locs
-	mismatch.Hash = "wrong"
-	verifyBad(t, &mismatch, "leafhash")
-
-	// Negative/invalid bounds are rejected too.
-	for _, c := range []CompactLoc{
-		{PackIdx: 0, Offset: -1, StoredLen: 1, RawLen: 1},
-		{PackIdx: 0, Offset: 0, StoredLen: 0, RawLen: 1},
-		{PackIdx: 0, Offset: 0, StoredLen: 1, RawLen: -1},
-	} {
-		b := *locs
-		b.Chunks = map[string]CompactLoc{"c1": c}
-		verifyBad(t, &b, "leafhash")
-	}
-	emptyPack := *locs
-	emptyPack.Packs = []string{""}
-	emptyPack.Chunks = map[string]CompactLoc{"c1": {PackIdx: 0, Offset: 0, StoredLen: 1, RawLen: 1}}
-	verifyBad(t, &emptyPack, "leafhash")
-
-	// Merkle purity: manifest hashes are identical regardless of pack layout.
-	plainEntries := []Entry{
-		{Path: "a.txt", Kind: "file", Mode: 0o644, Size: 5, FileHash: "fh1", Chunks: []string{"c1", "c2"}},
-		{Path: "b.txt", Kind: "file", Mode: 0o644, Size: 6, FileHash: "fh2", Chunks: []string{"c2", "c3"}},
-	}
-	b1, err := Build(plainEntries)
-	if err != nil {
-		t.Fatal(err)
-	}
-	altLookup := func(h string) (chunk.Location, bool) {
-		return chunk.Location{PackHash: "different-pack", Offset: 1, StoredLen: 2, RawLen: 3}, true
-	}
-	if locsA := BuildLeafChunkLocs("h", plainEntries, lookup); locsA == nil {
-		t.Fatal("missing locsA")
-	}
-	if locsB := BuildLeafChunkLocs("h", plainEntries, altLookup); locsB == nil {
-		t.Fatal("missing locsB")
-	} else if locsB.Packs[0] != "different-pack" {
-		t.Fatalf("expected alt pack, got %v", locsB.Packs)
-	}
-	b2, err := Build(plainEntries)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b1.RootHash != b2.RootHash {
-		t.Fatalf("manifest hash changed with pack locations: %s != %s", b1.RootHash, b2.RootHash)
-	}
-}
-
-func TestAncestorsBuilderSidecarAndSnapshotPurity(t *testing.T) {
+func TestAncestorsBuilderAndSnapshotPurity(t *testing.T) {
 	if got := BuildAncestors("", nil); got != nil {
 		t.Fatalf("BuildAncestors(empty) = %v, want nil", got)
 	}
@@ -525,7 +368,6 @@ func TestAncestorsBuilderSidecarAndSnapshotPurity(t *testing.T) {
 	for i := range longParent.Ancestors {
 		longParent.Ancestors[i] = fmt.Sprintf("a%03d", i)
 	}
-	// Include a duplicate of the new parent hash inside the chain.
 	longParent.Ancestors[5] = "newparent"
 	got := BuildAncestors("newparent", longParent)
 	if len(got) != MaxSnapshotAncestors {
@@ -542,86 +384,7 @@ func TestAncestorsBuilderSidecarAndSnapshotPurity(t *testing.T) {
 		seen[a] = true
 	}
 
-	ctx := context.Background()
-	list := &AncestorList{Version: AncestorListVersion, Snapshot: "snap1", Ancestors: []string{"p1", "p2"}}
-	for _, tc := range []struct {
-		name   string
-		cipher *furlcrypto.Cipher
-	}{
-		{name: "plain", cipher: nil},
-		{name: "sealed", cipher: testCipher(t)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st, err := store.NewLocalFS(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteAncestorsSealed(ctx, st, list, tc.cipher); err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteAncestorsSealed(ctx, st, list, tc.cipher); err != nil {
-				t.Fatalf("idempotent write: %v", err)
-			}
-			got, err := ReadAncestorsSealed(ctx, st, "snap1", tc.cipher)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got, list.Ancestors) {
-				t.Fatalf("ancestors=%v want %v", got, list.Ancestors)
-			}
-		})
-	}
-
-	cipher := testCipher(t)
-	st, err := store.NewLocalFS(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteAncestorsSealed(ctx, st, list, cipher); err != nil {
-		t.Fatal(err)
-	}
-	rc, _, err := st.Get(ctx, AncestorsKey("snap1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	blob := new(bytes.Buffer)
-	_, _ = blob.ReadFrom(rc)
-	_ = rc.Close()
-	corrupted := append([]byte(nil), blob.Bytes()...)
-	corrupted[len(corrupted)-1] ^= 0xff
-	_ = st.Delete(ctx, AncestorsKey("snap1"))
-	if _, err := st.PutIfAbsent(ctx, AncestorsKey("snap1"), bytes.NewReader(corrupted)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadAncestorsSealed(ctx, st, "snap1", cipher); err == nil {
-		t.Fatal("expected tampered sealed ancestors to fail authentication")
-	}
-
-	// Version / snapshot mismatch rejection.
-	bad := *list
-	bad.Snapshot = "other"
-	plain, _ := json.Marshal(bad)
-	z, _ := compress(plain)
-	_ = st.Delete(ctx, AncestorsKey("snap1"))
-	if _, err := st.PutIfAbsent(ctx, AncestorsKey("snap1"), bytes.NewReader(z)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadAncestors(ctx, st, "snap1"); err == nil {
-		t.Fatal("expected snapshot mismatch to error")
-	}
-	bad = *list
-	bad.Version = 42
-	plain, _ = json.Marshal(bad)
-	z, _ = compress(plain)
-	_ = st.Delete(ctx, AncestorsKey("snap1"))
-	if _, err := st.PutIfAbsent(ctx, AncestorsKey("snap1"), bytes.NewReader(z)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadAncestors(ctx, st, "snap1"); err == nil {
-		t.Fatal("expected version mismatch to error")
-	}
-
-	// Legacy snapshots without Ancestors keep the exact signing payload shape.
+	// Snapshots without Ancestors keep the exact signing payload shape.
 	legacy := Snapshot{Version: 1, Manifest: "m", Message: "msg", CreatedAt: time.Unix(1, 0).UTC()}
 	payload, err := legacy.SigningPayload()
 	if err != nil {

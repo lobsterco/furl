@@ -3,7 +3,6 @@ package manifest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -240,7 +239,7 @@ func WriteDirIndex(ctx context.Context, st store.Store, idx *DirIndex) error {
 
 // WriteDirIndexSealed persists an optionally encrypted directory summary sidecar.
 func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cipher *furlcrypto.Cipher) error {
-	plain, err := json.Marshal(idx)
+	plain, err := encodeDirIndex(idx)
 	if err != nil {
 		return err
 	}
@@ -284,8 +283,8 @@ func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decompress dirs %s: %w", manifestHash, err)
 	}
-	var idx DirIndex
-	if err := json.Unmarshal(plain, &idx); err != nil {
+	idx, err := decodeDirIndexBinary(plain)
+	if err != nil {
 		return nil, fmt.Errorf("manifest: decode dirs %s: %w", manifestHash, err)
 	}
 	if idx.Version != DirIndexVersion {
@@ -300,5 +299,5 @@ func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string
 	if _, ok := idx.Dirs[""]; !ok {
 		return nil, fmt.Errorf("manifest: dirs %s missing root directory", manifestHash)
 	}
-	return &idx, nil
+	return idx, nil
 }

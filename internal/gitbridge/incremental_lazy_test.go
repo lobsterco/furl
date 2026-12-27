@@ -645,7 +645,6 @@ func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
 		for _, key := range []string{
 			manifest.CommitLogChunkKey(tip.snap),
 			manifest.DirIndexKey(tip.manifest),
-			manifest.AncestorsKey(tip.snap),
 		} {
 			if rc, _, err := fresh.Local.Get(ctx, key); err == nil {
 				_ = rc.Close()

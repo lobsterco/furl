@@ -494,17 +494,11 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			return ok
 		case strings.HasPrefix(key, "dirs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "dirs/"), ".zst")
-			h = strings.TrimPrefix(h, "v2-")
 			_, ok := liveManifests[h]
 			return ok
 		case strings.HasPrefix(key, "locs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "locs/"), ".zst")
-			h = strings.TrimPrefix(h, "v2-")
 			_, ok := liveManifests[h]
-			return ok
-		case strings.HasPrefix(key, "ancestors/"):
-			h := strings.TrimSuffix(strings.TrimPrefix(key, "ancestors/"), ".zst")
-			_, ok := liveSnaps[h]
 			return ok
 		case strings.HasPrefix(key, "logs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "logs/"), ".zst")
@@ -522,7 +516,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		OlderThan: grace.String(),
 	}
 
-	for _, prefix := range []string{"snapshots/", "manifests/", "packs/", "indexes/", "dirs/", "locs/", "ancestors/", "logs/"} {
+	for _, prefix := range []string{"snapshots/", "manifests/", "packs/", "indexes/", "dirs/", "locs/", "logs/"} {
 		objs, err := st.List(ctx, prefix)
 		if err != nil {
 			return nil, err

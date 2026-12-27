@@ -159,10 +159,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `errors.Is(err, store.ErrPermissionDenied)` still matches.
 18. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
     one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
-    single `Get`, push/clone/pull merge tags with at most one pack write, and
-    legacy loose `refs/tags/<name>` objects are read as a fallback and merged
-    into the pack on first write (loose objects are left in place to avoid N
-    delete round trips). Once the pack exists it is authoritative; old clients
+    single `Get`, push/clone/pull merge tags with at most one pack write.
+    (The temporary loose `refs/tags/<name>` fallback/migration was removed in
+    the clean-start format pass, item #22.) Once the pack exists it is
+    authoritative; old clients
     writing loose tags are not overlaid.
 19. **Status/commit performance vs Git** — **DONE** on
     `perf/status-commit-profile`: reran `scripts/bench-workloads -ops -ops-cold`
@@ -273,8 +273,9 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     comparison against a `origin/main` worktree: Full/Status 22.5→22.1ms
     (224k→124k allocs), PathScoped/Status 9.5→1.65ms, Full/Commit
     128→102.7ms (673k→293k), SparseView/Commit 101→75ms.
-22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision;
-    local decode fast path landed on `perf/manifest-fast-decode`). Binary
+22. **Cold-start in-bucket representation** — **DONE** on
+    `perf/binary-manifests` (clean-slate binary manifest/dir/accelerator
+    formats; fast JSON decoder retired). Binary
     in-bucket manifests for cold-start decode speed is separate from storage
     size/wire time. Profiling showed manifest zstd+JSON decode was 65–95% of
     remaining allocations across status/diff/commit, so `pkg/manifest` now has
@@ -288,7 +289,15 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `entries/v1-<leafHash>.zst` or v3 accelerator) with canonical JSON
     manifests kept for compatibility, or a versioned clean-slate binary leaf
     format given there are no users yet; `furl-hub` and docs/03 contracts move
-    together.
+    together. Clean-start binary codecs now live in `pkg/manifest/codec.go`
+    (manifest `FURLMFMT`, dir index `FURLDIRM`, leaf accelerator `FURLLOCA`);
+    snapshots/refs/tags/logs stay JSON. On `BenchmarkScan` 20k:
+    Full/Status 19.8ms/20.8MB/1.1k -> **16.3ms/15.4MB/1.1k allocs**;
+    Full/Commit 87ms/64MB/6.9k -> **74.7ms/60MB/6.2k**;
+    SparseView/Commit 61ms -> **40.9ms**. Clean-start legacy removal also
+    landed: v1 JSON `locs/` dual-write/fallback, `ancestors/` snapshot
+    sidecars, and loose `refs/tags/<name>` readers are gone; backfill targets
+    dirs/locs/logs only. Next: reset prod/dev buckets and local state.
 23. **Cold working-tree hashing** — **DONE** on `perf/cold-parallel-scan`
     (stacked on #117). Cold `status` (cleared stat cache) was 85% raw syscalls
     with `open` ~59%, single-threaded. Cache-miss file reads/hashes now run in
