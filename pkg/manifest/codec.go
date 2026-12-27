@@ -44,7 +44,7 @@ package manifest
 //
 //	offset size  field
 //	0      8     magic "FURLDIRM"
-//	8      4     format version (u32 = 1)
+//	8      4     format version (u32 = 2)
 //	12     4     flags (bit 0 = readme_entry present; other bits zero)
 //	16     8     total_files (u64)
 //	24     8     total_bytes (i64)
@@ -54,50 +54,54 @@ package manifest
 //	             readme_leaf_hash string, optional Entry record (readme_entry),
 //	             view_count strings (each u32 len + bytes),
 //	             dir_count records:
-//	               dir_path string, u32 child_count,
+//	               dir_path string, uvarint child_count,
 //	               child_count * DirChild records
 //
-// DirChild record:
-//
-//	name string | path string | kind string | i64 size | u64 files
+// DirChild record (v2): name string, kind u8 (0=dir,1=file,2=symlink),
+// uvarint size, uvarint files. Path is not stored; it is reconstructed as
+// parent dir path + "/" + name (trimming a directory name's trailing slash).
 //
 // Leaf accelerator sidecars (locs/<leafHash>.zst):
 //
 //	offset size  field
 //	0      8     magic "FURLLOCA"
-//	8      4     format version (u32 = 1)
+//	8      4     format version (u32 = 2)
 //	12     4     reserved (must be zero)
-//	16     8     hash string (u32 len + bytes) — leaf/root hash
-//	...          u32 pack_count | u32 chunk_count | u32 entry_count
+//	16     ...   hash string (u32 len + bytes) — leaf/root hash
+//	...          u32 pack_count | u32 chunk_count
 //	...          pack_count strings (sorted pack hashes)
 //	...          chunk_count records:
 //	               u32 chunk_hash_len | chunk_hash bytes |
-//	               u32 pack_idx | i64 offset | i64 stored_len | i64 raw_len |
-//	               u8 compression
+//	               uvarint pack_idx | uvarint offset | uvarint stored_len |
+//	               uvarint raw_len | u8 compression
 //	             (records sorted by chunk hash bytes)
-//	...          entry_count Entry records (same layout as manifest Entry)
 //
-// All strings must be valid UTF-8. All counts are validated against remaining
-// input before allocation.
+// Leaf accelerators v2 contain chunk locations only; entries live in the
+// canonical manifest leaf so sidecars no longer duplicate them. All strings
+// must be valid UTF-8. All counts are validated against remaining input before
+// allocation.
 
 import (
 	"encoding/binary"
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"unsafe"
 )
 
 const (
-	manifestFormatMagic    = "FURLMFMT"
-	dirIndexFormatMagic    = "FURLDIRM"
-	acceleratorFormatMagic = "FURLLOCA"
-	codecVersion           = 1
-	manifestHeaderSize     = 40
-	dirIndexHeaderSize     = 40
-	pageRefHeaderSize      = 28
-	entryHeaderSize        = 32
-	dirChildHeaderSize     = 28
+	manifestFormatMagic     = "FURLMFMT"
+	dirIndexFormatMagic     = "FURLDIRM"
+	acceleratorFormatMagic  = "FURLLOCA"
+	codecVersion            = 1
+	dirIndexCodecVersion    = 2
+	acceleratorCodecVersion = 2
+	manifestHeaderSize      = 40
+	dirIndexHeaderSize      = 40
+	pageRefHeaderSize       = 28
+	entryHeaderSize         = 32
+	dirChildHeaderSize      = 28
 )
 
 // manifestStringArena bump-allocates []string blocks for decoded chunk lists so
@@ -141,6 +145,7 @@ type binaryWriter struct {
 func (w *binaryWriter) u8(v uint8)         { w.buf = append(w.buf, v) }
 func (w *binaryWriter) u32(v uint32)       { w.buf = binary.LittleEndian.AppendUint32(w.buf, v) }
 func (w *binaryWriter) u64(v uint64)       { w.buf = binary.LittleEndian.AppendUint64(w.buf, v) }
+func (w *binaryWriter) uvarint(v uint64)   { w.buf = binary.AppendUvarint(w.buf, v) }
 func (w *binaryWriter) i64(v int64)        { w.u64(uint64(v)) }
 func (w *binaryWriter) raw(b []byte)       { w.buf = append(w.buf, b...) }
 func (w *binaryWriter) str(s string)       { w.u32(uint32(len(s))); w.buf = append(w.buf, s...) }
@@ -206,6 +211,18 @@ func (r *binaryReader) u64() (uint64, bool) {
 	}
 	v := binary.LittleEndian.Uint64(r.data[r.pos : r.pos+8])
 	r.pos += 8
+	return v, true
+}
+
+func (r *binaryReader) uvarint() (uint64, bool) {
+	if r.pos >= len(r.data) {
+		return 0, false
+	}
+	v, n := binary.Uvarint(r.data[r.pos:])
+	if n <= 0 {
+		return 0, false
+	}
+	r.pos += n
 	return v, true
 }
 func (r *binaryReader) i64() (int64, bool) {
@@ -458,6 +475,38 @@ func validateManifest(m *Manifest) error {
 	return nil
 }
 
+func dirChildKindByte(kind string) (byte, bool) {
+	switch kind {
+	case "dir":
+		return 0, true
+	case "file", "":
+		return 1, true
+	case "symlink":
+		return 2, true
+	}
+	return 0, false
+}
+
+func dirChildKindString(b byte) (string, bool) {
+	switch b {
+	case 0:
+		return "dir", true
+	case 1:
+		return "file", true
+	case 2:
+		return "symlink", true
+	}
+	return "", false
+}
+
+func dirChildPath(dir, name string) string {
+	name = strings.TrimSuffix(name, "/")
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
+}
+
 func encodeDirIndex(idx *DirIndex) ([]byte, error) {
 	if idx == nil {
 		return nil, fmt.Errorf("manifest: nil dir index")
@@ -478,7 +527,7 @@ func encodeDirIndex(idx *DirIndex) ([]byte, error) {
 	}
 	w := binaryWriter{buf: make([]byte, 0, dirIndexHeaderSize+len(idx.Views)*32+len(idx.Dirs)*64+totalChildren*112)}
 	w.rawString(dirIndexFormatMagic)
-	w.u32(codecVersion)
+	w.u32(dirIndexCodecVersion)
 	w.u32(flags)
 	w.u64(uint64(idx.TotalFiles))
 	w.i64(idx.TotalBytes)
@@ -506,17 +555,23 @@ func encodeDirIndex(idx *DirIndex) ([]byte, error) {
 			return nil, fmt.Errorf("manifest: too many dir children")
 		}
 		w.str(d)
-		w.u32(uint32(len(children)))
+		w.uvarint(uint64(len(children)))
 		for i := range children {
 			c := &children[i]
 			if c.Files < 0 {
 				return nil, fmt.Errorf("manifest: negative dir child file count")
 			}
+			if c.Size < 0 {
+				return nil, fmt.Errorf("manifest: negative dir child size")
+			}
+			kb, ok := dirChildKindByte(c.Kind)
+			if !ok {
+				return nil, fmt.Errorf("manifest: invalid dir child kind %q", c.Kind)
+			}
 			w.str(c.Name)
-			w.str(c.Path)
-			w.str(c.Kind)
-			w.i64(c.Size)
-			w.u64(uint64(c.Files))
+			w.u8(kb)
+			w.uvarint(uint64(c.Size))
+			w.uvarint(uint64(c.Files))
 		}
 	}
 	return w.buf, nil
@@ -527,7 +582,7 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 		return nil, fmt.Errorf("manifest: invalid dir index header")
 	}
 	ver := binary.LittleEndian.Uint32(data[8:12])
-	if ver != codecVersion {
+	if ver != dirIndexCodecVersion {
 		return nil, fmt.Errorf("manifest: dirs unsupported version %d", ver)
 	}
 	flags := binary.LittleEndian.Uint32(data[12:16])
@@ -561,7 +616,7 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 		return nil, fmt.Errorf("manifest: impossible dir count")
 	}
 	idx := &DirIndex{
-		Version:        codecVersion,
+		Version:        DirIndexVersion,
 		ManifestHash:   manifestHash,
 		TotalFiles:     int(totalFiles),
 		TotalBytes:     totalBytes,
@@ -590,32 +645,44 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 			idx.Views[i] = v
 		}
 	}
+	// DirChild v2 records: name string + kind byte + uvarint size + uvarint
+	// files; Path is reconstructed from the parent dir key + name (>= 7 bytes).
+	const minDirChildRecord = 7
 	for i := uint32(0); i < dirCount; i++ {
 		dir, ok := r.str()
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid dir path")
 		}
-		childCount, ok := r.u32()
-		if !ok || uint64(childCount) > uint64(r.remaining()/dirChildHeaderSize+1) {
+		childCount, ok := r.uvarint()
+		if !ok || childCount > uint64(r.remaining()/minDirChildRecord+1) {
 			return nil, fmt.Errorf("manifest: invalid child count")
+		}
+		if childCount > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("manifest: too many dir children")
 		}
 		var children []DirChild
 		if childCount > 0 {
-			children = make([]DirChild, childCount)
+			children = make([]DirChild, int(childCount))
 		}
 		for j := range children {
 			name, ok1 := r.str()
-			path, ok2 := r.str()
-			kind, ok3 := r.str()
-			if !ok1 || !ok2 || !ok3 || !r.need(dirChildHeaderSize-12) {
+			kb, ok2 := r.u8()
+			size, ok3 := r.uvarint()
+			files, ok4 := r.uvarint()
+			kind, ok5 := dirChildKindString(kb)
+			if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 				return nil, fmt.Errorf("manifest: invalid dir child")
 			}
-			size, _ := r.i64()
-			files, _ := r.u64()
-			if files > math.MaxInt {
-				return nil, fmt.Errorf("manifest: dir child files overflow")
+			if size > math.MaxInt64 || files > math.MaxInt {
+				return nil, fmt.Errorf("manifest: dir child value overflow")
 			}
-			children[j] = DirChild{Name: name, Path: path, Kind: kind, Size: size, Files: int(files)}
+			children[j] = DirChild{
+				Name:  name,
+				Path:  dirChildPath(dir, name),
+				Kind:  kind,
+				Size:  int64(size),
+				Files: int(files),
+			}
 		}
 		if _, dup := idx.Dirs[dir]; dup {
 			return nil, fmt.Errorf("manifest: duplicate dir %q", dir)
@@ -638,7 +705,7 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 	if acc.Version != LeafAcceleratorVersion {
 		return nil, fmt.Errorf("manifest: leaf accelerator unsupported version %d", acc.Version)
 	}
-	if len(acc.Packs) > math.MaxUint32 || len(acc.Chunks) > math.MaxUint32 || len(acc.Entries) > math.MaxUint32 {
+	if len(acc.Packs) > math.MaxUint32 || len(acc.Chunks) > math.MaxUint32 {
 		return nil, fmt.Errorf("manifest: leaf accelerator too large")
 	}
 	packs := append([]string(nil), acc.Packs...)
@@ -655,14 +722,13 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 		chunkKeys = append(chunkKeys, k)
 	}
 	sort.Strings(chunkKeys)
-	w := binaryWriter{buf: make([]byte, 0, 64+len(packs)*96+len(chunkKeys)*112+len(acc.Entries)*224)}
+	w := binaryWriter{buf: make([]byte, 0, 64+len(packs)*96+len(chunkKeys)*96)}
 	w.rawString(acceleratorFormatMagic)
-	w.u32(codecVersion)
+	w.u32(acceleratorCodecVersion)
 	w.u32(0)
 	w.str(acc.Hash)
 	w.u32(uint32(len(packs)))
 	w.u32(uint32(len(chunkKeys)))
-	w.u32(uint32(len(acc.Entries)))
 	for _, p := range packs {
 		w.str(p)
 	}
@@ -677,16 +743,11 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 			return nil, fmt.Errorf("manifest: invalid chunk locator for %s", k)
 		}
 		w.str(k)
-		w.u32(pi)
-		w.i64(c.Offset)
-		w.i64(c.StoredLen)
-		w.i64(c.RawLen)
+		w.uvarint(uint64(pi))
+		w.uvarint(uint64(c.Offset))
+		w.uvarint(uint64(c.StoredLen))
+		w.uvarint(uint64(c.RawLen))
 		w.u8(c.Compression)
-	}
-	for i := range acc.Entries {
-		if err := w.entry(&acc.Entries[i]); err != nil {
-			return nil, err
-		}
 	}
 	return w.buf, nil
 }
@@ -696,7 +757,7 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 		return nil, fmt.Errorf("manifest: invalid leaf accelerator header")
 	}
 	ver := binary.LittleEndian.Uint32(data[8:12])
-	if ver != codecVersion {
+	if ver != acceleratorCodecVersion {
 		return nil, fmt.Errorf("manifest: leaf accelerator unsupported version %d", ver)
 	}
 	if binary.LittleEndian.Uint32(data[12:16]) != 0 {
@@ -709,14 +770,13 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 	}
 	packCount, ok1 := r.u32()
 	chunkCount, ok2 := r.u32()
-	entryCount, ok3 := r.u32()
-	if !ok1 || !ok2 || !ok3 {
+	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("manifest: truncated leaf accelerator counts")
 	}
-	// Each chunk record needs at least its 4-byte key length + pack_idx(u32) +
-	// offset/stored/raw (3*i64) + compression(u8) = 33 bytes.
-	const minAccelChunkRecord = 33
-	if uint64(packCount) > uint64(r.remaining()/4+1) || uint64(chunkCount) > uint64(r.remaining()/minAccelChunkRecord+1) || uint64(entryCount) > uint64(r.remaining()/entryHeaderSize+1) {
+	// Each chunk record needs at least its 4-byte key length + five varint/u8
+	// fields = 9 bytes.
+	const minAccelChunkRecord = 9
+	if uint64(packCount) > uint64(r.remaining()/4+1) || uint64(chunkCount) > uint64(r.remaining()/minAccelChunkRecord+1) {
 		return nil, fmt.Errorf("manifest: impossible leaf accelerator counts")
 	}
 	packs := make([]string, packCount)
@@ -733,30 +793,21 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid chunk hash")
 		}
-		packIdx, ok1 := r.u32()
-		offset, ok2 := r.i64()
-		stored, ok3 := r.i64()
-		raw, ok4 := r.i64()
+		packIdx, ok1 := r.uvarint()
+		offset, ok2 := r.uvarint()
+		stored, ok3 := r.uvarint()
+		raw, ok4 := r.uvarint()
 		comp, ok5 := r.u8()
 		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 			return nil, fmt.Errorf("manifest: truncated chunk locator")
 		}
+		if packIdx > math.MaxInt || offset > math.MaxInt64 || stored > math.MaxInt64 || raw > math.MaxInt64 {
+			return nil, fmt.Errorf("manifest: chunk locator overflow")
+		}
 		if _, dup := chunks[k]; dup {
 			return nil, fmt.Errorf("manifest: duplicate chunk locator %q", k)
 		}
-		chunks[k] = CompactLoc{PackIdx: int(packIdx), Offset: offset, StoredLen: stored, RawLen: raw, Compression: comp}
-	}
-	var entries []Entry
-	if entryCount > 0 {
-		entries = make([]Entry, entryCount)
-		arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
-		for i := range entries {
-			e, ok := r.entry(arena)
-			if !ok {
-				return nil, fmt.Errorf("manifest: invalid accelerator entry")
-			}
-			entries[i] = e
-		}
+		chunks[k] = CompactLoc{PackIdx: int(packIdx), Offset: int64(offset), StoredLen: int64(stored), RawLen: int64(raw), Compression: comp}
 	}
 	if r.pos != len(data) {
 		return nil, fmt.Errorf("manifest: trailing bytes after leaf accelerator")
@@ -766,7 +817,6 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 		Hash:    hash,
 		Packs:   packs,
 		Chunks:  chunks,
-		Entries: entries,
 	}
 	for chunkHash, c := range acc.Chunks {
 		if chunkHash == "" {

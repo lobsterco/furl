@@ -373,6 +373,23 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     Next: deep-directory walk (#2) and checkout/fsync concurrency only if we
     accept a durability/locking design change.
 
+28. **Leaf accelerator v2** — **DONE** on `perf/accel-v2`.
+    Leaf accelerators duplicated the manifest leaf's entries and repeated chunk
+    hashes in both entry chunk lists and location records; in the 5k fixture
+    `locs/` totalled ~56MB vs ~47MB of manifests. v2 (`FURLLOCA`
+    `acceleratorCodecVersion=2`) stores chunk locations only with varint
+    pack_idx/offset/stored/raw fields; entries stay in canonical manifest leaves.
+    `FindEntryAcceleratedSealed` fetches leaf manifest + locs in parallel (same
+    RTT wave as before), while Hub/clone/cat paths either already had the leaf or
+    fetch both together. Directory index v2 simultaneously drops redundant child
+    paths, encodes child kind as a byte, and varint-encodes counts/size/files.
+    Fresh 5k commit: `locs/` 460KB -> **212KB** (~54% smaller compressed, 2
+    objects), `dirs/` 28KB -> **16KB** (~43%; large dir index 22KB -> 10.5KB);
+    manifests unchanged (388KB) and small JSON `logs/` windows unchanged. This
+    cuts Hub preview/read bytes and push/clone metadata bytes with no extra
+    roundtrip wave; async best-effort Hub backfill remains the recovery path for
+    missing sidecars.
+
 ---
 
 ## Historical deep dive: old `furl merge` behavior (fixed)

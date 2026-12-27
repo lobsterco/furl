@@ -120,7 +120,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadLeafAcceleratorSealed(%s): %v", lh, err)
 		}
-		if acc == nil || len(acc.Entries) == 0 {
+		if acc == nil || len(acc.Chunks) == 0 {
 			t.Fatalf("empty leaf accelerator %s", lh)
 		}
 	}
@@ -523,8 +523,8 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 		if err != nil {
 			t.Fatalf("leaf accelerator %s: %v", leaf.Hash, err)
 		}
-		if len(acc.Entries) != len(leaf.Manifest.Entries) {
-			t.Fatalf("leaf accelerator entries = %d, want %d", len(acc.Entries), len(leaf.Manifest.Entries))
+		if len(acc.Chunks) == 0 {
+			t.Fatalf("leaf accelerator %s has no chunk locations", leaf.Hash)
 		}
 	}
 }
