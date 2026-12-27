@@ -159,10 +159,10 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     `errors.Is(err, store.ErrPermissionDenied)` still matches.
 18. **Packed tag refs** — **DONE** on `fix/ctrl-c-cleanup`: all tags live in
     one zstd-compressed `refs/tags.pack` CAS object; `ListTags`/`ReadTag` are a
-    single `Get`, push/clone/pull merge tags with at most one pack write, and
-    legacy loose `refs/tags/<name>` objects are read as a fallback and merged
-    into the pack on first write (loose objects are left in place to avoid N
-    delete round trips). Once the pack exists it is authoritative; old clients
+    single `Get`, push/clone/pull merge tags with at most one pack write.
+    (The temporary loose `refs/tags/<name>` fallback/migration was removed in
+    the clean-start format pass, item #22.) Once the pack exists it is
+    authoritative; old clients
     writing loose tags are not overlaid.
 19. **Status/commit performance vs Git** — **DONE** on
     `perf/status-commit-profile`: reran `scripts/bench-workloads -ops -ops-cold`

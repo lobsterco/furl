@@ -48,13 +48,13 @@ func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.
 			return chunk.Location{}, false
 		}
 		// Match lookupChunk: ok means a pack index entry exists. Callers such as
-		// BuildLeafChunkLocs still require a non-empty PackHash.
+		// BuildLeafAccelerator still require a non-empty PackHash.
 		return lc.Location, true
 	}
 }
 
-// writeManifestAccelerators persists the immutable dirs/ and dual-write leaf
-// accelerator/locs sidecars for built using lookup to resolve chunk locations.
+// writeManifestAccelerators persists the immutable dirs/ and leaf accelerator
+// sidecars for built using lookup to resolve chunk locations.
 func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *manifest.Built, entries []manifest.Entry, cipher *furlcrypto.Cipher, lookup func(string) (chunk.Location, bool)) error {
 	if built == nil {
 		return nil

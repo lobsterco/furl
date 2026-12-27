@@ -78,7 +78,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		}
 	}
 
-	// Real run writes dirs v1 + dual-write v1/v2 leaf accelerators.
+	// Real run writes dirs + binary leaf accelerators.
 	rep, err := alice.Backfill(ctx, BackfillOptions{Remote: true})
 	if err != nil {
 		t.Fatalf("Backfill: %v", err)
@@ -453,7 +453,7 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 		t.Fatalf("encrypted leaf accelerator read: %v", err)
 	}
 	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
-		t.Fatalf("encrypted v1 locs read: %v", err)
+		t.Fatalf("encrypted leaf chunk locs read: %v", err)
 	}
 	if _, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, nil); err == nil {
 		t.Fatal("encrypted log chunk readable without cipher")

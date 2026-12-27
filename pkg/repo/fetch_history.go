@@ -648,7 +648,7 @@ func (f *historyFetcher) copyContent(ctx context.Context) (int, int64, error) {
 		}
 		remaining = next
 	}
-	// Any chunk without a location from the DB, leaf locs sidecar, or synced
+	// Any chunk without a location from the DB, leaf accelerator, or synced
 	// indexes still gets the full per-chunk healing path; if that fails, the
 	// error is surfaced rather than silently reporting partial content success.
 	remaining = append(remaining, unresolved...)

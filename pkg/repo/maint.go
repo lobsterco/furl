@@ -494,12 +494,10 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			return ok
 		case strings.HasPrefix(key, "dirs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "dirs/"), ".zst")
-			h = strings.TrimPrefix(h, "v2-")
 			_, ok := liveManifests[h]
 			return ok
 		case strings.HasPrefix(key, "locs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "locs/"), ".zst")
-			h = strings.TrimPrefix(h, "v2-")
 			_, ok := liveManifests[h]
 			return ok
 		case strings.HasPrefix(key, "logs/"):

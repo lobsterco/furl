@@ -601,7 +601,7 @@ func EntriesAndChunkLocsSealed(ctx context.Context, st store.Store, m *Manifest,
 	if len(m.Pages) > 1 {
 		if pf := store.AsGetPrefetcher(st); pf != nil {
 			leafKeys := make([]string, len(m.Pages))
-			locsKeys := make([]string, 0, len(m.Pages)*2)
+			locsKeys := make([]string, 0, len(m.Pages))
 			for i, p := range m.Pages {
 				leafKeys[i] = "manifests/" + p.Hash + ".zst"
 				locsKeys = append(locsKeys, LeafAcceleratorKey(p.Hash))

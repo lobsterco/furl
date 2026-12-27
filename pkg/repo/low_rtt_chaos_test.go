@@ -43,7 +43,7 @@ func newSidecarGateStore(base store.Store) *sidecarGateStore {
 }
 
 func (s *sidecarGateStore) notePut(key string) {
-	if strings.HasPrefix(key, "dirs/") || strings.HasPrefix(key, "locs/") || strings.HasPrefix(key, "ancestors/") {
+	if strings.HasPrefix(key, "dirs/") || strings.HasPrefix(key, "locs/") {
 		s.seenOnce.Do(func() { close(s.sidecarSeen) })
 	}
 }

@@ -12,9 +12,9 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-// LeafAcceleratorVersion is the logical leaf accelerator version carried in
-// the object payload. The on-disk binary layout version is codecVersion in
-// codec.go (magic "FURLLOCA").
+// LeafAcceleratorVersion is the logical payload version reported by the
+// decoder (the struct's Version field). The on-disk binary layout version is
+// codecVersion in codec.go (magic "FURLLOCA").
 const LeafAcceleratorVersion = 2
 
 // CompactLoc is a compact chunk location within a leaf's pack list.
