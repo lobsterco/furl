@@ -243,6 +243,35 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     (~25-34% of status objects), and narrowing `KnownChunks`/staged-chunk
     validation. The sorted DFS is still single-threaded, and commit still loads
     every parent leaf.
+21. **Drop SQLite / redesign local caches as local files** — **OPEN** (decided
+    pre-release). Remove `modernc.org/sqlite` and `state.db` entirely, replacing
+    each table with purpose-built `.furl/` cache files:
+    - `checkouts`, `meta`, `ingested_indexes`: tiny JSON documents with atomic
+      temp+rename updates and `flock` serialization (or a small JSON map file),
+    - `stat_cache`: compact binary sorted snapshot per checkout (fixed-width
+      stat header + binary 32-byte file hash + path bytes, optional chunk list
+      stored separately/derived); mmap/read into one slab for zero-allocation
+      streaming; snapshot + append log or path-range chunk files for cheap
+      incremental writes and atomic generation swaps,
+    - `pack_index`: compact binary sorted/hash index (or hash-prefix shards)
+      built from `indexes/*.idx`; local-only/rebuildable; open-addressed slab or
+      binary search, plus `KnownChunks` bitset/set derived from it,
+    - `chunk_cache`: derive LRU/size from cache directory metadata or a small
+      JSON manifest instead of SQLite.
+    Define the cross-process locking/generation/compaction contract explicitly
+    (flock, temp+fsync+rename, checksummed append tails, rebuild-on-corruption)
+    and update `docs/04`, `AGENTS.md`, and dependency approvals. No users yet,
+    so prefer a clean format over migration compatibility. Prototype result:
+    200k stat rows SQLite slim stream ~79ms/45MB/1.0M allocs vs slab ~0.27ms/0
+    allocs; 100k pack lookups SQLite ~200ms/40MB vs sorted slab ~12ms/0 allocs.
+22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision).
+    Binary in-bucket manifests for cold-start decode speed is separate from
+    storage size/wire time. Profile fresh clone/local-store rebuild first; if
+    manifest zstd+JSON decode is a material share, define a fast-deserializing
+    additive binary entry sidecar (e.g. `entries/v1-<leafHash>.zst` or v3
+    accelerator) with canonical JSON manifests kept for compatibility, or a
+    versioned clean-slate binary leaf format given there are no users yet;
+    `furl-hub` and docs/03 contracts must move together.
 
 ---
 
