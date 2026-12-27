@@ -376,13 +376,13 @@ func (r *Repo) writeEntries(ctx context.Context, dir string, matcher *view.Match
 }
 
 func (r *Repo) writeEntriesOpts(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool) error {
-	return r.writeEntriesWithSeed(ctx, dir, matcher, entries, srcDir, cachePrefetched, recordStats, nil, "")
+	return r.writeEntriesWithSeed(ctx, dir, matcher, entries, srcDir, cachePrefetched, recordStats, nil, "", false)
 }
 
 // writeEntriesWithSeed is writeEntriesOpts with an optional pre-resolved chunk
 // location map (clone uses the leaf locs read during metadata resolution so
 // materialization can begin before the local pack index cache is flushed).
-func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool, seedLocs map[string]chunk.Location, seededSource string) error {
+func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *view.Matcher, entries []manifest.Entry, srcDir string, cachePrefetched, recordStats bool, seedLocs map[string]chunk.Location, seededSource string, freshTargets bool) error {
 	var srcStats map[string]workspace.StatRow
 	if srcDir != "" && srcDir != dir && srcDir == r.Dir {
 		srcStats, _ = r.DB.LoadStats(r.checkoutID())
@@ -513,17 +513,20 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		statsMu sync.Mutex
 		stats   []workspace.StatRow
 	)
-	recordStat := func(e manifest.Entry, abs string) {
+	recordStatInfo := func(e manifest.Entry, abs string, fi os.FileInfo, mode uint32) {
 		if r.DB == nil || !recordStats {
 			return
 		}
-		fi, err := os.Lstat(abs)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-			return
-		}
-		mode := uint32(0o644)
-		if fi.Mode()&0o111 != 0 {
-			mode = 0o755
+		if fi == nil {
+			var err error
+			fi, err = os.Lstat(abs)
+			if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+				return
+			}
+			mode = 0o644
+			if fi.Mode()&0o111 != 0 {
+				mode = 0o755
+			}
 		}
 		statsMu.Lock()
 		stats = append(stats, workspace.StatRow{
@@ -537,6 +540,9 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 			Chunks:     e.Chunks,
 		})
 		statsMu.Unlock()
+	}
+	recordStat := func(e manifest.Entry, abs string) {
+		recordStatInfo(e, abs, nil, 0)
 	}
 
 	// A single file larger than a batch is streamed in chunk windows so it
@@ -667,7 +673,14 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		}
 
 		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(conc)
+		// File creation contends heavily on directory metadata locks; 4
+		// concurrent writers is much faster than the network fetch limit on
+		// APFS (16 writers measured >2x slower for large clones).
+		writeConc := conc
+		if writeConc > 4 {
+			writeConc = 4
+		}
+		g.SetLimit(writeConc)
 		for _, target := range batch.targets {
 			target := target
 			g.Go(func() error {
@@ -675,16 +688,18 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 					return err
 				}
 				e, abs := target.entry, target.abs
-				fresh := false
-				if fi, statErr := os.Lstat(abs); statErr == nil {
-					if fi.IsDir() {
-						if err := os.RemoveAll(abs); err != nil {
-							return err
+				fresh := freshTargets
+				if !fresh {
+					if fi, statErr := os.Lstat(abs); statErr == nil {
+						if fi.IsDir() {
+							if err := os.RemoveAll(abs); err != nil {
+								return err
+							}
+							fresh = true
 						}
+					} else if errors.Is(statErr, os.ErrNotExist) {
 						fresh = true
 					}
-				} else if errors.Is(statErr, os.ErrNotExist) {
-					fresh = true
 				}
 				if e.IsSymlink() {
 					_ = os.Remove(abs)
@@ -696,10 +711,15 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 						return nil
 					}
 				}
-				if err := r.writeBlobWithMemFresh(gctx, abs, e, prefetched, fresh); err != nil {
+				mode := uint32(0o644)
+				if e.Mode&0o111 != 0 {
+					mode = 0o755
+				}
+				fi, err := r.writeBlobWithMemFreshInfo(gctx, abs, e, prefetched, fresh)
+				if err != nil {
 					return err
 				}
-				recordStat(e, abs)
+				recordStatInfo(e, abs, fi, mode)
 				return nil
 			})
 		}
@@ -957,11 +977,19 @@ func (r *Repo) writeBlob(ctx context.Context, abs string, e manifest.Entry) erro
 // and rename syscalls per file. Existing targets still take the atomic
 // temp+rename path. On any error the partially written file is removed.
 func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte, fresh bool) error {
+	_, err := r.writeBlobWithMemFreshInfo(ctx, abs, e, mem, fresh)
+	return err
+}
+
+// writeBlobWithMemFreshInfo writes a fresh file (or delegates to the atomic
+// temp+rename path when not fresh) and returns the open file's stat info so the
+// caller can populate the stat cache without an extra path Lstat.
+func (r *Repo) writeBlobWithMemFreshInfo(ctx context.Context, abs string, e manifest.Entry, mem map[string][]byte, fresh bool) (os.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if !fresh {
-		return r.writeBlobWithMem(ctx, abs, e, mem)
+		return nil, r.writeBlobWithMem(ctx, abs, e, mem)
 	}
 	mode := os.FileMode(0o644)
 	if e.Mode&0o111 != 0 {
@@ -970,9 +998,9 @@ func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest
 	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return r.writeBlobWithMem(ctx, abs, e, mem)
+			return nil, r.writeBlobWithMem(ctx, abs, e, mem)
 		}
-		return err
+		return nil, err
 	}
 	ok := false
 	defer func() {
@@ -983,27 +1011,33 @@ func (r *Repo) writeBlobWithMemFresh(ctx context.Context, abs string, e manifest
 	}()
 	for _, hash := range e.Chunks {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		data, exists := mem[hash]
 		if !exists {
 			data, err = r.fetchChunk(ctx, hash)
 			if err != nil {
-				return fmt.Errorf("repo: materialize %s: %w", e.Path, err)
+				return nil, fmt.Errorf("repo: materialize %s: %w", e.Path, err)
 			}
 		}
 		if _, err := f.Write(data); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := f.Chmod(mode); err != nil {
-		return err
+	fi, statErr := f.Stat()
+	if statErr != nil || fi.Mode().Perm() != mode {
+		if err := f.Chmod(mode); err != nil {
+			return nil, err
+		}
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	ok = true
-	return nil
+	if statErr != nil {
+		return nil, nil
+	}
+	return fi, nil
 }
 
 // writeBlobWithMem writes a file whose parent directory and target path have

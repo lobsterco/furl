@@ -299,6 +299,19 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     balanced/Status/Cold 145ms → 89ms, deep 188ms → 171ms. Next cold targets:
     clone/remote phase profile, then parallel commit staging, and cold file
     open/hash allocation trimming.
+25. **Cold clone materialization** — **DONE** on `perf/clone-materialize`.
+    Profiling a 20k tiny-file clone showed ~96% CPU in materialization
+    (`writeEntriesWithSeed`/`os.OpenFile`); metadata decode was tiny (~3% of
+    alloc objects), so binary in-bucket manifests (#22) would not help cold
+    clone materially. Changes: fresh-target materialization now skips the
+    pre-write `Lstat` for known-fresh clone destinations, reuses `f.Stat()`
+    from the open file for the stat row instead of a post-write path
+    `os.Lstat`, and skips the redundant `Fchmod` when the created mode already
+    matches. Write concurrency is capped at 4 independently of network fetch
+    concurrency: 16 concurrent file creators thrashed APFS directory metadata
+    (20k-file clone 3.24s → **1.60s**; sequential/GOMAXPROCS=1 was ~? and
+    default 16 was >2x slower). Next: remote object-store clone profile to
+    separate network/range-fetch cost from local materialization.
 24. **Commit path allocations/decode** — **DONE** on `perf/commit-path`.
     `LoadBuiltSealed` reuses decompressed canonical plaintext for root/leaves
     instead of re-marshaling every leaf; `BuildIncrementalWithCipher` avoids

@@ -153,6 +153,12 @@ hashing (`perf/cold-parallel-scan`, 4-worker batches; warm status unchanged):
 
 | benchmark | before | after |
 | --- | ---: | ---: |
+Cold clone (20k tiny files, local `file://` remote, 5 fresh full clones):
+
+| metric | before | after |
+| --- | ---: | ---: |
+| cold clone wall/clone | 3.24 s | **1.60 s** |
+
 | 20k harness cold status | ~465 ms/op | ~218 ms/op |
 | Matrix balanced/Status/Cold | 145.4 ms | 89.0 ms |
 | Matrix deep/Status/Cold | 187.9 ms | 171.1 ms |
