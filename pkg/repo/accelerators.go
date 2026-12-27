@@ -17,7 +17,7 @@ func (r *Repo) lookupChunk(hash string) (chunk.Location, bool) {
 	return loc, ok
 }
 
-// batchedLookupChunk resolves all entry chunks in batched SQLite queries instead
+// batchedLookupChunk resolves all entry chunks in one batched pack-index pass instead
 // of one query per chunk. Accelerator rebuilds otherwise issue one lookup per
 // chunk in the manifest on every commit.
 func (r *Repo) batchedLookupChunk(entries []manifest.Entry) func(string) (chunk.Location, bool) {

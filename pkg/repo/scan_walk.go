@@ -164,7 +164,7 @@ func (w *scanWalker) Next() (scanFSEntry, bool) {
 		}
 		if de.isDir {
 			switch rel {
-			case ".git", ".furl/cache", ".furl/local-store", ".furl/work", ".furl/merge", ".furl/locks":
+			case ".git", ".furl/cache", ".furl/local-store", ".furl/state", ".furl/work", ".furl/merge", ".furl/locks":
 				continue
 			}
 			if w.opts.pruneToFilters && !w.opts.filterAllowsDir(rel) {

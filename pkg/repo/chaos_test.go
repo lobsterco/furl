@@ -394,9 +394,7 @@ func TestChaosStateDBAndCacheDisasterRecovery(t *testing.T) {
 	// DISASTER: delete state.db (+ WAL/SHM) and the entire local chunk cache!
 	furlDir := filepath.Join(bobDir, ".furl")
 	for _, p := range []string{
-		filepath.Join(furlDir, "state.db"),
-		filepath.Join(furlDir, "state.db-wal"),
-		filepath.Join(furlDir, "state.db-shm"),
+		filepath.Join(furlDir, "state"),
 		filepath.Join(furlDir, "cache"),
 	} {
 		_ = os.RemoveAll(p)
@@ -705,7 +703,7 @@ func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 
 	// DISASTER: wipe state.db (+ WAL/SHM) and cache BEFORE Bob resolves/commits the merge!
 	furlDir := filepath.Join(bobDir, ".furl")
-	for _, rm := range []string{"state.db", "state.db-wal", "state.db-shm", "cache"} {
+	for _, rm := range []string{"state", "cache"} {
 		_ = os.RemoveAll(filepath.Join(furlDir, rm))
 	}
 

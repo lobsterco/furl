@@ -3189,7 +3189,7 @@ func cmdKeyRM(args []string) error {
 func cmdWatch(args []string) error {
 	fs := newFlagSet("watch")
 	since := fs.String("since", "", "starting event ID watermark")
-	cursorFile := fs.String("cursor", "", "file to persist watermark (defaults to local state.db)")
+	cursorFile := fs.String("cursor", "", "file to persist watermark (defaults to local state cache)")
 	interval := fs.Duration("interval", 5*time.Second, "poll interval")
 	skew := fs.Duration("skew", 30*time.Second, "clock-skew lookback window")
 	once := fs.Bool("once", false, "poll once, run hooks, commit the watermark on success, and exit")

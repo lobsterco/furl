@@ -174,7 +174,7 @@ func listAllRefsWithCachedRemote(ctx context.Context, st store.Store, includeCac
 
 // Check verifies reachability and integrity of every branch, snapshot,
 // manifest, and chunk directly against object storage (without trusting
-// state.db). With Deep set, every reachable chunk is decompressed and checked
+// .furl/state/). With Deep set, every reachable chunk is decompressed and checked
 // against its BLAKE3 digest.
 func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, error) {
 	var (
@@ -581,7 +581,7 @@ func (r *Repo) cleanCache(dryRun bool) (*CleanReport, error) {
 		return nil, err
 	}
 	if !dryRun {
-		if err := r.DB.ClearChunkCache(); err != nil {
+		if err := r.Cache.Clear(); err != nil {
 			return nil, err
 		}
 	}

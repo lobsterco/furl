@@ -1,6 +1,6 @@
-# 04 — Local Workspace, SQLite State, and Unified Branches (`internal/workspace`)
+# 04 — Local Workspace, Local State Caches, and Unified Branches (`internal/workspace`)
 
-`internal/workspace` manages the on-disk `.furl/` layout, the strictly local SQLite cache (`state.db`), bounded chunk caching, and unified branches/parallel workspaces using OS copy-on-write reflinks.
+`internal/workspace` manages the on-disk `.furl/` layout, the strictly local file-backed state caches (`.furl/state/`), bounded chunk caching, and unified branches/parallel workspaces using OS copy-on-write reflinks.
 
 ---
 
@@ -15,10 +15,15 @@ A `furl` repository has **one primary root** holding the shared cache and local 
 ├── .furl/
 │   ├── repo.json          # repo identity, remote URI, default concurrency, cache budget
 │   ├── checkout.json      # this directory's checkout_id, branch, head snapshot, materialized view
-│   ├── state.db           # local SQLite cache (WAL mode) — NEVER uploaded to S3
+│   ├── state/             # local state caches (never uploaded to S3)
+│   │   ├── checkouts.json # tiny checkout registry document
+│   │   ├── meta.json      # tiny key/value document (push cursors, watch cursors, …)
+│   │   ├── ingested.json  # ingested remote index keys
+│   │   ├── stat/          # per-checkout binary stat snapshot + append log
+│   │   └── pack/          # binary pack index snapshot + append log
 │   ├── cache/             # bounded LRU cache of uncompressed chunks (by <hash[:2]>/<hash>)
 │   ├── local-store/       # localfs Store for unpushed objects (and full store when no remote)
-│   ├── locks/             # per-branch advisory lock files (runtime only)
+│   ├── locks/             # per-branch locks and state.lock (runtime only)
 │   └── work/              # immutable branch worktrees (`furl branch new <name>`)
 └── <working files...>
 ```
@@ -47,9 +52,9 @@ When a user runs `furl branch new exp-2` (creating `<primary-repo>/.furl/work/ex
 Starting from `cwd`, walk upward looking for `.furl/checkout.json`:
 1. Parse `checkout.json`.
 2. Resolve `repo_root` (if empty, `repo_root` is the directory containing `.furl/`).
-3. Open `<repo_root>/.furl/repo.json` and `<repo_root>/.furl/state.db`.
+3. Open `<repo_root>/.furl/repo.json` and the shared state cache directory `<repo_root>/.furl/state/`.
 
-Every checkout—primary or worktree—shares the exact same `state.db`, `cache/`, `local-store/`, and remote config.
+Every checkout—primary or worktree—shares the exact same `state/` caches, `cache/`, `local-store/`, and remote config.
 
 ### `repo.json` Schema
 
@@ -69,79 +74,101 @@ Every checkout—primary or worktree—shares the exact same `state.db`, `cache/
 
 ---
 
-## 2. Local SQLite Schema (`state.db`)
+## 2. Local State Cache Files (`.furl/state/`)
 
-Use pure-Go `modernc.org/sqlite`. On **every** connection open, run:
+The local state cache is file-backed (no database engine): tiny metadata lives
+in JSON documents, and the hot read paths use hand-rolled sorted binary
+snapshots with framed append logs. Everything under `.furl/state/` is strictly
+advisory and rebuildable; deleting it is always safe and expected to recover.
 
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
+### JSON metadata documents
+
+- `checkouts.json` — `{"version":1,"checkouts":{"<checkout_id>":{"dir_path","branch","head","view_json","updated_at"}}}`.
+  `dir_path` is unique across rows (duplicates are rejected).
+- `meta.json` — `{"version":1,"values":{"<key>":"<value>"}}` (push/watch cursors, remote bookkeeping).
+- `ingested.json` — `{"version":1,"indexes":{"<idx_key>":<ingested_at_ns>}}`.
+
+Each document is rewritten atomically (`temp` in the same directory →
+`rename`) while holding the exclusive state lock below. Empty/missing documents
+read as empty maps; malformed JSON is treated as empty so the next write heals
+it. `DeletePackSource` also clears `ingested.json` so surviving remotes
+re-ingest shared index objects.
+
+### Binary stat cache (`stat/<checkout_id>.snap` + `.log`)
+
+One cache per checkout, ordered by repository-relative path.
+
+Snapshot header (32 bytes): magic `FSTAT001` (8), `recordCount` u64,
+`indexOffset` u64, reserved u64. Records follow immediately and are sorted by
+path; the record offset table (`recordCount` × u64 absolute offsets) lives at
+`indexOffset` so point lookups can binary-search and streaming reads can skip
+directly to record `i`.
+
+Record layout (all integers little-endian):
+
+```text
+u32 pathLen | u32 mode | i64 mtimeNS | i64 size | i64 inode |
+u32 chunkCount | u32 fileHashLen | fileHash bytes |
+chunkCount * (u32 len | chunkHash bytes) | path bytes
 ```
 
-`WAL` + `busy_timeout = 5000` is mandatory so parallel agent checkouts calling `furl status` / `furl commit` concurrently never fail with `SQLITE_BUSY`.
+Hashes are stored as their 64-byte ASCII hex form so streams can hand out
+zero-copy `unsafe.String` views into the snapshot buffer (the Go heap buffer is
+kept alive by the returned strings, so rows and manifest entries remain valid
+after the stream closes). The slim stream used by status/diff skips parsing the
+chunk list entirely; full streams expose `Chunks []string` without JSON decode.
 
-### Exact DDL
+Writes:
 
-```sql
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+- Small updates (`PutStat`, `DeleteStat(s)`, small `FlushStats`) append frames
+  to `<checkout>.log`: `u32 payloadLen | u32 crc32(IEEE) | payload`, where the
+  payload is `op u8` (`1=put`, `2=delete`) followed by a record or
+  `u32 pathLen | path`.
+- A large `FlushStats` (estimated appended bytes above the compaction
+  threshold), or an empty cache, rewrites the sorted snapshot directly.
+- Compaction merges the snapshot and log (later entries win, tombstones
+  suppress snapshot rows) into a new temp snapshot, renames it into place, and
+  removes the log. The threshold is `clamp(snapshotSize/8, 256 KiB, 32 MiB)`.
+- Readers merge snapshot + log on the fly; each log is parsed once per
+  open/load into a sorted, deduplicated op list. Incomplete or CRC-mismatched
+  log tails are ignored; a malformed/missing snapshot reads as empty.
 
--- Tracks all active local checkouts (primary + worktrees) for unified `furl branch`.
-CREATE TABLE IF NOT EXISTS checkouts (
-    checkout_id TEXT PRIMARY KEY,
-    dir_path    TEXT NOT NULL UNIQUE,
-    branch      TEXT NOT NULL,
-    head_snap   TEXT NOT NULL,
-    view_json   TEXT NOT NULL,
-    updated_at  INTEGER NOT NULL
-);
+### Binary pack index (`pack/index.snap` + `.log`)
 
--- Working-tree stat cache per checkout to avoid re-hashing unchanged large files.
-CREATE TABLE IF NOT EXISTS stat_cache (
-    checkout_id TEXT NOT NULL,
-    path        TEXT NOT NULL,
-    mtime_ns    INTEGER NOT NULL,
-    size        INTEGER NOT NULL,
-    inode       INTEGER NOT NULL,
-    mode        INTEGER NOT NULL,
-    file_hash   TEXT NOT NULL,
-    chunks_json TEXT NOT NULL, -- JSON array of chunk hashes
-    PRIMARY KEY (checkout_id, path),
-    FOREIGN KEY (checkout_id) REFERENCES checkouts(checkout_id) ON DELETE CASCADE
-);
+Global sorted snapshot keyed by chunk hash bytes (ASCII hex), with the same
+header/offset-table framing (`FPACK001`). Record layout:
 
--- Merged remote + local pack index for O(1) chunk lookup.
-CREATE TABLE IF NOT EXISTS pack_index (
-    chunk_hash  TEXT PRIMARY KEY,
-    pack_hash   TEXT NOT NULL,
-    offset      INTEGER NOT NULL,
-    stored_len  INTEGER NOT NULL,
-    raw_len     INTEGER NOT NULL,
-    compression INTEGER NOT NULL,
-    source      TEXT NOT NULL -- 'local' or 'remote'
-);
-
--- Tracks which remote indexes/<hash>.idx files have already been ingested.
-CREATE TABLE IF NOT EXISTS ingested_indexes (
-    idx_key     TEXT PRIMARY KEY,
-    ingested_at INTEGER NOT NULL
-);
-
--- Bounded LRU cache for uncompressed chunks on local disk.
-CREATE TABLE IF NOT EXISTS chunk_cache (
-    chunk_hash  TEXT PRIMARY KEY,
-    size        INTEGER NOT NULL,
-    last_used   INTEGER NOT NULL
-);
+```text
+u32 keyLen | i64 offset | i64 storedLen | i64 rawLen | u32 compression |
+u32 packHashLen | u32 sourceLen | key bytes | packHash bytes | source bytes
 ```
 
-### Rebuild Guarantee
+Log frames use `op u8` (`1=put record`, `2=delete key`). `PutChunkLocations`
+keeps the first row per hash and ignores keys already present (`INSERT OR
+IGNORE` semantics); `UpsertChunkLocation` appends a replacement; deletes append
+tombstones. Bulk inserts above the threshold write a merged snapshot directly.
+`DeletePackIndex`, `DeletePackSource`, and `RenamePackSource` rewrite the
+snapshot in a streaming merge over snapshot + log (updating or dropping records
+as needed). Point/batch lookups binary-search the snapshot with an in-memory
+overlay for log ops; `KnownChunks` merges snapshot keys with the overlay.
+`internal/workspace.DB` caches one immutable mapped view of snapshot+log per
+process, keyed by file stamps (`size`, `mtime`, `inode`), so point lookups do
+not re-read the file; writes invalidate the cache.
 
-`state.db` is strictly a cache. If deleted or corrupt, `RebuildState(ctx)` recreates all tables, re-registers known checkouts from `.furl/checkout.json`, and re-ingests `indexes/` from local and remote stores on demand.
+### Locking, atomicity, and rebuild guarantee
+
+- Every `DB` method takes an in-process `RWMutex` plus an advisory `flock` on
+  `.furl/locks/state.lock`: `LOCK_SH` for readers, `LOCK_EX` for writers, with
+  a 5-second busy timeout and 1ms→10ms polling (mirrors the old
+  `busy_timeout=5000`). Multiple agent processes can scan/commit concurrently
+  without `SQLITE_BUSY`-style failures.
+- State-cache writes intentionally skip `fsync` (they are advisory and
+  rebuildable); canonical pack/index/manifest/snapshot/ref/checkout writes keep
+  full fsync.
+- If `.furl/state/` is deleted or corrupted: stat caches rebuild by scanning
+  and hashing the working tree; pack indexes rebuild from local store/index sync
+  and remote `indexes/` on demand; checkouts re-register from `checkout.json`
+  files under `.furl/work/`; chunk cache is just `.furl/cache/`.
 
 ---
 
@@ -149,18 +176,21 @@ CREATE TABLE IF NOT EXISTS chunk_cache (
 
 When scanning a file in checkout `C` at relative path `P`:
 1. `lstat` the path to obtain `(mtime_ns, size, inode, mode)`.
-2. Look up `(C, P)` in `stat_cache`.
+2. Look up `(C, P)` in the checkout's stat snapshot + log.
 3. **Cache hit** if and only if `mtime_ns`, `size`, `inode`, and normalized `mode` all match. Reuse cached `(file_hash, chunks)` with zero file reads.
-4. **Cache miss:** stream file through FastCDC + BLAKE3, update `stat_cache`, and return fresh `(file_hash, chunks)`.
+4. **Cache miss:** stream file through FastCDC + BLAKE3, append the new record, and return fresh `(file_hash, chunks)`.
 
 ---
 
 ## 4. Local Chunk Cache & Eviction
 
 - Chunks are stored uncompressed at `<repo_root>/.furl/cache/<hash[:2]>/<hash>`.
+- There is no chunk index table: membership/size/LRU order are derived from the
+  shard directories themselves.
 - Writes are atomic (write temp file → rename).
-- On cache hit: update `chunk_cache.last_used = now`.
-- After writes: if `SUM(size) > max_cache_bytes`, evict oldest `last_used` entries until total ≤ 85% of `max_cache_bytes`.
+- On cache hit: refresh the chunk file's mtime (`os.Chtimes`) as its last-used time.
+- After writes: scan shard directory metadata for total size; if it exceeds
+  `max_cache_bytes`, evict oldest-mtime files until total ≤ 85% of the budget.
 - **Important:** Unpushed chunks live in `<repo_root>/.furl/local-store/` (never evicted by LRU until pushed). Only the read-through `cache/` is evicted by LRU.
 - `furl fetch` history mode copies selected snapshots/manifests/sidecars and content packs/indexes into `local-store/` so they remain available offline after cache eviction. Remote-only branch pointers fetched as history context are cached locally under `refs/remotes/<remote>/<branch>` (not as local branches/worktrees); local `clean` preserves objects reachable from them, while `check`/`backfill` treat them as a read-only cache rather than local branch/tag refs.
 
@@ -202,8 +232,9 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 ## 8. Acceptance Tests
 
-1. **Concurrent SQLite access:** Spawn 8 goroutines simultaneously updating `stat_cache` and `chunk_cache` in the same `state.db` under `-race`; assert zero `SQLITE_BUSY` errors.
+1. **Concurrent state access:** Spawn 8 goroutines (and two independent `DB` handles, and 6 real `furl` processes in the black-box test) updating stat/pack caches under `-race`; assert zero errors/timeouts and no lost updates.
 2. **Stat cache fast path:** Snapshot a 10 MiB file, run `status` again, verify the file is not re-read (can assert via cached entry match or file read counter).
 3. **Reflink mutation isolation:** `furl branch new exp-2` from a checkout containing a 5 MiB file; modify the file in `exp-2`; assert the original checkout's file bytes and BLAKE3 hash are completely unchanged.
-4. **Worktree discovery from nested dir:** Run `furl status` from `<worktree-dir>/sub/dir`; assert it resolves `checkout.json` → `repo_root` → shared `state.db` cleanly.
+4. **Worktree discovery from nested dir:** Run `furl status` from `<worktree-dir>/sub/dir`; assert it resolves `checkout.json` → `repo_root` → shared `.furl/state/` cleanly.
 5. **LRU eviction:** Set `max_cache_bytes = 1 MiB`, insert 2 MiB of chunks, assert cache shrinks below 1 MiB while preserving most-recently-used entries.
+6. **Append-log merge + compaction:** Overwrite/delete/re-add paths through the stat log, compact, and assert snapshot order, tombstones, chunk lists, and self-healing from a corrupt snapshot/truncated log tail.

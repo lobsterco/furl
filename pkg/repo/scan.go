@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -256,13 +255,13 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	}()
 	parent := &entryCursor{ch: entryCh, stream: entries, pool: &scanEntryBatchPool}
 
-	// Prefetch local caches before opening the stat stream: the database has a
-	// single connection, so no other query may run while the stream is open.
+	// Prefetch local caches before opening the stat stream. The stream reads
+	// the checkout's stat snapshot + log into memory at open time.
 	var statStream *workspace.StatStream
 	if w == nil {
-		statStream, err = r.DB.OpenStatStreamSlim(scanCtx, r.checkoutID())
+		statStream, err = r.DB.OpenStatStreamSlim(r.checkoutID())
 	} else {
-		statStream, err = r.DB.OpenStatStream(scanCtx, r.checkoutID())
+		statStream, err = r.DB.OpenStatStream(r.checkoutID())
 	}
 	if err != nil {
 		return nil, err
@@ -832,10 +831,7 @@ func (r *Repo) scanFileEntry(
 				FileHash: cached.FileHash,
 			}, nil
 		}
-		var cachedChunks []string
-		if err := json.Unmarshal([]byte(cached.ChunksJSON), &cachedChunks); err != nil {
-			return manifest.Entry{}, err
-		}
+		cachedChunks := cached.Chunks
 		allKnown := true
 		for _, h := range cachedChunks {
 			if w.Has(h) {
@@ -887,10 +883,6 @@ func (r *Repo) scanFileEntry(
 		return manifest.Entry{}, err
 	}
 	fileHashHex := chunk.Hex(fileHash)
-	chunksJSON, err := json.Marshal(hashes)
-	if err != nil {
-		return manifest.Entry{}, err
-	}
 	statSize := total
 	if w != nil {
 		statSize = size
@@ -903,7 +895,7 @@ func (r *Repo) scanFileEntry(
 		Inode:      inode,
 		Mode:       mode,
 		FileHash:   fileHashHex,
-		ChunksJSON: string(chunksJSON),
+		Chunks:     hashes,
 	})
 	if w != nil && total != size {
 		return manifest.Entry{}, fmt.Errorf("repo: %s changed while scanning", rel)
@@ -977,10 +969,7 @@ func (r *Repo) entryForFile(
 	}
 
 	if hasHit && cached.MtimeNS == mtime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
-		var cachedChunks []string
-		if err := json.Unmarshal([]byte(cached.ChunksJSON), &cachedChunks); err != nil {
-			return manifest.Entry{}, err
-		}
+		cachedChunks := cached.Chunks
 		if w == nil {
 			return entryFromCache(&cached, rel, mode, size, cachedChunks), nil
 		}
@@ -1036,10 +1025,6 @@ func (r *Repo) entryForFile(
 		return manifest.Entry{}, err
 	}
 
-	chunksJSON, err := json.Marshal(hashes)
-	if err != nil {
-		return manifest.Entry{}, err
-	}
 	row := workspace.StatRow{
 		CheckoutID: r.checkoutID(),
 		Path:       rel,
@@ -1048,7 +1033,7 @@ func (r *Repo) entryForFile(
 		Inode:      inode,
 		Mode:       mode,
 		FileHash:   chunk.Hex(fileHash),
-		ChunksJSON: string(chunksJSON),
+		Chunks:     hashes,
 	}
 	if stats != nil {
 		stats.Add(row)
@@ -1122,7 +1107,7 @@ func entryFromCache(cached *workspace.StatRow, rel string, mode uint32, size int
 
 // verifyStaged fails when a snapshot references a chunk that was never stored.
 // This is a correctness backstop: a snapshot whose chunks are missing must
-// never be written. If local state.db was rebuilt from scratch on a sparse
+// never be written. If local state cache was rebuilt from scratch on a sparse
 // checkout, lazily sync remote pack indexes once before rejecting a carried-
 // forward chunk.
 func (r *Repo) verifyStaged(ctx context.Context, w *chunk.PackWriter, knownChunks map[string]struct{}, entries []manifest.Entry) error {

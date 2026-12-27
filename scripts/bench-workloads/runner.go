@@ -925,7 +925,7 @@ func runOpsTarget(ctx context.Context, cfg config, furlBin, scenario string, t o
 	runCmd("status", statusArgs)
 	if t.tool == "furl" && cfg.OpsCold {
 		if db, derr := workspace.OpenState(t.dest); derr == nil {
-			_, _ = db.SQL().Exec(`DELETE FROM stat_cache`)
+			_ = db.ClearAllStats()
 			_ = db.Close()
 		}
 		runCmd("status-cold", []string{"status"})

@@ -185,7 +185,7 @@ func buildScanMatrixFixture(tb testing.TB, shape string, total, viewFiles int) *
 
 func (f *scanMatrixFixture) clearStatCache(tb testing.TB) {
 	tb.Helper()
-	if _, err := f.r.DB.SQL().Exec(`DELETE FROM stat_cache WHERE checkout_id = ?`, f.r.checkoutID()); err != nil {
+	if err := f.r.DB.ClearStats(f.r.checkoutID()); err != nil {
 		tb.Fatal(err)
 	}
 }
@@ -574,7 +574,7 @@ func BenchmarkScanExtras(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				if _, err := r.DB.SQL().Exec(`DELETE FROM stat_cache WHERE checkout_id = ?`, r.checkoutID()); err != nil {
+				if err := r.DB.ClearStats(r.checkoutID()); err != nil {
 					b.Fatal(err)
 				}
 				b.StartTimer()

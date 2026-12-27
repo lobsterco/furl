@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,9 +142,9 @@ func TestLoadStatsAndBatchPackIndex(t *testing.T) {
 	}
 
 	if err := db.FlushStats([]StatRow{
-		{CheckoutID: "c1", Path: "a.go", MtimeNS: 1, Size: 10, Inode: 1, Mode: 0o644, FileHash: "ha", ChunksJSON: `["ca"]`},
-		{CheckoutID: "c1", Path: "b.go", MtimeNS: 2, Size: 20, Inode: 2, Mode: 0o644, FileHash: "hb", ChunksJSON: `["cb"]`},
-		{CheckoutID: "c2", Path: "other.go", MtimeNS: 3, Size: 30, Inode: 3, Mode: 0o644, FileHash: "hc", ChunksJSON: `["cc"]`},
+		{CheckoutID: "c1", Path: "a.go", MtimeNS: 1, Size: 10, Inode: 1, Mode: 0o644, FileHash: "ha", Chunks: []string{"ca"}},
+		{CheckoutID: "c1", Path: "b.go", MtimeNS: 2, Size: 20, Inode: 2, Mode: 0o644, FileHash: "hb", Chunks: []string{"cb"}},
+		{CheckoutID: "c2", Path: "other.go", MtimeNS: 3, Size: 30, Inode: 3, Mode: 0o644, FileHash: "hc", Chunks: []string{"cc"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +220,6 @@ func TestLoadStatsAndBatchPackIndex(t *testing.T) {
 }
 
 func TestStatStreamOrderAndIsolation(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	db, err := OpenState(root)
 	if err != nil {
@@ -236,15 +234,15 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.FlushStats([]StatRow{
-		{CheckoutID: "c1", Path: "z.go", MtimeNS: 1, Size: 1, Inode: 1, Mode: 0o644, FileHash: "hz", ChunksJSON: `["cz"]`},
-		{CheckoutID: "c1", Path: "a.go", MtimeNS: 2, Size: 2, Inode: 2, Mode: 0o644, FileHash: "ha", ChunksJSON: `["ca"]`},
-		{CheckoutID: "c1", Path: "m.go", MtimeNS: 3, Size: 3, Inode: 3, Mode: 0o644, FileHash: "hm", ChunksJSON: `["cm"]`},
-		{CheckoutID: "c2", Path: "other.go", MtimeNS: 4, Size: 4, Inode: 4, Mode: 0o644, FileHash: "ho", ChunksJSON: `["co"]`},
+		{CheckoutID: "c1", Path: "z.go", MtimeNS: 1, Size: 1, Inode: 1, Mode: 0o644, FileHash: "hz", Chunks: []string{"cz"}},
+		{CheckoutID: "c1", Path: "a.go", MtimeNS: 2, Size: 2, Inode: 2, Mode: 0o644, FileHash: "ha", Chunks: []string{"ca"}},
+		{CheckoutID: "c1", Path: "m.go", MtimeNS: 3, Size: 3, Inode: 3, Mode: 0o644, FileHash: "hm", Chunks: []string{"cm"}},
+		{CheckoutID: "c2", Path: "other.go", MtimeNS: 4, Size: 4, Inode: 4, Mode: 0o644, FileHash: "ho", Chunks: []string{"co"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	stream, err := db.OpenStatStream(ctx, "c1")
+	stream, err := db.OpenStatStream("c1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,10 +262,10 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 	if got, want := fmt.Sprint(paths), "[a.go m.go z.go]"; got != want {
 		t.Fatalf("StatStream order = %s, want %s", got, want)
 	}
-	if len(rows) != 3 || rows[0].FileHash != "ha" || rows[2].ChunksJSON != `["cz"]` {
+	if len(rows) != 3 || rows[0].FileHash != "ha" || len(rows[2].Chunks) != 1 || rows[2].Chunks[0] != "cz" {
 		t.Fatalf("StatStream rows = %+v", rows)
 	}
-	slim, err := db.OpenStatStreamSlim(ctx, "c1")
+	slim, err := db.OpenStatStreamSlim("c1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,12 +283,12 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 		t.Fatalf("slim StatStream rows = %+v", slimRows)
 	}
 	for _, r := range slimRows {
-		if r.ChunksJSON != "" || r.CheckoutID != "" {
+		if len(r.Chunks) != 0 || r.CheckoutID != "" {
 			t.Fatalf("slim StatStream should omit chunks/checkout: %+v", r)
 		}
 	}
 
-	empty, err := db.OpenStatStream(ctx, "missing")
+	empty, err := db.OpenStatStream("missing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +305,7 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 	if err := empty.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "b.go", MtimeNS: 5, Size: 5, Inode: 5, Mode: 0o644, FileHash: "hb", ChunksJSON: `["cb"]`}); err != nil {
+	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "b.go", MtimeNS: 5, Size: 5, Inode: 5, Mode: 0o644, FileHash: "hb", Chunks: []string{"cb"}}); err != nil {
 		t.Fatalf("DB unusable after stream close: %v", err)
 	}
 }

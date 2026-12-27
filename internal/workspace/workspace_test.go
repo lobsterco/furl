@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
 	"github.com/lobsterco/furl/pkg/view"
@@ -50,7 +51,7 @@ func TestStateDBConcurrentWrites(t *testing.T) {
 					Size:       int64(i * 10),
 					Mode:       0o644,
 					FileHash:   "hash",
-					ChunksJSON: "[]",
+					Chunks:     []string{},
 				}); err != nil {
 					errs <- err
 					return
@@ -78,7 +79,7 @@ func TestStatCacheRoundTrip(t *testing.T) {
 	}
 	row := StatRow{
 		CheckoutID: "c1", Path: "a/b.txt", MtimeNS: 123, Size: 45, Inode: 7,
-		Mode: 0o644, FileHash: "abc", ChunksJSON: `["x"]`,
+		Mode: 0o644, FileHash: "abc", Chunks: []string{"x"},
 	}
 	if err := db.PutStat(row); err != nil {
 		t.Fatal(err)
@@ -87,20 +88,14 @@ func TestStatCacheRoundTrip(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get stat: ok=%v err=%v", ok, err)
 	}
-	if got.FileHash != "abc" || got.Size != 45 {
+	if got.FileHash != "abc" || got.Size != 45 || len(got.Chunks) != 1 || got.Chunks[0] != "x" {
 		t.Fatalf("unexpected row %+v", got)
 	}
 }
 
 func TestChunkCacheLRUEviction(t *testing.T) {
 	root := t.TempDir()
-	db, err := OpenState(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	cache, err := NewCache(root, db, 1024)
+	cache, err := NewCache(root, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +103,12 @@ func TestChunkCacheLRUEviction(t *testing.T) {
 	first := chunk.Hex(chunk.HashBytes([]byte("first")))
 	second := chunk.Hex(chunk.HashBytes([]byte("second")))
 	if err := cache.Put(first, bytes.Repeat([]byte("a"), 800)); err != nil {
+		t.Fatal(err)
+	}
+	// Directory-derived LRU uses mtime; pin distinct timestamps so the test is
+	// deterministic on filesystems with coarse timestamp resolution.
+	older := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cache.Path(first), older, older); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.Put(second, bytes.Repeat([]byte("b"), 800)); err != nil {
@@ -130,12 +131,7 @@ func TestChunkCacheLRUEviction(t *testing.T) {
 
 func TestChunkCachePutBatch(t *testing.T) {
 	root := t.TempDir()
-	db, err := OpenState(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	cache, err := NewCache(root, db, 1<<20)
+	cache, err := NewCache(root, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,38 +184,42 @@ func TestReflinkMutationIsolation(t *testing.T) {
 	}
 }
 
-func TestStateDBCreatesIndexes(t *testing.T) {
+func TestStateFilesLayout(t *testing.T) {
 	root := t.TempDir()
 	db, err := OpenState(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-
-	rows, err := db.SQL().Query(`SELECT name FROM sqlite_master WHERE type = 'index'`)
-	if err != nil {
+	if err := db.UpsertCheckout(CheckoutRow{CheckoutID: "c1", DirPath: root, Branch: "main", Head: "s", ViewJSON: "{}"}); err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	got := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatal(err)
-		}
-		got[name] = true
-	}
-	if err := rows.Err(); err != nil {
+	if err := db.PutMeta("cursor", "42"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
-		"idx_pack_index_pack_hash",
-		"idx_pack_index_source",
-		"idx_chunk_cache_last_used",
-	} {
-		if !got[want] {
-			t.Fatalf("missing index %s (have %v)", want, got)
-		}
+	if err := db.PutChunkLocations([]ChunkLocationRow{{
+		Hash: "ca", Location: chunk.Location{PackHash: "p1", Offset: 1, StoredLen: 2, RawLen: 2}, Source: "local",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := StatePath(root)
+	if _, err := os.Stat(filepath.Join(stateDir, "checkouts.json")); err != nil {
+		t.Fatalf("missing checkouts.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "meta.json")); err != nil {
+		t.Fatalf("missing meta.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "stat")); err != nil {
+		t.Fatalf("missing stat dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "pack")); err != nil {
+		t.Fatalf("missing pack dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(Dir(root), "state.db")); !os.IsNotExist(err) {
+		t.Fatalf("state.db should no longer be created (err=%v)", err)
+	}
+	if v, ok, err := db.GetMeta("cursor"); err != nil || !ok || v != "42" {
+		t.Fatalf("meta round-trip = %q/%v/%v", v, ok, err)
 	}
 }
 

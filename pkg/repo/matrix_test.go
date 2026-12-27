@@ -321,9 +321,7 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 	corruptCachePath := sparseClient.Cache.Path(corruptHash)
 	_ = sparseClient.Close()
 
-	for _, rm := range []string{"state.db", "state.db-wal", "state.db-shm"} {
-		_ = os.Remove(filepath.Join(sparseDir, ".furl", rm))
-	}
+	_ = os.RemoveAll(filepath.Join(sparseDir, ".furl", "state"))
 	if err := os.MkdirAll(filepath.Dir(corruptCachePath), 0o755); err != nil {
 		t.Fatal(err)
 	}
