@@ -341,19 +341,57 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 	}
 
-	walker := newScanWalker(scanCtx, scanWalkOptions{
-		rootDir:         r.Dir,
-		rootScope:       ignore.RootScope(),
-		pruneToFilters:  pruneToFilters,
-		matchesFilter:   matchesFilter,
-		filterAllowsDir: filterAllowsDir,
-		parentContainsDir: func(dir string) (bool, error) {
-			var match func(string) bool
-			if pruneToFilters {
-				match = matchesFilter
+	// parentContainsDir is called for every directory that ignore rules would
+	// prune. Memoize the manifest prefix lookups (and short-circuit descendants
+	// of a directory already known to contain no tracked paths) so an ignored
+	// tree with many subdirectories does not decode manifest leaves repeatedly.
+	parentPrefixCache := make(map[string]bool)
+	parentContainsDir := func(dir string) (bool, error) {
+		// Walk top-down, querying the first unknown ancestor. A negative result
+		// for `ignored/` proves every nested directory below it is untracked,
+		// so only one manifest prefix lookup is needed for a whole ignored tree.
+		start := 0
+		for {
+			cut := strings.IndexByte(dir[start:], '/')
+			end := len(dir)
+			if cut >= 0 {
+				end = start + cut
 			}
-			return manifest.HasPathPrefixMatchingSealed(scanCtx, r.Content, head, dir+"/", r.Cipher, match)
-		},
+			p := dir[:end]
+			if p != "" {
+				if tracked, ok := parentPrefixCache[p]; ok {
+					if !tracked {
+						return false, nil
+					}
+				} else {
+					var match func(string) bool
+					if pruneToFilters {
+						match = matchesFilter
+					}
+					tracked, err := manifest.HasPathPrefixMatchingSealed(scanCtx, r.Content, head, p+"/", r.Cipher, match)
+					if err != nil {
+						return false, err
+					}
+					parentPrefixCache[p] = tracked
+					if !tracked {
+						return false, nil
+					}
+				}
+			}
+			if cut < 0 {
+				break
+			}
+			start = end + 1
+		}
+		return true, nil
+	}
+	walker := newScanWalker(scanCtx, scanWalkOptions{
+		rootDir:           r.Dir,
+		rootScope:         ignore.RootScope(),
+		pruneToFilters:    pruneToFilters,
+		matchesFilter:     matchesFilter,
+		filterAllowsDir:   filterAllowsDir,
+		parentContainsDir: parentContainsDir,
 	})
 	fsCh := make(chan *scanBatch[scanFSEntry], 4)
 	prodWG.Add(1)

@@ -264,6 +264,13 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     so prefer a clean format over migration compatibility. Prototype result:
     200k stat rows SQLite slim stream ~79ms/45MB/1.0M allocs vs slab ~0.27ms/0
     allocs; 100k pack lookups SQLite ~200ms/40MB vs sorted slab ~12ms/0 allocs.
+    Measurement gate before and after this change is the suite in
+    `docs/09-benchmarks.md` (`BenchmarkScanMatrix` + `BenchmarkScanExtras` in
+    `pkg/repo`, plus `scripts/bench-workloads -ops` against Git). State.db
+    baseline (10k files: full status ~12.1ms/17MB/112k allocs, cold status
+    ~140ms/39MB/343k, one-file commit ~95ms/114MB/345k, sparse-view status
+    ~1.4ms; ignored-heavy 5k+5k 8.7ms/13MB after memoizing parent prefix
+    lookups, down from 150ms/236MB).
 22. **Cold-start in-bucket representation** — **OPEN** (pre-release decision).
     Binary in-bucket manifests for cold-start decode speed is separate from
     storage size/wire time. Profile fresh clone/local-store rebuild first; if
