@@ -101,9 +101,14 @@ func hashBytes(b []byte) string {
 
 type bytesReadSeekCloser struct {
 	*bytes.Reader
+	buf []byte
 }
 
-func (bytesReadSeekCloser) Close() error { return nil }
+func (b bytesReadSeekCloser) Close() error { return nil }
+
+// Bytes exposes the already-read file bytes so callers that would otherwise
+// io.ReadAll the reader can avoid copying the whole object.
+func (b bytesReadSeekCloser) Bytes() []byte { return b.buf }
 
 // Has reports whether key currently exists on local disk without reading its
 // contents.
@@ -129,7 +134,7 @@ func (s *LocalFS) Get(ctx context.Context, key string) (io.ReadCloser, string, e
 		}
 		return nil, "", err
 	}
-	return bytesReadSeekCloser{bytes.NewReader(b)}, hashBytes(b), nil
+	return bytesReadSeekCloser{Reader: bytes.NewReader(b), buf: b}, hashBytes(b), nil
 }
 
 func (s *LocalFS) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {

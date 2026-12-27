@@ -312,6 +312,9 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	stat := &statCursor{ch: statCh, errCh: statErrCh, stream: statStream, pool: &scanStatBatchPool}
 
 	out := &scanWorkerOut{}
+	if needEntries && len(filterPaths) == 0 && head != nil && head.TotalFiles > 0 {
+		out.entries = make([]manifest.Entry, 0, head.TotalFiles+len(overrides))
+	}
 	handleParentOnly := func(e manifest.Entry) {
 		if !matchesFilter(e.Path) {
 			if needEntries {
