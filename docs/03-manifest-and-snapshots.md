@@ -6,11 +6,46 @@
 
 ## 1. Canonical Encoding
 
-All manifests, snapshots, and refs use **UTF-8 JSON** (no CBOR).
-- **Manifests** (`manifests/<hash>.zst`): `encoding/json.Marshal` of deterministic structs (fields ordered by struct definition, slices sorted by `Path`), then compressed with zstd. The manifest hash is **BLAKE3-256 of the uncompressed canonical JSON bytes** (so the hash is stable regardless of zstd encoder settings).
-- **Snapshots** (`snapshots/<hash>.json`): Uncompressed `encoding/json.Marshal` of `Snapshot` (with `meta` keys sorted by Go's `encoding/json` map marshaling). The snapshot hash is **BLAKE3-256 of those exact JSON bytes**.
-- **Branch refs** (`refs/branches/<name>`): Uncompressed JSON.
-- **Tag refs** (`refs/tags.pack`): One zstd-compressed JSON map (`version: 1`, compact `s/m/t/u` fields) covering every tag, written with CAS. Legacy loose `refs/tags/<name>` JSON objects remain readable when the pack is absent and are merged into the pack on the next write; they are left in place but ignored once the pack exists.
+Bytes on the wire are **canonical little-endian binary** for the large/hot
+content-addressed objects and **UTF-8 JSON** for small signed/metadata objects.
+Exact byte layouts live in `pkg/manifest/codec.go` (the authoritative reference)
+and are summarized here.
+
+- **Manifests** (`manifests/<hash>.zst`): Binary manifest v1 (`magic "FURLMFMT"`,
+  u32 version = 1, kind byte, fixed header counts, then sorted `PageRef` records
+  and `Entry` records; strings are u32 length-prefixed UTF-8, hashes stay ASCII
+  hex for zero-copy views). Compressed with zstd. The manifest hash is
+  **BLAKE3-256 of the uncompressed canonical binary bytes**.
+  - `Entry` record: path, mode, size, kind, link_target, file_hash, and
+    `chunk_count` chunk hashes (see `codec.go` for field order/offsets).
+  - `PageRef` record: first_path, last_path, hash, file_count, total_bytes.
+  - Decoding validates magic/version/reserved bytes, every length against the
+    remaining buffer, UTF-8, trailing bytes, and `ValidateEntryPath` on all
+    paths. Decoded strings/chunk slices are zero-copy views into the caller's
+    buffer (the public `Decode` clones its input; `LoadSealed` decodes its
+    freshly decompressed buffer).
+- **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v1
+  (`magic "FURLDIRM"`, version 1) with totals, view paths, optional readme
+  entry, and sorted directory/child records. Same validation/zero-copy rules.
+- **Leaf accelerators** (`locs/v2-<leafHash>.zst`): Binary leaf accelerator v1
+  (`magic "FURLLOCA"`, version 1) containing hash, sorted pack hashes, sorted
+  chunk-location records, and Entry records. AAD is `locs:v2:<hash>`.
+- **Snapshots** (`snapshots/<hash>.json`): Uncompressed canonical JSON
+  (`encoding/json.Marshal` of `Snapshot`; `meta` keys sorted by Go's map
+  marshaling). Signatures are over this JSON payload, so snapshots stay JSON.
+  The snapshot hash is **BLAKE3-256 of those exact JSON bytes**.
+- **Branch refs** (`refs/branches/<name>`): Uncompressed JSON (small, CAS).
+- **Tag refs** (`refs/tags.pack`): One zstd-compressed JSON map (`version: 1`,
+  compact `s/m/t/u` fields) covering every tag, written with CAS.
+- **Commit-log chunks** (`logs/<anchor>.zst`): zstd-compressed JSON summaries
+  (kept JSON; snapshots are signed JSON).
+
+### Clean-start format policy
+
+There is no JSON↔binary compatibility shim for manifests/dir sidecars/leaf
+accelerators: format changes are bump-on-magic/version, and pre-release repos
+are reset rather than migrated. Snapshots/refs/tags/logs remain JSON for
+simplicity and signature stability.
 
 ---
 
@@ -34,7 +69,7 @@ All manifests, snapshots, and refs use **UTF-8 JSON** (no CBOR).
 
 ## 3. 2-Level Prolly Manifest Algorithm
 
-### Go Types
+### Go Types (logical schema; encoded by `codec.go`)
 
 ```go
 type Entry struct {
@@ -87,8 +122,8 @@ Given `entries []Entry`:
      - `i == len(entries)-1` (last entry), OR
      - `len(cur) >= MaxLeafEntries`, OR
      - `isSplitBoundary(entries[i].Path)` where `h := blake3.Sum256([]byte(path)); (uint16(h[0]) | uint16(h[1])<<8) & SplitMask == 0`.
-   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}`, compute `leafHash = blake3(json)`, and record `PageRef{FirstPath: cur[0].Path, LastPath: cur[len(cur)-1].Path, Hash: leafHash, FileCount: len(cur), TotalBytes: sum(cur)}`.
-5. Build root `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Pages: pageRefs}` and compute `rootHash = blake3(json)`.
+   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}` with `Encode` (canonical binary), compute `leafHash = blake3(binary)`, and record `PageRef{FirstPath: cur[0].Path, LastPath: cur[len(cur)-1].Path, Hash: leafHash, FileCount: len(cur), TotalBytes: sum(cur)}`.
+5. Build root `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Pages: pageRefs}` and compute `rootHash = blake3(binary)`.
 
 ### Fast Manifest-vs-Manifest Diff (`DiffManifests`)
 
@@ -156,25 +191,22 @@ manifest/snapshot hashes. Readers prefer new formats where applicable and fall
 back to legacy sidecars or canonical manifest/index traversal when absent or
 corrupt.
 
-- **`dirs/<manifestHash>.zst`:** directory summary (`DirIndex`) for
-  zero-manifest-walk tree browsing. Contains only directory tree metadata and
-  README entry/leaf pointers (never file bytes).
-- **`locs/<leafHash>.zst` (v1) / `locs/v2-<leafHash>.zst` (v2 leaf accelerator):**
-  chunk locations for a manifest leaf (or inline root). v2 additionally embeds
-  the leaf `entries`, allowing entry lookup + chunk locations in one GET.
-  AAD is `locs:<hash>` for v1 and `locs:v2:<hash>` for v2.
-- **`ancestors/<snapHash>.zst`:** legacy first-parent ancestor hint list for
-  snapshots that predate embedded `Snapshot.Ancestors`.
-- **`logs/<anchorSnapshot>.zst`:** compact commit-log window chunk of up to 50
+- **`dirs/<manifestHash>.zst`:** binary `DirIndex` v1 for zero-manifest-walk
+  tree browsing (directory tree metadata + README entry/leaf pointers, never
+  file bytes).
+- **`locs/v2-<leafHash>.zst`:** binary combined leaf accelerator v1: leaf
+  `entries` + chunk locations in one GET (entry lookup and range resolution).
+  AAD is `locs:v2:<hash>`. The legacy v1 locs sidecar is gone.
+- **`logs/<anchorSnapshot>.zst`:** compact JSON commit-log window of up to 50
   first-parent commit summaries starting at `anchorSnapshot` (newest first),
-  plus `next` (anchor of the next older chunk). AAD is `logs:v1:<anchor>`.
-  Generated for branch tips by git import and full branch/tag tip chains by
-  `furl backfill --only logs`; missing chunks fall back to snapshot reads.
+  plus `next`. AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot
+  reads.
 
-Compatibility: writers dual-write v1 and v2 leaf-locs sidecars so older
-clients/Hub deployments can still read newly committed manifests. New readers
-prefer v2 (fewer round trips) and fall back to v1. Encrypted repos seal each
-sidecar under the repository cipher with the AAD above.
+Encrypted repos seal each sidecar under the repository cipher with the AAD
+above. Manifests, dirs, and leaf accelerators are binary-only (no JSON fallback).
+Legacy transition code still present in the tree for a follow-up cleanup:
+v1 `locs/` dual-write/read fallback in backfill/fetch paths, `ancestors/`
+sidecar reads/writes for old snapshots, and loose `refs/tags/<name>` reads.
 
 `furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,ancestors] [--dry-run] [--jobs N] [--json]`
 batch-adds or upgrades these sidecars for an existing repo/bucket. It is
@@ -189,4 +221,4 @@ By default it targets branch/tag tip snapshots; `--all-snapshots` walks every
 2. **Prolly stability:** Build manifest for 10,000 files; insert 1 file near the start (`a_new_file.txt`); rebuild; assert at most 2 leaf hashes changed and all other leaf hashes are identical.
 3. **Zero-fetch skip in diff:** Diff the two 10,000-file manifests using a counting stub `Store`; assert `Get` is called only for the 2 roots + the changed leaf(s), NOT all leaves.
 4. **Prefix pruning:** `WalkPrefix("models/")` fetches only leaves overlapping `"models/"`.
-5. **Canonical determinism:** Building the same entries in shuffled input order yields byte-identical JSON and identical `rootHash`.
+5. **Canonical determinism:** Building the same entries in shuffled input order yields byte-identical binary manifests and identical `rootHash`.

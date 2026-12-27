@@ -77,7 +77,7 @@ func WriteLeafAcceleratorSealed(ctx context.Context, st store.Store, acc *LeafAc
 	}
 	v2 := *acc
 	v2.Version = LeafAcceleratorVersion
-	plain, err := json.Marshal(v2)
+	plain, err := encodeLeafAccelerator(&v2)
 	if err != nil {
 		return err
 	}
@@ -116,10 +116,11 @@ func ReadLeafAcceleratorSealed(ctx context.Context, st store.Store, hash string,
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decompress leaf accelerator %s: %w", hash, err)
 	}
-	var acc LeafAccelerator
-	if err := json.Unmarshal(plain, &acc); err != nil {
+	accp, err := decodeLeafAcceleratorBinary(plain)
+	if err != nil {
 		return nil, fmt.Errorf("manifest: decode leaf accelerator %s: %w", hash, err)
 	}
+	acc := *accp
 	if acc.Version != LeafAcceleratorVersion {
 		return nil, fmt.Errorf("manifest: leaf accelerator %s unsupported version %d", hash, acc.Version)
 	}
