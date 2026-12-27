@@ -105,16 +105,38 @@ func parseStatRecord(rec []byte) (statRecordView, bool) {
 	}, true
 }
 
-func (v statRecordView) chunks() []string {
+// stringArena bump-allocates []string blocks so stat streams can hand out
+// per-row chunk slices without one allocation per row.
+type stringArena struct {
+	block     []string
+	blockSize int
+}
+
+func (a *stringArena) alloc(n int) []string {
+	if n == 0 {
+		return nil
+	}
+	if a == nil || n > a.blockSize {
+		return make([]string, n)
+	}
+	if cap(a.block)-len(a.block) < n {
+		a.block = make([]string, 0, a.blockSize)
+	}
+	start := len(a.block)
+	a.block = a.block[:start+n]
+	return a.block[start : start+n : start+n]
+}
+
+func (v statRecordView) chunksInto(arena *stringArena) []string {
 	if v.chunkCount == 0 {
 		return nil
 	}
-	out := make([]string, 0, v.chunkCount)
+	out := arena.alloc(v.chunkCount)
 	off := v.chunksOff
 	for i := 0; i < v.chunkCount; i++ {
 		clen := int(binary.LittleEndian.Uint32(v.rec[off : off+4]))
 		off += 4
-		out = append(out, bytesViewString(v.rec[off:off+clen]))
+		out[i] = bytesViewString(v.rec[off : off+clen])
 		off += clen
 	}
 	return out
@@ -134,7 +156,7 @@ func stringBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
-func statRowFromView(v statRecordView, checkoutID string, slim bool, withChunks bool) StatRow {
+func statRowFromView(v statRecordView, checkoutID string, slim bool, withChunks bool, chunksArena *stringArena) StatRow {
 	row := StatRow{
 		Path:     bytesViewString(v.path),
 		MtimeNS:  v.mtimeNS,
@@ -147,7 +169,7 @@ func statRowFromView(v statRecordView, checkoutID string, slim bool, withChunks 
 		row.CheckoutID = checkoutID
 	}
 	if withChunks {
-		row.Chunks = v.chunks()
+		row.Chunks = v.chunksInto(chunksArena)
 	}
 	return row
 }

@@ -5,7 +5,6 @@ package repo
 import (
 	"encoding/binary"
 	"errors"
-	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -57,7 +56,11 @@ var errBulkFallback = errors.New("getattrlistbulk fallback")
 // stat metadata for many directory entries, replacing both readdir_r and the
 // per-file lstat that os.ReadDir+Info otherwise require.
 func readScanDir(abs string) ([]scanDirEntry, error) {
-	entries, err := readScanDirBulk(abs)
+	return readScanDirArena(abs, nil)
+}
+
+func readScanDirArena(abs string, arena *scanArena) ([]scanDirEntry, error) {
+	entries, err := readScanDirBulk(abs, arena)
 	if err == nil {
 		return entries, nil
 	}
@@ -67,7 +70,7 @@ func readScanDir(abs string) ([]scanDirEntry, error) {
 	return nil, err
 }
 
-func readScanDirBulk(abs string) ([]scanDirEntry, error) {
+func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 	fd, err := syscall.Open(abs, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -202,12 +205,15 @@ func readScanDirBulk(abs string) ([]scanDirEntry, error) {
 			if nameRefOff < start || nameRefOff+int(nameRefLen) > start+groupLen {
 				return nil, errBulkFallback
 			}
-			name := string(buf[nameRefOff : nameRefOff+int(nameRefLen)])
-			name = strings.TrimRight(name, "\x00")
-			if name == "" || name == "." || name == ".." {
+			rawName := buf[nameRefOff : nameRefOff+int(nameRefLen)]
+			for len(rawName) > 0 && rawName[len(rawName)-1] == 0 {
+				rawName = rawName[:len(rawName)-1]
+			}
+			if len(rawName) == 0 || (len(rawName) == 1 && rawName[0] == '.') || (len(rawName) == 2 && rawName[0] == '.' && rawName[1] == '.') {
 				off = start + groupLen
 				continue
 			}
+			name := arena.copyBytes(rawName)
 			if !haveType {
 				// Without OBJTYPE we cannot tell directories from files without a
 				// per-entry lstat; fall back to the generic directory reader.
