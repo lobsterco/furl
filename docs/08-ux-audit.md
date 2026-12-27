@@ -289,6 +289,16 @@ Recorded for later; non-blocking with reviewer verdict **ship**:
     manifests kept for compatibility, or a versioned clean-slate binary leaf
     format given there are no users yet; `furl-hub` and docs/03 contracts move
     together.
+23. **Cold working-tree hashing** — **DONE** on `perf/cold-parallel-scan`
+    (stacked on #117). Cold `status` (cleared stat cache) was 85% raw syscalls
+    with `open` ~59%, single-threaded. Cache-miss file reads/hashes now run in
+    path-order batches (128) through a bounded worker pool (4 workers; higher
+    concurrency regressed on APFS metadata locks: 16 workers ~3x slower than
+    sequential). Warm status stays inline (cache hits never enter the worker
+    batch). 20k cold status ~465ms → ~218ms harness; `BenchmarkScanMatrix`
+    balanced/Status/Cold 145ms → 89ms, deep 188ms → 171ms. Next cold targets:
+    clone/remote phase profile, then parallel commit staging, and cold file
+    open/hash allocation trimming.
 
 ---
 
