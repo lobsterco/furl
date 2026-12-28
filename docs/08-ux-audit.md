@@ -428,6 +428,14 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     v2 now include ctime. A same-size rewrite with a restored mtime is detected
     instead of hitting the cache; `dev` was intentionally left out (only
     cross-filesystem inode collisions, and st_dev can churn across remounts).
+32. **Public furl.sh website docs audit** — **OPEN**: review the curated site docs
+    in `furl-hub` (`web/internal/docs/docs.go`, `web/templates/home.html`, and
+    docs templates) against v0.7.0 CLI behavior. Known stale examples include
+    the quickstart's removed `furl merge --incoming` / post-merge `furl commit`
+    flow; the audit should cover merge auto-commit + `--resolve`/`--abort`,
+    worktree branch `create`/`new`/`switch`/`drop`/`delete`, `--all-paths`,
+    `clone --depth` / `fetch --history` flags, packed tags, and zero-knowledge
+    encrypted-repo behavior on Hub.
 
 ---
 
