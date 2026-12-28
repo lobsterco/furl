@@ -328,6 +328,7 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 					}
 					state := &pending.Conflicts[i]
 					state.MtimeNS = fi.ModTime().UnixNano()
+					state.CtimeNS = workspace.FileChangeTimeNS(fi)
 					state.Size = fi.Size()
 					state.Inode = workspace.FileInode(fi)
 					state.Mode = mode
@@ -811,9 +812,8 @@ func mergeConflictArtifactPaths(checkoutDir, ref, path string) (base, theirs str
 
 // conflictStampMatches reports whether a conflict file still has the exact
 // metadata captured when the merge left it at ours, letting status avoid
-// hashing an untouched file. Like the stat cache, a same-size edit that also
-// restores mtime is not caught without a ctime stamp; Edited only affects
-// status display, never commit/resolve decisions.
+// hashing an untouched file. ctime catches same-size edits that restore mtime.
+// Edited only affects status display, never commit/resolve decisions.
 func conflictStampMatches(c *workspace.MergeConflictState, fi os.FileInfo) bool {
 	if c == nil || c.Mode == 0 || !fi.Mode().IsRegular() {
 		return false
@@ -823,6 +823,7 @@ func conflictStampMatches(c *workspace.MergeConflictState, fi os.FileInfo) bool 
 		mode = 0o755
 	}
 	return c.MtimeNS == fi.ModTime().UnixNano() &&
+		c.CtimeNS == workspace.FileChangeTimeNS(fi) &&
 		c.Size == fi.Size() &&
 		c.Mode == mode &&
 		c.Inode == workspace.FileInode(fi)

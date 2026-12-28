@@ -202,8 +202,9 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     canonical-object F_FULLFSYNCs on macOS plus metadata serialization and
     startup.
 
-20. **Streaming sorted scan + view-aware manifest loading** — **OPEN** on
-    `perf/streaming-view-scan` (streaming scan foundation landed):
+20. **Streaming sorted scan + view-aware manifest loading** — **DONE**
+    (audited 2026-12-28; streaming scan foundation landed on
+    `perf/streaming-view-scan`):
     `pkg/repo` now scans with a sorted 3-way streaming merge over (1) a
     recursive DFS filesystem walker that sorts each directory with Git-style
     `name/` ordering, (2) a path-ordered manifest `EntryStream` that loads one
@@ -237,18 +238,24 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     dramatically faster. Follow-up pipelining landed: the sorted walker,
     manifest `EntryStream`, and stat stream run as bounded batch producers
     feeding the merge, so their wall times overlap rather than sum (the stat
-    producer remains the sole SQLite user while its stream is open). Status/diff
+    producer remains the sole state-cache stream while open). Status/diff
     use a slim stat query without `chunks_json`/`checkout_id`, and producer
     batch slices are pooled/reused. Latest medians: Full/Status ~20.9ms / 33MB /
     224k allocs; SparseView/Status ~0.59ms / 0.85MB / 3.8k allocs;
     PathScoped/Status ~9.4ms / 5.0MB / 103k allocs; Full/Commit ~126ms / 150MB;
     SparseView/Commit ~97ms / 120-129MB.
-    Remaining: parallel directory-frame prefetch, flushing all view-related
-    work into commit (parent page-ref reuse + view-aware commit leaf skipping +
-    incremental dir-index patching), reducing manifest JSON decode allocations
-    (~25-34% of status objects), and narrowing `KnownChunks`/staged-chunk
-    validation. The sorted DFS is still single-threaded, and commit still loads
-    every parent leaf.
+    Audit (2026-12-28): parallel directory-frame prefetch was prototyped and
+    regressed on APFS; deep directory-open cost is now handled by the advisory
+    `.furl/state/dirwalk.bin` cache (#125). The manifest JSON decode allocation
+    note is obsolete now that canonical manifests are binary (`FURLMFMT`, #121).
+    Incremental leaf hash/plaintext reuse landed (#119/#123); what remains is
+    optional future optimization, not an open correctness item: commit still
+    loads every parent leaf and rebuilds the dir index from all entries
+    (full parent page-ref reuse/view-aware commit leaf skipping/incremental
+    dir-index patching), and staged-chunk validation still builds the
+    `KnownChunks` map. The benchmark numbers above predate the binary-manifest,
+    clone, local-cache, and accelerator work (#116–#126); rerun
+    `BenchmarkScan` before pursuing further scan optimizations.
 21. **Drop SQLite / redesign local caches as local files** — **DONE** on
     `perf/binary-caches` (no users yet, so no migration path). `internal/workspace`
     no longer has a SQLite state database: `.furl/state/` now holds
@@ -557,9 +564,9 @@ conflict markers, no `--continue`, and no `--ours`/`--theirs` flags.
    - `status --json` includes a `merge` object with ref, snapshot, base,
      message, remaining/resolved counts, and per-conflict resolved/edited flags
      plus base/theirs file paths. Conflict state stores a regular-file stat
-     stamp so an untouched conflict file is reported edited=false without
-     hashing; metadata-changed files fall back to hashing (same-size edits that
-     also restore mtime need a ctime stamp). It also retains a legacy-shaped
+     stamp (mtime/ctime/size/inode/mode) so an untouched conflict file is
+     reported edited=false without hashing; changed files fall back to hashing,
+     and ctime catches same-size edits that restore mtime. It also retains a legacy-shaped
      `merging[]` entry for compatibility, but for a new pending merge that
      entry is informational only: `commit` stays blocked until `--resolve`
      finalizes or `--abort` discards it.

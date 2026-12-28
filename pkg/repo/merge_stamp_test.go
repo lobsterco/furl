@@ -5,8 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
+	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/view"
 )
 
@@ -66,20 +66,29 @@ func TestPendingMergeConflictStampAvoidsColdHashAndDetectsRestore(t *testing.T) 
 		t.Fatalf("cold status reported edited conflict: %+v", st.Merge)
 	}
 
-	// Rewrite same-size bytes: the stamp misses and status falls back to
-	// hashing and detects the edit.
+	if workspace.FileChangeTimeNS(fi) == 0 {
+		t.Skip("ctime unavailable on this platform")
+	}
+	// Rewrite same-size bytes and restore mtime: ctime still changes, so the
+	// stamp misses and status falls back to hashing and detects the edit.
 	if err := os.WriteFile(abs, []byte("evil\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	changedMtime := fi.ModTime().Add(2 * time.Second)
-	if err := os.Chtimes(abs, changedMtime, changedMtime); err != nil {
+	if err := os.Chtimes(abs, fi.ModTime(), fi.ModTime()); err != nil {
 		t.Fatal(err)
+	}
+	after, err := os.Lstat(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workspace.FileChangeTimeNS(after) == workspace.FileChangeTimeNS(fi) {
+		t.Skip("filesystem ctime resolution too coarse for this test")
 	}
 	st, err = r.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.Merge == nil || !st.Merge.Conflicts[0].Edited {
-		t.Fatalf("same-size edit not detected via conflict stamp: %+v", st.Merge)
+		t.Fatalf("restored-mtime edit not detected via conflict stamp: %+v", st.Merge)
 	}
 }

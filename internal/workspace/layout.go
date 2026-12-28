@@ -178,6 +178,7 @@ type MergeConflictState struct {
 	// created so status can detect an untouched conflict file without hashing
 	// its contents. Zero values (legacy state) fall back to hashing.
 	MtimeNS int64  `json:"mtime_ns,omitempty"`
+	CtimeNS int64  `json:"ctime_ns,omitempty"`
 	Size    int64  `json:"size,omitempty"`
 	Inode   int64  `json:"inode,omitempty"`
 	Mode    uint32 `json:"mode,omitempty"`
