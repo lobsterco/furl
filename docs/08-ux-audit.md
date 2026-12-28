@@ -86,8 +86,11 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
    Remote-only refs cache a local `refs/remotes/<remote>/<branch>` pointer
    without creating a local branch/worktree. `--full` was renamed to
    `--all-paths` across clone/branch/cd (`--full` remains a hidden alias), and
-   `--all-paths` conflicts with `--view`/path selectors. Remaining clone-side
-   deepening flags (`clone --depth`/history selection) are still open.
+   `--all-paths` conflicts with `--view`/path selectors.
+   **DONE (clone side)** on `feat/clone-history`: `clone --depth N` (0 = all
+   reachable) fetches selected history into the durable local store after
+   checkout using the clone's view/path selection; `--all-refs` widens history
+   to all branches/tags and `--metadata-only` omits history content.
 6. **`watch --exec` delivery** — **DONE** on `fix/watch-exec-delivery`:
    `PollEvents` supports deferred cursor commit, and watch advances the cursor
    only after every matched `--exec` hook succeeds. A failed hook leaves the

@@ -77,12 +77,14 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"clone": {
 		Synopsis: "furl clone <remote> [dir] [flags]",
-		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --all-paths, --view, or --only is given. Clones keep the current snapshot locally; older history can be fetched explicitly with `furl fetch --ref`/`--depth`.",
+		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --all-paths, --view, or --only is given. Clones keep the current snapshot locally by default; pass `--depth N` (tip=1, 0 = all reachable ancestors), optionally with `--all-refs` (all branches/tags) and `--metadata-only` (no history file content), to fetch selected history into the durable local store too.",
 		Examples: []string{
 			"furl clone https://hub.furl.sh/org/ml-workbench",
 			"furl clone r2://my-bucket/proj --view code",
 			"furl clone gs://my-bucket/proj ./custom-dir --all-paths",
 			"furl clone s3://my-bucket/proj . --branch exp-1",
+			"furl clone r2://my-bucket/proj --depth 10",
+			"furl clone r2://my-bucket/proj --depth 0 --metadata-only",
 		},
 	},
 	"remote": {

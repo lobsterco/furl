@@ -24,27 +24,54 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// CloneOptions configures CloneWithOptions.
+type CloneOptions struct {
+	Branch            string
+	View              view.ViewSpec
+	Endpoint          string
+	PathStyle         bool
+	VerifyConditional bool
+	// History, when non-nil, fetches selected history metadata/content into
+	// the durable local store after materializing the checkout. With no
+	// Refs/AllRefs it defaults to the cloned branch; with no path selectors it
+	// defaults to the clone's active view. Depth 0 means all reachable
+	// ancestors (matching FetchHistory).
+	History *FetchHistoryOptions
+}
+
 // Clone initializes a repository from a remote and materializes a branch.
 func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpec, endpoint string, pathStyle bool, verifyConditional bool) (*Repo, error) {
+	r, _, err := CloneWithOptions(ctx, remoteURI, dir, CloneOptions{
+		Branch:            branch,
+		View:              spec,
+		Endpoint:          endpoint,
+		PathStyle:         pathStyle,
+		VerifyConditional: verifyConditional,
+	})
+	return r, err
+}
+
+// CloneWithOptions is Clone with optional post-checkout history deepening.
+func CloneWithOptions(ctx context.Context, remoteURI, dir string, opts CloneOptions) (*Repo, *FetchHistoryReport, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	targetExisted := false
 	if entries, rerr := os.ReadDir(absDir); rerr == nil {
 		targetExisted = true
 		if len(entries) > 0 {
-			return nil, fmt.Errorf("repo: destination %q already exists and is not empty", absDir)
+			return nil, nil, fmt.Errorf("repo: destination %q already exists and is not empty", absDir)
 		}
 	} else if !errors.Is(rerr, os.ErrNotExist) {
-		return nil, rerr
+		return nil, nil, rerr
 	}
-	r, rollback, err := initSkeleton(dir, remoteURI, endpoint, pathStyle)
+	r, rollback, err := initSkeleton(dir, remoteURI, opts.Endpoint, opts.PathStyle)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	succeeded := false
 	defer func() {
@@ -64,11 +91,23 @@ func Clone(ctx context.Context, remoteURI, dir, branch string, spec view.ViewSpe
 			}
 		}
 	}()
-	if err := cloneFromRemote(ctx, r, branch, spec, verifyConditional); err != nil {
-		return nil, err
+	if err := cloneFromRemote(ctx, r, opts.Branch, opts.View, opts.VerifyConditional); err != nil {
+		return nil, nil, err
+	}
+	var history *FetchHistoryReport
+	if opts.History != nil {
+		h := *opts.History
+		if !h.AllRefs && len(h.Refs) == 0 {
+			h.Refs = []string{r.Info.Branch}
+		}
+		rep, herr := r.FetchHistory(ctx, h)
+		if herr != nil {
+			return nil, nil, herr
+		}
+		history = rep
 	}
 	succeeded = true
-	return r, nil
+	return r, history, nil
 }
 
 func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.ViewSpec, verifyConditional bool) error {

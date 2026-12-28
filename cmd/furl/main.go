@@ -600,6 +600,9 @@ func cmdClone(args []string) error {
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
 	allPaths := fs.Bool("all-paths", false, "materialize every path, ignoring default.view")
 	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
+	depth := fs.Int("depth", 1, "history depth in snapshots to fetch after checkout (tip=1; 0 = all reachable)")
+	allRefs := fs.Bool("all-refs", false, "fetch history for all branches and tags")
+	metadataOnly := fs.Bool("metadata-only", false, "fetch history metadata without file content")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
 	pathStyle := fs.Bool("path-style", false, "use path-style S3 addressing")
 	noProbe := fs.Bool("no-probe", false, "skip the conditional-write probe")
@@ -617,6 +620,27 @@ func cmdClone(args []string) error {
 	if err := validatePathSelectorFlags("clone", *allPaths, views, only, nil); err != nil {
 		return err
 	}
+	if *depth < 0 {
+		return fmt.Errorf("clone: --depth must be >= 0")
+	}
+	depthSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "depth" {
+			depthSet = true
+		}
+	})
+	if *metadataOnly && !depthSet && !*allRefs {
+		return fmt.Errorf("clone: --metadata-only requires --depth or --all-refs")
+	}
+	var historyOpts *repo.FetchHistoryOptions
+	if depthSet || *allRefs || *metadataOnly {
+		historyOpts = &repo.FetchHistoryOptions{
+			Depth:        *depth,
+			AllRefs:      *allRefs,
+			MetadataOnly: *metadataOnly,
+			AllPaths:     *allPaths,
+		}
+	}
 	remote := pos[0]
 	var dir string
 	if len(pos) > 1 {
@@ -629,7 +653,14 @@ func cmdClone(args []string) error {
 	}
 	ctx, doneProgress := withTTYProgress(commandContext())
 	defer doneProgress()
-	r, err := repo.Clone(ctx, remote, dir, branch, specFromFlags(views, only, *allPaths), *endpoint, *pathStyle, !*noProbe)
+	r, history, err := repo.CloneWithOptions(ctx, remote, dir, repo.CloneOptions{
+		Branch:            branch,
+		View:              specFromFlags(views, only, *allPaths),
+		Endpoint:          *endpoint,
+		PathStyle:         *pathStyle,
+		VerifyConditional: !*noProbe,
+		History:           historyOpts,
+	})
 	doneProgress()
 	if err != nil {
 		return err
@@ -637,15 +668,26 @@ func cmdClone(args []string) error {
 	defer r.Close()
 	abs, _ := filepath.Abs(dir)
 	if *asJSON {
-		return emitJSON(map[string]any{
+		out := map[string]any{
 			"remote": remote,
 			"path":   abs,
 			"branch": r.Info.Branch,
 			"view":   r.Info.View.Describe(),
 			"head":   r.Info.Head,
-		})
+		}
+		if history != nil {
+			out["history"] = history
+		}
+		return emitJSON(out)
 	}
 	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, r.Info.Branch, r.Info.View.Describe())
+	if history != nil {
+		if history.MetadataOnly {
+			fmt.Printf("fetched history metadata: %d ref(s), %d snapshot(s), %d manifest(s)\n", history.Refs, history.Snapshots, history.Manifests)
+		} else {
+			fmt.Printf("fetched history: %d ref(s), %d snapshot(s), %d manifest(s), %d content chunk(s)\n", history.Refs, history.Snapshots, history.Manifests, history.Chunks)
+		}
+	}
 	return nil
 }
 
