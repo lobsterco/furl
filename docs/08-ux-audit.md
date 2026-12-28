@@ -256,6 +256,16 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     `KnownChunks` map. The benchmark numbers above predate the binary-manifest,
     clone, local-cache, and accelerator work (#116–#125); rerun
     `BenchmarkScan` before pursuing further scan optimizations.
+    Assessment (2026-12-29): after fresh Apple M4 Max measurements (32k-file
+    warm status 42ms, cold status 456ms, 100k-file first snapshot 3.2s),
+    the remaining full parent page-ref reuse / view-aware commit leaf skipping
+    / incremental dir-index patching and narrower `KnownChunks` staged
+    validation are **not worth prioritizing now**. Staged validation is
+    sub-millisecond (10k keys ~0.39ms) and protects incomplete snapshot
+    detection; commit leaf/index reuse adds canonical-format/correctness
+    complexity for tens of ms. Re-profile real repos if commit latency becomes
+    a visible pain; cold status and remote small-object latency are higher
+    leverage.
 21. **Drop SQLite / redesign local caches as local files** — **DONE** on
     `perf/binary-caches` (no users yet, so no migration path). `internal/workspace`
     no longer has a SQLite state database: `.furl/state/` now holds
@@ -428,14 +438,20 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     v2 now include ctime. A same-size rewrite with a restored mtime is detected
     instead of hitting the cache; `dev` was intentionally left out (only
     cross-filesystem inode collisions, and st_dev can churn across remounts).
-32. **Public furl.sh website docs audit** — **OPEN**: review the curated site docs
-    in `furl-hub` (`web/internal/docs/docs.go`, `web/templates/home.html`, and
-    docs templates) against v0.7.0 CLI behavior. Known stale examples include
-    the quickstart's removed `furl merge --incoming` / post-merge `furl commit`
-    flow; the audit should cover merge auto-commit + `--resolve`/`--abort`,
-    worktree branch `create`/`new`/`switch`/`drop`/`delete`, `--all-paths`,
-    `clone --depth` / `fetch --history` flags, packed tags, and zero-knowledge
-    encrypted-repo behavior on Hub.
+32. **Public furl.sh website docs audit** — **DONE** (2026-12-29, `furl-hub`
+    PR #15; follow-up to #130): audited `furl-hub/web/internal/docs/docs.go`,
+    `web/templates/home.html`, docs templates, and Hub CLI-copy templates
+    against v0.7.0 behavior. Replaced the removed `furl merge --incoming` /
+    post-merge `furl commit` quickstart flow with auto-commit merge +
+    `--resolve`/`--abort`; added worktree branch `create`/`new`/`switch`/
+    `drop`/`delete`, `--all-paths`, `clone --depth` / `fetch` history selectors,
+    and packed-tag docs (`/docs/branches-and-history`); documented read-only
+    BYOBS and zero-knowledge encrypted-repo behavior on Hub; fixed stale Hub
+    UI CLI hints (`furl branch new exp-lr --here`, broken branch push hint,
+    conflict-resolution guidance); refreshed hero/README perf claims from fresh
+    measurements (warm 32k status 42ms, 99.78% dedup, 972 MiB/s slicing,
+    2 GETs/1.2ms diff, 43ms sparse fork). Also moved the private GTM/Hub
+    planning docs from `~/Documents` into the private `furl-hub` repo `docs/`.
 
 ---
 
