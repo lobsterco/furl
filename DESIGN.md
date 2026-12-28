@@ -49,7 +49,7 @@ Working Dir(s) ──(local stat cache + FastCDC + zstd)──► .pack + .idx �
 
 ```text
 furl init [remote] [--encrypt] [--recipient <age|ssh|.pub>]
-furl clone <remote> [dir] [--view <name>] [--only <glob,...>] [--all-paths]
+furl clone <remote> [dir] [--view <name>] [--only <glob,...>] [--all-paths] [--depth N] [--all-refs] [--metadata-only]
 furl push
 furl pull
 
