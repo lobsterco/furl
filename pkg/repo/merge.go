@@ -319,9 +319,25 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 			if err != nil {
 				return nil, err
 			}
-			if _, statErr := os.Lstat(oursDisk); statErr == nil {
+			if fi, statErr := os.Lstat(oursDisk); statErr == nil {
 				c.OursFile = oursDisk
+				if fi.Mode().IsRegular() {
+					mode := uint32(0o644)
+					if fi.Mode()&0o111 != 0 {
+						mode = 0o755
+					}
+					state := &pending.Conflicts[i]
+					state.MtimeNS = fi.ModTime().UnixNano()
+					state.Size = fi.Size()
+					state.Inode = workspace.FileInode(fi)
+					state.Mode = mode
+				}
 			}
+		}
+		// Persist the conflict-file stamps so status can skip hashing untouched
+		// conflict files.
+		if err := r.saveMergeState(); err != nil {
+			return nil, err
 		}
 		report.Pending = true
 		return report, nil
@@ -793,9 +809,31 @@ func mergeConflictArtifactPaths(checkoutDir, ref, path string) (base, theirs str
 	return base, theirs, nil
 }
 
+// conflictStampMatches reports whether a conflict file still has the exact
+// metadata captured when the merge left it at ours, letting status avoid
+// hashing an untouched file. Like the stat cache, a same-size edit that also
+// restores mtime is not caught without a ctime stamp; Edited only affects
+// status display, never commit/resolve decisions.
+func conflictStampMatches(c *workspace.MergeConflictState, fi os.FileInfo) bool {
+	if c == nil || c.Mode == 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	mode := uint32(0o644)
+	if fi.Mode()&0o111 != 0 {
+		mode = 0o755
+	}
+	return c.MtimeNS == fi.ModTime().UnixNano() &&
+		c.Size == fi.Size() &&
+		c.Mode == mode &&
+		c.Inode == workspace.FileInode(fi)
+}
+
 // mergeConflictEdited reports whether path on disk differs from the expected
 // pre-merge state of ours (HEAD materialized inside the view, absent outside).
-func (r *Repo) mergeConflictEdited(ctx context.Context, path string, headEntries map[string]manifest.Entry, cachedStats map[string]workspace.StatRow, inView bool) (bool, error) {
+// Untouched regular conflict files hit the persisted metadata stamp and avoid
+// hashing their contents; changed files or legacy state fall back to hashing.
+func (r *Repo) mergeConflictEdited(ctx context.Context, c *workspace.MergeConflictState, headEntries map[string]manifest.Entry, cachedStats map[string]workspace.StatRow, inView bool) (bool, error) {
+	path := c.Path
 	entry, inHead := headEntries[path]
 	abs, err := safeJoinRepo(r.Dir, path)
 	if err != nil {
@@ -830,6 +868,9 @@ func (r *Repo) mergeConflictEdited(ctx context.Context, path string, headEntries
 	}
 	if !fi.Mode().IsRegular() {
 		return true, nil
+	}
+	if conflictStampMatches(c, fi) {
+		return false, nil
 	}
 	disk, ferr := r.entryForFile(ctx, path, abs, nil, nil, cachedStats, nil)
 	if ferr != nil {

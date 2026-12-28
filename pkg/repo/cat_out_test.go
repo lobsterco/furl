@@ -82,6 +82,15 @@ func TestCatToFilePreservesModeSymlinkAndAtomicFailure(t *testing.T) {
 	if err != nil || target != "notes.txt" {
 		t.Fatalf("symlink target = %q err=%v", target, err)
 	}
+	entries, err = os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".furl-cat-") {
+			t.Fatalf("leftover temp file after symlink output %q", e.Name())
+		}
+	}
 
 	// A failed read must not truncate or replace the existing output file.
 	precious := filepath.Join(outDir, "precious.txt")

@@ -965,7 +965,8 @@ func (r *Repo) statusMergeInfo(ctx context.Context) (*StatusMerge, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range pm.Conflicts {
+	for i := range pm.Conflicts {
+		c := &pm.Conflicts[i]
 		sc := StatusMergeConflict{
 			Path:         c.Path,
 			OursStatus:   c.OursStatus,
@@ -980,7 +981,7 @@ func (r *Repo) statusMergeInfo(ctx context.Context) (*StatusMerge, error) {
 				sc.TheirsFile = theirsPath
 			}
 		}
-		edited, eerr := r.mergeConflictEdited(ctx, c.Path, headEntries, cachedStats, matcher.Match(c.Path))
+		edited, eerr := r.mergeConflictEdited(ctx, c, headEntries, cachedStats, matcher.Match(c.Path))
 		if eerr != nil {
 			return nil, eerr
 		}
