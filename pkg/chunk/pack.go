@@ -25,8 +25,9 @@ const (
 
 	// TargetPackBytes is the point a pack is flushed; MaxPackBytes is the
 	// hard ceiling a single oversized chunk may push a pack to.
-	TargetPackBytes = 8 << 20
-	MaxPackBytes    = 16 << 20
+	TargetPackBytes    = 8 << 20
+	MinPackTargetBytes = 256 << 10
+	MaxPackBytes       = 16 << 20
 )
 
 // Compression identifiers stored per chunk.
@@ -116,11 +117,14 @@ func NewPackWriterWithCipher(st store.Store, cipher *furlcrypto.Cipher) (*PackWr
 }
 
 // SetTargetBytes overrides the pack flush target (for per-repo perf config).
-// Non-positive values keep the current threshold; values above MaxPackBytes
-// are capped at MaxPackBytes.
+// Non-positive values keep the current threshold; values are clamped to
+// [MinPackTargetBytes, MaxPackBytes].
 func (w *PackWriter) SetTargetBytes(targetBytes int64) {
 	if targetBytes <= 0 {
 		return
+	}
+	if targetBytes < MinPackTargetBytes {
+		targetBytes = MinPackTargetBytes
 	}
 	if targetBytes > MaxPackBytes {
 		targetBytes = MaxPackBytes

@@ -90,8 +90,10 @@ immutable remote `config.json` (`chunker`, `hash`, `compression`, `encryption`).
 `pack_target_bytes` [256 KiB, 16 MiB], coalescing gaps [1 KiB, 64 MiB],
 `coalesce_max_range_bytes` [256 KiB, 64 MiB], `materialize_batch_bytes`
 [1 MiB, 1 GiB], `max_prefetch_bytes` [1 MiB, 2 GiB], and worker counts
-[1, 64]. Missing legacy `perf` blocks receive these defaults on load; deleting
-or replacing the block is always safe.
+[1, 64]. Effective `scan_read_workers` is also bounded by `GOMAXPROCS`, and
+`materialize_write_workers` by the checkout's network `concurrency` cap (≤16).
+Missing legacy `perf` blocks receive these defaults on load; deleting or
+replacing the block is always safe.
 
 ---
 

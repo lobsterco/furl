@@ -355,6 +355,10 @@ sparse-fork claims remain current.
 
 ### Local perf config & tuning sweep (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
 
+*One-off sweep using temporary harnesses (to be made reproducible by the
+follow-up auto-tuner / tuning tool); sizes, seeds, and ratios are stated so the
+runs can be recreated in a temporary test.*
+
 Shared format/dedup params stay in immutable `config.json` (`chunker`,
 `hash`, `compression`, `encryption`). Machine/network knobs moved into local
 `.furl/repo.json` `perf` (`pack_target_bytes`, coalescing gaps/max range,

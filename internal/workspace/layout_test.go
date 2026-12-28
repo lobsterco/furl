@@ -181,6 +181,30 @@ func TestLegacyRepoConfigMissingPerfGetsDefaults(t *testing.T) {
 	}
 }
 
+func TestRepoConfigPerfCustomValuesPreserved(t *testing.T) {
+	root := t.TempDir()
+	want := PerfConfig{
+		PackTargetBytes:             4 << 20,
+		CoalesceGapBytes:            32 << 10,
+		CoalesceMaxRangeBytes:       8 << 20,
+		MaterializeCoalesceGapBytes: 8 << 10,
+		MaterializeBatchBytes:       32 << 20,
+		MaxPrefetchBytes:            64 << 20,
+		ScanReadWorkers:             2,
+		MaterializeWriteWorkers:     2,
+	}
+	if err := SaveRepoConfig(root, RepoConfig{Perf: want}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRepoConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Perf != want {
+		t.Fatalf("custom perf values = %+v, want %+v", cfg.Perf, want)
+	}
+}
+
 func TestRepoConfigPerfClamp(t *testing.T) {
 	root := t.TempDir()
 	if err := SaveRepoConfig(root, RepoConfig{
