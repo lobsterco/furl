@@ -240,6 +240,7 @@ func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes 
 		maxWindowChunks = 128
 		maxWindowRaw    = 32 << 20
 	)
+	perf := r.PerfConfig()
 	for start := 0; start < len(hashes); {
 		end := start
 		var windowRaw int64
@@ -255,7 +256,7 @@ func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes 
 			end++
 		}
 		window := hashes[start:end]
-		chunks, coalesceErr := chunk.ReadChunksCoalesced(ctx, r.Content, locs, window, r.Cipher, 8)
+		chunks, coalesceErr := chunk.ReadChunksCoalescedTuned(ctx, r.Content, locs, window, r.Cipher, 8, perf.CoalesceGapBytes, perf.CoalesceMaxRangeBytes)
 		if coalesceErr != nil {
 			// Recover this window (and all later chunks) through the
 			// dead-pack-aware per-chunk path; never replay already-written windows.

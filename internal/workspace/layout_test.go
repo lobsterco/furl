@@ -139,12 +139,78 @@ func TestRepoConfigDefaults(t *testing.T) {
 	if cfg.MaxCacheBytes != DefaultMaxCacheBytes || cfg.Concurrency != DefaultConcurrency || cfg.Version != 1 {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
+	if cfg.Perf != (PerfConfig{
+		PackTargetBytes:             DefaultPackTargetBytes,
+		CoalesceGapBytes:            DefaultCoalesceGapBytes,
+		CoalesceMaxRangeBytes:       DefaultCoalesceMaxRangeBytes,
+		MaterializeCoalesceGapBytes: DefaultMaterializeCoalesceGapBytes,
+		MaterializeBatchBytes:       DefaultMaterializeBatchBytes,
+		MaxPrefetchBytes:            DefaultMaxPrefetchBytes,
+		ScanReadWorkers:             DefaultScanReadWorkers,
+		MaterializeWriteWorkers:     DefaultMaterializeWriteWorkers,
+	}) {
+		t.Fatalf("perf defaults not applied: %+v", cfg.Perf)
+	}
 	if cfg.HasRemote() {
 		t.Fatal("no remote expected")
 	}
 	cfg.Remote.URI = "s3://b/p"
 	if !cfg.HasRemote() {
 		t.Fatal("remote should be reported")
+	}
+}
+
+func TestLegacyRepoConfigMissingPerfGetsDefaults(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(Dir(root), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"version":1,"repo_id":"rep_legacy","remote":{"uri":""},"max_cache_bytes":21474836480,"concurrency":16}`
+	if err := os.WriteFile(RepoConfigPath(root), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRepoConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Perf.PackTargetBytes != DefaultPackTargetBytes ||
+		cfg.Perf.CoalesceGapBytes != DefaultCoalesceGapBytes ||
+		cfg.Perf.MaterializeBatchBytes != DefaultMaterializeBatchBytes ||
+		cfg.Perf.ScanReadWorkers != DefaultScanReadWorkers {
+		t.Fatalf("legacy config perf defaults = %+v", cfg.Perf)
+	}
+}
+
+func TestRepoConfigPerfClamp(t *testing.T) {
+	root := t.TempDir()
+	if err := SaveRepoConfig(root, RepoConfig{
+		Perf: PerfConfig{
+			PackTargetBytes:             1,
+			CoalesceGapBytes:            -1,
+			CoalesceMaxRangeBytes:       1,
+			MaterializeCoalesceGapBytes: 1 << 40,
+			MaterializeBatchBytes:       1,
+			MaxPrefetchBytes:            1,
+			ScanReadWorkers:             1000,
+			MaterializeWriteWorkers:     -5,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRepoConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Perf
+	if p.PackTargetBytes != MinPackTargetBytes ||
+		p.CoalesceGapBytes != DefaultCoalesceGapBytes ||
+		p.CoalesceMaxRangeBytes != MinCoalesceMaxRangeBytes ||
+		p.MaterializeCoalesceGapBytes != MaxCoalesceMaxRangeBytes ||
+		p.MaterializeBatchBytes != MinMaterializeBatchBytes ||
+		p.MaxPrefetchBytes != MinMaxPrefetchBytes ||
+		p.ScanReadWorkers != MaxPerfWorkers ||
+		p.MaterializeWriteWorkers != DefaultMaterializeWriteWorkers {
+		t.Fatalf("perf clamps = %+v", p)
 	}
 }
 

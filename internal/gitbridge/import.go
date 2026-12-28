@@ -231,6 +231,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	if err != nil {
 		return nil, err
 	}
+	pw.SetTargetBytes(r.PerfConfig().PackTargetBytes)
 	defer pw.Close()
 
 	// Avoid per-object fsync stalls across tens of thousands of immutable

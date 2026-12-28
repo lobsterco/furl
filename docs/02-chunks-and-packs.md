@@ -55,7 +55,7 @@ func ChunkReader(r io.Reader, opts Options, fn func(hash [32]byte, raw []byte) e
 
 ## 3. `.pack` Binary Format (`packs/<pack_hash>.pack`)
 
-A `.pack` file bundles one or more chunks into a single immutable object targeting **8 MiB** (flush once buffered pack bytes ≥ 8 MiB; single chunks are always accepted even if they push a pack slightly over 8 MiB, up to ~16 MiB).
+A `.pack` file bundles one or more chunks into a single immutable object targeting **8 MiB** (flush once buffered pack bytes ≥ 8 MiB; single chunks are always accepted even if they push a pack slightly over 8 MiB, up to ~16 MiB). The target is a local client setting (`repo.json` `perf.pack_target_bytes`, 256 KiB–16 MiB); it never changes the pack format or existing packs.
 
 The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entire `.pack` file** (header + payloads + footer + trailer).
 
@@ -137,7 +137,7 @@ When a push finishes uploading one or more `.pack` files, it writes **one** immu
 1. Client lists `indexes/`, downloads any `.idx` key not yet recorded in local `ingested.json`, and inserts all chunk locations into the local binary pack index (`pack/index.snap` + `.log`).
 2. To fetch a set of needed chunks (e.g., for `pull`, `fetch`, or `diff`):
    - Resolve each `chunk_hash` → `(pack_hash, offset, stored_len, raw_len, compression)` from the local binary pack index.
-   - **Coalesce adjacent ranges** within the same pack if gap ≤ 64 KiB and merged range ≤ 4 MiB (turns 16 small range GETs into 1 S3 GET). The materialization path uses a tighter 16 KiB gap (`materializeCoalesceGap`) for large sparse clone workloads, trading a few more range requests for roughly half the wasted bytes; `chunk.Coalesce` retains the 64 KiB default for other callers.
+   - **Coalesce adjacent ranges** within the same pack if gap ≤ 64 KiB and merged range ≤ 4 MiB (turns 16 small range GETs into 1 S3 GET). The materialization path uses a tighter 16 KiB gap (`materializeCoalesceGap`) for large sparse clone workloads, trading a few more range requests for roughly half the wasted bytes; `chunk.Coalesce` retains the 64 KiB default for other callers. Both gaps and the max range are local `repo.json` `perf` knobs.
    - Fetch ranges concurrently via bounded worker pool (`defaultConcurrency = 16`).
    - Decompress, verify BLAKE3 against `chunk_hash`, and write into the local chunk cache.
 

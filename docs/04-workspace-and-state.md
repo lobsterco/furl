@@ -69,9 +69,29 @@ Every checkout—primary or worktree—shares the exact same `state/` caches, `c
     "path_style": false
   },
   "max_cache_bytes": 21474836480,
-  "concurrency": 16
+  "concurrency": 16,
+  "perf": {
+    "pack_target_bytes": 8388608,
+    "coalesce_gap_bytes": 65536,
+    "coalesce_max_range_bytes": 4194304,
+    "materialize_coalesce_gap_bytes": 16384,
+    "materialize_batch_bytes": 67108864,
+    "max_prefetch_bytes": 134217728,
+    "scan_read_workers": 4,
+    "materialize_write_workers": 4
+  }
 }
 ```
+
+`perf` is strictly local machine/network tuning and is never uploaded. It
+does not change repository format, hashes, or dedup — those live in the
+immutable remote `config.json` (`chunker`, `hash`, `compression`, `encryption`).
+`RepoConfig.Normalize()` fills defaults and clamps values into safe bounds:
+`pack_target_bytes` [256 KiB, 16 MiB], coalescing gaps [1 KiB, 64 MiB],
+`coalesce_max_range_bytes` [256 KiB, 64 MiB], `materialize_batch_bytes`
+[1 MiB, 1 GiB], `max_prefetch_bytes` [1 MiB, 2 GiB], and worker counts
+[1, 64]. Missing legacy `perf` blocks receive these defaults on load; deleting
+or replacing the block is always safe.
 
 ---
 

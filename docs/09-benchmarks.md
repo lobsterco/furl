@@ -352,3 +352,46 @@ CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -scenarios views -op
 These are the numbers used on the `furl.sh` hero/README. Warm status dropped
 from the older 0.13 s figure; dedup, slicing throughput, diff locality, and
 sparse-fork claims remain current.
+
+### Local perf config & tuning sweep (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Shared format/dedup params stay in immutable `config.json` (`chunker`,
+`hash`, `compression`, `encryption`). Machine/network knobs moved into local
+`.furl/repo.json` `perf` (`pack_target_bytes`, coalescing gaps/max range,
+`materialize_batch_bytes`, `max_prefetch_bytes`, `scan_read_workers`,
+`materialize_write_workers`, all normalized/clamped; defaults preserve the
+previous compiled constants).
+
+**FastCDC avg sweep** — 64 MiB incompressible data + 1 MiB append, `min=avg/16`,
+`max=avg*4`:
+
+| avg | chunks (64 MiB) | throughput | new bytes on +1 MiB append | append dedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 KiB | 518 | 924.7 MiB/s | 1.09 MiB | 98.295% |
+| **256 KiB (default)** | **261** | **942.7 MiB/s** | **1.22 MiB** | **98.100%** |
+| 512 KiB | 128 | 943.7 MiB/s | 1.25 MiB | 98.046% |
+
+Keep **256 KiB**: 128 KiB gains ~0.2 pp append dedup but doubles chunk metadata
+and object-index pressure; 512 KiB loses dedup and granularity for negligible
+throughput.
+
+**Pack target sweep** — 2,000 × 8 KiB files (15.7 MiB), local `file://` remote:
+
+| target | packs | commit | push |
+| ---: | ---: | ---: | ---: |
+| 1 MiB | 16 | 183 ms | 128 ms |
+| 2 MiB | 8 | 165 ms | 94 ms |
+| 4 MiB | 4 | 140 ms | 68 ms |
+| **8 MiB (default)** | **2** | **133 ms** | **62 ms** |
+| 16 MiB | 1 | 132 ms | 59 ms |
+
+Keep **8 MiB**: 16 MiB is only ~3 ms faster on local file:// while reducing
+upload parallelism and widening sparse range-read waste on real object stores.
+Pack target is exposed in `repo.json` for machine/network-specific tuning.
+
+**Manifest split / coalescing / worker heuristics** — reviewed, no default
+change: 200k entries → 109 pages and 2-GET/1.2 ms diff; existing 64 KiB
+general / 16 KiB materialize coalescing gaps and 4 scan/write workers were
+previously tuned on APFS. New `perf` fields make these sweepable per machine
+(validate on Linux/NVMe and real latency before changing defaults; auto-tuner
+follow-up can write measured values into `repo.json`).

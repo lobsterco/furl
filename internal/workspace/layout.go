@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	"github.com/lobsterco/furl/pkg/view"
 )
 
@@ -26,7 +27,94 @@ const (
 	DefaultMaxCacheBytes = 20 << 30
 	DefaultConcurrency   = 16
 	DefaultRemoteName    = "origin"
+
+	DefaultPackTargetBytes             = chunk.TargetPackBytes
+	MinPackTargetBytes                 = 256 << 10
+	DefaultCoalesceGapBytes            = 64 << 10
+	DefaultMaterializeCoalesceGapBytes = 16 << 10
+	MinCoalesceGapBytes                = 1 << 10
+	DefaultCoalesceMaxRangeBytes       = 4 << 20
+	MinCoalesceMaxRangeBytes           = 256 << 10
+	MaxCoalesceMaxRangeBytes           = 64 << 20
+	DefaultMaterializeBatchBytes       = 64 << 20
+	MinMaterializeBatchBytes           = 1 << 20
+	MaxMaterializeBatchBytes           = 1 << 30
+	DefaultMaxPrefetchBytes            = 128 << 20
+	MinMaxPrefetchBytes                = 1 << 20
+	MaxMaxPrefetchBytes                = 2 << 30
+	DefaultScanReadWorkers             = 4
+	DefaultMaterializeWriteWorkers     = 4
+	MaxPerfWorkers                     = 64
 )
+
+// PerfConfig holds local machine/network tuning knobs in .furl/repo.json.
+// These never affect the remote repository format or dedup.
+type PerfConfig struct {
+	PackTargetBytes             int64 `json:"pack_target_bytes"`
+	CoalesceGapBytes            int64 `json:"coalesce_gap_bytes"`
+	CoalesceMaxRangeBytes       int64 `json:"coalesce_max_range_bytes"`
+	MaterializeCoalesceGapBytes int64 `json:"materialize_coalesce_gap_bytes"`
+	MaterializeBatchBytes       int64 `json:"materialize_batch_bytes"`
+	MaxPrefetchBytes            int64 `json:"max_prefetch_bytes"`
+	ScanReadWorkers             int   `json:"scan_read_workers"`
+	MaterializeWriteWorkers     int   `json:"materialize_write_workers"`
+}
+
+// Normalize fills defaults and clamps unsupported values into safe bounds.
+func (p *PerfConfig) Normalize() {
+	if p.PackTargetBytes <= 0 {
+		p.PackTargetBytes = DefaultPackTargetBytes
+	} else if p.PackTargetBytes < MinPackTargetBytes {
+		p.PackTargetBytes = MinPackTargetBytes
+	} else if p.PackTargetBytes > chunk.MaxPackBytes {
+		p.PackTargetBytes = chunk.MaxPackBytes
+	}
+	if p.CoalesceGapBytes <= 0 {
+		p.CoalesceGapBytes = DefaultCoalesceGapBytes
+	} else if p.CoalesceGapBytes < MinCoalesceGapBytes {
+		p.CoalesceGapBytes = MinCoalesceGapBytes
+	} else if p.CoalesceGapBytes > MaxCoalesceMaxRangeBytes {
+		p.CoalesceGapBytes = MaxCoalesceMaxRangeBytes
+	}
+	if p.MaterializeCoalesceGapBytes <= 0 {
+		p.MaterializeCoalesceGapBytes = DefaultMaterializeCoalesceGapBytes
+	} else if p.MaterializeCoalesceGapBytes < MinCoalesceGapBytes {
+		p.MaterializeCoalesceGapBytes = MinCoalesceGapBytes
+	} else if p.MaterializeCoalesceGapBytes > MaxCoalesceMaxRangeBytes {
+		p.MaterializeCoalesceGapBytes = MaxCoalesceMaxRangeBytes
+	}
+	if p.CoalesceMaxRangeBytes <= 0 {
+		p.CoalesceMaxRangeBytes = DefaultCoalesceMaxRangeBytes
+	} else if p.CoalesceMaxRangeBytes < MinCoalesceMaxRangeBytes {
+		p.CoalesceMaxRangeBytes = MinCoalesceMaxRangeBytes
+	} else if p.CoalesceMaxRangeBytes > MaxCoalesceMaxRangeBytes {
+		p.CoalesceMaxRangeBytes = MaxCoalesceMaxRangeBytes
+	}
+	if p.MaterializeBatchBytes <= 0 {
+		p.MaterializeBatchBytes = DefaultMaterializeBatchBytes
+	} else if p.MaterializeBatchBytes < MinMaterializeBatchBytes {
+		p.MaterializeBatchBytes = MinMaterializeBatchBytes
+	} else if p.MaterializeBatchBytes > MaxMaterializeBatchBytes {
+		p.MaterializeBatchBytes = MaxMaterializeBatchBytes
+	}
+	if p.MaxPrefetchBytes <= 0 {
+		p.MaxPrefetchBytes = DefaultMaxPrefetchBytes
+	} else if p.MaxPrefetchBytes < MinMaxPrefetchBytes {
+		p.MaxPrefetchBytes = MinMaxPrefetchBytes
+	} else if p.MaxPrefetchBytes > MaxMaxPrefetchBytes {
+		p.MaxPrefetchBytes = MaxMaxPrefetchBytes
+	}
+	if p.ScanReadWorkers <= 0 {
+		p.ScanReadWorkers = DefaultScanReadWorkers
+	} else if p.ScanReadWorkers > MaxPerfWorkers {
+		p.ScanReadWorkers = MaxPerfWorkers
+	}
+	if p.MaterializeWriteWorkers <= 0 {
+		p.MaterializeWriteWorkers = DefaultMaterializeWriteWorkers
+	} else if p.MaterializeWriteWorkers > MaxPerfWorkers {
+		p.MaterializeWriteWorkers = MaxPerfWorkers
+	}
+}
 
 // RemoteConfig describes one configured remote object store.
 type RemoteConfig struct {
@@ -44,6 +132,7 @@ type RepoConfig struct {
 	Remotes          map[string]RemoteConfig `json:"remotes,omitempty"`
 	MaxCacheBytes    int64                   `json:"max_cache_bytes"`
 	Concurrency      int                     `json:"concurrency"`
+	Perf             PerfConfig              `json:"perf"`
 	RespectGitignore *bool                   `json:"respect_gitignore,omitempty"`
 	RequireSigned    bool                    `json:"require_signed,omitempty"`
 }
@@ -122,6 +211,7 @@ func (c *RepoConfig) Normalize() {
 	if c.Concurrency <= 0 {
 		c.Concurrency = DefaultConcurrency
 	}
+	c.Perf.Normalize()
 	// Strip any blank entries from Remotes.
 	for k, v := range c.Remotes {
 		if strings.TrimSpace(v.URI) == "" {

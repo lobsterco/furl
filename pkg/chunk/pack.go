@@ -69,7 +69,7 @@ type PackWriter struct {
 	seen      map[string]struct{}
 	seenAll   map[string]struct{}
 	packs     []PackInfo
-	threshold int
+	threshold int64
 }
 
 // NewPackWriter creates an unencrypted pack writer targeting the default pack size.
@@ -113,6 +113,19 @@ func NewPackWriterWithCipher(st store.Store, cipher *furlcrypto.Cipher) (*PackWr
 	w := &PackWriter{st: st, cipher: cipher, enc: enc, threshold: TargetPackBytes, seenAll: make(map[string]struct{})}
 	w.reset()
 	return w, nil
+}
+
+// SetTargetBytes overrides the pack flush target (for per-repo perf config).
+// Non-positive values keep the current threshold; values above MaxPackBytes
+// are capped at MaxPackBytes.
+func (w *PackWriter) SetTargetBytes(targetBytes int64) {
+	if targetBytes <= 0 {
+		return
+	}
+	if targetBytes > MaxPackBytes {
+		targetBytes = MaxPackBytes
+	}
+	w.threshold = targetBytes
 }
 
 // Close releases the writer's pooled compressor. The writer must not be used
@@ -178,7 +191,7 @@ func (w *PackWriter) Add(hash [32]byte, raw []byte) error {
 	w.seen[key] = struct{}{}
 	w.seenAll[key] = struct{}{}
 
-	if w.buf.Len() >= w.threshold {
+	if int64(w.buf.Len()) >= w.threshold {
 		return w.Flush(context.Background())
 	}
 	return nil
@@ -378,6 +391,12 @@ func DecodeChunkBytesWithCipher(raw []byte, e PackEntry, cipher *furlcrypto.Ciph
 // GET per contiguous group of chunks (and one parallel wave across packs)
 // instead of one sequential GET per chunk.
 func ReadChunksCoalesced(ctx context.Context, st store.Store, locs map[string]Location, hashes []string, cipher *furlcrypto.Cipher, concurrency int) (map[string][]byte, error) {
+	return ReadChunksCoalescedTuned(ctx, st, locs, hashes, cipher, concurrency, 64*1024, 4<<20)
+}
+
+// ReadChunksCoalescedTuned is ReadChunksCoalesced with explicit coalescing
+// gap/range bounds for repo-local perf configuration.
+func ReadChunksCoalescedTuned(ctx context.Context, st store.Store, locs map[string]Location, hashes []string, cipher *furlcrypto.Cipher, concurrency int, maxGap, maxRange int64) (map[string][]byte, error) {
 	if len(hashes) == 0 {
 		return map[string][]byte{}, nil
 	}
@@ -395,7 +414,7 @@ func ReadChunksCoalesced(ctx context.Context, st store.Store, locs map[string]Lo
 	if concurrency <= 0 {
 		concurrency = 8
 	}
-	ranges := Coalesce(needed)
+	ranges := CoalesceTuned(needed, maxGap, maxRange)
 	if pf := store.AsGetPrefetcher(st); pf != nil && len(ranges) > 0 {
 		seen := make(map[string]struct{}, len(ranges))
 		keys := make([]string, 0, len(ranges))
