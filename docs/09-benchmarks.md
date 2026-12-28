@@ -345,7 +345,7 @@ CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -scenarios views -op
 | 512 MiB FastCDC + BLAKE3 slicing | **972.5 MiB/s** (~1.0 GB/s) |
 | Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB (99.78% dedup)** |
 | 100k distinct files, first snapshot | **3.24 s** (~30.9k files/s) |
-| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** (109 leaves) |
+| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** (109 pages) |
 | Sparse worktree of 512 MiB repo | **43 ms, 0.0 MiB extra** |
 | 1k-file sparse-view clone (33 MiB default view) | **94 ms** (full 161 MiB clone 113 ms) |
 

@@ -439,7 +439,7 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     instead of hitting the cache; `dev` was intentionally left out (only
     cross-filesystem inode collisions, and st_dev can churn across remounts).
 32. **Public furl.sh website docs audit** — **DONE** (2026-12-29, `furl-hub`
-    PR #15; follow-up to #130): audited `furl-hub/web/internal/docs/docs.go`,
+    PR #15): audited `furl-hub/web/internal/docs/docs.go`,
     `web/templates/home.html`, docs templates, and Hub CLI-copy templates
     against v0.7.0 behavior. Replaced the removed `furl merge --incoming` /
     post-merge `furl commit` quickstart flow with auto-commit merge +

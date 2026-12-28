@@ -158,7 +158,7 @@ Measured on Apple M4 Max (16 CPUs), Go 1.27.3. Scan/commit numbers use `scripts/
 | Workload | Result |
 |---|---|
 | `furl status` on 32,381-file repo (warm stat cache) | **0.04 s** (Git 0.06 s on same harness fixture) |
-| `furl ls` on 32,381-file monorepo (root / subdir) | **0.04 s / 0.02 s** |
+| `furl ls` on 32,381-file repo (root / subdir) | **0.04 s / 0.02 s** |
 | 512 MiB blob chunking throughput | **972 MiB/s (~1.0 GB/s)** |
 | Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB** (**99.78% dedup**) |
 | 100k distinct files, first snapshot | **3.2 s** (31k files/s) |
