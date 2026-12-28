@@ -157,23 +157,33 @@ func TestCloneCarriesChunkerConfigAndUsesIt(t *testing.T) {
 }
 
 func TestMissingChunkerConfigFallsBackToDefaults(t *testing.T) {
-	dir := t.TempDir()
-	r, err := Init(dir, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaceRepoConfig(t, r, `{"format_version":1,"hash":"blake3","compression":"zstd"}`)
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	r, err = Open(dir)
-	if err != nil {
-		t.Fatalf("Open legacy config without chunker: %v", err)
-	}
-	defer r.Close()
-	opts := r.ChunkOptions()
-	if opts.MinBytes != chunk.DefaultMinBytes || opts.AvgBytes != chunk.DefaultAvgBytes || opts.MaxBytes != chunk.DefaultMaxBytes {
-		t.Fatalf("fallback ChunkOptions = %+v, want defaults", opts)
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{"missing block", `{"format_version":1,"hash":"blake3","compression":"zstd"}`},
+		{"zero fields", `{"format_version":1,"chunker":{"algorithm":"","min_bytes":0,"avg_bytes":0,"max_bytes":0}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r, err := Init(dir, "", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replaceRepoConfig(t, r, tc.config)
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r, err = Open(dir)
+			if err != nil {
+				t.Fatalf("Open fallback config: %v", err)
+			}
+			defer r.Close()
+			opts := r.ChunkOptions()
+			if opts.MinBytes != chunk.DefaultMinBytes || opts.AvgBytes != chunk.DefaultAvgBytes || opts.MaxBytes != chunk.DefaultMaxBytes {
+				t.Fatalf("fallback ChunkOptions = %+v, want defaults", opts)
+			}
+		})
 	}
 }
 
@@ -202,6 +212,16 @@ func TestInvalidChunkerConfigRejected(t *testing.T) {
 			name:   "avg outside range",
 			config: `{"format_version":1,"chunker":{"algorithm":"fastcdc","min_bytes":1024,"avg_bytes":8192,"max_bytes":4096}}`,
 			want:   "invalid chunker bounds",
+		},
+		{
+			name:   "partial config avg below default min",
+			config: `{"format_version":1,"chunker":{"algorithm":"fastcdc","min_bytes":0,"avg_bytes":8192,"max_bytes":0}}`,
+			want:   "invalid chunker bounds",
+		},
+		{
+			name:   "max exceeds supported limit",
+			config: `{"format_version":1,"chunker":{"algorithm":"fastcdc","min_bytes":4096,"avg_bytes":8192,"max_bytes":33554432}}`,
+			want:   "exceeds supported limit",
 		},
 	}
 	for _, tc := range cases {

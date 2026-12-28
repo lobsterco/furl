@@ -69,10 +69,15 @@ func loadRepoConfigDoc(ctx context.Context, st store.Store) (remoteConfigDoc, er
 	return doc, nil
 }
 
+// maxConfigChunkBytes bounds config.json's max_bytes so a malicious or broken
+// repo config cannot trigger unbounded per-file chunk windows. It matches the
+// pack hard ceiling (16 MiB).
+const maxConfigChunkBytes = 16 << 20
+
 // chunkerOptionsFromConfig makes config.json authoritative for FastCDC
-// parameters. Missing/zero values fall back to the package defaults via
-// chunk.Options.Normalize; unknown algorithms and clearly invalid bounds fail
-// closed instead of silently changing chunk boundaries.
+// parameters. Missing/zero values fall back to the package defaults; unknown
+// algorithms and invalid bounds (including partial configs) fail closed instead
+// of silently changing chunk boundaries.
 func chunkerOptionsFromConfig(doc remoteConfigDoc) (chunk.Options, error) {
 	if doc.Chunker == nil {
 		return chunk.Options{}, nil
@@ -84,13 +89,26 @@ func chunkerOptionsFromConfig(doc remoteConfigDoc) (chunk.Options, error) {
 	if c.MinBytes < 0 || c.AvgBytes < 0 || c.MaxBytes < 0 {
 		return chunk.Options{}, fmt.Errorf("repo: invalid negative chunker size in config.json (min=%d avg=%d max=%d)", c.MinBytes, c.AvgBytes, c.MaxBytes)
 	}
-	if c.MinBytes > 0 && c.MaxBytes > 0 && c.MinBytes > c.MaxBytes {
-		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (min_bytes %d > max_bytes %d)", c.MinBytes, c.MaxBytes)
+	minBytes, avgBytes, maxBytes := c.MinBytes, c.AvgBytes, c.MaxBytes
+	if minBytes == 0 {
+		minBytes = chunk.DefaultMinBytes
 	}
-	if c.AvgBytes > 0 && ((c.MinBytes > 0 && c.AvgBytes < c.MinBytes) || (c.MaxBytes > 0 && c.AvgBytes > c.MaxBytes)) {
-		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (avg_bytes %d outside [%d, %d])", c.AvgBytes, c.MinBytes, c.MaxBytes)
+	if avgBytes == 0 {
+		avgBytes = chunk.DefaultAvgBytes
 	}
-	return chunk.Options{MinBytes: c.MinBytes, AvgBytes: c.AvgBytes, MaxBytes: c.MaxBytes}.Normalize(), nil
+	if maxBytes == 0 {
+		maxBytes = chunk.DefaultMaxBytes
+	}
+	if minBytes > maxBytes {
+		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (min_bytes %d > max_bytes %d)", minBytes, maxBytes)
+	}
+	if avgBytes < minBytes || avgBytes > maxBytes {
+		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (avg_bytes %d outside [%d, %d])", avgBytes, minBytes, maxBytes)
+	}
+	if maxBytes > maxConfigChunkBytes {
+		return chunk.Options{}, fmt.Errorf("repo: chunker max_bytes %d exceeds supported limit %d in config.json", maxBytes, maxConfigChunkBytes)
+	}
+	return chunk.Options{MinBytes: minBytes, AvgBytes: avgBytes, MaxBytes: maxBytes}, nil
 }
 
 // cipherFromConfigDoc loads keys/*.age and unwraps the repo master key when the

@@ -299,6 +299,10 @@ func TestGitImportHonorsRepoChunkerConfig(t *testing.T) {
 	}
 	defer r.Close()
 
+	opts := r.ChunkOptions()
+	if opts.MinBytes != 1024 || opts.AvgBytes != 2048 || opts.MaxBytes != 4096 {
+		t.Fatalf("ChunkOptions = %+v, want 1024/2048/4096", opts)
+	}
 	if _, err := Import(ctx, r, ImportOptions{GitDir: gitDir, Materialize: true}); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
