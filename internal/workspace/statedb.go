@@ -190,6 +190,7 @@ type StatRow struct {
 	CheckoutID string
 	Path       string
 	MtimeNS    int64
+	CtimeNS    int64
 	Size       int64
 	Inode      int64
 	Mode       uint32

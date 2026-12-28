@@ -7,21 +7,24 @@ import (
 	"unsafe"
 )
 
-// Stat cache snapshot format (v1):
+// Stat cache snapshot format (v2):
 //
 //	header (32 bytes): magic [8]byte, recordCount u64, indexOffset u64, reserved u64
 //	records: sorted by path, each:
-//	  pathLen u32 | mode u32 | mtimeNS i64 | size i64 | inode i64 |
+//	  pathLen u32 | mode u32 | mtimeNS i64 | ctimeNS i64 | size i64 | inode i64 |
 //	  chunkCount u32 | hashLen u32 | fileHash bytes |
 //	  chunkCount * (u32 len | hash bytes) | path bytes
 //	offset table: recordCount * u64 absolute record offsets
 //
 // Append log frames carry:
 //	  op u8 (1=put, 2=delete) | record bytes (put) or pathLen u32 + path bytes (delete)
+//
+// Logs are only replayed when the snapshot header matches statSnapMagic, so a
+// format bump discards both the old snapshot and its log.
 
-var statSnapMagic = [8]byte{'F', 'S', 'T', 'A', 'T', '0', '0', '1'}
+var statSnapMagic = [8]byte{'F', 'S', 'T', 'A', 'T', '0', '0', '2'}
 
-const statRecHeaderSize = 40
+const statRecHeaderSize = 48
 
 const (
 	statLogPut byte = 1
@@ -35,6 +38,7 @@ func encodeStatRecord(dst []byte, row *StatRow) []byte {
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(pathLen))
 	dst = binary.LittleEndian.AppendUint32(dst, row.Mode)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(row.MtimeNS))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(row.CtimeNS))
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(row.Size))
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(row.Inode))
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(row.Chunks)))
@@ -56,6 +60,7 @@ type statRecordView struct {
 	chunkCount int
 	mode       uint32
 	mtimeNS    int64
+	ctimeNS    int64
 	size       int64
 	inode      int64
 }
@@ -67,10 +72,11 @@ func parseStatRecord(rec []byte) (statRecordView, bool) {
 	pathLen := int(binary.LittleEndian.Uint32(rec[0:4]))
 	mode := binary.LittleEndian.Uint32(rec[4:8])
 	mtime := int64(binary.LittleEndian.Uint64(rec[8:16]))
-	size := int64(binary.LittleEndian.Uint64(rec[16:24]))
-	inode := int64(binary.LittleEndian.Uint64(rec[24:32]))
-	chunkCount := int(binary.LittleEndian.Uint32(rec[32:36]))
-	hashLen := int(binary.LittleEndian.Uint32(rec[36:40]))
+	ctime := int64(binary.LittleEndian.Uint64(rec[16:24]))
+	size := int64(binary.LittleEndian.Uint64(rec[24:32]))
+	inode := int64(binary.LittleEndian.Uint64(rec[32:40]))
+	chunkCount := int(binary.LittleEndian.Uint32(rec[40:44]))
+	hashLen := int(binary.LittleEndian.Uint32(rec[44:48]))
 	off := statRecHeaderSize
 	if hashLen < 0 || off+hashLen > len(rec) {
 		return statRecordView{}, false
@@ -100,6 +106,7 @@ func parseStatRecord(rec []byte) (statRecordView, bool) {
 		chunkCount: chunkCount,
 		mode:       mode,
 		mtimeNS:    mtime,
+		ctimeNS:    ctime,
 		size:       size,
 		inode:      inode,
 	}, true
@@ -160,6 +167,7 @@ func statRowFromView(v statRecordView, checkoutID string, slim bool, withChunks 
 	row := StatRow{
 		Path:     bytesViewString(v.path),
 		MtimeNS:  v.mtimeNS,
+		CtimeNS:  v.ctimeNS,
 		Size:     v.size,
 		Inode:    v.inode,
 		Mode:     v.mode,
@@ -278,6 +286,11 @@ func (d *DB) writeStatSnapshotFromRows(checkoutID string, rows []StatRow) error 
 func (d *DB) rewriteStatSnapshot(checkoutID string, extraRows []StatRow, extraOps []statOp) error {
 	snap := readSnapshot(d.statSnapPath(checkoutID), statSnapMagic)
 	logData := readLog(d.statLogPath(checkoutID))
+	if len(snap) == 0 {
+		// Unversioned log records are only meaningful alongside a matching
+		// snapshot header; discard them when the snapshot is legacy/corrupt.
+		logData = nil
+	}
 	ops := parseStatLog(logData)
 	if len(extraRows) > 0 {
 		rows := make([]StatRow, len(extraRows))
@@ -415,6 +428,12 @@ type statSnapshotView struct {
 func (d *DB) loadStatView(checkoutID string) *statSnapshotView {
 	v := &statSnapshotView{checkoutID: checkoutID}
 	v.snap = readSnapshot(d.statSnapPath(checkoutID), statSnapMagic)
+	if len(v.snap) == 0 {
+		// A missing, corrupt, or legacy snapshot invalidates its append log too:
+		// log records have no version header, so replaying them against a new
+		// record layout would be unsafe. The cache rebuilds from the next scan.
+		return v
+	}
 	v.snapCount = snapshotCount(v.snap)
 	v.logData = readLog(d.statLogPath(checkoutID))
 	if len(v.logData) > 0 {
@@ -557,10 +576,9 @@ func (d *DB) maybeCompactStat(checkoutID string) error {
 	return d.rewriteStatSnapshot(checkoutID, nil, nil)
 }
 
-// statFilePathsExist reports whether any stat file exists for checkoutID.
+// statFilesExist reports whether a current-format stat snapshot exists for
+// checkoutID. Legacy or corrupt snapshots (and any logs beside them) are
+// treated as absent so the next write rebuilds a clean snapshot.
 func (d *DB) statFilesExist(checkoutID string) bool {
-	if fileSize(d.statSnapPath(checkoutID)) > 0 {
-		return true
-	}
-	return fileSize(d.statLogPath(checkoutID)) > 0
+	return snapshotHeaderValid(d.statSnapPath(checkoutID), statSnapMagic)
 }

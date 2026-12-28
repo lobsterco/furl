@@ -19,6 +19,7 @@ A `furl` repository has **one primary root** holding the shared cache and local 
 │   │   ├── checkouts.json # tiny checkout registry document
 │   │   ├── meta.json      # tiny key/value document (push cursors, watch cursors, …)
 │   │   ├── ingested.json  # ingested remote index keys
+│   │   ├── dirwalk.bin    # advisory cache of fileless directory listings
 │   │   ├── stat/          # per-checkout binary stat snapshot + append log
 │   │   └── pack/          # binary pack index snapshot + append log
 │   ├── cache/             # bounded LRU cache of uncompressed chunks (by <hash[:2]>/<hash>)
@@ -98,7 +99,7 @@ re-ingest shared index objects.
 
 One cache per checkout, ordered by repository-relative path.
 
-Snapshot header (32 bytes): magic `FSTAT001` (8), `recordCount` u64,
+Snapshot header (32 bytes): magic `FSTAT002` (8), `recordCount` u64,
 `indexOffset` u64, reserved u64. Records follow immediately and are sorted by
 path; the record offset table (`recordCount` × u64 absolute offsets) lives at
 `indexOffset` so point lookups can binary-search and streaming reads can skip
@@ -107,7 +108,7 @@ directly to record `i`.
 Record layout (all integers little-endian):
 
 ```text
-u32 pathLen | u32 mode | i64 mtimeNS | i64 size | i64 inode |
+u32 pathLen | u32 mode | i64 mtimeNS | i64 ctimeNS | i64 size | i64 inode |
 u32 chunkCount | u32 fileHashLen | fileHash bytes |
 chunkCount * (u32 len | chunkHash bytes) | path bytes
 ```
@@ -131,7 +132,26 @@ Writes:
   removes the log. The threshold is `clamp(snapshotSize/8, 256 KiB, 32 MiB)`.
 - Readers merge snapshot + log on the fly; each log is parsed once per
   open/load into a sorted, deduplicated op list. Incomplete or CRC-mismatched
-  log tails are ignored; a malformed/missing snapshot reads as empty.
+  log tails are ignored; a malformed/missing snapshot reads as empty. Because
+  log records carry no version header, a snapshot whose magic does not match
+  (including a previous-format cache) invalidates its adjacent log too, and
+  the next write rebuilds a clean snapshot.
+
+### Advisory directory-walk cache (`dirwalk.bin`)
+
+A compact binary snapshot (`magic FURLDW01`, version 2) of directories that
+contain only subdirectories (no files/symlinks), keyed by absolute directory
+path. Each entry records the directory's `mtimeNS`, `size`, `inode`,
+`ctimeNS`, and sorted child directory names. The scanner `lstat`s a directory
+and reuses the cached child names without opening/reading the directory when
+those four fields still match; leaf directories containing files are never
+cached and are always read with bulk metadata so file changes are observed.
+Adding/removing/renaming a directory entry changes the parent directory
+mtime/ctime and invalidates the entry; ctime also catches a restored mtime.
+Missing/corrupt/old-version files read as empty; entries for directories that
+no longer exist are pruned after a complete unfiltered walk (filtered scans
+leave unrelated entries alone); writes use the same atomic temp+rename under
+the state lock with no fsync.
 
 ### Binary pack index (`pack/index.snap` + `.log`)
 
@@ -175,10 +195,15 @@ not re-read the file; writes invalidate the cache.
 ## 3. Stat Cache Validation Rule
 
 When scanning a file in checkout `C` at relative path `P`:
-1. `lstat` the path to obtain `(mtime_ns, size, inode, mode)`.
+1. `lstat` the path to obtain `(mtime_ns, ctime_ns, size, inode, mode)`.
 2. Look up `(C, P)` in the checkout's stat snapshot + log.
-3. **Cache hit** if and only if `mtime_ns`, `size`, `inode`, and normalized `mode` all match. Reuse cached `(file_hash, chunks)` with zero file reads.
+3. **Cache hit** if and only if `mtime_ns`, `ctime_ns`, `size`, `inode`, and normalized `mode` all match. Reuse cached `(file_hash, chunks)` with zero file reads.
 4. **Cache miss:** stream file through FastCDC + BLAKE3, append the new record, and return fresh `(file_hash, chunks)`.
+
+`ctime_ns` is kernel-maintained and advances on content writes and metadata
+changes (including `utimensat`), so restoring an old `mtime` after modifying a
+file still forces a cache miss. A `chmod`/xattr-only change causes a harmless
+one-time rehash.
 
 ---
 
@@ -224,7 +249,7 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 - **Self-update:** `furl update` and release assets support `darwin` and `linux` (`amd64`/`arm64`) only; other OS/arch combinations are rejected.
 - **Copy-on-write reflinks:** macOS uses `clonefile` (APFS) and Linux uses `FICLONE` (Btrfs/XFS); unsupported platforms/filesystems fall back to buffered copy.
-- **Stat cache:** inode validation is implemented on macOS/Linux; other platforms report inode `0` (`stat_other.go`), so a rewrite with unchanged size/mtime is less distinguishable on cache hits.
+- **Stat cache:** inode and ctime validation are implemented on macOS/Linux; other platforms report `0` (`stat_other.go`), so a rewrite with unchanged size/mtime is less distinguishable on cache hits.
 - **`furl watch --exec`:** hooks execute through `sh -c` (PATH-resolved shell) on Unix-like systems; they inherit environment variables but not interactive shell state.
 - **Shell integration:** `furl shell-init` supports `zsh`, `bash`, and `fish` only. Other shells can still run `furl cd` and change to its printed path manually.
 

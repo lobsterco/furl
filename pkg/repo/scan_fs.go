@@ -20,6 +20,7 @@ type scanDirEntry struct {
 	isLink bool
 	mode   uint32
 	mtime  int64
+	ctime  int64
 	size   int64
 	inode  int64
 }
@@ -28,6 +29,7 @@ type scanFileMeta struct {
 	mode      uint32
 	isSymlink bool
 	mtimeNS   int64
+	ctimeNS   int64
 	size      int64
 	inode     int64
 }
@@ -38,6 +40,7 @@ func (e *scanDirEntry) fileMeta(dirAbs, name string) (scanFileMeta, error) {
 			mode:      e.mode,
 			isSymlink: e.isLink,
 			mtimeNS:   e.mtime,
+			ctimeNS:   e.ctime,
 			size:      e.size,
 			inode:     e.inode,
 		}, nil
@@ -62,6 +65,7 @@ func (e *scanDirEntry) fileMeta(dirAbs, name string) (scanFileMeta, error) {
 		mode:      mode,
 		isSymlink: info.Mode()&os.ModeSymlink != 0,
 		mtimeNS:   info.ModTime().UnixNano(),
+		ctimeNS:   workspace.FileChangeTimeNS(info),
 		size:      info.Size(),
 		inode:     workspace.FileInode(info),
 	}, nil

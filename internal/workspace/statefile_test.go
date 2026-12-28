@@ -206,6 +206,49 @@ func TestStatCacheCorruptSnapshotSelfHeals(t *testing.T) {
 	}
 }
 
+func TestStatCacheLegacySnapshotAndLogIgnored(t *testing.T) {
+	root := t.TempDir()
+	db, err := OpenState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "a.go", MtimeNS: 1, CtimeNS: 2, Size: 1, Inode: 1, Mode: 0o644, FileHash: "ha"}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a previous-format cache: old snapshot magic plus a log beside it.
+	snapPath := db.statSnapPath("c1")
+	data, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 8 || string(data[:8]) != string(statSnapMagic[:]) {
+		t.Fatalf("unexpected snapshot header %q", data[:min(len(data), 8)])
+	}
+	copy(data[:8], "FSTAT001")
+	if err := os.WriteFile(snapPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db.statLogPath("c1"), []byte("legacy-log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.LoadStats("c1")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("legacy cache LoadStats = %+v err=%v, want empty", got, err)
+	}
+	// The next write must replace the legacy snapshot and drop its log.
+	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "b.go", MtimeNS: 2, CtimeNS: 3, Size: 2, Inode: 2, Mode: 0o644, FileHash: "hb"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.LoadStats("c1")
+	if err != nil || len(got) != 1 || got["b.go"].CtimeNS != 3 {
+		t.Fatalf("healed LoadStats = %+v err=%v", got, err)
+	}
+	if _, err := os.Stat(db.statLogPath("c1")); !os.IsNotExist(err) {
+		t.Fatalf("legacy log should be removed after snapshot rewrite (err=%v)", err)
+	}
+}
+
 func TestPackIndexSnapshotLogAndMutations(t *testing.T) {
 	root := t.TempDir()
 	db, err := OpenState(root)
@@ -443,6 +486,7 @@ func TestStatCacheRandomizedOpsAgainstModel(t *testing.T) {
 			CheckoutID: "c1",
 			Path:       path,
 			MtimeNS:    int64(seq),
+			CtimeNS:    int64(seq * 7),
 			Size:       int64(seq * 3),
 			Inode:      int64(seq + 100),
 			Mode:       0o644,
@@ -464,7 +508,7 @@ func TestStatCacheRandomizedOpsAgainstModel(t *testing.T) {
 			if !ok {
 				t.Fatalf("step %d missing %s", step, k)
 			}
-			if r.FileHash != want.FileHash || r.MtimeNS != want.MtimeNS || r.Size != want.Size || r.Inode != want.Inode || r.Mode != want.Mode || fmt.Sprint(r.Chunks) != fmt.Sprint(want.Chunks) {
+			if r.FileHash != want.FileHash || r.MtimeNS != want.MtimeNS || r.CtimeNS != want.CtimeNS || r.Size != want.Size || r.Inode != want.Inode || r.Mode != want.Mode || fmt.Sprint(r.Chunks) != fmt.Sprint(want.Chunks) {
 				t.Fatalf("step %d row %s = %+v, want %+v", step, k, r, want)
 			}
 		}
@@ -484,8 +528,8 @@ func TestStatCacheRandomizedOpsAgainstModel(t *testing.T) {
 			last = row.Path
 			n++
 			want := model[row.Path]
-			if row.FileHash != want.FileHash {
-				t.Fatalf("step %d stream %s hash=%s want %s", step, row.Path, row.FileHash, want.FileHash)
+			if row.FileHash != want.FileHash || row.CtimeNS != want.CtimeNS {
+				t.Fatalf("step %d stream %s hash=%s ctime=%d want hash=%s ctime=%d", step, row.Path, row.FileHash, row.CtimeNS, want.FileHash, want.CtimeNS)
 			}
 		}
 		if n != len(model) {

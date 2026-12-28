@@ -74,6 +74,28 @@ func TestFileInodeIsStable(t *testing.T) {
 	}
 }
 
+func TestFileChangeTimeIsStable(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := FileChangeTimeNS(fi)
+	if first == 0 {
+		t.Skip("ctime unavailable on this platform")
+	}
+	fi2, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if FileChangeTimeNS(fi2) != first {
+		t.Fatal("ctime changed for an untouched file")
+	}
+}
+
 func TestOpenStateIsIdempotent(t *testing.T) {
 	root := t.TempDir()
 	db1, err := OpenState(root)

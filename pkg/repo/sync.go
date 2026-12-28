@@ -465,6 +465,50 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 			prefixes = append(prefixes, sidecarPrefix)
 		}
 	}
+	// Derived sidecars are best-effort accelerators: upload sidecars for the
+	// pushed ref tips (branch + tags) so Hub/browse/clone fast paths work
+	// immediately, but don't upload every ancestor's historical accelerators.
+	// Missing historical sidecars are rebuilt lazily (Hub best-effort backfill
+	// or `furl backfill`).
+	var allowedSidecars map[string]struct{}
+	if localSnap != nil && localSnap.Manifest != "" {
+		allowedSidecars = make(map[string]struct{})
+		addTip := func(snapHash string, snap *manifest.Snapshot) bool {
+			if snap == nil || snap.Manifest == "" {
+				return false
+			}
+			root, lerr := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+			if lerr != nil {
+				return false
+			}
+			allowedSidecars[manifest.DirIndexKey(snap.Manifest)] = struct{}{}
+			allowedSidecars[manifest.CommitLogChunkKey(snapHash)] = struct{}{}
+			if len(root.Pages) == 0 {
+				allowedSidecars[manifest.LeafAcceleratorKey(snap.Manifest)] = struct{}{}
+			} else {
+				for _, page := range root.Pages {
+					allowedSidecars[manifest.LeafAcceleratorKey(page.Hash)] = struct{}{}
+				}
+			}
+			return true
+		}
+		if !addTip(localRef.Snapshot, localSnap) {
+			allowedSidecars = nil
+		} else if tags, terr := manifest.ListTags(ctx, r.Local); terr != nil {
+			allowedSidecars = nil
+		} else {
+			for _, tr := range tags {
+				if tr.Snapshot == "" || tr.Snapshot == localRef.Snapshot {
+					continue
+				}
+				snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, tr.Snapshot, r.Cipher)
+				if serr != nil || !addTip(tr.Snapshot, snap) {
+					allowedSidecars = nil
+					break
+				}
+			}
+		}
+	}
 	includeKeys := r.Cipher != nil
 	if !includeKeys {
 		if keyInfos, lerr := r.Local.List(ctx, "keys/"); lerr != nil || len(keyInfos) > 0 {
@@ -487,7 +531,22 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 			prefixConc = 64
 		}
 		uploadGroup.Go(func() error {
-			_, listing, err := copyPrefixConcurrentListingSince(uploadCtx, src, dst, prefix, prefixConc, "push", lastPush)
+			var allow func(string) bool
+			sidecar := prefix == "dirs/" || prefix == "locs/" || prefix == "logs/"
+			if allowedSidecars != nil && sidecar {
+				allow = func(key string) bool {
+					_, ok := allowedSidecars[key]
+					return ok
+				}
+			}
+			since := lastPush
+			if sidecar {
+				// Sidecars are uploaded selectively (tip + tag tips) and historical
+				// ones may never have been pushed, so don't time-skip old keys as if
+				// a prior push had uploaded every sidecar.
+				since = time.Time{}
+			}
+			_, listing, err := copyPrefixConcurrentListingSinceFiltered(uploadCtx, src, dst, prefix, prefixConc, "push", since, allow)
 			if err != nil {
 				return fmt.Errorf("repo: upload %s: %w", strings.TrimSuffix(prefix, "/"), err)
 			}

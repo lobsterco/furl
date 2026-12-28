@@ -409,6 +409,10 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		}
 		return true, nil
 	}
+	dirWalkCache, cacheErr := r.DB.LoadDirWalk()
+	if cacheErr != nil {
+		dirWalkCache = map[string]workspace.DirWalkEntry{}
+	}
 	walker := newScanWalker(scanCtx, scanWalkOptions{
 		rootDir:           r.Dir,
 		rootScope:         ignore.RootScope(),
@@ -416,7 +420,15 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 		matchesFilter:     matchesFilter,
 		filterAllowsDir:   filterAllowsDir,
 		parentContainsDir: parentContainsDir,
+		dirCache:          dirWalkCache,
 	})
+	defer func() {
+		stopProducers()
+		walker.pruneDirCache()
+		if walker.dirCacheDirty {
+			_ = r.DB.SaveDirWalk(walker.dirCache)
+		}
+	}()
 	fsCh := make(chan *scanBatch[scanFSEntry], 4)
 	prodWG.Add(1)
 	go func() {
@@ -999,8 +1011,8 @@ func recordScannedEntryWithParent(
 // otherwise re-reads the file to stage missing chunks. When w == nil it hashes
 // uncached files and buffers a stat row.
 func scanStatMatches(cached *workspace.StatRow, meta scanFileMeta) bool {
-	return cached != nil && cached.MtimeNS == meta.mtimeNS && cached.Size == meta.size &&
-		cached.Inode == meta.inode && cached.Mode == meta.mode
+	return cached != nil && cached.MtimeNS == meta.mtimeNS && cached.CtimeNS == meta.ctimeNS &&
+		cached.Size == meta.size && cached.Inode == meta.inode && cached.Mode == meta.mode
 }
 
 func (r *Repo) scanFileEntry(
@@ -1029,10 +1041,11 @@ func (r *Repo) scanFileEntry(
 	}
 
 	mtime := meta.mtimeNS
+	ctime := meta.ctimeNS
 	size := meta.size
 	inode := meta.inode
 
-	if cached != nil && cached.MtimeNS == mtime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
+	if cached != nil && cached.MtimeNS == mtime && cached.CtimeNS == ctime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
 		if w == nil {
 			// Status only compares FileHash/Kind/Mode; skip chunk parsing.
 			return manifest.Entry{
@@ -1103,6 +1116,7 @@ func (r *Repo) scanFileEntry(
 		CheckoutID: r.checkoutID(),
 		Path:       rel,
 		MtimeNS:    mtime,
+		CtimeNS:    ctime,
 		Size:       statSize,
 		Inode:      inode,
 		Mode:       mode,
@@ -1158,6 +1172,7 @@ func (r *Repo) entryForFile(
 	}
 
 	mtime := info.ModTime().UnixNano()
+	ctime := workspace.FileChangeTimeNS(info)
 	size := info.Size()
 	inode := workspace.FileInode(info)
 
@@ -1180,7 +1195,7 @@ func (r *Repo) entryForFile(
 		return ok, err
 	}
 
-	if hasHit && cached.MtimeNS == mtime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
+	if hasHit && cached.MtimeNS == mtime && cached.CtimeNS == ctime && cached.Size == size && cached.Inode == inode && cached.Mode == mode {
 		cachedChunks := cached.Chunks
 		if w == nil {
 			return entryFromCache(&cached, rel, mode, size, cachedChunks), nil
@@ -1241,6 +1256,7 @@ func (r *Repo) entryForFile(
 		CheckoutID: r.checkoutID(),
 		Path:       rel,
 		MtimeNS:    mtime,
+		CtimeNS:    ctime,
 		Size:       size,
 		Inode:      inode,
 		Mode:       mode,

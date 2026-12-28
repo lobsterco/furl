@@ -16,6 +16,7 @@ const (
 	attrCmnName            = 0x00000001
 	attrCmnObjType         = 0x00000008
 	attrCmnModTime         = 0x00000400
+	attrCmnChgTime         = 0x00000800
 	attrCmnAccessMask      = 0x00020000
 	attrCmnFileID          = 0x02000000
 	attrCmnReturnedAttrs   = 0x80000000
@@ -80,7 +81,7 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 
 	al := darwinAttrList{
 		BitmapCount: attrBitMapCount,
-		CommonAttr:  attrCmnReturnedAttrs | attrCmnName | attrCmnObjType | attrCmnModTime | attrCmnAccessMask | attrCmnFileID,
+		CommonAttr:  attrCmnReturnedAttrs | attrCmnName | attrCmnObjType | attrCmnModTime | attrCmnChgTime | attrCmnAccessMask | attrCmnFileID,
 		FileAttr:    attrFileDataLength,
 	}
 	bufp := scanDirBufPool.Get().(*[]byte)
@@ -141,12 +142,15 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 				objType     uint32
 				mtimeSec    int64
 				mtimeNsec   int64
+				ctimeSec    int64
+				ctimeNsec   int64
 				accessMask  uint32
 				fileID      uint64
 				dataLen     int64
 				haveName    bool
 				haveType    bool
 				haveTime    bool
+				haveCtime   bool
 				haveMask    bool
 				haveID      bool
 				haveDataLen bool
@@ -177,6 +181,15 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 				mtimeNsec = int64(binary.LittleEndian.Uint64(buf[field+8 : field+16]))
 				field += 16
 				haveTime = true
+			}
+			if rs.CommonAttr&attrCmnChgTime != 0 {
+				if field+16 > start+groupLen {
+					return nil, errBulkFallback
+				}
+				ctimeSec = int64(binary.LittleEndian.Uint64(buf[field : field+8]))
+				ctimeNsec = int64(binary.LittleEndian.Uint64(buf[field+8 : field+16]))
+				field += 16
+				haveCtime = true
 			}
 			if rs.CommonAttr&attrCmnAccessMask != 0 {
 				if field+4 > start+groupLen {
@@ -230,7 +243,7 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 			case ent.isDir:
 				ent.ready = true
 			case (objType == darwinObjTypeRegular || objType == darwinObjTypeSymlink) &&
-				haveTime && haveMask && haveID && haveDataLen:
+				haveTime && haveCtime && haveMask && haveID && haveDataLen:
 				mode := uint32(0o644)
 				if accessMask&0o111 != 0 {
 					mode = 0o755
@@ -238,6 +251,7 @@ func readScanDirBulk(abs string, arena *scanArena) ([]scanDirEntry, error) {
 				ent.ready = true
 				ent.mode = mode
 				ent.mtime = mtimeSec*1_000_000_000 + mtimeNsec
+				ent.ctime = ctimeSec*1_000_000_000 + ctimeNsec
 				ent.size = dataLen
 				ent.inode = int64(fileID)
 			default:
