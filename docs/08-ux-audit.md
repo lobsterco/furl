@@ -24,15 +24,18 @@ items marked **OPEN** still need a design decision or implementation.
 
 ## Review follow-ups (from PR #101)
 
-Recorded for later; non-blocking with reviewer verdict **ship**:
+All three follow-ups are **DONE** on `fix/merge-cat-followups`:
 
-- **Oracle fuzz merge coverage (#2)** — op 7 now tests cross-branch `restore`
-  instead of a diverged merge; add a merge/commit-parent fuzzer step that
-  asserts tree equality.
-- **Pending-merge status hashing (#4)** — `status` may hash a cold multi-GB
-  conflict file via `mergeConflictEdited`; consider a cheaper unchanged check.
-- **`cat --out` symlink hardening (#6)** — symlink temp creation has a local
-  TOCTOU window and no fsync before rename.
+- **Oracle fuzz merge coverage (#2)** — `TestMergeOracleFuzz` drives randomized
+  branch commits and clean/conflicted three-way merges against an independent
+  tree oracle, asserting manifest/disk equality and two-parent merge commits.
+- **Pending-merge status hashing (#4)** — pending-merge conflict state records
+  the conflict file's `mtime/size/inode/mode` stamp; untouched conflict files
+  skip hashing in `status`, while changed files fall back to hashing.
+- **`cat --out` symlink hardening (#6)** — symlink temp paths are created
+  directly with a random O_EXCL-style retry (no create-then-remove window),
+  regular temp files are fsynced before rename and the output directory after
+  rename, and `cat --out` still preserves symlink targets and executable modes.
 
 ## Open items
 
@@ -507,7 +510,10 @@ conflict markers, no `--continue`, and no `--ours`/`--theirs` flags.
      ```
    - `status --json` includes a `merge` object with ref, snapshot, base,
      message, remaining/resolved counts, and per-conflict resolved/edited flags
-     plus base/theirs file paths. It also retains a legacy-shaped
+     plus base/theirs file paths. Conflict state stores a regular-file stat
+     stamp so an untouched conflict file is reported edited=false without
+     hashing; metadata-changed files fall back to hashing (same-size edits that
+     also restore mtime need a ctime stamp). It also retains a legacy-shaped
      `merging[]` entry for compatibility, but for a new pending merge that
      entry is informational only: `commit` stays blocked until `--resolve`
      finalizes or `--abort` discards it.

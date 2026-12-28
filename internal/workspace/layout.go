@@ -173,6 +173,14 @@ type MergeConflictState struct {
 	OursStatus   string `json:"ours_status,omitempty"`
 	TheirsStatus string `json:"theirs_status,omitempty"`
 	Resolved     bool   `json:"resolved,omitempty"`
+
+	// Stamp captures the on-disk regular-file metadata when the conflict was
+	// created so status can detect an untouched conflict file without hashing
+	// its contents. Zero values (legacy state) fall back to hashing.
+	MtimeNS int64  `json:"mtime_ns,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Inode   int64  `json:"inode,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
 }
 
 // PendingMerge records a conflicted merge waiting for conflict resolution.

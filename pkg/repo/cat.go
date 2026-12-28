@@ -2,6 +2,8 @@ package repo
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -154,26 +156,26 @@ func (r *Repo) CatToFile(ctx context.Context, ref, relPath, outPath string) erro
 	}
 
 	if target.entry.IsSymlink() {
-		tmp, err := os.CreateTemp(dir, ".furl-cat-*")
+		// Create the temporary symlink directly at a fresh random path instead
+		// of create-temp-then-remove (which left a local window where the temp
+		// path could be replaced before symlink creation).
+		tmpName, err := createTempSymlink(dir, target.entry.LinkTarget)
 		if err != nil {
 			return err
 		}
-		tmpName := tmp.Name()
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
 		renamed := false
 		defer func() {
 			if !renamed {
 				_ = os.Remove(tmpName)
 			}
 		}()
-		if err := os.Symlink(target.entry.LinkTarget, tmpName); err != nil {
-			return err
-		}
 		if err := os.Rename(tmpName, absOut); err != nil {
 			return err
 		}
 		renamed = true
+		if err := syncOutputDir(dir); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -199,6 +201,9 @@ func (r *Repo) CatToFile(ctx context.Context, ref, relPath, outPath string) erro
 	if err := tmp.Chmod(mode); err != nil {
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -206,7 +211,28 @@ func (r *Repo) CatToFile(ctx context.Context, ref, relPath, outPath string) erro
 		return err
 	}
 	renamed = true
+	if err := syncOutputDir(dir); err != nil {
+		return err
+	}
 	return nil
+}
+
+func createTempSymlink(dir, target string) (string, error) {
+	var random [8]byte
+	for attempt := 0; attempt < 32; attempt++ {
+		if _, err := rand.Read(random[:]); err != nil {
+			return "", err
+		}
+		name := filepath.Join(dir, ".furl-cat-"+hex.EncodeToString(random[:]))
+		if err := os.Symlink(target, name); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return "", err
+		}
+		return name, nil
+	}
+	return "", fmt.Errorf("repo: could not create unique temporary symlink in %q", dir)
 }
 
 func (r *Repo) writeCatChunksCoalesced(ctx context.Context, w io.Writer, hashes []string, locs map[string]chunk.Location, locHash string) (wrote bool, err error) {
