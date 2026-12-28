@@ -153,17 +153,17 @@ See the full **[Verified Provider Compatibility Matrix](https://furl.sh/docs/pro
 
 ## Benchmarks
 
-Measured on Apple Silicon (real 32k-file monorepo + opt-in perf suite against RustFS):
+Measured on Apple M4 Max (16 CPUs), Go 1.27.3. Scan/commit numbers use `scripts/bench-workloads` against a local `file://` remote; blob/dedup/diff/snapshot numbers use the opt-in `internal/perf` suite (RustFS where a store is needed). Reproduce with [`docs/09-benchmarks.md`](docs/09-benchmarks.md).
 
 | Workload | Result |
 |---|---|
-| `furl status` on 32,381-file monorepo | **0.13 s** (parity with `git status`) |
+| `furl status` on 32,381-file repo (warm stat cache) | **0.04 s** (Git 0.06 s on same harness fixture) |
 | `furl ls` on 32,381-file monorepo (root / subdir) | **0.04 s / 0.02 s** |
-| 512 MiB blob chunking throughput | **~1.0 GB/s** |
+| 512 MiB blob chunking throughput | **972 MiB/s (~1.0 GB/s)** |
 | Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB** (**99.78% dedup**) |
-| 100k distinct files, first snapshot | **3.1 s** (32k files/s) |
+| 100k distinct files, first snapshot | **3.2 s** (31k files/s) |
 | Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** |
-| Sparse worktree of 512 MiB repo | **40 ms, 0 MiB extra** (CoW reflink) |
+| Sparse worktree of 512 MiB repo | **43 ms, 0 MiB extra** (CoW reflink) |
 
 ---
 

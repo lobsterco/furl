@@ -318,3 +318,37 @@ and deep clone dropped 3.30 s -> 0.95 s. `-ops` also records delete-heavy
 commit, file↔dir transition commits, `diff --stat`, and `log` rows for both
 tools; pass `-json` to capture the full report. Re-run this matrix after each
 local-cache or scan change and compare against these baselines.
+
+### Public claim verification (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Re-measured the furl.sh hero/README figures after the v0.7.0 perf work:
+
+```sh
+# 32,381-file warm/cold status + ops vs Git (local file:// remote)
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads \
+  -scenarios small-files -small-files 32381 -ops -ops-cold
+
+# 512 MiB slicing, append dedup, 200k-entry diff locality, sparse fork, 100k snapshot
+FURL_PERF=1 CGO_ENABLED=0 mise exec -- go test -v -count=1 \
+  -run 'TestPerf(ChunkThroughput|BigBlobPushAndDedup|DiffLocality|SparseFork|ManyFiles)$' \
+  ./internal/perf
+
+# 1k-file sparse-view clone (views scenario)
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -scenarios views -ops -ops-cold -skip-git
+```
+
+| Claim | Fresh measurement |
+| --- | ---: |
+| 32,381-file warm `furl status` | **42–45 ms** (Git 59 ms on same fixture) |
+| 32,381-file cold status (stat cache cleared) | 456 ms |
+| 32,381-file clone / one-file commit | 1.25–1.35 s / 124–147 ms |
+| 512 MiB FastCDC + BLAKE3 slicing | **972.5 MiB/s** (~1.0 GB/s) |
+| Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB (99.78% dedup)** |
+| 100k distinct files, first snapshot | **3.24 s** (~30.9k files/s) |
+| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** (109 leaves) |
+| Sparse worktree of 512 MiB repo | **43 ms, 0.0 MiB extra** |
+| 1k-file sparse-view clone (33 MiB default view) | **94 ms** (full 161 MiB clone 113 ms) |
+
+These are the numbers used on the `furl.sh` hero/README. Warm status dropped
+from the older 0.13 s figure; dedup, slicing throughput, diff locality, and
+sparse-fork claims remain current.

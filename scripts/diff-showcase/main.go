@@ -624,7 +624,7 @@ func writeRichPDF(path string, v2 bool) error {
 			},
 			{
 				"3. Benchmarks - Parallel Scan",
-				"Status on 32k files: 0.13s parallel multi-core walk - 14x faster",
+				"Status on 32k files: 0.04s parallel multi-core walk",
 				"512 MiB append dedup: 99.78 percent",
 			},
 			{
