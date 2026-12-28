@@ -1074,6 +1074,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err != nil {
 		return "", err
 	}
+	w.SetTargetBytes(r.PerfConfig().PackTargetBytes)
 	defer w.Close()
 
 	res, err := r.scan(ctx, w, paths, true, opts.OverwriteUnmaterialized, false)

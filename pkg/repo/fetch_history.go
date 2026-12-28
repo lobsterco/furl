@@ -600,6 +600,7 @@ func (f *historyFetcher) copyContent(ctx context.Context) (int, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	w.SetTargetBytes(f.r.PerfConfig().PackTargetBytes)
 	defer w.Close()
 	addChunk := func(hash string, raw []byte) error {
 		h, err := chunk.ParseHex(hash)

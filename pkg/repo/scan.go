@@ -477,9 +477,13 @@ func (r *Repo) scan(ctx context.Context, w *chunk.PackWriter, filterPaths []stri
 	// Opening/hashing files saturates directory metadata locks quickly; 4
 	// workers is the measured sweet spot on APFS (16 workers regressed badly),
 	// while 2-4 workers still overlap opens/reads on slower filesystems.
-	readWorkers := runtime.GOMAXPROCS(0)
-	if readWorkers > 4 {
+	// repo.json perf.scan_read_workers overrides this per machine.
+	readWorkers := r.PerfConfig().ScanReadWorkers
+	if readWorkers <= 0 {
 		readWorkers = 4
+	}
+	if readWorkers > runtime.GOMAXPROCS(0) {
+		readWorkers = runtime.GOMAXPROCS(0)
 	}
 	if readWorkers < 1 {
 		readWorkers = 1
@@ -1296,6 +1300,16 @@ func (r *Repo) chunkOptions() chunk.Options {
 // keyed BLAKE3 hashing when the repository is encrypted).
 func (r *Repo) ChunkOptions() chunk.Options {
 	return r.chunkOptions()
+}
+
+// PerfConfig returns the normalized local perf knobs from .furl/repo.json.
+func (r *Repo) PerfConfig() workspace.PerfConfig {
+	var p workspace.PerfConfig
+	if r.Cfg != nil {
+		p = r.Cfg.Perf
+	}
+	p.Normalize()
+	return p
 }
 
 // viewMatcher is a small helper so callers can reason about scope.

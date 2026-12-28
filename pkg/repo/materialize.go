@@ -66,22 +66,8 @@ func removeFileAndEmptyParents(root, abs string) {
 }
 
 const (
-	maxPrefetchBytes         = 128 << 20
-	materializeBatchBytes    = 64 << 20
 	smallRangeThreshold      = 256 << 10
 	maxSmallRangeConcurrency = 128
-	// Compressed chunks are small and sparsely referenced inside historical
-	// packs; a 64 KiB coalescing gap downloads ~2x the bytes this checkout
-	// actually needs. 16 KiB keeps writes efficient without multiplying range
-	// requests excessively on large multi-pack clones.
-	materializeCoalesceGap     = 16 << 10
-	materializeCoalesceMaxRead = 4 << 20
-	// Large single files use larger streaming windows so one batch spans
-	// multiple range-concurrency waves instead of one wave with a tail barrier.
-	materializeLargeWindowBytes = 128 << 20
-	// maxCarryBytes bounds cross-batch shared-chunk retention. Chunks beyond
-	// this budget are simply fetched again through the per-chunk fallback.
-	maxCarryBytes = maxPrefetchBytes
 )
 
 type materializeTarget struct {
@@ -219,6 +205,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 	if plan == nil || len(hashes) == 0 {
 		return nil, nil
 	}
+	perf := r.PerfConfig()
 	selected := make([]string, 0, len(hashes))
 	selectedSet := make(map[string]struct{}, len(hashes))
 	var planned int64
@@ -230,7 +217,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 		if !ok {
 			continue
 		}
-		if planned+loc.RawLen > maxPrefetchBytes && len(selected) > 0 {
+		if planned+loc.RawLen > perf.MaxPrefetchBytes && len(selected) > 0 {
 			continue
 		}
 		selected = append(selected, h)
@@ -256,7 +243,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 	var ranges []sourcedRange
 	for src, srcLocs := range bySource {
 		st := r.storeForSource(ctx, src)
-		coalesced := chunk.CoalesceTuned(srcLocs, materializeCoalesceGap, materializeCoalesceMaxRead)
+		coalesced := chunk.CoalesceTuned(srcLocs, perf.MaterializeCoalesceGapBytes, perf.CoalesceMaxRangeBytes)
 		if src != "local" {
 			if pf := store.AsGetPrefetcher(st); pf != nil && len(coalesced) > 0 {
 				seenPacks := make(map[string]struct{}, len(coalesced))
@@ -500,6 +487,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		}
 	}
 
+	perf := r.PerfConfig()
 	conc := r.Cfg.Concurrency
 	if conc <= 0 {
 		conc = workspace.DefaultConcurrency
@@ -549,11 +537,11 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 
 	// A single file larger than a batch is streamed in chunk windows so it
 	// still gets pipelined coalesced range reads instead of falling off the
-	// maxPrefetchBytes cap into serial per-chunk fetches.
+	// max prefetch cap into serial per-chunk fetches.
 	var normalTargets, largeTargets []materializeTarget
 	for _, target := range targets {
 		if plan != nil && len(plan.locs) > 0 && target.reflinkSrc == "" && !target.entry.IsSymlink() &&
-			target.entry.Size > maxPrefetchBytes && len(target.entry.Chunks) > 1 {
+			target.entry.Size > perf.MaxPrefetchBytes && len(target.entry.Chunks) > 1 {
 			largeTargets = append(largeTargets, target)
 		} else {
 			normalTargets = append(normalTargets, target)
@@ -583,7 +571,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 			if sz < 0 {
 				sz = 0
 			}
-			if end > start && batchBytes+sz > materializeBatchBytes {
+			if end > start && batchBytes+sz > perf.MaterializeBatchBytes {
 				break
 			}
 			batchBytes += sz
@@ -678,9 +666,12 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		// File creation contends heavily on directory metadata locks; 4
 		// concurrent writers is much faster than the network fetch limit on
 		// APFS (16 writers measured >2x slower for large clones).
-		writeConc := conc
-		if writeConc > 4 {
-			writeConc = 4
+		writeConc := perf.MaterializeWriteWorkers
+		if writeConc > conc {
+			writeConc = conc
+		}
+		if writeConc < 1 {
+			writeConc = 1
 		}
 		g.SetLimit(writeConc)
 		for _, target := range batch.targets {
@@ -733,7 +724,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 			var carried int64
 			for h, data := range prefetched {
 				if last, ok := lastBatch[h]; ok && last > bi {
-					if carried+int64(len(data)) > maxCarryBytes {
+					if carried+int64(len(data)) > perf.MaxPrefetchBytes {
 						continue
 					}
 					nextCarry[h] = data
@@ -745,7 +736,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 	}
 	fetchWG.Wait()
 	for _, target := range largeTargets {
-		if err := r.materializeLargeTarget(ctx, target, plan, progress, conc, cachePrefetched, materializeLargeWindowBytes); err != nil {
+		if err := r.materializeLargeTarget(ctx, target, plan, progress, conc, cachePrefetched, perf.MaxPrefetchBytes); err != nil {
 			return err
 		}
 		recordStat(target.entry, target.abs)
@@ -775,7 +766,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 // fallback that a single giant file would otherwise hit past maxPrefetchBytes.
 func (r *Repo) materializeLargeTarget(ctx context.Context, target materializeTarget, plan *chunkFetchPlan, progress *chunkFetchProgress, conc int, cachePrefetched bool, windowBytes int64) error {
 	if windowBytes <= 0 {
-		windowBytes = materializeBatchBytes
+		windowBytes = r.PerfConfig().MaterializeBatchBytes
 	}
 	e, abs := target.entry, target.abs
 	if fi, err := os.Lstat(abs); err == nil && fi.IsDir() {
@@ -937,7 +928,7 @@ func (r *Repo) materializeLargeTarget(ctx context.Context, target materializeTar
 			var carried int64
 			for h, data := range prefetched {
 				if last, ok := lastWindow[h]; ok && last > wi {
-					if carried+int64(len(data)) > maxCarryBytes {
+					if carried+int64(len(data)) > r.PerfConfig().MaxPrefetchBytes {
 						continue
 					}
 					nextCarry[h] = data
