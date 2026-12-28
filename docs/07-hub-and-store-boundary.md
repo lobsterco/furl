@@ -25,15 +25,15 @@
 
 ---
 
-## 2. TODO — Encrypted Repositories on Hub
+## 2. Encrypted Repositories on Hub
 
 Client-side encrypted repositories (`config.json` `"encryption"` enabled via `age` or SSH keys) are opaque to multi-tenant cloud object storage and to a zero-knowledge Hub server.
 
-- **Required UX & API flagging (TODO):**
-  - Detect encrypted repositories on Hub (by inspecting `config.json` `"encryption"` metadata) and **clearly flag them** in the Hub UI (repo header, file browser, PR diff/merge views) and API responses.
+- **Required UX & API flagging — DONE in `furl-hub`:**
+  - Detect encrypted repositories on Hub (by inspecting `config.json` `"encryption"` metadata) and **clearly flag them** in the Hub UI (repo header, file browser, PR diff/merge views) and API responses (`encrypted` on the finder and repo APIs).
   - Explicitly explain *why* server-side operations (web tree/file browsing, PR semantic diffs, 3-way web merge, and server-side `IsAncestor`/signature inspection on encrypted snapshots) are unavailable when Hub does not hold decryption keys—while confirming that zero-knowledge CLI `clone` / `push` / `pull` continue to work normally.
-  - Gracefully disable or guard server-side merge/diff/browse actions on encrypted repos instead of showing opaque parse/decryption errors.
-- **Future On-Prem / Trusted-Key-Holder Hub mode:**
+  - Gracefully disable or guard server-side merge/diff/browse actions on encrypted repos instead of showing opaque parse/decryption errors; raw blob downloads return 403, PR merge is blocked, and branch-protection ancestry/signature checks fail closed with explicit zero-knowledge explanations.
+- **Future On-Prem / Trusted-Key-Holder Hub mode (OPEN):**
   - Offer an opt-in **on-prem / self-hosted Hub** configuration where the organization's Hub instance acts as an explicit **trusted recipient / key holder** (e.g., via an org-managed age/SSH identity or KMS/HSM-backed key added to the repo's recipients).
   - In that mode, `furl-hub` passes a `*crypto.Cipher` into the exact same `manifest.*Sealed` / `chunk.*WithCipher` helpers already used by the CLI, unlocking full web browsing, PR semantic diffs, and server-side 3-way merges for encrypted repos without exposing plaintext on a shared multi-tenant cloud control plane.
 
