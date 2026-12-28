@@ -29,7 +29,7 @@ const (
 	DefaultRemoteName    = "origin"
 
 	DefaultPackTargetBytes             = chunk.TargetPackBytes
-	MinPackTargetBytes                 = 256 << 10
+	MinPackTargetBytes                 = chunk.MinPackTargetBytes
 	DefaultCoalesceGapBytes            = 64 << 10
 	DefaultMaterializeCoalesceGapBytes = 16 << 10
 	MinCoalesceGapBytes                = 1 << 10

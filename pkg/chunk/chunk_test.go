@@ -100,6 +100,26 @@ func TestEmptyFile(t *testing.T) {
 	}
 }
 
+func TestPackWriterSetTargetBytesClamps(t *testing.T) {
+	lf, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewPackWriter(lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	w.SetTargetBytes(1)
+	if w.threshold != MinPackTargetBytes {
+		t.Fatalf("threshold = %d, want MinPackTargetBytes %d", w.threshold, MinPackTargetBytes)
+	}
+	w.SetTargetBytes(MaxPackBytes * 2)
+	if w.threshold != MaxPackBytes {
+		t.Fatalf("threshold = %d, want MaxPackBytes %d", w.threshold, MaxPackBytes)
+	}
+}
+
 func TestPackRoundTripAndCorruption(t *testing.T) {
 	ctx := context.Background()
 	lf, err := store.NewLocalFS(t.TempDir())
