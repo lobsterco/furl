@@ -39,6 +39,7 @@ type Repo struct {
 	DB      *workspace.DB
 	Cache   *workspace.Cache
 	Cipher  *furlcrypto.Cipher // nil when unencrypted
+	chunker chunk.Options      // from config.json; normalized on use
 
 	remotesMu sync.Mutex
 	remotes   map[string]store.Store
@@ -312,7 +313,18 @@ func openRepo(repoRoot, dir string, info workspace.CheckoutInfo) (*Repo, error) 
 	if err != nil {
 		return nil, err
 	}
-	cipher, err := loadRepoCipher(ctxTODO(), r.Content, "")
+	doc, err := loadRepoConfigDoc(ctxTODO(), r.Content)
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	chunker, err := chunkerOptionsFromConfig(doc)
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	r.chunker = chunker
+	cipher, err := cipherFromConfigDoc(ctxTODO(), r.Content, doc, "")
 	if err != nil {
 		_ = r.Close()
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
 )
@@ -22,9 +23,19 @@ type EncryptionConfig struct {
 	KeyWrap string `json:"key_wrap"`
 }
 
+// ChunkerConfig is the "chunker" block in remote/local config.json.
+type ChunkerConfig struct {
+	Algorithm string `json:"algorithm"`
+	MinBytes  int    `json:"min_bytes"`
+	AvgBytes  int    `json:"avg_bytes"`
+	MaxBytes  int    `json:"max_bytes"`
+}
+
 type remoteConfigDoc struct {
 	FormatVersion int               `json:"format_version"`
+	Chunker       *ChunkerConfig    `json:"chunker"`
 	Encryption    *EncryptionConfig `json:"encryption"`
+	RequireSigned bool              `json:"require_signed"`
 }
 
 func defaultEncryptionConfig() *EncryptionConfig {
@@ -36,31 +47,58 @@ func defaultEncryptionConfig() *EncryptionConfig {
 	}
 }
 
-// loadRepoCipher inspects config.json in st. If encryption is disabled (or
-// config.json does not exist yet during init), returns (nil, nil). Otherwise
-// loads keys/*.age and unwraps the 32-byte repo master key using local age/SSH
-// identities.
-func loadRepoCipher(ctx context.Context, st store.Store, extraKeyFile string) (*furlcrypto.Cipher, error) {
+// loadRepoConfigDoc reads and decodes config.json from st. A missing config.json
+// is not an error (init creates it later); malformed JSON is rejected.
+func loadRepoConfigDoc(ctx context.Context, st store.Store) (remoteConfigDoc, error) {
+	var doc remoteConfigDoc
 	rc, _, err := st.Get(ctx, "config.json")
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
+			return doc, nil
 		}
-		return nil, err
+		return doc, err
 	}
 	raw, readErr := io.ReadAll(rc)
 	_ = rc.Close()
 	if readErr != nil {
-		return nil, readErr
+		return doc, readErr
 	}
-	var doc remoteConfigDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("repo: decode config.json: %w", err)
+		return doc, fmt.Errorf("repo: decode config.json: %w", err)
 	}
+	return doc, nil
+}
+
+// chunkerOptionsFromConfig makes config.json authoritative for FastCDC
+// parameters. Missing/zero values fall back to the package defaults via
+// chunk.Options.Normalize; unknown algorithms and clearly invalid bounds fail
+// closed instead of silently changing chunk boundaries.
+func chunkerOptionsFromConfig(doc remoteConfigDoc) (chunk.Options, error) {
+	if doc.Chunker == nil {
+		return chunk.Options{}, nil
+	}
+	c := doc.Chunker
+	if alg := strings.TrimSpace(c.Algorithm); alg != "" && !strings.EqualFold(alg, "fastcdc") {
+		return chunk.Options{}, fmt.Errorf("repo: unsupported chunker algorithm %q in config.json (supported: fastcdc)", c.Algorithm)
+	}
+	if c.MinBytes < 0 || c.AvgBytes < 0 || c.MaxBytes < 0 {
+		return chunk.Options{}, fmt.Errorf("repo: invalid negative chunker size in config.json (min=%d avg=%d max=%d)", c.MinBytes, c.AvgBytes, c.MaxBytes)
+	}
+	if c.MinBytes > 0 && c.MaxBytes > 0 && c.MinBytes > c.MaxBytes {
+		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (min_bytes %d > max_bytes %d)", c.MinBytes, c.MaxBytes)
+	}
+	if c.AvgBytes > 0 && ((c.MinBytes > 0 && c.AvgBytes < c.MinBytes) || (c.MaxBytes > 0 && c.AvgBytes > c.MaxBytes)) {
+		return chunk.Options{}, fmt.Errorf("repo: invalid chunker bounds in config.json (avg_bytes %d outside [%d, %d])", c.AvgBytes, c.MinBytes, c.MaxBytes)
+	}
+	return chunk.Options{MinBytes: c.MinBytes, AvgBytes: c.AvgBytes, MaxBytes: c.MaxBytes}.Normalize(), nil
+}
+
+// cipherFromConfigDoc loads keys/*.age and unwraps the repo master key when the
+// config enables encryption. Returns (nil, nil) for unencrypted repositories.
+func cipherFromConfigDoc(ctx context.Context, st store.Store, doc remoteConfigDoc, extraKeyFile string) (*furlcrypto.Cipher, error) {
 	if doc.Encryption == nil {
 		return nil, nil
 	}
-
 	keyFiles, err := loadKeyFiles(ctx, st)
 	if err != nil {
 		return nil, err

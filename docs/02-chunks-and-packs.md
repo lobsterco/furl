@@ -27,6 +27,14 @@ Default parameters (recorded in remote `config.json`):
 | `avg_bytes` | `262144` (256 KiB) |
 | `max_bytes` | `1048576` (1 MiB) |
 
+`config.json` is authoritative: clients read `chunker.algorithm`,
+`min_bytes`, `avg_bytes`, and `max_bytes` on open and use them for every local
+scan (including `furl import git`). Unknown algorithms and clearly invalid
+bounds fail closed; a missing `chunker` block or zero fields fall back to these
+defaults. Keep a repository's chunker parameters fixed — changing FastCDC
+boundaries later reduces cross-history dedup against existing chunks.
+`config.json` is created once at init via `PutIfAbsent`.
+
 Use `github.com/jotfs/fastcdc-go` (or an internal ~80-line FastCDC implementation with unit tests verifying boundary stability after prefix insertion).
 
 ### File Chunking API
