@@ -71,6 +71,9 @@ func TestReadScanDirMetaMatchesLstat(t *testing.T) {
 		if meta.mtimeNS != info.ModTime().UnixNano() {
 			t.Fatalf("%s: mtime = %d, want %d", ent.name, meta.mtimeNS, info.ModTime().UnixNano())
 		}
+		if meta.ctimeNS != workspace.FileChangeTimeNS(info) {
+			t.Fatalf("%s: ctime = %d, want %d", ent.name, meta.ctimeNS, workspace.FileChangeTimeNS(info))
+		}
 		if !info.Mode().IsRegular() {
 			continue
 		}

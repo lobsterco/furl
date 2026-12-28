@@ -724,7 +724,8 @@ func (r *Repo) entryMatchesDisk(e manifest.Entry, cachedStats map[string]workspa
 		return false
 	}
 	if cached, ok := cachedStats[e.Path]; ok {
-		if cached.MtimeNS == fi.ModTime().UnixNano() && cached.Size == fi.Size() && cached.Inode == workspace.FileInode(fi) && cached.Mode == mode {
+		if cached.MtimeNS == fi.ModTime().UnixNano() && cached.CtimeNS == workspace.FileChangeTimeNS(fi) &&
+			cached.Size == fi.Size() && cached.Inode == workspace.FileInode(fi) && cached.Mode == mode {
 			return cached.FileHash == e.FileHash
 		}
 	}

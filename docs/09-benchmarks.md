@@ -274,6 +274,26 @@ locs pair in parallel; Hub paths that already loaded the manifest now download
 only the compact location table. Canonical `manifests/`, `packs/`, `indexes/`,
 `snapshots/` are unchanged; `logs/` scroll windows remain small JSON.
 
+### Push sidecars + deep walk cache (`perf/deep-walk-push`)
+
+Local `file://` remote, default 5k fixtures, one run:
+
+| op | before | after |
+| --- | ---: | ---: |
+| small-files push | 243 ms | **181 ms** |
+| deep-files push | 248 ms | **199 ms** |
+| deep-files status | 151 ms | **135 ms** |
+| deep-files cold status | 240 ms | **105 ms** |
+| deep-files commit | 157 ms | **111 ms** |
+| deep-files dirty commit | 151 ms | **89 ms** |
+| deep-files diff / diff --stat | 110 ms | **45 ms** |
+
+Push uploads only tip derived sidecars (historical sidecars backfilled lazily);
+the advisory `.furl/state/dirwalk.bin` skips opening fileless directories after
+validating mtime/ctime/size/inode, while leaf directories with files are always
+re-read. File stat-cache rows include ctime as well (tamper/rollback guard for
+mtime-preserving rewrites).
+
 ### CLI/Git comparison (`scripts/bench-workloads -ops -ops-cold`)
 
 Default scenario sizes (5,000 files except `unicode-files` 2,000,

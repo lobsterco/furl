@@ -2,11 +2,13 @@ package repo
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/lobsterco/furl/internal/glob"
+	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/manifest"
 )
 
@@ -27,6 +29,7 @@ type scanWalkOptions struct {
 	matchesFilter     func(string) bool
 	filterAllowsDir   func(string) bool
 	parentContainsDir func(string) (bool, error)
+	dirCache          map[string]workspace.DirWalkEntry
 }
 
 type scanWalkFrame struct {
@@ -42,17 +45,24 @@ type scanWalkFrame struct {
 // "name/" (Git's tree path comparator), so descending a directory at its sorted
 // position yields the same global order as sorting all file paths.
 type scanWalker struct {
-	ctx         context.Context
-	opts        scanWalkOptions
-	stack       []scanWalkFrame
-	arena       *scanArena
-	rootStarted bool
-	done        bool
-	err         error
+	ctx             context.Context
+	opts            scanWalkOptions
+	stack           []scanWalkFrame
+	arena           *scanArena
+	rootStarted     bool
+	done            bool
+	err             error
+	dirCache        map[string]workspace.DirWalkEntry
+	dirCacheVisited map[string]struct{}
+	dirCacheDirty   bool
 }
 
 func newScanWalker(ctx context.Context, opts scanWalkOptions) *scanWalker {
-	return &scanWalker{ctx: ctx, opts: opts, arena: newScanArena()}
+	w := &scanWalker{ctx: ctx, opts: opts, arena: newScanArena(), dirCache: opts.dirCache}
+	if opts.dirCache != nil {
+		w.dirCacheVisited = make(map[string]struct{})
+	}
+	return w
 }
 
 func (w *scanWalker) Err() error { return w.err }
@@ -101,9 +111,37 @@ func scanEntryLess(a, b *scanDirEntry) bool {
 }
 
 func (w *scanWalker) loadFrame(rel, abs string, parentScope *manifest.IgnoreScope, isRoot bool) (scanWalkFrame, error) {
-	entries, err := readScanDirArena(abs, w.arena)
-	if err != nil {
-		return scanWalkFrame{}, err
+	var (
+		info      os.FileInfo
+		hasStat   bool
+		fromCache bool
+		entries   []scanDirEntry
+	)
+	if w.dirCache != nil {
+		if st, statErr := os.Lstat(abs); statErr == nil {
+			info = st
+			hasStat = true
+			if st.IsDir() {
+				if ce, ok := w.dirCache[abs]; ok &&
+					ce.MtimeNS == st.ModTime().UnixNano() &&
+					ce.Size == st.Size() &&
+					ce.Inode == workspace.FileInode(st) &&
+					ce.CtimeNS == workspace.FileChangeTimeNS(st) {
+					entries = make([]scanDirEntry, len(ce.Names))
+					for i, name := range ce.Names {
+						entries[i] = scanDirEntry{name: name, isDir: true, ready: true}
+					}
+					fromCache = true
+				}
+			}
+		}
+	}
+	if !fromCache {
+		var err error
+		entries, err = readScanDirArena(abs, w.arena)
+		if err != nil {
+			return scanWalkFrame{}, err
+		}
 	}
 	scope := parentScope
 	if !isRoot {
@@ -133,7 +171,52 @@ func (w *scanWalker) loadFrame(rel, abs string, parentScope *manifest.IgnoreScop
 		}
 		return 0
 	})
+	if w.dirCache != nil && hasStat && !fromCache {
+		allDirs := true
+		names := make([]string, 0, len(entries))
+		for i := range entries {
+			if !entries[i].isDir {
+				allDirs = false
+				break
+			}
+			names = append(names, entries[i].name)
+		}
+		if allDirs {
+			ce := workspace.DirWalkEntry{
+				MtimeNS: info.ModTime().UnixNano(),
+				Size:    info.Size(),
+				Inode:   workspace.FileInode(info),
+				CtimeNS: workspace.FileChangeTimeNS(info),
+				Names:   names,
+			}
+			if old, ok := w.dirCache[abs]; !ok || old.MtimeNS != ce.MtimeNS || old.Size != ce.Size || old.Inode != ce.Inode || old.CtimeNS != ce.CtimeNS || !slices.Equal(old.Names, ce.Names) {
+				w.dirCache[abs] = ce
+				w.dirCacheDirty = true
+			}
+		} else if _, had := w.dirCache[abs]; had {
+			delete(w.dirCache, abs)
+			w.dirCacheDirty = true
+		}
+	}
+	if w.dirCacheVisited != nil {
+		w.dirCacheVisited[abs] = struct{}{}
+	}
 	return scanWalkFrame{rel: rel, abs: abs, scope: scope, entries: entries}, nil
+}
+
+// pruneDirCache drops cache entries for directories not visited by a complete,
+// unfiltered walk (for example directories deleted since the cache was built).
+// Partial or filtered walks leave the cache intact so unrelated entries survive.
+func (w *scanWalker) pruneDirCache() {
+	if w.dirCache == nil || w.dirCacheVisited == nil || !w.done || w.err != nil || w.opts.pruneToFilters {
+		return
+	}
+	for abs := range w.dirCache {
+		if _, seen := w.dirCacheVisited[abs]; !seen {
+			delete(w.dirCache, abs)
+			w.dirCacheDirty = true
+		}
+	}
 }
 
 // Next returns the next working-tree file in sorted path order.

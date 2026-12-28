@@ -400,7 +400,8 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 		// committed manifest entry — never leak uncommitted dirty edits from
 		// the parent checkout into a freshly forked branch.
 		if st, ok := srcStats[e.Path]; ok {
-			return st.MtimeNS == fi.ModTime().UnixNano() && st.Size == fi.Size() && st.FileHash == e.FileHash
+			return st.MtimeNS == fi.ModTime().UnixNano() && st.CtimeNS == workspace.FileChangeTimeNS(fi) &&
+				st.Size == fi.Size() && st.FileHash == e.FileHash
 		}
 		return false
 	}
@@ -533,6 +534,7 @@ func (r *Repo) writeEntriesWithSeed(ctx context.Context, dir string, matcher *vi
 			CheckoutID: r.checkoutID(),
 			Path:       e.Path,
 			MtimeNS:    fi.ModTime().UnixNano(),
+			CtimeNS:    workspace.FileChangeTimeNS(fi),
 			Size:       fi.Size(),
 			Inode:      workspace.FileInode(fi),
 			Mode:       mode,
@@ -1028,6 +1030,13 @@ func (r *Repo) writeBlobWithMemFreshInfo(ctx context.Context, abs string, e mani
 	if statErr != nil || fi.Mode().Perm() != mode {
 		if err := f.Chmod(mode); err != nil {
 			return nil, err
+		}
+		if statErr == nil {
+			// Chmod updates ctime; refresh the returned stat metadata so the
+			// caller's stat-cache row matches disk.
+			if fi2, err := f.Stat(); err == nil {
+				fi = fi2
+			}
 		}
 	}
 	if err := f.Close(); err != nil {

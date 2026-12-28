@@ -203,6 +203,12 @@ func copyPrefixConcurrentListing(ctx context.Context, src, dst store.Store, pref
 }
 
 func copyPrefixConcurrentListingSince(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string, directSince time.Time) (int, []store.ObjectInfo, error) {
+	return copyPrefixConcurrentListingSinceFiltered(ctx, src, dst, prefix, concurrency, phase, directSince, nil)
+}
+
+// copyPrefixConcurrentListingSinceFiltered is copyPrefixConcurrentListingSince
+// with an optional key filter (nil = all keys).
+func copyPrefixConcurrentListingSinceFiltered(ctx context.Context, src, dst store.Store, prefix string, concurrency int, phase string, directSince time.Time, allow func(string) bool) (int, []store.ObjectInfo, error) {
 	if concurrency <= 0 {
 		concurrency = workspace.DefaultConcurrency
 	}
@@ -216,6 +222,9 @@ func copyPrefixConcurrentListingSince(ctx context.Context, src, dst store.Store,
 	)
 	for _, info := range srcInfos {
 		if !strings.HasPrefix(info.Key, prefix) {
+			continue
+		}
+		if allow != nil && !allow(info.Key) {
 			continue
 		}
 		filteredSrc = append(filteredSrc, info)

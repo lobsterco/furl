@@ -215,6 +215,13 @@ fallback). Legacy transition code is gone: no v1 JSON locs dual-write/fallback,
 no `ancestors/` snapshot sidecars (hints stay embedded in snapshots), and no
 loose `refs/tags/<name>` reads — tags live only in `refs/tags.pack`.
 
+`furl push` uploads derived sidecars only for pushed ref tips (branch and tag
+tips: tip manifest `dirs/`, its leaf `locs/`, and tip commit-log windows);
+historical sidecars are rebuilt lazily (Hub best-effort backfill or
+`furl backfill`). Sidecar prefixes bypass the per-remote last-push timestamp
+fast path so a tag created later on an older snapshot still uploads its tip
+sidecars on the next push.
+
 `furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,logs] [--dry-run] [--jobs N] [--json]`
 batch-adds or upgrades these sidecars (dirs, binary leaf accelerators, logs) for an existing repo/bucket. It is
 idempotent/resumable, writes only missing keys via `PutIfAbsent` with batch PUT

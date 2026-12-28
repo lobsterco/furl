@@ -3,6 +3,7 @@ package workspace
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -16,6 +17,7 @@ func stateDirOf(repoRoot string) string { return StatePath(repoRoot) }
 func (d *DB) checkoutsFile() string { return filepath.Join(d.stateDir, "checkouts.json") }
 func (d *DB) metaFile() string      { return filepath.Join(d.stateDir, "meta.json") }
 func (d *DB) ingestedFile() string  { return filepath.Join(d.stateDir, "ingested.json") }
+func (d *DB) dirWalkFile() string   { return filepath.Join(d.stateDir, "dirwalk.bin") }
 func (d *DB) statDir() string       { return filepath.Join(d.stateDir, "stat") }
 func (d *DB) packDir() string       { return filepath.Join(d.stateDir, "pack") }
 func (d *DB) statSnapPath(checkoutID string) string {
@@ -183,6 +185,38 @@ func readSnapshot(path string, magic [8]byte) []byte {
 		return nil
 	}
 	return data
+}
+
+// snapshotHeaderValid reports whether path currently holds a structurally valid
+// snapshot header for magic, without reading the record body. It lets cache
+// writers distinguish a live snapshot from a legacy or corrupt one cheaply.
+func snapshotHeaderValid(path string, magic [8]byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	var hdr [snapshotHeaderSize]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	if string(hdr[0:8]) != string(magic[:]) {
+		return false
+	}
+	count := binary.LittleEndian.Uint64(hdr[8:16])
+	indexOff := binary.LittleEndian.Uint64(hdr[16:24])
+	size := uint64(info.Size())
+	if indexOff < snapshotHeaderSize || indexOff > size {
+		return false
+	}
+	if count > (size-indexOff)/8 {
+		return false
+	}
+	return indexOff+count*8 == size
 }
 
 func snapshotCount(data []byte) int {

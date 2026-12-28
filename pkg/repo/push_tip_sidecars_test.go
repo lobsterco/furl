@@ -1,0 +1,100 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
+)
+
+func TestPushUploadsOnlyTipDerivedSidecars(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	remoteURI := "file://" + remoteDir
+	dir := t.TempDir()
+	r, err := Init(dir, remoteURI, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	writeFile(t, dir, "a.txt", []byte("one\n"))
+	snap1 := mustSnap(t, r, "one")
+	writeFile(t, dir, "b.txt", []byte("two\n"))
+	snap2 := mustSnap(t, r, "two")
+	if snap1 == snap2 {
+		t.Fatal("expected distinct snapshots")
+	}
+	// Populate dirs/locs/logs for both snapshots locally so the push filter is
+	// exercised (commit writes dirs/locs; backfill adds logs).
+	if _, err := r.Backfill(ctx, BackfillOptions{AllSnapshots: true, Objects: []string{"dirs", "locs", "logs"}}); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	s1, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap1, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap2, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Manifest == s2.Manifest {
+		t.Fatal("expected distinct manifests")
+	}
+	if err := WriteCommitLogChunkForTip(ctx, r.Content, r.Content, snap1, r.Cipher); err != nil {
+		t.Fatalf("write old log chunk: %v", err)
+	}
+	if rc, _, gerr := r.Local.Get(ctx, manifest.CommitLogChunkKey(snap1)); gerr != nil {
+		t.Fatalf("local log for snap1 missing: %v", gerr)
+	} else {
+		_ = rc.Close()
+	}
+
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	remote, err := store.NewLocalFS(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExist := func(key string) {
+		t.Helper()
+		rc, _, gerr := remote.Get(ctx, key)
+		if gerr != nil {
+			t.Fatalf("remote missing %s: %v", key, gerr)
+		}
+		_ = rc.Close()
+	}
+	mustMissing := func(key string) {
+		t.Helper()
+		rc, _, gerr := remote.Get(ctx, key)
+		if rc != nil {
+			_ = rc.Close()
+		}
+		if !errors.Is(gerr, store.ErrNotFound) {
+			t.Fatalf("remote unexpectedly has %s (err=%v)", key, gerr)
+		}
+	}
+
+	mustExist(manifest.DirIndexKey(s2.Manifest))
+	mustMissing(manifest.DirIndexKey(s1.Manifest))
+	mustExist(manifest.LeafAcceleratorKey(s2.Manifest))
+	mustMissing(manifest.LeafAcceleratorKey(s1.Manifest))
+	mustExist(manifest.CommitLogChunkKey(snap2))
+	mustMissing(manifest.CommitLogChunkKey(snap1))
+
+	// A tag created later on an older snapshot must upload that tag tip's
+	// sidecars on the next push even though their local mtimes predate lastPush.
+	if _, err := r.CreateTag(ctx, "v1", snap1, false); err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	if err := r.Push(ctx); err != nil {
+		t.Fatalf("second Push: %v", err)
+	}
+	mustExist(manifest.DirIndexKey(s1.Manifest))
+	mustExist(manifest.LeafAcceleratorKey(s1.Manifest))
+	mustExist(manifest.CommitLogChunkKey(snap1))
+}

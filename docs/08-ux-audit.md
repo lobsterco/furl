@@ -393,6 +393,32 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     roundtrip wave; async best-effort Hub backfill remains the recovery path for
     missing sidecars.
 
+29. **Push tip-only derived sidecars** — **DONE** on `perf/deep-walk-push`.
+    Push previously uploaded every missing `dirs/`, `locs/`, and `logs/`
+    sidecar across all pushed commits. It now uploads only the pushed ref tips'
+    sidecars (branch + tag tip dir indexes, leaf accelerators, commit-log
+    windows); historical sidecars are rebuilt lazily via Hub best-effort backfill
+    or `furl backfill`. Local file-remote push for the 5k fixture: small
+    243ms -> **181ms**, deep 248ms -> **199ms**; object/byte count drops on
+    real remotes too while tip browse/preview stays fast.
+30. **Deep-tree directory walk cache** — **DONE** on `perf/deep-walk-push`.
+    Profiling deep-files showed ~8.2k directories and ~67ms just opening them
+    (getattrlistbulk per dir). `.furl/state/dirwalk.bin` now caches directories
+    that contain only subdirectories (mtime/ctime/size/inode + child names);
+    `lstat` validates them and skips open/readdir, while leaf dirs with files
+    are always re-read. Deep-files (warm cache): status 151 -> **135ms**, cold
+    status 240 -> **105ms**, commit 157 -> **111ms**, dirty commit 151 ->
+    **89ms**, diff/stat 110 -> **45ms**. First scan writes the cache (slightly
+    more work once); stale/corrupt caches read as empty; changes to a cached
+    dir's entries change its mtime/ctime and invalidate it (ctime also catches
+    a restored mtime).
+31. **ctime in file change detection** — **DONE** on `perf/deep-walk-push`.
+    Stat-cache rows (`FSTAT002`), the Darwin bulk getattrlist reader
+    (`ATTR_CMN_CHGTIME`), hydrate/materialize stat checks, and `dirwalk.bin`
+    v2 now include ctime. A same-size rewrite with a restored mtime is detected
+    instead of hitting the cache; `dev` was intentionally left out (only
+    cross-filesystem inode collisions, and st_dev can churn across remounts).
+
 ---
 
 ## Historical deep dive: old `furl merge` behavior (fixed)
