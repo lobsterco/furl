@@ -13,7 +13,7 @@ import (
 )
 
 // DirIndexVersion is the current directory index sidecar format version.
-const DirIndexVersion = 1
+const DirIndexVersion = 2
 
 // DirChild is one immediate child of a directory in a DirIndex.
 type DirChild struct {

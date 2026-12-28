@@ -24,12 +24,18 @@ and are summarized here.
     paths. Decoded strings/chunk slices are zero-copy views into the caller's
     buffer (the public `Decode` clones its input; `LoadSealed` decodes its
     freshly decompressed buffer).
-- **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v1
-  (`magic "FURLDIRM"`, version 1) with totals, view paths, optional readme
-  entry, and sorted directory/child records. Same validation/zero-copy rules.
-- **Leaf accelerators** (`locs/<leafHash>.zst`): Binary leaf accelerator v1
-  (`magic "FURLLOCA"`, version 1) containing hash, sorted pack hashes, sorted
-  chunk-location records, and Entry records. AAD is `locs:<hash>`.
+- **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v2
+  (`magic "FURLDIRM"`, version 2) with totals, view paths, optional readme
+  entry, and sorted directory/child records. v2 drops redundant child `path`
+  strings (reconstructed from parent dir + name), encodes child kind as a byte
+  enum, and varint-encodes child counts/size/files. Same validation/zero-copy
+  rules.
+- **Leaf accelerators** (`locs/<leafHash>.zst`): Binary leaf accelerator v2
+  (`magic "FURLLOCA"`, version 2) containing the leaf hash, sorted pack hashes,
+  and sorted chunk-location records with varint-encoded pack index/offset/
+  length fields. Entries are **not** duplicated: canonical manifest leaves own
+  entries, and readers that need both fetch leaf manifest + accelerator in
+  parallel. AAD is `locs:<hash>`.
 - **Snapshots** (`snapshots/<hash>.json`): Uncompressed canonical JSON
   (`encoding/json.Marshal` of `Snapshot`; `meta` keys sorted by Go's map
   marshaling). Signatures are over this JSON payload, so snapshots stay JSON.
@@ -193,9 +199,11 @@ traversal when a sidecar is absent or corrupt.
 - **`dirs/<manifestHash>.zst`:** binary `DirIndex` v1 for zero-manifest-walk
   tree browsing (directory tree metadata + README entry/leaf pointers, never
   file bytes).
-- **`locs/<leafHash>.zst`:** binary combined leaf accelerator v1: leaf
-  `entries` + chunk locations in one GET (entry lookup and range resolution).
-  AAD is `locs:<hash>`. The legacy v1 JSON locs sidecar is gone.
+- **`locs/<leafHash>.zst`:** binary leaf accelerator v2: chunk locations only
+  (compact varint fields) for range resolution and Hub lookups; canonical
+  manifest leaves hold entries. AAD is `locs:<hash>`. Accelerator v1 (combined
+  entries+locs) and legacy JSON locs are intentionally unreadable (clean-start
+  format).
 - **`logs/<anchorSnapshot>.zst`:** compact JSON commit-log window of up to 50
   first-parent commit summaries starting at `anchorSnapshot` (newest first),
   plus `next`. AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot
