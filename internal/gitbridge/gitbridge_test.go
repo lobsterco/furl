@@ -269,6 +269,74 @@ func TestGitRoundTripTortureMatrix(t *testing.T) {
 	}
 }
 
+func TestGitImportHonorsRepoChunkerConfig(t *testing.T) {
+	ctx := context.Background()
+	gitDir := t.TempDir()
+	gitExec(t, gitDir, nil, "init", "-b", "main")
+	data := noiseBytes(8080, 32<<10)
+	writeTestFile(t, gitDir, "blob.bin", data, 0o644)
+	gitExec(t, gitDir, nil, "add", "-A")
+	gitExec(t, gitDir, nil, "commit", "-m", "init")
+
+	furlDir := t.TempDir()
+	r, err := repo.Init(furlDir, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := `{"format_version":1,"hash":"blake3","chunker":{"algorithm":"fastcdc","min_bytes":1024,"avg_bytes":2048,"max_bytes":4096},"compression":"zstd"}`
+	if err := r.Local.Delete(ctx, "config.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Local.PutIfAbsent(ctx, "config.json", strings.NewReader(custom)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err = repo.Open(furlDir)
+	if err != nil {
+		t.Fatalf("Open custom config: %v", err)
+	}
+	defer r.Close()
+
+	if _, err := Import(ctx, r, ImportOptions{GitDir: gitDir, Materialize: true}); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	snap, err := r.HeadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry manifest.Entry
+	found := false
+	for _, e := range entries {
+		if e.Path == "blob.bin" {
+			entry, found = e, true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("imported manifest missing blob.bin (entries=%d)", len(entries))
+	}
+	var want []string
+	if _, _, err := chunk.ChunkReader(bytes.NewReader(data), r.ChunkOptions(), func(h [32]byte, _ []byte) error {
+		want = append(want, chunk.Hex(h))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(entry.Chunks, ",") != strings.Join(want, ",") {
+		t.Fatalf("git import ignored config.json chunker: got %d chunks, want %d", len(entry.Chunks), len(want))
+	}
+}
+
 // TestGitIncrementalImportMatchesFreshImport proves that importing commits
 // incrementally (batch 1, then new commits + merge + tag in batch 2) produces
 // 100% identical commit-by-commit `^{tree}` Merkle round-trip fidelity while

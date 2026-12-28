@@ -346,7 +346,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 					rep.LFSResolved++
 				}
 			}
-			cb, err = stageBlobBytes(ctx, pw, knownChunks, r.Cipher, data)
+			cb, err = stageBlobBytes(ctx, pw, knownChunks, r.ChunkOptions(), data)
 			if err != nil {
 				return manifest.Entry{}, false, fmt.Errorf("gitbridge: stage %s: %w", it.Path, err)
 			}
@@ -749,11 +749,7 @@ func saveCheckoutMeta(r *repo.Repo) error {
 	return r.SaveCheckoutInfo()
 }
 
-func stageBlobBytes(ctx context.Context, pw *chunk.PackWriter, known map[string]struct{}, cipher *furlcrypto.Cipher, data []byte) (cachedBlob, error) {
-	var opts chunk.Options
-	if cipher != nil {
-		opts.HashFunc = cipher.ChunkID
-	}
+func stageBlobBytes(ctx context.Context, pw *chunk.PackWriter, known map[string]struct{}, opts chunk.Options, data []byte) (cachedBlob, error) {
 	var hashes []string
 	fileHash, _, err := chunk.ChunkReader(bytes.NewReader(data), opts, func(sum [32]byte, raw []byte) error {
 		h := chunk.Hex(sum)

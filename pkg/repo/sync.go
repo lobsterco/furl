@@ -154,11 +154,11 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		branch = "main"
 	}
 	var (
-		keysErr       error
-		cfgErr        error
-		cfgRequireSig bool
-		ref           *manifest.Ref
-		refErr        error
+		keysErr   error
+		cfgErr    error
+		remoteCfg remoteConfigDoc
+		ref       *manifest.Ref
+		refErr    error
 	)
 	var metaWG sync.WaitGroup
 	metaWG.Add(3)
@@ -187,14 +187,12 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 			cfgErr = putErr
 			return
 		}
-		var remoteCfg struct {
-			RequireSigned bool `json:"require_signed"`
-		}
-		if err := json.Unmarshal(cfgBytes, &remoteCfg); err != nil {
+		var decoded remoteConfigDoc
+		if err := json.Unmarshal(cfgBytes, &decoded); err != nil {
 			cfgErr = fmt.Errorf("repo: decode config.json: %w", err)
 			return
 		}
-		cfgRequireSig = remoteCfg.RequireSigned
+		remoteCfg = decoded
 	}()
 	go func() {
 		defer metaWG.Done()
@@ -207,7 +205,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if cfgErr != nil {
 		return cfgErr
 	}
-	if cfgRequireSig {
+	if remoteCfg.RequireSigned {
 		r.Cfg.RequireSigned = true
 		if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
 			return err
@@ -233,7 +231,12 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 			return refErr
 		}
 	}
-	cipher, err := loadRepoCipher(ctx, r.Content, "")
+	chunker, err := chunkerOptionsFromConfig(remoteCfg)
+	if err != nil {
+		return err
+	}
+	r.chunker = chunker
+	cipher, err := cipherFromConfigDoc(ctx, r.Content, remoteCfg, "")
 	if err != nil {
 		return err
 	}

@@ -1283,15 +1283,19 @@ func (r *Repo) entryForFile(
 }
 
 func (r *Repo) chunkOptions() chunk.Options {
-	opts := chunk.Options{
-		MinBytes: chunk.DefaultMinBytes,
-		AvgBytes: chunk.DefaultAvgBytes,
-		MaxBytes: chunk.DefaultMaxBytes,
-	}
+	// config.json's chunker block is authoritative; zero or missing values fall
+	// back to the package defaults (chunk.Options.Normalize).
+	opts := r.chunker.Normalize()
 	if r.Cipher != nil {
 		opts.HashFunc = r.Cipher.ChunkID
 	}
 	return opts
+}
+
+// ChunkOptions returns the repository's configured FastCDC parameters (with
+// keyed BLAKE3 hashing when the repository is encrypted).
+func (r *Repo) ChunkOptions() chunk.Options {
+	return r.chunkOptions()
 }
 
 // viewMatcher is a small helper so callers can reason about scope.
