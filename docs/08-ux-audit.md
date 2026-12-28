@@ -30,8 +30,8 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
   branch commits and clean/conflicted three-way merges against an independent
   tree oracle, asserting manifest/disk equality and two-parent merge commits.
 - **Pending-merge status hashing (#4)** — pending-merge conflict state records
-  the conflict file's `mtime/size/inode/mode` stamp; untouched conflict files
-  skip hashing in `status`, while changed files fall back to hashing.
+  the conflict file's `mtime/ctime/size/inode/mode` stamp; untouched conflict
+  files skip hashing in `status`, while changed files fall back to hashing.
 - **`cat --out` symlink hardening (#6)** — symlink temp paths are created
   directly with a random O_EXCL-style retry (no create-then-remove window),
   regular temp files are fsynced before rename and the output directory after
@@ -254,7 +254,7 @@ All three follow-ups are **DONE** on `fix/merge-cat-followups`:
     (full parent page-ref reuse/view-aware commit leaf skipping/incremental
     dir-index patching), and staged-chunk validation still builds the
     `KnownChunks` map. The benchmark numbers above predate the binary-manifest,
-    clone, local-cache, and accelerator work (#116–#126); rerun
+    clone, local-cache, and accelerator work (#116–#125); rerun
     `BenchmarkScan` before pursuing further scan optimizations.
 21. **Drop SQLite / redesign local caches as local files** — **DONE** on
     `perf/binary-caches` (no users yet, so no migration path). `internal/workspace`
