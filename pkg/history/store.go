@@ -21,6 +21,7 @@ import (
 type location struct {
 	Entry
 	PackHash string
+	modTime  time.Time
 }
 
 type pendingObject struct {
@@ -63,7 +64,6 @@ type Store struct {
 	entries            map[string]*location
 	packOffsets        map[string]map[int64]*location
 	packSizes          map[string]int64
-	modTimes           map[string]time.Time
 	tombstones         map[string]struct{}
 	fragmentCount      int
 	pending            map[string]pendingObject
@@ -76,6 +76,22 @@ type Store struct {
 	diskCache   *diskCache
 	coalesceGap int64
 	coalesceMax int64
+
+	// locArena bump-allocates location records so ingesting a large cumulative
+	// index does not issue one heap allocation per member. Pointers into a
+	// chunk stay valid because chunks are never grown past their capacity.
+	locArena []location
+}
+
+const locationArenaChunk = 4096
+
+// newLocationLocked returns a location stored in the arena. Callers hold s.mu.
+func (s *Store) newLocationLocked(entry Entry, packHash string) *location {
+	if len(s.locArena) == cap(s.locArena) {
+		s.locArena = make([]location, 0, locationArenaChunk)
+	}
+	s.locArena = append(s.locArena, location{Entry: entry, PackHash: packHash})
+	return &s.locArena[len(s.locArena)-1]
 }
 
 var _ store.Store = (*Store)(nil)
@@ -94,7 +110,6 @@ func Wrap(base store.Store) *Store {
 		entries:            map[string]*location{},
 		packOffsets:        map[string]map[int64]*location{},
 		packSizes:          map[string]int64{},
-		modTimes:           map[string]time.Time{},
 		tombstones:         map[string]struct{}{},
 		pending:            map[string]pendingObject{},
 		memberCache:        newByteLRU(DefaultMemberCacheBytes),
@@ -245,16 +260,16 @@ func (s *Store) ingestDocLocked(doc *IndexDoc, modified time.Time, prefer bool) 
 			entry := e
 			loc := offs[e.Offset]
 			if loc == nil || loc.Key != entry.Key || loc.Hash != entry.Hash {
-				loc = &location{Entry: entry, PackHash: p.PackHash}
+				loc = s.newLocationLocked(entry, p.PackHash)
 				offs[e.Offset] = loc
 			}
 			if _, exists := s.entries[e.Key]; exists && !prefer {
 				continue
 			}
-			s.entries[e.Key] = loc
 			if !modified.IsZero() {
-				s.modTimes[e.Key] = modified
+				loc.modTime = modified
 			}
+			s.entries[e.Key] = loc
 		}
 	}
 }
@@ -294,7 +309,7 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 			}
 			continue
 		}
-		data, rerr := s.readRawLocked(ctx, info.Key)
+		data, rerr := s.readRawSizedLocked(ctx, info.Key, info.Size)
 		if rerr != nil {
 			return rerr
 		}
@@ -319,12 +334,21 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 		doc  *IndexDoc
 	}
 	var cumulative, ordinary []parsedDoc
+	totalEntries := 0
 	for _, pd := range newDocs {
 		if isCompactedIndexKey(pd.info.Key) || len(pd.doc.Supersedes) > 0 {
 			cumulative = append(cumulative, pd)
 		} else {
 			ordinary = append(ordinary, pd)
 		}
+		for _, p := range pd.doc.Packs {
+			totalEntries += len(p.Entries)
+		}
+	}
+	if len(s.entries) == 0 && totalEntries > 0 {
+		// Size the lookup map once up front so a large cumulative index does
+		// not rehash repeatedly while ingesting.
+		s.entries = make(map[string]*location, totalEntries)
 	}
 	sort.SliceStable(cumulative, func(i, j int) bool {
 		a, b := cumulative[i].info, cumulative[j].info
@@ -389,12 +413,36 @@ func (s *Store) rebuildFromPacksLocked(ctx context.Context) error {
 }
 
 func (s *Store) readRawLocked(ctx context.Context, key string) ([]byte, error) {
+	return s.readRawSizedLocked(ctx, key, 0)
+}
+
+// readRawSizedLocked reads a whole object, using size as an allocation hint
+// when known (index objects are multi-megabyte and otherwise copied repeatedly
+// while io.ReadAll grows its buffer).
+func (s *Store) readRawSizedLocked(ctx context.Context, key string, size int64) ([]byte, error) {
 	rc, _, err := s.base.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	const maxHint = 1 << 30
+	if size <= 0 || size > maxHint {
+		return io.ReadAll(rc)
+	}
+	buf := make([]byte, 0, size)
+	for {
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, rerr := rc.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr == io.EOF {
+			return buf, nil
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
 }
 
 // Refresh reloads any newly published history index fragments/tombstones from
@@ -448,13 +496,6 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 		return fmt.Errorf("history: write index for %s: %w", info.PackHash, err)
 	}
 	now := time.Now().UTC()
-	for _, k := range keys {
-		if s.pending[k].created.IsZero() {
-			s.modTimes[k] = now
-		} else {
-			s.modTimes[k] = s.pending[k].created
-		}
-	}
 	// Revived keys become visible again; remove the matching tombstone marker.
 	for _, k := range revived {
 		delete(s.tombstones, k)
@@ -466,11 +507,20 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 	// Newly flushed members (including revived keys that were tombstoned but
 	// still present in s.entries from an older pack) must point at the new pack.
 	for _, e := range info.Entries {
-		if loc := s.packOffsets[info.PackHash][e.Offset]; loc != nil {
-			s.entries[e.Key] = loc
-			if s.modTimes[e.Key].IsZero() {
-				s.modTimes[e.Key] = now
+		loc := s.packOffsets[info.PackHash][e.Offset]
+		if loc == nil {
+			continue
+		}
+		prev := s.entries[e.Key]
+		s.entries[e.Key] = loc
+		if prev != nil && prev != loc {
+			// Revived key: keep the pending object's creation time rather
+			// than the flush time used for fresh members.
+			if p, ok := s.pending[e.Key]; ok && !p.created.IsZero() {
+				loc.modTime = p.created
 			}
+		} else if loc.modTime.IsZero() {
+			loc.modTime = now
 		}
 	}
 	s.loadedIndexKeys[idxKey] = struct{}{}
@@ -992,7 +1042,7 @@ func (s *Store) collectMetaLocked(prefix string) []store.ObjectInfo {
 			Key:          key,
 			Size:         loc.StoredLen,
 			ETag:         loc.Hash,
-			LastModified: s.modTimes[key],
+			LastModified: loc.modTime,
 		})
 	}
 	for key, p := range s.pending {

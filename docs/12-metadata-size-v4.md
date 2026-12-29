@@ -1,10 +1,14 @@
 # 12 — History Metadata v4 (3-level Prolly tree, delta packs, range coalescing, compaction)
 
 Status: **implemented**. Clean-start format change: manifest tree bumps
-`FURLMFMT` to v3, history packs to `FURLHIST` v2, and history indexes to v2.
-There are no legacy shims; pre-release buckets are reset. Built on top of
-[`11-metadata-size-v3.md`](11-metadata-size-v3.md) and
-[`10-blob-layout-v2.md`](10-blob-layout-v2.md).
+`FURLMFMT` to v3, history packs to `FURLHIST` v2. The follow-up performance
+audit PR ([`13-perf-audit.md`](13-perf-audit.md)) bumps the cumulative history
+index to canonical binary `FURLHIDX` v3 (fixing the cold old-commit read
+regression documented in §6.2.1) and binarizes chunk indexes (`FURLCHIX` v2),
+chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS` v2), and
+commit-log chunks (`FURLLGCH` v2). There are no legacy shims; pre-release
+buckets are reset. Built on top of [`11-metadata-size-v3.md`](11-metadata-size-v3.md)
+and [`10-blob-layout-v2.md`](10-blob-layout-v2.md).
 
 ---
 
@@ -163,6 +167,65 @@ leaks.
 
 Live commit/import pack writes (`Delta=false`) compress full members only — no
 delta CPU on the commit critical path. Compaction enables delta.
+
+### 3.3 History index v3: canonical binary index (`FURLHIDX`)
+
+The v2 history index was zstd-compressed JSON (`IndexDoc`). A cumulative
+compacted index for a large repo lists every history member (~138k entries for
+ocean; 8.6 MB compressed, ~45 MB JSON), and every cold process parses it before
+resolving the first metadata read. JSON decode + validation measured ~75–90 ms
+per process, which dominated cold old-commit `cat`/`log`/`tree` wall time
+(§6.2.1).
+
+v3 replaces the JSON payload with a deterministic little-endian binary record
+format (`pkg/history/index_codec.go`):
+
+```text
+offset size  field
+0      8     magic "FURLHIDX"
+8      4     format version (u32 = IndexVersion = 3)
+12     4     flags (must be zero)
+16     4     supersedes_count (u32)
+20     4     supersedes_packs_count (u32)
+24     4     pack_count (u32)
+28     4     reserved (must be zero)
+32     ...   supersedes strings, supersedes_packs strings (u32 len + UTF-8)
+...          pack records:
+               hash-string pack_hash   (tag 1 = 32 raw digest bytes)
+               u64 pack_size
+               u32 entry_count
+               entry records sorted by offset ascending:
+                 u8 kind (0 commit, 1 manifest, 2 recipe, 3 dir, 4 loc, 5 log)
+                 u8 codec | u8 flags | u8 reserved (must be zero)
+                 hash-string hash (tag 1 = 32 raw digest bytes)
+                 uvarint offset | uvarint stored_len | uvarint raw_len |
+                 uvarint base_offset
+                 u64 hint
+```
+
+Entry keys are not stored: they are a pure function of `(kind, hash)` via
+`LogicalKey` and are reconstructed on decode (hex-encoded directly into a
+per-decode arena block; `Entry.Hash` is a substring of the reconstructed key, so
+no per-entry key/hash allocations). The wire object stays zstd of the payload
+(optionally sealed with DomainMeta/`history-index`), so objects also shrink
+(§6.2.1). Decoding validates magic/version/flags/reserved bytes, every count
+against remaining input, UTF-8, canonical hash-string tags, strictly increasing
+pack offsets (duplicate/overlapping offsets rejected), and trailing bytes.
+`ParseIndex` then validates entry kinds/paths, duplicate keys, pack hashes,
+non-overlapping ranges, and bounded delta chains (binary search over the
+offset-sorted records instead of offset/depth maps).
+
+The store's first-load path was also tightened: `location` records are
+arena-allocated instead of one heap allocation per member; per-entry
+`LastModified` moved into the location (removing a third `map[string]time.Time`
+of 138k entries); the `entries` map is pre-sized from the parsed index; and
+index objects are read with a size hint instead of `io.ReadAll` growth copies.
+
+Fuzz target `FuzzDecodeIndexBinary` fuzzes the binary decoder + validation and
+checks decode → encode → decode round-trip consistency; `FuzzParseIndex` keeps
+covering the zstd/sealed framing. Tests cover round-trip (all kinds, delta
+chains, non-canonical hashes, sealed indexes), deterministic encoding, and
+corrupt/malformed payload rejection (`pkg/history/index_codec_test.go`).
 
 ---
 
@@ -344,7 +407,29 @@ remaining cold-wall delta is CPU spent parsing the larger cumulative index
 (more manifest pages + codec/hint fields) once per process; it is amortized for
 the life of a repo handle and improves subsequent reads.
 
-### 6.3 Reviewer
+**Follow-up fix (this PR):** the cold parse cost was `encoding/json` decoding
+~45 MB of index JSON into 137k entries. The history index is now canonical
+binary `FURLHIDX` v3 ([§3.3](#33-history-index-v3-canonical-binary-index-furlhidx))
+and first-load ingest was tightened; measured on the same ocean fixture with
+interleaved runs (Apple M4 Max, Go 1.27.3, pre-PR `e28c417` vs post-PR binary):
+
+| Operation (fresh repo, cold process) | Pre-PR `e28c417` | This PR | docs/12 baseline `c9018fc` |
+| --- | ---: | ---: | ---: |
+| `cat <file> --ref <old commit>` | 180–184 ms (RSS 179 MiB) | **44.6–46.1 ms** (RSS 128 MiB) | 80–90 ms |
+| `log -n 5 <old commit>` | 172–178 ms (RSS 151 MiB) | **38.2–39.5 ms** (RSS 85–88 MiB) | 100 ms |
+| `tree --ref <old commit> --depth 1` | 190–200 ms (RSS 152 MiB) | **58.1–60.0 ms** (RSS 113–117 MiB) | 80 ms |
+| History index object size | 8,635,729 B | **6,253,416 B** | 4.75 MB |
+| History index parse | 104–107 ms | **13.8–15.8 ms** | — |
+
+The cold old-commit reads now beat the pre-v4 baseline by 2–2.5×. The same PR
+also binarizes chunk indexes (`FURLCHIX` v2: parse 90–101 ms → 8.4–9.4 ms),
+chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS` v2: raw bytes
+−35.7%), and commit-log chunks (`FURLLGCH` v2: raw bytes −79.8%); full numbers,
+the systematic perf audit matrix, and follow-ups (including the pre-existing
+chunk-location state sync cost for non-tip cold `cat`) are in
+[`13-perf-audit.md`](13-perf-audit.md).
+
+### 6.3 Reviewer (v4 PR)
 
 Independent `reviewer` subagent reviewed the complete branch diff against
 `c9018fc`: verdict **ship**, no blocking findings. Non-blocking follow-ups
