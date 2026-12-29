@@ -470,31 +470,54 @@ func (f *historyFetcher) processEntriesForLeaf(ctx context.Context, leafHash str
 }
 
 // copyObject copies an object into the durable local store when missing. If
-// required is false, a missing source object is ignored.
+// required is false, a missing source object is ignored. Manifest objects also
+// bring their referenced chunk-list recipes into local storage so offline
+// manifest reads stay coherent.
 func (f *historyFetcher) copyObject(ctx context.Context, key string, required bool) (bool, error) {
 	present, err := f.r.localHasObject(ctx, key)
 	if err != nil {
 		return false, err
 	}
+	manifestHash, isManifest := manifestObjectHash(key)
+	var data []byte
+	copied := false
 	if present {
-		return false, nil
-	}
-	rc, _, err := f.r.Content.Get(ctx, key)
-	if err != nil {
-		if !required && errors.Is(err, store.ErrNotFound) {
+		if !isManifest {
 			return false, nil
 		}
-		return false, fmt.Errorf("repo: fetch history %s: %w", key, err)
+		local, _, lerr := f.r.Local.Get(ctx, key)
+		if lerr != nil {
+			return false, lerr
+		}
+		data, err = io.ReadAll(local)
+		_ = local.Close()
+		if err != nil {
+			return false, err
+		}
+	} else {
+		rc, _, gerr := f.r.Content.Get(ctx, key)
+		if gerr != nil {
+			if !required && errors.Is(gerr, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("repo: fetch history %s: %w", key, gerr)
+		}
+		data, err = io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return false, err
+		}
+		if _, err := f.r.Local.PutIfAbsent(ctx, key, bytes.NewReader(data)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+			return false, err
+		}
+		copied = true
 	}
-	data, readErr := io.ReadAll(rc)
-	_ = rc.Close()
-	if readErr != nil {
-		return false, readErr
+	if isManifest {
+		if err := f.r.copyManifestRecipeDeps(ctx, f.r.Content, f.r.Local, manifestHash, data); err != nil {
+			return copied, err
+		}
 	}
-	if _, err := f.r.Local.PutIfAbsent(ctx, key, bytes.NewReader(data)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return false, err
-	}
-	return true, nil
+	return copied, nil
 }
 
 func (r *Repo) localHasObject(ctx context.Context, key string) (bool, error) {

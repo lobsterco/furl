@@ -17,6 +17,16 @@ func FuzzParseIndex(f *testing.F) {
 	}}}
 	seed, _ := encodeIndexPayload(doc)
 	f.Add(seed)
+	doc.Packs[0].Entries = append(doc.Packs[0].Entries, Entry{
+		Key:       "manifests/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.rcp",
+		Kind:      KindRecipe,
+		Hash:      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		Offset:    64,
+		StoredLen: 32,
+		RawLen:    32,
+	})
+	recipeSeed, _ := encodeIndexPayload(doc)
+	f.Add(recipeSeed)
 	f.Add([]byte("not-an-index"))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {

@@ -51,6 +51,7 @@ const (
 const (
 	KindCommit   = "commit"
 	KindManifest = "manifest"
+	KindRecipe   = "recipe"
 	KindDir      = "dir"
 	KindLoc      = "loc"
 	KindLog      = "log"
@@ -133,6 +134,8 @@ func LogicalKey(kind, hash string) string {
 		return "commits/" + hash + ".json"
 	case KindManifest:
 		return "manifests/" + hash + ".zst"
+	case KindRecipe:
+		return "manifests/" + hash + ".rcp"
 	case KindDir:
 		return "dirs/" + hash + ".zst"
 	case KindLoc:
@@ -151,6 +154,8 @@ func ParseLogicalKey(key string) (kind, hash string, ok bool) {
 		return KindCommit, key[len("commits/") : len(key)-len(".json")], true
 	case len(key) > len("manifests/")+len(".zst") && key[:len("manifests/")] == "manifests/" && key[len(key)-len(".zst"):] == ".zst":
 		return KindManifest, key[len("manifests/") : len(key)-len(".zst")], true
+	case len(key) > len("manifests/")+len(".rcp") && key[:len("manifests/")] == "manifests/" && key[len(key)-len(".rcp"):] == ".rcp":
+		return KindRecipe, key[len("manifests/") : len(key)-len(".rcp")], true
 	case len(key) > len("dirs/")+len(".zst") && key[:len("dirs/")] == "dirs/" && key[len(key)-len(".zst"):] == ".zst":
 		return KindDir, key[len("dirs/") : len(key)-len(".zst")], true
 	case len(key) > len("locs/")+len(".zst") && key[:len("locs/")] == "locs/" && key[len(key)-len(".zst"):] == ".zst":

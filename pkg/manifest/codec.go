@@ -1,7 +1,7 @@
 package manifest
 
-// Canonical binary encoding for manifests, directory indexes, and leaf
-// accelerators.
+// Canonical binary encoding for manifests, directory indexes, leaf
+// accelerators, and chunk-list recipes.
 //
 // Why binary: manifests and sidecars are large, high-frequency objects whose
 // JSON encoding/decoding showed up as the top allocation source during
@@ -11,11 +11,31 @@ package manifest
 // and UTF-8 before returning zero-copy string views into the input buffer
 // (the caller must keep the input buffer immutable while results are used).
 //
+// Hash-string encoding (used for all digest fields in v2+ formats):
+//
+//	u8 tag
+//	  0 = empty string
+//	  1 = 32 raw digest bytes (canonical lowercase 64-char hex on the Go side)
+//	  2 = u32 len + raw UTF-8 string (only for non-canonical/synthetic values)
+//
+// Tag 1 is only used for canonical lowercase 64-char hex digests; tag 2 must
+// never contain a value that would encode as tag 1 (decoders reject that so
+// every value has exactly one canonical encoding). Decoding a tag-1 digest
+// hex-encodes it into a per-decode arena (one block allocation, not one per
+// hash) so public string slices still hold zero-copy views.
+//
+// Chunk hash list encoding (entries and recipes):
+//
+//	u8 mode (when count > 0)
+//	  0 = count * 32 raw digest bytes
+//	  1 = count hash-strings (used only when at least one value is not a
+//	      canonical 64-char hex digest)
+//
 // Manifest objects (manifests/<hash>.zst after zstd/decompression):
 //
 //	offset size  field
 //	0      8     magic "FURLMFMT"
-//	8      4     format version (u32 = 1)
+//	8      4     format version (u32 = 2)
 //	12     1     kind (0 = root, 1 = leaf)
 //	13     3     reserved (must be zero)
 //	16     8     total_files (u64)
@@ -27,31 +47,52 @@ package manifest
 //
 // PageRef record:
 //
-//	u32 first_path_len | u32 last_path_len | u32 hash_len |
+//	u32 first_path_len | u32 last_path_len | hash-string hash |
 //	u64 file_count | i64 total_bytes |
-//	first_path bytes | last_path bytes | hash bytes
+//	first_path bytes | last_path bytes
 //
 // Entry record:
 //
 //	u32 path_len | u32 mode | i64 size | u32 kind_len | u32 link_target_len |
-//	u32 file_hash_len | u32 chunk_count |
-//	path bytes | kind bytes | link_target bytes | file_hash bytes |
-//	chunk_count * (u32 len | chunk hash bytes)
+//	u8 flags | u32 chunk_count |
+//	path bytes | kind bytes | link_target bytes |
+//	optional hash-string file_hash (omitted when flags bit 1 is set) |
+//	hash-string recipe_hash (when flags bit 0 is set) OR chunk hash list
+//
+//	flags bit 0 = chunk list is stored in a recipe object (chunk_count must
+//	              be zero; recipe_hash is a canonical tag-1 digest)
+//	flags bit 1 = file_hash is elided and derived on decode:
+//	              BLAKE3 over the concatenated 32-byte chunk digests for
+//	              inline chunk lists, or BLAKE3(link_target) for entries with
+//	              no chunks (empty files and symlinks). Never combined with
+//	              bit 0 (recipe-backed entries store file_hash explicitly).
+//	flags bits 2-7 must be zero.
 //
 // The manifest hash is BLAKE3 over these exact uncompressed bytes.
+//
+// Chunk-list recipe objects (manifests/<hash>.rcp, kind "recipe", stored
+// uncompressed as canonical binary; AAD "recipe:<hash>" when encrypted):
+//
+//	offset size  field
+//	0      8     magic "FURLRCPE"
+//	8      4     format version (u32 = 1)
+//	12     4     reserved (must be zero)
+//	16     4     chunk_count (u32, must be > 0)
+//	20     ...   chunk hash list (mode + data as above)
 //
 // Directory index sidecars (dirs/<manifestHash>.zst):
 //
 //	offset size  field
 //	0      8     magic "FURLDIRM"
-//	8      4     format version (u32 = 2)
+//	8      4     format version (u32 = 3)
 //	12     4     flags (bit 0 = readme_entry present; other bits zero)
 //	16     8     total_files (u64)
 //	24     8     total_bytes (i64)
 //	32     4     view_count (u32)
 //	36     4     dir_count (u32)
-//	40     ...   manifest_hash string, readme_path string,
-//	             readme_leaf_hash string, optional Entry record (readme_entry),
+//	40     ...   manifest_hash hash-string, readme_path string,
+//	             readme_leaf_hash hash-string, optional Entry record
+//	             (readme_entry, always inline chunks),
 //	             view_count strings (each u32 len + bytes),
 //	             dir_count records:
 //	               dir_path string, uvarint child_count,
@@ -65,53 +106,76 @@ package manifest
 //
 //	offset size  field
 //	0      8     magic "FURLLOCA"
-//	8      4     format version (u32 = 2)
+//	8      4     format version (u32 = 3)
 //	12     4     reserved (must be zero)
-//	16     ...   hash string (u32 len + bytes) — leaf/root hash
+//	16     ...   hash hash-string — leaf/root hash
 //	...          u32 pack_count | u32 chunk_count
-//	...          pack_count strings (sorted pack hashes)
+//	...          pack_count hash-strings (sorted pack hashes)
 //	...          chunk_count records:
-//	               u32 chunk_hash_len | chunk_hash bytes |
+//	               chunk_hash hash-string |
 //	               uvarint pack_idx | uvarint offset | uvarint stored_len |
 //	               uvarint raw_len | u8 compression
 //	             (records sorted by chunk hash bytes)
 //
-// Leaf accelerators v2 contain chunk locations only; entries live in the
+// Leaf accelerators contain chunk locations only; entries live in the
 // canonical manifest leaf so sidecars no longer duplicate them. All strings
 // must be valid UTF-8. All counts are validated against remaining input before
 // allocation.
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"unsafe"
+
+	"github.com/zeebo/blake3"
 )
 
 const (
 	manifestFormatMagic     = "FURLMFMT"
 	dirIndexFormatMagic     = "FURLDIRM"
 	acceleratorFormatMagic  = "FURLLOCA"
-	codecVersion            = 1
-	dirIndexCodecVersion    = 2
-	acceleratorCodecVersion = 2
+	recipeFormatMagic       = "FURLRCPE"
+	manifestCodecVersion    = 2
+	dirIndexCodecVersion    = 3
+	acceleratorCodecVersion = 3
+	recipeCodecVersion      = 1
 	manifestHeaderSize      = 40
 	dirIndexHeaderSize      = 40
-	pageRefHeaderSize       = 28
-	entryHeaderSize         = 32
+	recipeHeaderSize        = 20
+	pageRefHeaderSize       = 25
+	entryHeaderSize         = 29
 	dirChildHeaderSize      = 28
+
+	hashTagEmpty  = 0
+	hashTagDigest = 1
+	hashTagString = 2
+
+	entryFlagRecipe        = 1 << 0
+	entryFlagFileHashElide = 1 << 1
+
+	chunkListDigests = 0
+	chunkListStrings = 1
 )
 
-// manifestStringArena bump-allocates []string blocks for decoded chunk lists so
-// binary decoding does not allocate one slice per entry.
+// manifestStringArena bump-allocates []string blocks and hex-byte blocks for
+// decoded chunk lists/hashes so binary decoding does not allocate one slice or
+// string per entry/hash. Returned strings are immutable views into blocks that
+// the GC keeps alive while any string points at them.
 type manifestStringArena struct {
 	block     []string
 	blockSize int
+	hexBlock  []byte
+	hexSize   int
 }
 
-const manifestChunkArenaBlock = 1024
+const (
+	manifestChunkArenaBlock = 1024
+	manifestHexArenaBlock   = 64 << 10
+)
 
 func (a *manifestStringArena) alloc(n int) []string {
 	if n == 0 {
@@ -131,11 +195,108 @@ func (a *manifestStringArena) alloc(n int) []string {
 	return a.block[start : start+n : start+n]
 }
 
+func (a *manifestStringArena) allocHex(n int) []byte {
+	if n == 0 {
+		return nil
+	}
+	if a.hexSize == 0 {
+		a.hexSize = manifestHexArenaBlock
+	}
+	if n > a.hexSize {
+		return make([]byte, n)
+	}
+	if cap(a.hexBlock)-len(a.hexBlock) < n {
+		a.hexBlock = make([]byte, 0, a.hexSize)
+	}
+	start := len(a.hexBlock)
+	a.hexBlock = a.hexBlock[:start+n]
+	return a.hexBlock[start : start+n : start+n]
+}
+
+func (a *manifestStringArena) digestString(d [32]byte) string {
+	b := a.allocHex(64)
+	hex.Encode(b, d[:])
+	return bytesViewString(b)
+}
+
 func bytesViewString(b []byte) string {
 	if len(b) == 0 {
 		return ""
 	}
 	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// decodeCanonicalHash decodes a canonical lowercase 64-char hex digest.
+func decodeCanonicalHash(s string) ([32]byte, bool) {
+	var out [32]byte
+	if len(s) != 64 {
+		return out, false
+	}
+	for i := 0; i < 32; i++ {
+		hi, ok := lowerHexNibble(s[2*i])
+		if !ok {
+			return out, false
+		}
+		lo, ok := lowerHexNibble(s[2*i+1])
+		if !ok {
+			return out, false
+		}
+		out[i] = hi<<4 | lo
+	}
+	return out, true
+}
+
+func lowerHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	}
+	return 0, false
+}
+
+func allCanonicalHashes(chunks []string) bool {
+	for _, c := range chunks {
+		if len(c) != 64 {
+			return false
+		}
+		for i := 0; i < len(c); i++ {
+			if _, ok := lowerHexNibble(c[i]); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// derivedFileHash returns BLAKE3 over the concatenated 32-byte chunk digests.
+// ok is false if any chunk hash is not a canonical digest.
+func derivedFileHash(chunks []string) ([32]byte, bool) {
+	var zero [32]byte
+	if len(chunks) == 0 {
+		return zero, false
+	}
+	if len(chunks) <= 16 {
+		var buf [16 * 32]byte
+		for i, c := range chunks {
+			d, ok := decodeCanonicalHash(c)
+			if !ok {
+				return zero, false
+			}
+			copy(buf[i*32:(i+1)*32], d[:])
+		}
+		return blake3.Sum256(buf[:len(chunks)*32]), true
+	}
+	buf := make([]byte, len(chunks)*32)
+	for i, c := range chunks {
+		d, ok := decodeCanonicalHash(c)
+		if !ok {
+			return zero, false
+		}
+		copy(buf[i*32:(i+1)*32], d[:])
+	}
+	return blake3.Sum256(buf), true
 }
 
 type binaryWriter struct {
@@ -151,31 +312,141 @@ func (w *binaryWriter) raw(b []byte)       { w.buf = append(w.buf, b...) }
 func (w *binaryWriter) str(s string)       { w.u32(uint32(len(s))); w.buf = append(w.buf, s...) }
 func (w *binaryWriter) rawString(s string) { w.buf = append(w.buf, s...) }
 
-func (w *binaryWriter) entry(e *Entry) error {
+func (w *binaryWriter) hashString(s string) error {
+	if s == "" {
+		w.u8(hashTagEmpty)
+		return nil
+	}
+	if d, ok := decodeCanonicalHash(s); ok {
+		w.u8(hashTagDigest)
+		w.raw(d[:])
+		return nil
+	}
+	if len(s) > math.MaxUint32 || !validUTF8(s) {
+		return fmt.Errorf("manifest: invalid hash string")
+	}
+	w.u8(hashTagString)
+	w.u32(uint32(len(s)))
+	w.rawString(s)
+	return nil
+}
+
+func (w *binaryWriter) digestString(s string) error {
+	d, ok := decodeCanonicalHash(s)
+	if !ok {
+		return fmt.Errorf("manifest: hash must be a canonical digest")
+	}
+	w.u8(hashTagDigest)
+	w.raw(d[:])
+	return nil
+}
+
+func (w *binaryWriter) chunkHashes(chunks []string) error {
+	if len(chunks) == 0 {
+		return nil
+	}
+	if allCanonicalHashes(chunks) {
+		w.u8(chunkListDigests)
+		for _, c := range chunks {
+			d, _ := decodeCanonicalHash(c)
+			w.raw(d[:])
+		}
+		return nil
+	}
+	w.u8(chunkListStrings)
+	for _, c := range chunks {
+		if err := w.hashString(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func entryFileHashElided(e *Entry) bool {
+	want, ok := decodeCanonicalHash(e.FileHash)
+	if !ok {
+		return false
+	}
+	var got [32]byte
+	if len(e.Chunks) == 0 {
+		got = blake3.Sum256([]byte(e.LinkTarget))
+	} else {
+		var okChunks bool
+		got, okChunks = derivedFileHash(e.Chunks)
+		if !okChunks {
+			return false
+		}
+	}
+	return got == want
+}
+
+func (w *binaryWriter) entry(e *Entry, recipeRef string) error {
 	if len(e.Path) > math.MaxUint32 || len(e.Kind) > math.MaxUint32 || len(e.LinkTarget) > math.MaxUint32 || len(e.FileHash) > math.MaxUint32 || len(e.Chunks) > math.MaxUint32 {
 		return fmt.Errorf("manifest: entry field too large")
 	}
-	if !validUTF8(e.Path) || !validUTF8(e.Kind) || !validUTF8(e.LinkTarget) || !validUTF8(e.FileHash) {
+	if !validUTF8(e.Path) || !validUTF8(e.Kind) || !validUTF8(e.LinkTarget) {
 		return fmt.Errorf("manifest: entry contains invalid UTF-8")
+	}
+	if recipeRef != "" {
+		if _, ok := decodeCanonicalHash(recipeRef); !ok {
+			return fmt.Errorf("manifest: invalid recipe reference")
+		}
+	}
+	elide := false
+	chunkCount := len(e.Chunks)
+	var singleDigest [32]byte
+	singleCanonical := false
+	if recipeRef != "" {
+		chunkCount = 0
+	} else if len(e.Chunks) == 0 {
+		if want, ok := decodeCanonicalHash(e.FileHash); ok {
+			elide = want == blake3.Sum256([]byte(e.LinkTarget))
+		}
+	} else if len(e.Chunks) == 1 {
+		if d, ok := decodeCanonicalHash(e.Chunks[0]); ok {
+			singleDigest = d
+			singleCanonical = true
+			if want, ok := decodeCanonicalHash(e.FileHash); ok {
+				elide = want == blake3.Sum256(d[:])
+			}
+		}
+	} else {
+		elide = entryFileHashElided(e)
+	}
+	var flags uint8
+	if recipeRef != "" {
+		flags |= entryFlagRecipe
+	}
+	if elide {
+		flags |= entryFlagFileHashElide
 	}
 	w.u32(uint32(len(e.Path)))
 	w.u32(e.Mode)
 	w.i64(e.Size)
 	w.u32(uint32(len(e.Kind)))
 	w.u32(uint32(len(e.LinkTarget)))
-	w.u32(uint32(len(e.FileHash)))
-	w.u32(uint32(len(e.Chunks)))
+	w.u8(flags)
+	w.u32(uint32(chunkCount))
 	w.rawString(e.Path)
 	w.rawString(e.Kind)
 	w.rawString(e.LinkTarget)
-	w.rawString(e.FileHash)
-	for _, c := range e.Chunks {
-		if len(c) > math.MaxUint32 || !validUTF8(c) {
-			return fmt.Errorf("manifest: invalid chunk hash")
+	if !elide {
+		if err := w.hashString(e.FileHash); err != nil {
+			return err
 		}
-		w.str(c)
 	}
-	return nil
+	if recipeRef != "" {
+		return w.digestString(recipeRef)
+	}
+	if len(e.Chunks) == 0 {
+		return nil
+	}
+	if singleCanonical {
+		w.u8(chunkListDigests)
+		w.raw(singleDigest[:])
+		return nil
+	}
+	return w.chunkHashes(e.Chunks)
 }
 
 func validUTF8(s string) bool {
@@ -249,18 +520,139 @@ func (r *binaryReader) str() (string, bool) {
 	return bytesViewString(nbytes), true
 }
 
+func (r *binaryReader) hashString(arena *manifestStringArena) (string, bool) {
+	tag, ok := r.u8()
+	if !ok {
+		return "", false
+	}
+	switch tag {
+	case hashTagEmpty:
+		return "", true
+	case hashTagDigest:
+		b, ok := r.bytes(32)
+		if !ok {
+			return "", false
+		}
+		if arena == nil {
+			var d [32]byte
+			copy(d[:], b)
+			return hex.EncodeToString(d[:]), true
+		}
+		out := arena.allocHex(64)
+		hex.Encode(out, b)
+		return bytesViewString(out), true
+	case hashTagString:
+		n, ok := r.u32()
+		if !ok {
+			return "", false
+		}
+		b, ok := r.bytes(int(n))
+		if !ok || !utf8ValidBytes(b) {
+			return "", false
+		}
+		s := bytesViewString(b)
+		if s == "" {
+			return "", false
+		}
+		if _, canonical := decodeCanonicalHash(s); canonical {
+			return "", false
+		}
+		return s, true
+	}
+	return "", false
+}
+
+func (r *binaryReader) digestString(arena *manifestStringArena) (string, bool) {
+	tag, ok := r.u8()
+	if !ok || tag != hashTagDigest {
+		return "", false
+	}
+	b, ok := r.bytes(32)
+	if !ok {
+		return "", false
+	}
+	if arena == nil {
+		var d [32]byte
+		copy(d[:], b)
+		return hex.EncodeToString(d[:]), true
+	}
+	out := arena.allocHex(64)
+	hex.Encode(out, b)
+	return bytesViewString(out), true
+}
+
+func (r *binaryReader) chunkHashes(arena *manifestStringArena, count uint32) (chunks []string, rawDigests []byte, ok bool) {
+	mode, ok := r.u8()
+	if !ok {
+		return nil, nil, false
+	}
+	if arena == nil {
+		arena = &manifestStringArena{}
+	}
+	switch mode {
+	case chunkListDigests:
+		if uint64(count)*32 > uint64(r.remaining()) {
+			return nil, nil, false
+		}
+		raw, ok := r.bytes(int(uint64(count) * 32))
+		if !ok {
+			return nil, nil, false
+		}
+		chunks = arena.alloc(int(count))
+		for i := range chunks {
+			out := arena.allocHex(64)
+			hex.Encode(out, raw[i*32:(i+1)*32])
+			chunks[i] = bytesViewString(out)
+		}
+		return chunks, raw, true
+	case chunkListStrings:
+		if uint64(count) > uint64(r.remaining()) {
+			return nil, nil, false
+		}
+		chunks = arena.alloc(int(count))
+		allCanonical := true
+		for i := range chunks {
+			s, ok := r.hashString(arena)
+			if !ok {
+				return nil, nil, false
+			}
+			if _, canonical := decodeCanonicalHash(s); !canonical {
+				allCanonical = false
+			}
+			chunks[i] = s
+		}
+		if allCanonical {
+			return nil, nil, false
+		}
+		return chunks, nil, true
+	default:
+		return nil, nil, false
+	}
+}
+
 func (r *binaryReader) entry(arena *manifestStringArena) (Entry, bool) {
 	if !r.need(entryHeaderSize) {
 		return Entry{}, false
+	}
+	if arena == nil {
+		arena = &manifestStringArena{}
 	}
 	pathLen, ok1 := r.u32()
 	mode, ok2 := r.u32()
 	size, ok3 := r.i64()
 	kindLen, ok4 := r.u32()
 	linkLen, ok5 := r.u32()
-	hashLen, ok6 := r.u32()
+	flags, ok6 := r.u8()
 	chunkCount, ok7 := r.u32()
 	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
+		return Entry{}, false
+	}
+	if flags&^(entryFlagRecipe|entryFlagFileHashElide) != 0 {
+		return Entry{}, false
+	}
+	recipeRef := flags&entryFlagRecipe != 0
+	elide := flags&entryFlagFileHashElide != 0
+	if recipeRef && chunkCount != 0 {
 		return Entry{}, false
 	}
 	path, ok := r.strRawBytesFor(pathLen)
@@ -275,22 +667,46 @@ func (r *binaryReader) entry(arena *manifestStringArena) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	hash, ok := r.strRawBytesFor(hashLen)
-	if !ok {
-		return Entry{}, false
+	var fileHash string
+	if !elide {
+		var ok bool
+		fileHash, ok = r.hashString(arena)
+		if !ok {
+			return Entry{}, false
+		}
 	}
-	if chunkCount > uint32(r.remaining()/4) {
-		return Entry{}, false
+	var (
+		chunks     []string
+		rawDigests []byte
+		recipeHash string
+	)
+	if recipeRef {
+		if elide {
+			return Entry{}, false
+		}
+		var ok bool
+		recipeHash, ok = r.digestString(arena)
+		if !ok {
+			return Entry{}, false
+		}
+	} else if chunkCount > 0 {
+		var ok bool
+		chunks, rawDigests, ok = r.chunkHashes(arena, chunkCount)
+		if !ok {
+			return Entry{}, false
+		}
 	}
-	var chunks []string
-	if chunkCount > 0 {
-		chunks = arena.alloc(int(chunkCount))
-		for i := range chunks {
-			c, ok := r.str()
-			if !ok {
+	if elide {
+		if recipeRef {
+			return Entry{}, false
+		}
+		if chunkCount > 0 {
+			if rawDigests == nil {
 				return Entry{}, false
 			}
-			chunks[i] = c
+			fileHash = arena.digestString(blake3.Sum256(rawDigests))
+		} else {
+			fileHash = arena.digestString(blake3.Sum256([]byte(link)))
 		}
 	}
 	return Entry{
@@ -299,8 +715,9 @@ func (r *binaryReader) entry(arena *manifestStringArena) (Entry, bool) {
 		Size:       size,
 		Kind:       kind,
 		LinkTarget: link,
-		FileHash:   hash,
+		FileHash:   fileHash,
 		Chunks:     chunks,
+		recipeHash: recipeHash,
 	}, true
 }
 
@@ -312,7 +729,22 @@ func (r *binaryReader) strRawBytesFor(n uint32) (string, bool) {
 	return bytesViewString(b), true
 }
 
+type manifestEncodeOpts struct {
+	// recipeIndex maps a manifest entry index (offset by recipeBase) to a
+	// recipe hash generated by Build. When non-nil it is authoritative and
+	// Entry.recipeHash is ignored.
+	recipeIndex map[int]string
+	recipeBase  int
+	// entryRecipes preserves Entry.recipeHash values (Decode->Encode and
+	// public Encode round trips).
+	entryRecipes bool
+}
+
 func encodeManifest(m Manifest) ([]byte, error) {
+	return encodeManifestWithRecipes(m, manifestEncodeOpts{entryRecipes: true})
+}
+
+func encodeManifestWithRecipes(m Manifest, opts manifestEncodeOpts) ([]byte, error) {
 	if m.Version != Version {
 		return nil, fmt.Errorf("manifest: unsupported version %d", m.Version)
 	}
@@ -328,11 +760,12 @@ func encodeManifest(m Manifest) ([]byte, error) {
 	if len(m.Entries) > math.MaxUint32 || len(m.Pages) > math.MaxUint32 || m.TotalFiles < 0 {
 		return nil, fmt.Errorf("manifest: manifest too large")
 	}
-	// Typical file entry encodes to ~190 bytes (64-byte hash + path + one
-	// 64-byte chunk hash); reserve enough to avoid repeated buffer growth.
-	w := binaryWriter{buf: make([]byte, 0, manifestHeaderSize+len(m.Pages)*96+len(m.Entries)*224)}
+	// Typical file entry encodes to ~120 bytes in v2 (binary digests, elided
+	// file hash, one binary chunk digest); reserve enough to avoid repeated
+	// buffer growth without over-allocating.
+	w := binaryWriter{buf: make([]byte, 0, manifestHeaderSize+len(m.Pages)*80+len(m.Entries)*160)}
 	w.rawString(manifestFormatMagic)
-	w.u32(codecVersion)
+	w.u32(manifestCodecVersion)
 	w.u8(kind)
 	w.buf = append(w.buf, 0, 0, 0)
 	w.u64(uint64(m.TotalFiles))
@@ -340,7 +773,7 @@ func encodeManifest(m Manifest) ([]byte, error) {
 	w.u32(uint32(len(m.Entries)))
 	w.u32(uint32(len(m.Pages)))
 	for _, p := range m.Pages {
-		if len(p.FirstPath) > math.MaxUint32 || len(p.LastPath) > math.MaxUint32 || len(p.Hash) > math.MaxUint32 {
+		if len(p.FirstPath) > math.MaxUint32 || len(p.LastPath) > math.MaxUint32 {
 			return nil, fmt.Errorf("manifest: page field too large")
 		}
 		if !utf8ValidString(p.FirstPath) || !utf8ValidString(p.LastPath) || !utf8ValidString(p.Hash) {
@@ -351,15 +784,22 @@ func encodeManifest(m Manifest) ([]byte, error) {
 		}
 		w.u32(uint32(len(p.FirstPath)))
 		w.u32(uint32(len(p.LastPath)))
-		w.u32(uint32(len(p.Hash)))
+		if err := w.hashString(p.Hash); err != nil {
+			return nil, err
+		}
 		w.u64(uint64(p.FileCount))
 		w.i64(p.TotalBytes)
 		w.rawString(p.FirstPath)
 		w.rawString(p.LastPath)
-		w.rawString(p.Hash)
 	}
 	for i := range m.Entries {
-		if err := w.entry(&m.Entries[i]); err != nil {
+		var recipe string
+		if opts.recipeIndex != nil {
+			recipe = opts.recipeIndex[opts.recipeBase+i]
+		} else if opts.entryRecipes {
+			recipe = m.Entries[i].recipeHash
+		}
+		if err := w.entry(&m.Entries[i], recipe); err != nil {
 			return nil, err
 		}
 	}
@@ -371,7 +811,7 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("manifest: invalid binary header")
 	}
 	ver := binary.LittleEndian.Uint32(data[8:12])
-	if ver != codecVersion {
+	if ver != manifestCodecVersion {
 		return nil, fmt.Errorf("manifest: unsupported version %d", ver)
 	}
 	kind := data[12]
@@ -392,6 +832,7 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 	if uint64(entryCount) > uint64(r.remaining()/entryHeaderSize+1) {
 		return nil, fmt.Errorf("manifest: impossible entry count")
 	}
+	arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
 	var pages []PageRef
 	if pageCount > 0 {
 		pages = make([]PageRef, pageCount)
@@ -399,24 +840,22 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 			if !r.need(pageRefHeaderSize) {
 				return nil, fmt.Errorf("manifest: truncated page header")
 			}
-			firstLen, _ := r.u32()
-			lastLen, _ := r.u32()
-			hashLen, _ := r.u32()
-			fileCount, _ := r.u64()
-			totalBytes, _ := r.i64()
-			first, ok1 := r.strRawBytesFor(firstLen)
-			last, ok2 := r.strRawBytesFor(lastLen)
-			hash, ok3 := r.strRawBytesFor(hashLen)
-			if !ok1 || !ok2 || !ok3 || fileCount > math.MaxInt {
+			firstLen, ok1 := r.u32()
+			lastLen, ok2 := r.u32()
+			h, ok3 := r.hashString(arena)
+			fileCount, ok4 := r.u64()
+			totalBytes, ok5 := r.i64()
+			first, ok6 := r.strRawBytesFor(firstLen)
+			last, ok7 := r.strRawBytesFor(lastLen)
+			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) || fileCount > math.MaxInt {
 				return nil, fmt.Errorf("manifest: invalid page record")
 			}
-			pages[i] = PageRef{FirstPath: first, LastPath: last, Hash: hash, FileCount: int(fileCount), TotalBytes: totalBytes}
+			pages[i] = PageRef{FirstPath: first, LastPath: last, Hash: h, FileCount: int(fileCount), TotalBytes: totalBytes}
 		}
 	}
 	var entries []Entry
 	if entryCount > 0 {
 		entries = make([]Entry, entryCount)
-		arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
 		for i := range entries {
 			e, ok := r.entry(arena)
 			if !ok {
@@ -438,7 +877,7 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("manifest: unsupported kind %d", kind)
 	}
 	m := &Manifest{
-		Version:    codecVersion,
+		Version:    Version,
 		Kind:       kindStr,
 		TotalFiles: int(totalFiles),
 		TotalBytes: totalBytes,
@@ -533,11 +972,15 @@ func encodeDirIndex(idx *DirIndex) ([]byte, error) {
 	w.i64(idx.TotalBytes)
 	w.u32(uint32(len(idx.Views)))
 	w.u32(uint32(len(idx.Dirs)))
-	w.str(idx.ManifestHash)
+	if err := w.hashString(idx.ManifestHash); err != nil {
+		return nil, err
+	}
 	w.str(idx.ReadmePath)
-	w.str(idx.ReadmeLeafHash)
+	if err := w.hashString(idx.ReadmeLeafHash); err != nil {
+		return nil, err
+	}
 	if idx.ReadmeEntry != nil {
-		if err := w.entry(idx.ReadmeEntry); err != nil {
+		if err := w.entry(idx.ReadmeEntry, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -597,7 +1040,8 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 		return nil, fmt.Errorf("manifest: dir index total_files overflow")
 	}
 	r := binaryReader{data: data, pos: dirIndexHeaderSize}
-	manifestHash, ok := r.str()
+	arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
+	manifestHash, ok := r.hashString(arena)
 	if !ok {
 		return nil, fmt.Errorf("manifest: truncated dir index")
 	}
@@ -605,7 +1049,7 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 	if !ok {
 		return nil, fmt.Errorf("manifest: truncated dir index")
 	}
-	readmeLeaf, ok := r.str()
+	readmeLeaf, ok := r.hashString(arena)
 	if !ok {
 		return nil, fmt.Errorf("manifest: truncated dir index")
 	}
@@ -625,7 +1069,6 @@ func decodeDirIndexBinary(data []byte) (*DirIndex, error) {
 		Dirs:           make(map[string][]DirChild, dirCount),
 	}
 	if flags&1 != 0 {
-		arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
 		e, ok := r.entry(arena)
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid readme entry")
@@ -722,15 +1165,19 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 		chunkKeys = append(chunkKeys, k)
 	}
 	sort.Strings(chunkKeys)
-	w := binaryWriter{buf: make([]byte, 0, 64+len(packs)*96+len(chunkKeys)*96)}
+	w := binaryWriter{buf: make([]byte, 0, 40+len(packs)*48+len(chunkKeys)*64)}
 	w.rawString(acceleratorFormatMagic)
 	w.u32(acceleratorCodecVersion)
 	w.u32(0)
-	w.str(acc.Hash)
+	if err := w.hashString(acc.Hash); err != nil {
+		return nil, err
+	}
 	w.u32(uint32(len(packs)))
 	w.u32(uint32(len(chunkKeys)))
 	for _, p := range packs {
-		w.str(p)
+		if err := w.hashString(p); err != nil {
+			return nil, err
+		}
 	}
 	for _, k := range chunkKeys {
 		c := acc.Chunks[k]
@@ -742,7 +1189,9 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid chunk locator for %s", k)
 		}
-		w.str(k)
+		if err := w.hashString(k); err != nil {
+			return nil, err
+		}
 		w.uvarint(uint64(pi))
 		w.uvarint(uint64(c.Offset))
 		w.uvarint(uint64(c.StoredLen))
@@ -753,7 +1202,7 @@ func encodeLeafAccelerator(acc *LeafAccelerator) ([]byte, error) {
 }
 
 func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
-	if len(data) < 28 || string(data[0:8]) != acceleratorFormatMagic {
+	if len(data) < 16 || string(data[0:8]) != acceleratorFormatMagic {
 		return nil, fmt.Errorf("manifest: invalid leaf accelerator header")
 	}
 	ver := binary.LittleEndian.Uint32(data[8:12])
@@ -764,7 +1213,8 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 		return nil, fmt.Errorf("manifest: nonzero reserved leaf accelerator header")
 	}
 	r := binaryReader{data: data, pos: 16}
-	hash, ok := r.str()
+	arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
+	hash, ok := r.hashString(arena)
 	if !ok {
 		return nil, fmt.Errorf("manifest: truncated leaf accelerator")
 	}
@@ -773,15 +1223,16 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("manifest: truncated leaf accelerator counts")
 	}
-	// Each chunk record needs at least its 4-byte key length + five varint/u8
-	// fields = 9 bytes.
-	const minAccelChunkRecord = 9
-	if uint64(packCount) > uint64(r.remaining()/4+1) || uint64(chunkCount) > uint64(r.remaining()/minAccelChunkRecord+1) {
+	// Each chunk record needs at least its hash-string tag (1 byte) + four
+	// uvarints + compression byte = 6 bytes.
+	const minAccelChunkRecord = 6
+	// Each pack entry needs at least its hash-string tag (1 byte).
+	if uint64(packCount) > uint64(r.remaining()+1) || uint64(chunkCount) > uint64(r.remaining()/minAccelChunkRecord+1) {
 		return nil, fmt.Errorf("manifest: impossible leaf accelerator counts")
 	}
 	packs := make([]string, packCount)
 	for i := range packs {
-		p, ok := r.str()
+		p, ok := r.hashString(arena)
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid pack hash")
 		}
@@ -789,7 +1240,7 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 	}
 	chunks := make(map[string]CompactLoc, chunkCount)
 	for i := uint32(0); i < chunkCount; i++ {
-		k, ok := r.str()
+		k, ok := r.hashString(arena)
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid chunk hash")
 		}
@@ -830,4 +1281,49 @@ func decodeLeafAcceleratorBinary(data []byte) (*LeafAccelerator, error) {
 		}
 	}
 	return acc, nil
+}
+
+func encodeRecipe(chunks []string) ([]byte, error) {
+	if len(chunks) == 0 {
+		return nil, fmt.Errorf("manifest: recipe requires at least one chunk")
+	}
+	if len(chunks) > math.MaxUint32 {
+		return nil, fmt.Errorf("manifest: recipe too large")
+	}
+	w := binaryWriter{buf: make([]byte, 0, recipeHeaderSize+1+len(chunks)*33)}
+	w.rawString(recipeFormatMagic)
+	w.u32(recipeCodecVersion)
+	w.u32(0)
+	w.u32(uint32(len(chunks)))
+	if err := w.chunkHashes(chunks); err != nil {
+		return nil, err
+	}
+	return w.buf, nil
+}
+
+func decodeRecipeBinary(data []byte) ([]string, error) {
+	if len(data) < recipeHeaderSize || string(data[0:8]) != recipeFormatMagic {
+		return nil, fmt.Errorf("manifest: invalid recipe header")
+	}
+	ver := binary.LittleEndian.Uint32(data[8:12])
+	if ver != recipeCodecVersion {
+		return nil, fmt.Errorf("manifest: unsupported recipe version %d", ver)
+	}
+	if binary.LittleEndian.Uint32(data[12:16]) != 0 {
+		return nil, fmt.Errorf("manifest: nonzero reserved recipe header")
+	}
+	count := binary.LittleEndian.Uint32(data[16:20])
+	if count == 0 {
+		return nil, fmt.Errorf("manifest: empty recipe")
+	}
+	r := binaryReader{data: data, pos: recipeHeaderSize}
+	arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
+	chunks, _, ok := r.chunkHashes(arena, count)
+	if !ok {
+		return nil, fmt.Errorf("manifest: invalid recipe chunk list")
+	}
+	if r.pos != len(data) {
+		return nil, fmt.Errorf("manifest: trailing bytes after recipe")
+	}
+	return chunks, nil
 }

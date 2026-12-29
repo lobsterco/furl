@@ -407,6 +407,53 @@ previously tuned on APFS. New `perf` fields make these sweepable per machine
 (validate on Linux/NVMe and real latency before changing defaults; auto-tuner
 follow-up can write measured values into `repo.json`).
 
+### History metadata size reduction — manifest v2 (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Manifest v2 (`FURLMFMT` v2, binary 32-byte digests, derived/elided
+`file_hash`, chunk-list recipes, payload-bounded leaf splitting) cuts history
+metadata roughly in half on the ocean repo while keeping the packed v2 layout
+and round-trip behavior. Full design and member breakdown:
+[`docs/11-metadata-size-v3.md`](11-metadata-size-v3.md).
+
+Ocean history profile, same host/flow (local `file://` remote):
+
+| metric | v2 baseline (`7d2ea3e`) | manifest v2 | change |
+| --- | ---: | ---: | ---: |
+| Git import (`--resolve-lfs`, 24,992 commits) | 368.0 s | 382.0 s | +3.8% (digest verification CPU) |
+| Remote objects / bytes | 567 / 12,232,297,171 B (11.392 GiB) | **427 / 7,523,998,324 B (7.007 GiB)** | −24.7% / −38.5% |
+| `history/packs/` | 150 / 10,008,268,536 B (9.321 GiB) | **80 / 5,300,064,730 B (4.936 GiB)** | **−47.0% (1.89× smaller)** |
+| `manifest` member bytes | 9,868,611,588 B | **5,160,682,261 B** | **−47.7% (1.91× smaller)** |
+| `manifest` uncompressed bytes | 25,791,139,440 B | 14,150,509,870 B | −45.1% |
+| `chunks/packs/` | 261 / 2,203,522,905 B | 261 / 2,203,522,905 B | identical |
+| `recipe` members | — | 22 / 12,430 B | recipe indirection |
+| local `file://` push wall | ~9–10 s | 7 s | 38.5% fewer bytes |
+
+Manifest leaves kept the exact same count/boundaries (68,821 manifest members;
+identical leaf entry-count histogram; max leaf uncompressed 1.22 MB → 0.80 MB).
+`FURL_LOAD_TEST=1` round-trip budgets passed (incremental push 5 PUTs/3 GETs,
+sparse clone 7 GETs/2 ranges, pull 9 GETs/1 range, big fetch 2 GETs/3 ranges).
+`internal/perf` claims stayed current: 512 MiB slicing 869.7 MiB/s, append
+dedup 99.78%, 200k-entry diff 2 GETs / 1.2 ms / 109 pages, 512 MiB sparse fork
+40 ms / 0.0 MiB. Public-claim spot checks on the same run: 32,381-file warm
+status 46 ms, cold status 478 ms, one-file commit 133 ms, 100k files 3.05 s.
+
+Fresh `scripts/bench-workloads -ops -ops-cold` matrix (same seven scenarios;
+host had unrelated load average ~4.6 from an OrbStack VM/test process, so git
+and clone/cold-I/O rows were noisy; non-I/O timings match the v2 baseline):
+
+| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | dirty commit furl | dirty commit git | push furl | push git | diff furl | diff git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small-files | 0.32s | 0.41s | 22 ms | 168 ms | 123 ms | 58 ms | 48 ms | 67 ms | 161 ms | 158 ms | 52 ms | 24 ms | 9 ms |
+| wide-files | 0.30s | 0.33s | 23 ms | 345 ms | 339 ms | 343 ms | 37 ms | 353 ms | 166 ms | 252 ms | 61 ms | 25 ms | 7 ms |
+| deep-files | 0.75s | 0.90s | 151 ms | 223 ms | 119 ms | 101 ms | 194 ms | 96 ms | 262 ms | 146 ms | 82 ms | 69 ms | 17 ms |
+| skewed-files | 0.32s | 1.33s | 35 ms | 49 ms | 146 ms | 73 ms | 48 ms | 67 ms | 99 ms | 157 ms | 70 ms | 34 ms | 10 ms |
+| unicode-files | 0.13s | 0.19s | 19 ms | 53 ms | 57 ms | 72 ms | 39 ms | 58 ms | 180 ms | 148 ms | 64 ms | 22 ms | 6 ms |
+| ignored-heavy | 0.21s | 0.64s | 19 ms | 48 ms | 51 ms | 51 ms | 81 ms | 51 ms | 65 ms | 131 ms | 55 ms | 18 ms | 7 ms |
+| chunk-heavy | 0.08s | 0.31s | 16 ms | 118 ms | 99 ms | 52 ms | 230 ms | 50 ms | 57 ms | 162 ms | 64 ms | 18 ms | 5 ms |
+
+Full design, member-level breakdown, and gate details:
+[`docs/11-metadata-size-v3.md`](11-metadata-size-v3.md).
+
 ### History v2 pack layout profiling (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
 
 Measured the v2 `chunks/` + `history/` packed layout on the local

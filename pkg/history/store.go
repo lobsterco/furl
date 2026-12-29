@@ -533,7 +533,7 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 		return metaResolution{}, store.ErrNotFound
 	}
 	kind, _, _ := ParseLogicalKey(key)
-	canonical := kind == KindCommit || kind == KindManifest
+	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
 	loc, ok := s.entries[key]
 	if !ok {
 		if allowRefresh && (!s.missSuppressed || canonical) {
@@ -584,7 +584,7 @@ func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, string, err
 		return io.NopCloser(bytes.NewReader(res.pendingData)), res.etag, nil
 	}
 	kind, _, _ := ParseLogicalKey(key)
-	canonical := kind == KindCommit || kind == KindManifest
+	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
 	for attempt := 0; attempt < 2; attempt++ {
 		packKey := PacksPrefix + res.loc.PackHash + ".pack"
 		data, rerr := readRangeAll(ctx, s.base, packKey, res.loc.Offset, res.loc.StoredLen)

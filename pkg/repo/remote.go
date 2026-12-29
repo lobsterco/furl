@@ -454,6 +454,53 @@ func (r *Repo) syncIndexesFromRemote(ctx context.Context, st store.Store, remote
 	return r.syncIndexesFrom(ctx, st, source)
 }
 
+// objectExists reports whether key is readable from st without consuming the
+// body; ErrNotFound means absent and other errors propagate.
+func objectExists(ctx context.Context, st store.Store, key string) (bool, error) {
+	rc, _, err := st.Get(ctx, key)
+	if err == nil {
+		_ = rc.Close()
+		return true, nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+// copyManifestRecipeDeps copies chunk-list recipe objects referenced by the
+// encoded manifest bytes for hash from src into dst. Manifest bytes are
+// passed in so callers that just fetched/wrote the object avoid a second read.
+func (r *Repo) copyManifestRecipeDeps(ctx context.Context, src, dst store.Store, hash string, blob []byte) error {
+	refs, err := manifest.ManifestObjectRecipeRefs(hash, blob, r.Cipher)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		key := manifest.RecipeKey(ref)
+		ok, err := objectExists(ctx, dst, key)
+		if err != nil {
+			return err
+		}
+		if ok {
+			continue
+		}
+		rc, _, err := src.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("repo: copy recipe %s: %w", ref, err)
+		}
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if _, perr := dst.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+			return perr
+		}
+	}
+	return nil
+}
+
 // loadCloneMetadata imports the snapshot JSON and manifest root+leaf pages
 // into r.Local so cloned checkouts remain commit- and status-capable offline,
 // and returns the flattened entries plus leaf chunk-location sidecars.
@@ -467,9 +514,18 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		return nil, nil, nil
 	}
 	copyObj := func(key string) error {
+		manifestHash, isManifest := manifestObjectHash(key)
 		if rc, _, err := r.Local.Get(ctx, key); err == nil {
+			if !isManifest {
+				_ = rc.Close()
+				return nil
+			}
+			data, rerr := io.ReadAll(rc)
 			_ = rc.Close()
-			return nil
+			if rerr != nil {
+				return rerr
+			}
+			return r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		rc, _, err := st.Get(ctx, key)
 		if err != nil {
@@ -482,6 +538,9 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		}
 		if _, perr := r.Local.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 			return perr
+		}
+		if isManifest {
+			return r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		return nil
 	}
@@ -613,21 +672,29 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		i, page := i, page
 		g.Go(func() error {
 			key := "manifests/" + page.Hash + ".zst"
+			var data []byte
 			if rc, _, err := r.Local.Get(gctx, key); err == nil {
+				data, err = io.ReadAll(rc)
 				_ = rc.Close()
+				if err != nil {
+					return err
+				}
 			} else {
 				rc, _, err := st.Get(gctx, key)
 				if err != nil {
 					return err
 				}
-				data, rerr := io.ReadAll(rc)
+				data, err = io.ReadAll(rc)
 				_ = rc.Close()
-				if rerr != nil {
-					return rerr
+				if err != nil {
+					return err
 				}
 				if _, perr := r.Local.PutIfAbsent(gctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 					return perr
 				}
+			}
+			if err := r.copyManifestRecipeDeps(gctx, st, r.Local, page.Hash, data); err != nil {
+				return err
 			}
 			leaf, err := manifest.LoadSealed(gctx, r.Local, page.Hash, r.Cipher)
 			if err != nil {
@@ -687,9 +754,18 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 		return nil
 	}
 	copyObj := func(key string) (bool, error) {
+		manifestHash, isManifest := manifestObjectHash(key)
 		if rc, _, err := r.Local.Get(ctx, key); err == nil {
+			if !isManifest {
+				_ = rc.Close()
+				return false, nil
+			}
+			data, rerr := io.ReadAll(rc)
 			_ = rc.Close()
-			return false, nil
+			if rerr != nil {
+				return false, rerr
+			}
+			return false, r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		rc, _, err := st.Get(ctx, key)
 		if err != nil {
@@ -702,6 +778,9 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 		}
 		if _, perr := r.Local.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 			return false, perr
+		}
+		if isManifest {
+			return true, r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		return true, nil
 	}
