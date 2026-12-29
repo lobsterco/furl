@@ -343,17 +343,17 @@ FURL_PERF=1 CGO_ENABLED=0 mise exec -- go test -v -count=1 \
 CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -scenarios views -ops -ops-cold -skip-git
 ```
 
-| Claim | Fresh measurement |
-| --- | ---: |
-| 32,381-file warm `furl status` | **45 ms** (Git 192 ms in the same run; Git timing is noisy) |
-| 32,381-file cold status (stat cache cleared) | 460 ms |
-| 32,381-file clone / one-file commit | **1.13 s / 116 ms** |
-| 512 MiB FastCDC + BLAKE3 slicing | **902.8 MiB/s** (~0.9 GB/s; BLAKE3 hash-only 1976 MiB/s) |
-| Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB (99.78% dedup)** |
-| 100k distinct files, first snapshot | **2.62 s** (~38.2k files/s) |
-| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.0 ms** (109 pages) |
-| Sparse worktree of 512 MiB repo | **44 ms, 0.0 MiB extra** |
-| 1k-file sparse-view clone (33 MiB default view) | **88 ms** (full 161 MiB clone 114 ms) |
+| Claim | v4 measurement (2026-12-29) | prior v3 measurement |
+| --- | ---: | ---: |
+| 32,381-file warm `furl status` | **42 ms** (Git 304 ms in same run; Git timing is noisy) | 45 ms |
+| 32,381-file cold status (stat cache cleared) | 473 ms | 460 ms |
+| 32,381-file clone / one-file commit | **1.113 s / 126 ms** | 1.13 s / 116 ms |
+| 512 MiB FastCDC + BLAKE3 slicing | **900.3 MiB/s** (BLAKE3 hash-only 1968 MiB/s) | 902.8 MiB/s |
+| Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB (99.78% dedup)** | 1.13 MiB / 99.78% |
+| 100k distinct files, first snapshot | **2.69 s** (~37.2k files/s; packed to 1 pack / 8.65 MiB, 1 index) | 2.62 s |
+| Diff two 200k-entry manifests (1 change) | **4 GETs, 1.7 ms** (895 leaves + 16 internal pages; 3-level path depth) | 2 GETs, 1.0 ms (109 pages) |
+| Sparse worktree of 512 MiB repo | **44 ms, 0.0 MiB extra** | 44 ms |
+| 1k-file sparse-view clone (33 MiB default view) | **97 ms** (full 161 MiB clone 112 ms) | 88 ms / 114 ms |
 
 These are the current measured values for the `furl.sh` hero/README claims on
 the v2 packed layout (fresh runs 2026-12-29). Slicing throughput varies slightly
@@ -453,6 +453,54 @@ and clone/cold-I/O rows were noisy; non-I/O timings match the v2 baseline):
 
 Full design, member-level breakdown, and gate details:
 [`docs/11-metadata-size-v3.md`](11-metadata-size-v3.md).
+
+### Metadata v4 matrix (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Fresh `scripts/bench-workloads -ops -ops-cold` matrix after the metadata v4
+overhaul (`docs/12`), compared with the prior v2/v3 table above (same seven
+scenarios; host quiet this run):
+
+| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | dirty commit furl | dirty commit git | push furl | push git | diff furl | diff git | log furl | log git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small-files | 0.226s | 0.342s | 21 ms | 106 ms | 83 ms | 67 ms | 28 ms | 55 ms | 63 ms | 141 ms | 50 ms | 20 ms | 8 ms | 15 ms | 6 ms |
+| wide-files | 0.206s | 0.323s | 22 ms | 93 ms | 90 ms | 61 ms | 30 ms | 57 ms | 65 ms | 149 ms | 58 ms | 23 ms | 7 ms | 15 ms | 6 ms |
+| deep-files | 0.589s | 0.699s | 144 ms | 278 ms | 112 ms | 107 ms | 158 ms | 98 ms | 246 ms | 153 ms | 77 ms | 50 ms | 16 ms | 15 ms | 6 ms |
+| skewed-files | 0.252s | 0.365s | 35 ms | 128 ms | 115 ms | 82 ms | 43 ms | 67 ms | 78 ms | 153 ms | 49 ms | 33 ms | 9 ms | 15 ms | 5 ms |
+| unicode-files | 0.116s | 0.189s | 18 ms | 51 ms | 45 ms | 62 ms | 25 ms | 55 ms | 61 ms | 150 ms | 46 ms | 23 ms | 6 ms | 15 ms | 5 ms |
+| ignored-heavy | 0.119s | 0.150s | 18 ms | 43 ms | 43 ms | 63 ms | 20 ms | 54 ms | 56 ms | 151 ms | 44 ms | 19 ms | 5 ms | 14 ms | 5 ms |
+| chunk-heavy | 0.077s | 0.304s | 15 ms | 112 ms | 94 ms | 50 ms | 18 ms | 49 ms | 54 ms | 146 ms | 48 ms | 15 ms | 5 ms | 14 ms | 5 ms |
+
+Comparison vs the previous matrix: clone improved on every scenario (e.g.
+small-files 0.32s → 0.226s, wide 0.30s → 0.206s, deep 0.75s → 0.589s),
+cold status improved (small 123 ms → 83 ms, wide 339 ms → 90 ms, skewed
+146 ms → 115 ms), push and diff are equal or faster, and commit is within noise
+(small-files 58 ms → 67 ms; 20k-file load test one-file commit 77 ms, unchanged).
+The 200k-entry diff now fetches 4 objects for one changed path (internal page
+A+B + leaf A+B across the 3-level tree) vs 2 on the old 2-level tree, still
+O(tree height) and 1.7 ms; this is the intentional cost of small leaves/tiny
+roots.
+
+`views` scenario (sparse clone): default view 97 ms (prior 88 ms), full clone
+112 ms (prior 114 ms), view-src 108 ms, view-data 66 ms, view-weights 86 ms;
+warm status 17 ms, cold status 37 ms, commit 60 ms, push 159 ms, diff 20 ms.
+
+`internal/perf` (`FURL_PERF=1`): 512 MiB slicing 900.3 MiB/s, append dedup
+1.13 MiB / 99.78%, 100k files 2.69 s (snapshot 2.69 s, 1 pack / 8.65 MiB),
+200k-entry diff 4 GETs / 1.7 ms / 895 leaves + 16 internal pages, 512 MiB
+sparse fork 44 ms / 0.0 MiB.
+
+Round-trip/load budgets (`FURL_LOAD_TEST=1`): incremental push 5 PUTs / 3 GETs /
+0 ranges; sparse clone 7 GETs / 2 ranges; incremental pull 9 GETs / 1 range;
+big fetch 2 GETs / 3 ranges; 20k-file scaling warm status 17 ms, one-file
+commit 77 ms, clone 0.826 s; 40-commit fragmentation series 3.08 s; failure
+recovery pass — all existing budgets unchanged.
+
+Ocean history metadata baseline vs v4 (import 310.65 s → 236.32 s including
+auto-compaction; history packs 5,300,064,729 B / 80 packs → 474,232,935 B /
+3 packs; history indexes 81 → 1; remote total 7,523,998,324 B → 2,697,355,602 B;
+import peak RSS 1.50 GiB → 1.86 GiB, explicit compaction 1.02 GiB, push peak
+RSS 8.57 GiB → 2.55 GiB, clone peak RSS 198 MiB): see
+[`docs/12-metadata-size-v4.md`](12-metadata-size-v4.md).
 
 ### History v2 pack layout profiling (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
 

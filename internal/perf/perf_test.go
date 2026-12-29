@@ -400,7 +400,9 @@ func TestPerfDiffLocality(t *testing.T) {
 
 	report(t, [][3]string{
 		{"entries", fmt.Sprintf("%d", n), "entries"},
-		{"leaves", fmt.Sprintf("%d", len(before.Root.Pages)), "pages"},
+		{"leaves", fmt.Sprintf("%d", len(before.Leaves)), "pages"},
+		{"internal_pages", fmt.Sprintf("%d", len(before.Internal)), "pages"},
+		{"root_pages", fmt.Sprintf("%d", len(before.Root.Pages)), "children"},
 		{"diff_seconds", fmt.Sprintf("%.4f", elapsed.Seconds()), "s"},
 		{"diff_gets", fmt.Sprintf("%d", counting.gets), "objects"},
 		{"changes", fmt.Sprintf("%d", len(changes)), "files"},

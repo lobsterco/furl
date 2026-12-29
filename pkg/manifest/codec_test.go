@@ -264,6 +264,12 @@ func FuzzDecodeManifestBinary(f *testing.F) {
 	}}}); err == nil {
 		f.Add(elidedSeed)
 	}
+	if internalSeed, err := Encode(Manifest{Version: Version, Kind: KindInternal, TotalFiles: 4, TotalBytes: 8, Pages: []PageRef{
+		{FirstPath: "a", LastPath: "m", Hash: testChunkHash("p1"), Kind: KindLeaf, FileCount: 2, TotalBytes: 4},
+		{FirstPath: "n", LastPath: "z", Hash: testChunkHash("p2"), Kind: KindLeaf, FileCount: 2, TotalBytes: 4},
+	}}); err == nil {
+		f.Add(internalSeed)
+	}
 	f.Add([]byte("FURLMFMT"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		m, err := decodeManifestBinary(data)

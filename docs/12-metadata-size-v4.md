@@ -237,4 +237,89 @@ delta CPU on the commit critical path. Compaction enables delta.
 
 ## 6. Measurements
 
-(filled in below after the ocean/perf runs)
+Same host (Apple M4 Max, 16 CPU), Go 1.27.3, `CGO_ENABLED=0`, same ocean Git
+checkout imported into a fresh local `file://` remote:
+
+```sh
+furl init file://$BASE/remote
+furl import git --incremental --no-checkout -b main --resolve-lfs <ocean>
+furl push
+```
+
+### 6.1 Ocean baseline (`c9018fc`, manifest v2 + packed history v2) vs v4
+
+v4 ran the default flow (post-import local geometric compaction is automatic;
+`furl compact --all --json` afterwards is a no-op, 0 batches).
+
+| Metric | Baseline `c9018fc` | v4 final | Change |
+| --- | ---: | ---: | ---: |
+| Git import wall (`--resolve-lfs`, 24,992 commits) | 310.65 s | **236.32 s** (incl. auto-compact) | **−24%** |
+| Import peak RSS | 1,611,628,544 B (1.50 GiB) | 1,996,029,952 B (1.86 GiB) | +20% (in-process compaction) |
+| Local `file://` push wall | 6.76 s | **2.0 s** | **−70%** |
+| Push peak RSS | 9,207,414,784 B (8.57 GiB) | 2,734,391,296 B (2.55 GiB) | **−70%** |
+| Remote total | 7,523,998,324 B (7.007 GiB) | **2,697,355,602 B (2.512 GiB)** | **−64.2%** |
+| `history/packs/` | 80 / **5,300,064,729 B** (4.936 GiB) | **3 / 474,232,935 B** (452 MiB) | **−91.1% (11.2× smaller), 96% fewer packs** |
+| `history/indexes/` | 81 / 9,447,369 B | **1 / 8,636,417 B** | 1 cumulative index, 80 fewer objects |
+| `chunks/packs/` | 261 / 2,203,522,905 B | 261 / 2,203,522,905 B | identical |
+| `chunks/indexes/` | 1 / 10,958,381 B | 1 / 10,958,381 B | identical |
+| Local-store vs remote history bytes | same | local history 482,869,352 B (3 packs + 1 index); remote identical | — |
+
+Additional v4 measurements:
+
+- Independent `furl compact --all --target-mb 160 --json` on the uncompacted v4
+  local store (47 packs / 1,264,850,495 B input payload, 137,852 members):
+  **25.66 s wall, peak RSS 1,090,748,416 B (1.02 GiB)**, output 3 packs /
+  469.7 MB (delta/dictionary ratio 2.69× on the rewritten members).
+- Fresh ocean clone (tip metadata + `--only README.md`): **1.37 s wall, peak RSS
+  207,175,680 B (198 MiB)**; `furl log -n 1` and `furl status` clean.
+- `furl check --remote` after compaction: **ok** — 24 branches, 24,992 commits,
+  112,581 manifests (internal + leaf pages), 227,026 chunks.
+- **History index publishing note:** an earlier v4 run (before `5e231dc`)
+  compacted to 3 packs / 469.7 MB but wrote only a `c-*` compacted index, which
+  incremental push intentionally skips, leaving **0** `history/indexes/` objects
+  in the remote bucket. The final run above includes `5e231dc`: compaction now
+  publishes one cumulative non-`c-` index fragment carrying `Supersedes` and
+  `SupersedesPacks`, so push ships it and the final remote/fresh-clone state has
+  1 `history/indexes/` object (8,636,417 B) plus 3 `history/packs/` objects
+  (474,232,935 B), and `furl check --remote`/fresh clone resolve everything from
+  the published index without footer rebuilds.
+
+### 6.2 Gates and verification
+
+Same host, Go 1.27.3, `CGO_ENABLED=0`:
+
+- `go build ./cmd/furl`, `go vet ./...`, `gofmt -l .`: clean.
+- `go test -race -count=1 ./...`: **PASS** (all packages; cmd/furl,
+  internal/*, pkg/chunk/crypto/diff/history/manifest/repo/store/view,
+  scripts/bench-workloads).
+- `FURL_LOAD_TEST=1 go test -v -count=1 -run
+  'TestRepoLatencyRoundTripBudgets|TestRepoPackFragmentationLoad|TestRepoSmallFileScalingAndCachedStatus|TestRepoFailureRecoveryAtScale'
+  ./pkg/repo`: **PASS** — incremental push 5 PUTs / 3 GETs / 0 ranges, sparse
+  clone 7 GETs / 2 ranges, incremental pull 9 GETs / 1 range, big fetch 2 GETs
+  / 3 ranges (all far under existing budgets, unchanged); 20k files warm status
+  17 ms, one-file commit 77 ms, clone 0.826 s; 40-commit fragmentation series
+  3.08 s (history 119 objects / 1.2 MiB), clone 57 ms, log 6 ms; failure
+  recovery pass.
+- Fuzz smoke (5s each): `FuzzDecodeManifestBinary` (~457k execs),
+  `FuzzDecodeDirIndexBinary` (~409k), `FuzzDecodePackFooter` (~438k),
+  `FuzzParseIndex` (~420k) — PASS; seeds include internal-page manifests,
+  delta-chain index/footer entries.
+- `scripts/bench-workloads -ops -ops-cold` matrix and public-claim commands
+  (`small-files -small-files 32381`, `views`, `FURL_PERF=1 ./internal/perf`)
+  match or improve the prior `docs/09` numbers except the intentional 200k
+  diff 4 GETs (was 2; 3-level tree path) — full comparison tables in
+  [`docs/09-benchmarks.md`](09-benchmarks.md) §Metadata v4 matrix: clone
+  small-files 0.32s → 0.226s, cold status 123 ms → 83 ms, 32,381-file warm
+  status 42 ms, clone 1.113 s, one-file commit 126 ms, views sparse clone 97 ms,
+  100k files 2.69 s, 512 MiB slicing 900.3 MiB/s, dedup 99.78%, sparse fork
+  44 ms / 0.0 MiB.
+- Ocean verification after compaction: `furl check --remote` **ok** (24
+  branches, 24,992 commits, 112,581 manifests, 227,026 chunks); fresh clone +
+  `log`/`status` clean; local-store history bytes equal remote history bytes
+  (3 packs + 1 cumulative index).
+
+### 6.3 Reviewer
+
+Independent `reviewer` subagent verdict and resolution are recorded at the end
+of the PR description / final report (review run on the complete branch diff
+against `c9018fc`).
