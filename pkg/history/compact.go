@@ -238,11 +238,11 @@ func selectCompactionPacks(state *activeIndexState, opts CompactOptions) (select
 	if len(packs) < opts.MinMergePacks {
 		return nil, hot, false
 	}
-	// Geometric selection: gather packs from the smallest eligible size class
-	// (within a 4x size factor) up to fanout/optional input cap, then trim the
-	// largest packs until the batch can be rewritten into strictly fewer output
-	// packs (sum <= (n-1)*target). This is Git-style geometric pack-size
-	// progression instead of an all-in-one rewrite.
+	// Geometric selection: gather eligible packs up to the output target size
+	// (fanout/optional input cap bounded), then trim the largest packs until the
+	// batch rewrites into strictly fewer output packs (sum <= (n-1)*target).
+	// Output packs are bounded to the target size, giving Git-style geometric
+	// pack-size progression instead of an all-in-one giant pack.
 	sort.Slice(packs, func(i, j int) bool {
 		if packs[i].size != packs[j].size {
 			return packs[i].size < packs[j].size
@@ -261,7 +261,9 @@ func selectCompactionPacks(state *activeIndexState, opts CompactOptions) (select
 		if len(selected) >= maxCompactionFanout {
 			break
 		}
-		if len(selected) > 0 && p.size > base*4 {
+		// Packs already at/above the output target are large enough; never
+		// rewrite them together with smaller packs (keep geometric progression).
+		if p.size > opts.TargetBytes {
 			break
 		}
 		if opts.MaxInputBytes > 0 && total+p.size > opts.MaxInputBytes {
@@ -570,6 +572,18 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	for _, o := range outputs {
 		doc.Packs = append(doc.Packs, IndexPack{PackHash: o.PackHash, PackSize: o.PackSize, Entries: o.Entries})
 	}
+	// Write a small non-compacted fragment describing the new output packs
+	// first, so incremental push (which skips local c-* cumulative indexes)
+	// always ships an index covering the new packs to remotes, and so a crash
+	// before the compacted index leaves both old and new packs addressable.
+	fragDoc := IndexDoc{Version: IndexVersion}
+	for _, o := range outputs {
+		fragDoc.Packs = append(fragDoc.Packs, IndexPack{PackHash: o.PackHash, PackSize: o.PackSize, Entries: o.Entries})
+	}
+	fragKey, _, err := writeIndexObject(ctx, s.base, fragDoc, "", cipher)
+	if err != nil {
+		return false, err
+	}
 	key, _, err := writeIndexObject(ctx, s.base, doc, "c-", cipher)
 	if err != nil {
 		return false, err
@@ -580,8 +594,11 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	s.entries = map[string]*location{}
 	s.packOffsets = map[string]map[int64]*location{}
 	s.packSizes = map[string]int64{}
-	s.ingestDocLocked(&doc, time.Now().UTC(), true)
+	now := time.Now().UTC()
+	s.ingestDocLocked(&fragDoc, now, false)
+	s.ingestDocLocked(&doc, now, true)
 	s.loadedIndexKeys[key] = struct{}{}
+	s.loadedIndexKeys[fragKey] = struct{}{}
 	s.loaded = true
 	s.mu.Unlock()
 
