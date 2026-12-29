@@ -15,11 +15,11 @@ func TestLocalFSPrefixScopedList(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range []string{
-		"packs/a.pack",
-		"packs/sub/b.pack",
+		"chunks/packs/a.pack",
+		"chunks/packs/sub/b.pack",
 		"refs/branches/main",
 		"refs/tags/v1",
-		"indexes/x.idx",
+		"chunks/indexes/x.idx",
 		"config.json",
 	} {
 		if _, err := lf.PutIfAbsent(ctx, k, strings.NewReader(k)); err != nil {
@@ -31,11 +31,11 @@ func TestLocalFSPrefixScopedList(t *testing.T) {
 		prefix string
 		want   []string
 	}{
-		{"packs/", []string{"packs/a.pack", "packs/sub/b.pack"}},
-		{"packs/a", []string{"packs/a.pack"}},
+		{"chunks/packs/", []string{"chunks/packs/a.pack", "chunks/packs/sub/b.pack"}},
+		{"chunks/packs/a", []string{"chunks/packs/a.pack"}},
 		{"refs/branches/", []string{"refs/branches/main"}},
 		{"refs/branches/main/sub/", nil},
-		{"indexes/", []string{"indexes/x.idx"}},
+		{"chunks/indexes/", []string{"chunks/indexes/x.idx"}},
 		{"missing/dir/", nil},
 	}
 	for _, tc := range cases {

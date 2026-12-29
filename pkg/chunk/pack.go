@@ -228,7 +228,7 @@ func (w *PackWriter) Flush(ctx context.Context) error {
 
 	sum := blake3.Sum256(body)
 	packHash := fmt.Sprintf("%x", sum[:])
-	key := "packs/" + packHash + ".pack"
+	key := "chunks/packs/" + packHash + ".pack"
 	if _, err := w.st.PutIfAbsent(ctx, key, bytes.NewReader(body)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return err
 	}
@@ -312,7 +312,7 @@ func ReadPackFooterWithCipher(ctx context.Context, st store.Store, packHash stri
 	if packSize < packHeaderLen+packTrailerLen {
 		return nil, fmt.Errorf("chunk: pack %s too small (%d bytes)", packHash, packSize)
 	}
-	key := "packs/" + packHash + ".pack"
+	key := "chunks/packs/" + packHash + ".pack"
 	tail, err := readAllRange(ctx, st, key, packSize-packTrailerLen, packTrailerLen)
 	if err != nil {
 		return nil, err
@@ -423,7 +423,7 @@ func ReadChunksCoalescedTuned(ctx context.Context, st store.Store, locs map[stri
 		seen := make(map[string]struct{}, len(ranges))
 		keys := make([]string, 0, len(ranges))
 		for _, rg := range ranges {
-			key := "packs/" + rg.PackHash + ".pack"
+			key := "chunks/packs/" + rg.PackHash + ".pack"
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -439,7 +439,7 @@ func ReadChunksCoalescedTuned(ctx context.Context, st store.Store, locs map[stri
 	for _, rg := range ranges {
 		rg := rg
 		g.Go(func() error {
-			rc, err := st.GetRange(gctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
+			rc, err := st.GetRange(gctx, "chunks/packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
 			if err != nil {
 				return err
 			}
@@ -491,7 +491,7 @@ func ReadChunkWithCipher(ctx context.Context, st store.Store, packHash string, e
 	if e.StoredLen == 0 {
 		return []byte{}, nil
 	}
-	raw, err := readAllRange(ctx, st, "packs/"+packHash+".pack", e.Offset, e.StoredLen)
+	raw, err := readAllRange(ctx, st, "chunks/packs/"+packHash+".pack", e.Offset, e.StoredLen)
 	if err != nil {
 		return nil, err
 	}

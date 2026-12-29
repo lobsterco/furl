@@ -101,13 +101,13 @@ func TestPaginationAndRanges(t *testing.T) {
 
 	var want []string
 	for i := 0; i < 12; i++ {
-		key := "indexes/" + strings.Repeat("a", i+1) + ".idx"
+		key := "chunks/indexes/" + strings.Repeat("a", i+1) + ".idx"
 		want = append(want, key)
 		if _, err := st.PutIfAbsent(ctx, key, strings.NewReader(key)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	infos, err := st.List(ctx, "indexes/")
+	infos, err := st.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,10 +120,10 @@ func TestPaginationAndRanges(t *testing.T) {
 		}
 	}
 
-	if _, err := st.PutIfAbsent(ctx, "packs/x.pack", strings.NewReader("0123456789")); err != nil {
+	if _, err := st.PutIfAbsent(ctx, "chunks/packs/x.pack", strings.NewReader("0123456789")); err != nil {
 		t.Fatal(err)
 	}
-	rc, err := st.GetRange(ctx, "packs/x.pack", 4, 3)
+	rc, err := st.GetRange(ctx, "chunks/packs/x.pack", 4, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,10 +132,10 @@ func TestPaginationAndRanges(t *testing.T) {
 	if string(got) != "456" {
 		t.Fatalf("range = %q", got)
 	}
-	if _, _, err := st.Get(ctx, "packs/missing"); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := st.Get(ctx, "chunks/packs/missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing = %v, want ErrNotFound", err)
 	}
-	if err := st.Delete(ctx, "packs/missing"); err != nil {
+	if err := st.Delete(ctx, "chunks/packs/missing"); err != nil {
 		t.Fatalf("delete missing should succeed: %v", err)
 	}
 }

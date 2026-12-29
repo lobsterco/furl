@@ -432,7 +432,7 @@ func runDirectBlob(ctx context.Context, cfg config, srcDir string, info fixtureI
 	defer rd.Close()
 	srcPath := filepath.Join(srcDir, info.directBlobRel)
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", r.Scenario, cfg.Seed, time.Now().UnixNano())))
-	key := fmt.Sprintf("packs/%064x.pack", sum)
+	key := fmt.Sprintf("chunks/packs/%064x.pack", sum)
 	in, err := os.Open(srcPath)
 	if err != nil {
 		r.Status = "error: " + err.Error()

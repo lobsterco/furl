@@ -133,13 +133,13 @@ func TestReadChunksCoalescedUsesFewRangeReadsAndVerifies(t *testing.T) {
 		t.Fatalf("prefetchCalls = %d, want 1", prefetches)
 	}
 	for _, k := range prefetchKeys {
-		if !strings.HasPrefix(k, "packs/") || !strings.HasSuffix(k, ".pack") {
+		if !strings.HasPrefix(k, "chunks/packs/") || !strings.HasSuffix(k, ".pack") {
 			t.Fatalf("unexpected prefetch key %q", k)
 		}
 	}
 
 	// Corruption must be detected (hash mismatch).
-	packKey := "packs/" + packs[0].PackHash + ".pack"
+	packKey := "chunks/packs/" + packs[0].PackHash + ".pack"
 	bad := &rangeCountingStore{Store: base, corruptKey: packKey}
 	if _, err := ReadChunksCoalesced(ctx, bad, locs, []string{hashes[0]}, nil, 8); err == nil || !errors.Is(err, ErrCorruptChunk) {
 		t.Fatalf("corrupt read err = %v, want ErrCorruptChunk", err)

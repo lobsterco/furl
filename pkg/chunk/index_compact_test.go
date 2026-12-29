@@ -54,7 +54,7 @@ func TestWriteCompactedIndexWithCipherIsDeterministicParseableAndIdempotent(t *t
 	if err != nil {
 		t.Fatalf("WriteCompactedIndexWithCipher: %v", err)
 	}
-	if !strings.HasPrefix(key1, "indexes/c-") || !strings.HasSuffix(key1, ".idx") {
+	if !strings.HasPrefix(key1, "chunks/indexes/c-") || !strings.HasSuffix(key1, ".idx") {
 		t.Fatalf("compacted key = %q, want indexes/c-<hash>.idx", key1)
 	}
 	key2, err := WriteCompactedIndexWithCipher(ctx, lf, reversed, nil)

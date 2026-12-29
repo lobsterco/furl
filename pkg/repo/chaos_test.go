@@ -31,7 +31,7 @@ type faultStore struct {
 	opSeq        atomic.Int64
 	transientErr error
 
-	// failAfterPackPuts injects hardErr on PutIfAbsent("packs/...") once
+	// failAfterPackPuts injects hardErr on PutIfAbsent("chunks/packs/...") once
 	// packPuts exceeds this threshold (when >= 0).
 	failAfterPackPuts atomic.Int64
 	packPuts          atomic.Int64
@@ -74,7 +74,7 @@ func (f *faultStore) GetRange(ctx context.Context, key string, offset, length in
 	if err := f.maybeTransient(); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(key, "packs/") && f.truncatePackRanges.Load() {
+	if strings.HasPrefix(key, "chunks/packs/") && f.truncatePackRanges.Load() {
 		return io.NopCloser(&truncatingReader{prefix: []byte("partial-corrupt")}), nil
 	}
 	return f.Store.GetRange(ctx, key, offset, length)
@@ -100,7 +100,7 @@ func (f *faultStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (
 		_, _ = r.Read(tmp[:])
 		return "", err
 	}
-	if strings.HasPrefix(key, "packs/") {
+	if strings.HasPrefix(key, "chunks/packs/") {
 		limit := f.failAfterPackPuts.Load()
 		n := f.packPuts.Add(1)
 		if limit >= 0 && n > limit {
@@ -250,7 +250,7 @@ func TestChaosResumablePushSkipsAlreadyUploadedPacks(t *testing.T) {
 		writeFile(t, aliceDir, fmt.Sprintf("blobs/part-%d.bin", i), deterministicNoise(int64(100+i), 512<<10))
 		mustSnap(t, alice, fmt.Sprintf("part %d", i))
 	}
-	localPacks, err := alice.Local.List(ctx, "packs/")
+	localPacks, err := alice.Local.List(ctx, "chunks/packs/")
 	if err != nil || len(localPacks) < 3 {
 		t.Fatalf("expected >= 3 local packs, got %d err=%v", len(localPacks), err)
 	}
@@ -464,7 +464,11 @@ func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 
 	// Plant an expired unreachable orphan pack (backdated 2 hours) to prove
 	// Clean actually deletes expired garbage while sparing live/in-flight packs.
-	orphanPath := filepath.Join(remoteDir, "packs", "deadbeefdeadbeef.pack")
+	orphanDir := filepath.Join(remoteDir, "chunks", "packs")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphanPath := filepath.Join(orphanDir, "deadbeefdeadbeef.pack")
 	if err := os.WriteFile(orphanPath, []byte("old-garbage"), 0o644); err != nil {
 		t.Fatal(err)
 	}

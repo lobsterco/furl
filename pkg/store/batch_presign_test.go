@@ -26,7 +26,7 @@ func TestHubPrefetchPutURLsDegradesOnOldHubAndChunksBatches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewHub: %v", err)
 		}
-		if err := h.PrefetchPutURLs(ctx, []string{"packs/a.pack"}); err != nil {
+		if err := h.PrefetchPutURLs(ctx, []string{"chunks/packs/a.pack"}); err != nil {
 			t.Fatalf("status %d: expected nil degrade, got %v", status, err)
 		}
 		if calls.Load() != 1 {
@@ -75,7 +75,7 @@ func TestHubPrefetchPutURLsDegradesOnOldHubAndChunksBatches(t *testing.T) {
 	}
 	keys := make([]string, 101)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("packs/p%d.pack", i)
+		keys[i] = fmt.Sprintf("chunks/packs/p%d.pack", i)
 	}
 	if err := h.PrefetchPutURLs(ctx, keys); err != nil {
 		t.Fatalf("PrefetchPutURLs: %v", err)
@@ -163,7 +163,7 @@ func TestHubPrefetchGetURLsAndGetRangeReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHub: %v", err)
 	}
-	const key = "packs/aaa.pack"
+	const key = "chunks/packs/aaa.pack"
 	// Duplicate and ref keys are skipped before the batch request.
 	if err := h.PrefetchGetURLs(ctx, []string{key, key, "refs/branches/main"}); err != nil {
 		t.Fatalf("PrefetchGetURLs: %v", err)
@@ -270,7 +270,7 @@ func TestHubPrefetchGetURLsDegradesOnOldHub(t *testing.T) {
 			srv.Close()
 			t.Fatalf("NewHub: %v", err)
 		}
-		if err := h.PrefetchGetURLs(ctx, []string{"packs/a.pack"}); err != nil {
+		if err := h.PrefetchGetURLs(ctx, []string{"chunks/packs/a.pack"}); err != nil {
 			srv.Close()
 			t.Fatalf("status %d: expected nil degrade, got %v", status, err)
 		}
@@ -290,8 +290,8 @@ type hubListAccess struct {
 func TestHubListPaginatesAcrossPages(t *testing.T) {
 	ctx := context.Background()
 	allKeys := []string{
-		"packs/a.pack", "packs/b.pack", "packs/c.pack",
-		"packs/d.pack", "packs/e.pack", "packs/f.pack", "packs/g.pack",
+		"chunks/packs/a.pack", "chunks/packs/b.pack", "chunks/packs/c.pack",
+		"chunks/packs/d.pack", "chunks/packs/e.pack", "chunks/packs/f.pack", "chunks/packs/g.pack",
 	}
 	const pageSize = 3
 	var mu sync.Mutex
@@ -351,7 +351,7 @@ func TestHubListPaginatesAcrossPages(t *testing.T) {
 		t.Fatalf("NewHub: %v", err)
 	}
 
-	got, err := h.List(ctx, "packs/")
+	got, err := h.List(ctx, "chunks/packs/")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestHubListPaginatesAcrossPages(t *testing.T) {
 	if len(listAccess) != 3 {
 		t.Fatalf("List made %d requests, want 3: %+v", len(listAccess), listAccess)
 	}
-	wantAfter := []string{"", "packs/c.pack", "packs/f.pack"}
+	wantAfter := []string{"", "chunks/packs/c.pack", "chunks/packs/f.pack"}
 	for i, a := range listAccess {
 		if a.limit != "1000" {
 			t.Fatalf("request %d limit = %q, want 1000", i, a.limit)
@@ -383,7 +383,7 @@ func TestHubListPaginatesAcrossPages(t *testing.T) {
 	mu.Lock()
 	access = nil
 	mu.Unlock()
-	after, err := h.ListAfter(ctx, "packs/", "packs/b.pack")
+	after, err := h.ListAfter(ctx, "chunks/packs/", "chunks/packs/b.pack")
 	if err != nil {
 		t.Fatalf("ListAfter: %v", err)
 	}
@@ -402,7 +402,7 @@ func TestHubListPaginatesAcrossPages(t *testing.T) {
 	if len(resumeAccess) != 2 {
 		t.Fatalf("ListAfter made %d requests, want 2: %+v", len(resumeAccess), resumeAccess)
 	}
-	if resumeAccess[0].after != "packs/b.pack" || resumeAccess[1].after != "packs/e.pack" {
+	if resumeAccess[0].after != "chunks/packs/b.pack" || resumeAccess[1].after != "chunks/packs/e.pack" {
 		t.Fatalf("ListAfter cursors = %+v, want [packs/b.pack packs/e.pack]", resumeAccess)
 	}
 }
@@ -416,7 +416,7 @@ func TestHubListSupportsLegacyUnpaginatedResponse(t *testing.T) {
 			t.Errorf("limit query = %q, want 1000", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"objects":[{"key":"packs/a.pack","size":1,"etag":"e1","last_modified":"2026-01-01T00:00:00Z"},{"key":"packs/b.pack","size":2,"etag":"e2","last_modified":"2026-01-01T00:00:00Z"}]}`))
+		_, _ = w.Write([]byte(`{"objects":[{"key":"chunks/packs/a.pack","size":1,"etag":"e1","last_modified":"2026-01-01T00:00:00Z"},{"key":"chunks/packs/b.pack","size":2,"etag":"e2","last_modified":"2026-01-01T00:00:00Z"}]}`))
 	}))
 	defer srv.Close()
 
@@ -424,11 +424,11 @@ func TestHubListSupportsLegacyUnpaginatedResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHub: %v", err)
 	}
-	got, err := h.List(ctx, "packs/")
+	got, err := h.List(ctx, "chunks/packs/")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if len(got) != 2 || got[0].Key != "packs/a.pack" || got[1].Key != "packs/b.pack" {
+	if len(got) != 2 || got[0].Key != "chunks/packs/a.pack" || got[1].Key != "chunks/packs/b.pack" {
 		t.Fatalf("List = %+v, want packs/a.pack and packs/b.pack", got)
 	}
 	if calls.Load() != 1 {
@@ -444,14 +444,14 @@ func TestHubListRejectsNonAdvancingCursor(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"objects":[{"key":"packs/a.pack"}],"truncated":true,"next_start_after":""}`))
+			_, _ = w.Write([]byte(`{"objects":[{"key":"chunks/packs/a.pack"}],"truncated":true,"next_start_after":""}`))
 		}))
 		defer srv.Close()
 		h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
 		if err != nil {
 			t.Fatalf("NewHub: %v", err)
 		}
-		if _, err := h.List(ctx, "packs/"); err == nil {
+		if _, err := h.List(ctx, "chunks/packs/"); err == nil {
 			t.Fatal("expected error for truncated page with empty next_start_after")
 		}
 		if calls.Load() != 1 {
@@ -464,14 +464,14 @@ func TestHubListRejectsNonAdvancingCursor(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"objects":[{"key":"packs/a.pack"}],"truncated":true,"next_start_after":"packs/a.pack"}`))
+			_, _ = w.Write([]byte(`{"objects":[{"key":"chunks/packs/a.pack"}],"truncated":true,"next_start_after":"chunks/packs/a.pack"}`))
 		}))
 		defer srv.Close()
 		h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
 		if err != nil {
 			t.Fatalf("NewHub: %v", err)
 		}
-		if _, err := h.List(ctx, "packs/"); err == nil {
+		if _, err := h.List(ctx, "chunks/packs/"); err == nil {
 			t.Fatal("expected error for non-advancing cursor")
 		}
 		if calls.Load() != 2 {
@@ -483,7 +483,7 @@ func TestHubListRejectsNonAdvancingCursor(t *testing.T) {
 		var calls atomic.Int64
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			seq := calls.Add(1)
-			next := fmt.Sprintf("packs/%06d.pack", seq)
+			next := fmt.Sprintf("chunks/packs/%06d.pack", seq)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"objects":[{"key":%q}],"truncated":true,"next_start_after":%q}`, next, next)
 		}))
@@ -492,7 +492,7 @@ func TestHubListRejectsNonAdvancingCursor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewHub: %v", err)
 		}
-		_, err = h.List(ctx, "packs/")
+		_, err = h.List(ctx, "chunks/packs/")
 		if err == nil || !strings.Contains(err.Error(), "exceeded") {
 			t.Fatalf("err = %v, want exceeded max pages error", err)
 		}
@@ -512,14 +512,14 @@ func TestHubPrefetchPutURLsRejectsUnsafeBatchEntries(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"urls":{"packs/x.pack":` + raw + `}}`))
+				_, _ = w.Write([]byte(`{"urls":{"chunks/packs/x.pack":` + raw + `}}`))
 			}))
 			defer srv.Close()
 			h, err := NewHub(srv.URL+"/owner/repo", "tok", srv.Client())
 			if err != nil {
 				t.Fatalf("NewHub: %v", err)
 			}
-			if err := h.PrefetchPutURLs(ctx, []string{"packs/x.pack"}); err == nil {
+			if err := h.PrefetchPutURLs(ctx, []string{"chunks/packs/x.pack"}); err == nil {
 				t.Fatalf("%s: expected unsafe batch presign to be rejected", name)
 			}
 		})

@@ -107,7 +107,7 @@ func TestEncryptedRepoAgeAndSSHCollaboratorEndToEnd(t *testing.T) {
 	}
 
 	// Audit raw remote bucket bytes: NO filename, payload, or message may leak!
-	for _, prefix := range []string{"packs/", "indexes/", "manifests/", "snapshots/", "events/"} {
+	for _, prefix := range []string{"chunks/packs/", "chunks/indexes/", "history/packs/", "history/indexes/", "events/"} {
 		objs, err := raw.List(ctx, prefix)
 		if err != nil {
 			t.Fatal(err)

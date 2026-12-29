@@ -54,9 +54,9 @@ func readStoredIndexMap(t *testing.T, ctx context.Context, st store.Store, ciphe
 
 func splitIndexInfos(infos []store.ObjectInfo) (compacted, uncompacted []store.ObjectInfo) {
 	for _, info := range infos {
-		if strings.HasPrefix(info.Key, "indexes/c-") {
+		if strings.HasPrefix(info.Key, "chunks/indexes/c-") {
 			compacted = append(compacted, info)
-		} else if strings.HasPrefix(info.Key, "indexes/") && strings.HasSuffix(info.Key, ".idx") {
+		} else if strings.HasPrefix(info.Key, "chunks/indexes/") && strings.HasSuffix(info.Key, ".idx") {
 			uncompacted = append(uncompacted, info)
 		}
 	}
@@ -85,7 +85,7 @@ func TestPushBestEffortCompactsRemoteIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	infos, err := remoteStore.List(ctx, "indexes/")
+	infos, err := remoteStore.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestPushBestEffortCompactsRemoteIndexes(t *testing.T) {
 	if len(compacted) != 1 {
 		t.Fatalf("compacted indexes = %v, want exactly 1", compacted)
 	}
-	if !strings.HasPrefix(compacted[0].Key, "indexes/c-") || !strings.HasSuffix(compacted[0].Key, ".idx") {
+	if !strings.HasPrefix(compacted[0].Key, "chunks/indexes/c-") || !strings.HasSuffix(compacted[0].Key, ".idx") {
 		t.Fatalf("compacted key = %q", compacted[0].Key)
 	}
 	wantEntries := readStoredIndexMap(t, ctx, remoteStore, r.Cipher, uncompacted)
@@ -113,7 +113,7 @@ func TestPushBestEffortCompactsRemoteIndexes(t *testing.T) {
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("Push rev next: %v", err)
 	}
-	infos2, err := remoteStore.List(ctx, "indexes/")
+	infos2, err := remoteStore.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ type failCompactedIndexPutStore struct {
 }
 
 func (s *failCompactedIndexPutStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
-	if strings.HasPrefix(key, "indexes/c-") {
+	if strings.HasPrefix(key, "chunks/indexes/c-") {
 		return "", fmt.Errorf("injected compaction failure")
 	}
 	return s.Store.PutIfAbsent(ctx, key, r)
@@ -158,7 +158,7 @@ func TestPushCompactionFailureIsBestEffortAndNeverFailsPush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	infos, err := remoteStore.List(ctx, "indexes/")
+	infos, err := remoteStore.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestPushCompactionIsIncrementalAndParallelUnderLatency(t *testing.T) {
 		compactIndexThreshold, elapsed.Round(time.Millisecond), gets, puts)
 
 	newKey, _ := remote.lastPut.Load().(string)
-	if !strings.HasPrefix(newKey, "indexes/c-") {
+	if !strings.HasPrefix(newKey, "chunks/indexes/c-") {
 		t.Fatalf("compacted key = %q, want indexes/c-*.idx", newKey)
 	}
 	gotEntries := readStoredIndexMap(t, ctx, base, nil, []store.ObjectInfo{{Key: newKey}})
@@ -367,7 +367,7 @@ func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
 		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("wave2-offline-%d\n", i)))
 		mustSnap(t, r, fmt.Sprintf("wave2 %d", i))
 	}
-	localIdxDir := filepath.Join(dir, ".furl", "local-store", "indexes")
+	localIdxDir := filepath.Join(dir, ".furl", "local-store", "chunks", "indexes")
 	entries, err := os.ReadDir(localIdxDir)
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +386,7 @@ func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	infos, err := remoteStore.List(ctx, "indexes/")
+	infos, err := remoteStore.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +465,7 @@ type syntheticIndexListStore struct {
 }
 
 func (s *syntheticIndexListStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
-	if prefix == "indexes/" {
+	if prefix == "chunks/indexes/" {
 		return s.infos, nil
 	}
 	return s.Store.List(ctx, prefix)
@@ -503,7 +503,7 @@ func TestSyncIndexesSkipsSupersededCompactedIndexes(t *testing.T) {
 	}
 	var compactedInfos []store.ObjectInfo
 	for _, info := range infos {
-		if strings.HasPrefix(info.Key, "indexes/c-") {
+		if strings.HasPrefix(info.Key, "chunks/indexes/c-") {
 			compactedInfos = append(compactedInfos, info)
 		}
 	}

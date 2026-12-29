@@ -198,14 +198,14 @@ func TestPackRoundTripAndCorruption(t *testing.T) {
 
 	// Corruption is detected, not silently returned.
 	bad := wants[0]
-	rc, curTag, err := lf.Get(ctx, "packs/"+bad.pack+".pack")
+	rc, curTag, err := lf.Get(ctx, "chunks/packs/"+bad.pack+".pack")
 	if err != nil {
 		t.Fatal(err)
 	}
 	blob, _ := io.ReadAll(rc)
 	_ = rc.Close()
 	blob[bad.ent.Offset] ^= 0xff
-	if _, err := lf.CompareAndSwap(ctx, "packs/"+bad.pack+".pack", curTag, bytes.NewReader(blob)); err != nil {
+	if _, err := lf.CompareAndSwap(ctx, "chunks/packs/"+bad.pack+".pack", curTag, bytes.NewReader(blob)); err != nil {
 		t.Fatalf("rewrite corrupted pack: %v", err)
 	}
 	if _, err := ReadChunk(ctx, lf, bad.pack, bad.ent); err == nil {
@@ -225,7 +225,7 @@ func TestFooterTrailerLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := w.Packs()[0]
-	rc, _, err := lf.Get(ctx, "packs/"+p.PackHash+".pack")
+	rc, _, err := lf.Get(ctx, "chunks/packs/"+p.PackHash+".pack")
 	if err != nil {
 		t.Fatal(err)
 	}

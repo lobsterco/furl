@@ -223,7 +223,7 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 	}
 	if encryptOn {
 		rawOrigin := storetest.Open(t, ctx, origin)
-		for _, prefix := range []string{"packs/", "manifests/", "snapshots/"} {
+		for _, prefix := range []string{"chunks/packs/", "manifests/", "commits/"} {
 			objs, err := rawOrigin.List(ctx, prefix)
 			if err != nil {
 				t.Fatalf("list raw %s: %v", prefix, err)

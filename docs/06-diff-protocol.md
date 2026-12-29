@@ -163,4 +163,4 @@ type KVItem struct {
 3. **Built-in `ipynb` noise suppression:** Change only `execution_count` in a `.ipynb` file; assert `ipynb` adapter reports 0 changed cell sections. Change 1 code line; assert clean cell hunk.
 4. **Built-in `sqlite` diff:** Create two SQLite files with a schema change + inserted/updated rows; assert `kv` schema diff and `table` row count delta are emitted.
 5. **Built-in `png` diff:** Generate two 64×64 PNGs differing in 10 pixels; assert `diff_pct` ≈ `0.244%` and `diff_file` exists as a valid PNG in scratch dir.
-6. **`--stat` zero-blob fetch:** Diff two snapshots with a counting `Store`; assert `--stat` performs zero `packs/` GETs.
+6. **`--stat` zero-blob fetch:** Diff two snapshots with a counting `Store`; assert `--stat` performs zero `chunks/packs/` GETs.

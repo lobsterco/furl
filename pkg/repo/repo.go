@@ -20,6 +20,7 @@ import (
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/chunk"
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/history"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/view"
@@ -195,7 +196,7 @@ func InitWithOptionsContext(ctx context.Context, dir string, opts InitOptions) (
 		if cerr != nil {
 			return nil, cerr
 		}
-		r.Cipher = cipher
+		r.setCipher(cipher)
 		for _, rec := range recipients {
 			if _, kerr := r.KeyAdd(ctx, rec, "init"); kerr != nil {
 				return nil, kerr
@@ -251,16 +252,22 @@ func openRepoRaw(repoRoot, dir string, info workspace.CheckoutInfo, allowDeferre
 	if err != nil {
 		return nil, err
 	}
-	local, err := store.NewLocalFS(workspace.LocalStoreDir(repoRoot))
+	localFS, err := store.NewLocalFS(workspace.LocalStoreDir(repoRoot))
 	if err != nil {
 		return nil, err
 	}
+	local := history.Wrap(localFS)
 	remote, err := openRemote(ctxTODO(), cfg)
 	if err != nil {
 		if !allowDeferredRemote {
 			return nil, err
 		}
 		remote = deferredErrorStore{err: err}
+	}
+	if remote != nil {
+		if _, wrapped := history.AsStore(remote); !wrapped {
+			remote = history.Wrap(remote)
+		}
 	}
 	db, err := workspace.OpenState(repoRoot)
 	if err != nil {
@@ -308,6 +315,33 @@ func (d deferredErrorStore) ListAfter(context.Context, string, string) ([]store.
 }
 func (d deferredErrorStore) Delete(context.Context, string) error { return d.err }
 
+// setCipher installs the repository cipher on all history-pack wrappers.
+func (r *Repo) setCipher(cipher *furlcrypto.Cipher) {
+	r.Cipher = cipher
+	apply := func(st store.Store) {
+		if hs, ok := st.(*history.Store); ok {
+			hs.SetCipher(cipher)
+		}
+	}
+	apply(r.Local)
+	apply(r.Remote)
+	if r.Content != nil {
+		apply(r.Content.local)
+		apply(r.Content.remote)
+	}
+	r.remotesMu.Lock()
+	for _, st := range r.remotes {
+		apply(st)
+	}
+	r.remotesMu.Unlock()
+}
+
+// FlushHistory durably writes buffered immutable history metadata packs/indexes
+// to local storage. Call before advancing refs or reporting a mutating operation.
+func (r *Repo) FlushHistory(ctx context.Context) error {
+	return history.FlushStore(ctx, r.Local)
+}
+
 func openRepo(repoRoot, dir string, info workspace.CheckoutInfo) (*Repo, error) {
 	r, err := openRepoRaw(repoRoot, dir, info, true)
 	if err != nil {
@@ -329,7 +363,7 @@ func openRepo(repoRoot, dir string, info workspace.CheckoutInfo) (*Repo, error) 
 		_ = r.Close()
 		return nil, err
 	}
-	r.Cipher = cipher
+	r.setCipher(cipher)
 	return r, nil
 }
 
@@ -406,6 +440,9 @@ func closeStoreIfCloser(st store.Store) {
 
 // Close releases local resources and closes remote store clients.
 func (r *Repo) Close() error {
+	if r.Local != nil {
+		_ = history.FlushStore(context.Background(), r.Local)
+	}
 	r.remotesMu.Lock()
 	cached := make([]store.Store, 0, len(r.remotes))
 	for _, st := range r.remotes {
@@ -552,6 +589,9 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := r.FlushHistory(ctx); err != nil {
+		return "", err
+	}
 	ref := manifest.RefForSnapshot(snapHash, &snap, time.Now().UTC(), cfg.AuthorDisplay())
 	if _, err := manifest.WriteRef(ctx, r.Local, r.Info.Branch, ref, ""); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return "", err
@@ -597,7 +637,7 @@ func (r *Repo) SyncIndexes(ctx context.Context) error {
 }
 
 func isCompactedIndexKey(key string) bool {
-	return strings.HasPrefix(strings.TrimPrefix(key, "indexes/"), "c-")
+	return strings.HasPrefix(strings.TrimPrefix(key, "chunks/indexes/"), "c-")
 }
 
 func newerIndexInfo(a, b store.ObjectInfo) bool {
@@ -611,7 +651,7 @@ func newerIndexInfo(a, b store.ObjectInfo) bool {
 }
 
 func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source string) error {
-	infos, err := st.List(ctx, "indexes/")
+	infos, err := st.List(ctx, "chunks/indexes/")
 	if err != nil {
 		return err
 	}
@@ -1315,6 +1355,9 @@ func (r *Repo) indexLocalPacks(ctx context.Context, packs []chunk.PackInfo) erro
 }
 
 func (r *Repo) advanceBranch(ctx context.Context, snapHash, manifestHash string) error {
+	if err := r.FlushHistory(ctx); err != nil {
+		return err
+	}
 	if r.Info.Branch == "" {
 		// Detached checkout: update HEAD only, never write a branch ref.
 		return nil
@@ -1460,7 +1503,7 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 				if pf := store.AsGetPrefetcher(r.Content); pf != nil {
 					snapKeys := make([]string, n)
 					for i := range hashes {
-						snapKeys[i] = "snapshots/" + hashes[i] + ".json"
+						snapKeys[i] = "commits/" + hashes[i] + ".json"
 					}
 					_ = pf.PrefetchGetURLs(ctx, snapKeys)
 				}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/history"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
@@ -96,7 +97,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 	if opts.AllSnapshots {
-		infos, lerr := target.List(ctx, "snapshots/")
+		infos, lerr := target.List(ctx, "commits/")
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -104,7 +105,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			if !strings.HasSuffix(info.Key, ".json") {
 				continue
 			}
-			h := strings.TrimSuffix(strings.TrimPrefix(info.Key, "snapshots/"), ".json")
+			h := strings.TrimSuffix(strings.TrimPrefix(info.Key, "commits/"), ".json")
 			if h != "" {
 				snapSet[h] = struct{}{}
 			}
@@ -161,7 +162,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		if pf := store.AsGetPrefetcher(target); pf != nil && len(hashes) > 1 {
 			keys := make([]string, len(hashes))
 			for i, h := range hashes {
-				keys[i] = "snapshots/" + h + ".json"
+				keys[i] = "commits/" + h + ".json"
 			}
 			_ = pf.PrefetchGetURLs(ctx, keys)
 		}
@@ -495,6 +496,11 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 
+	if !opts.DryRun {
+		if ferr := history.FlushStore(ctx, target); ferr != nil {
+			return nil, ferr
+		}
+	}
 	rep.DurationMS = time.Since(started).Milliseconds()
 	return rep, nil
 }

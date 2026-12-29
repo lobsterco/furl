@@ -156,7 +156,7 @@ func WriteSnapshotSealed(ctx context.Context, st store.Store, s Snapshot, cipher
 			return "", err
 		}
 	}
-	key := "snapshots/" + hash + ".json"
+	key := "commits/" + hash + ".json"
 	if _, err := st.PutIfAbsent(ctx, key, bytes.NewReader(wire)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return "", err
 	}
@@ -170,7 +170,7 @@ func ReadSnapshot(ctx context.Context, st store.Store, hash string) (*Snapshot, 
 
 // ReadSnapshotSealed loads and optionally decrypts a snapshot by hash.
 func ReadSnapshotSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Snapshot, error) {
-	rc, _, err := st.Get(ctx, "snapshots/"+hash+".json")
+	rc, _, err := st.Get(ctx, "commits/"+hash+".json")
 	if err != nil {
 		return nil, err
 	}

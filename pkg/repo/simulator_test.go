@@ -391,7 +391,7 @@ func TestEncryptedMultiClientSimulator(t *testing.T) {
 		}
 	}
 
-	for _, prefix := range []string{"packs/", "manifests/", "snapshots/"} {
+	for _, prefix := range []string{"chunks/packs/", "manifests/", "commits/"} {
 		objs, err := raw.List(ctx, prefix)
 		if err != nil {
 			t.Fatal(err)

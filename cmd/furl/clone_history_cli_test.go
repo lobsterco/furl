@@ -98,7 +98,7 @@ func TestCLICloneHistoryFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, _, getErr := cloned.Local.Get(context.Background(), "snapshots/"+snapOld+".json")
+	rc, _, getErr := cloned.Local.Get(context.Background(), "commits/"+snapOld+".json")
 	if getErr != nil {
 		t.Fatalf("old snapshot not cached locally: %v", getErr)
 	}

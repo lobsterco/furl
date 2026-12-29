@@ -190,7 +190,7 @@ func TestUserLocalDiffConfigDoesNotTrustTrackedPlugins(t *testing.T) {
 
 func listManifestFiles(t *testing.T, root string) []string {
 	t.Helper()
-	dir := filepath.Join(workspace.LocalStoreDir(root), "manifests")
+	dir := filepath.Join(workspace.LocalStoreDir(root), "history", "packs")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {

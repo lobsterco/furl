@@ -11,6 +11,11 @@ content-addressed objects and **UTF-8 JSON** for small signed/metadata objects.
 Exact byte layouts live in `pkg/manifest/codec.go` (the authoritative reference)
 and are summarized here.
 
+All logical metadata keys below live as members of immutable `history/packs/`
+objects (resolved through `history/indexes/`, see
+[`docs/10-blob-layout-v2.md`](10-blob-layout-v2.md)); the key names describe
+the logical objects, not loose remote objects.
+
 - **Manifests** (`manifests/<hash>.zst`): Binary manifest v1 (`magic "FURLMFMT"`,
   u32 version = 1, kind byte, fixed header counts, then sorted `PageRef` records
   and `Entry` records; strings are u32 length-prefixed UTF-8, hashes stay ASCII
@@ -36,10 +41,13 @@ and are summarized here.
   length fields. Entries are **not** duplicated: canonical manifest leaves own
   entries, and readers that need both fetch leaf manifest + accelerator in
   parallel. AAD is `locs:<hash>`.
-- **Snapshots** (`snapshots/<hash>.json`): Uncompressed canonical JSON
-  (`encoding/json.Marshal` of `Snapshot`; `meta` keys sorted by Go's map
-  marshaling). Signatures are over this JSON payload, so snapshots stay JSON.
-  The snapshot hash is **BLAKE3-256 of those exact JSON bytes**.
+- **Commit records / snapshots** (`commits/<hash>.json`, kind `commit` in history
+  packs): Uncompressed canonical JSON (`encoding/json.Marshal` of `Snapshot`;
+  `meta` keys sorted by Go's map marshaling). Signatures are over this JSON
+  payload, so commit records stay JSON. The commit/snapshot hash is
+  **BLAKE3-256 of those exact JSON bytes**. The CLI calls these commits; the
+  storage key is `commits/` (the `Snapshot` Go type and some Hub wire fields
+  retain the older name).
 - **Branch refs** (`refs/branches/<name>`): Uncompressed JSON (small, CAS).
 - **Tag refs** (`refs/tags.pack`): One zstd-compressed JSON map (`version: 1`,
   compact `s/m/t/u` fields) covering every tag, written with CAS.
@@ -215,19 +223,20 @@ fallback). Legacy transition code is gone: no v1 JSON locs dual-write/fallback,
 no `ancestors/` snapshot sidecars (hints stay embedded in snapshots), and no
 loose `refs/tags/<name>` reads — tags live only in `refs/tags.pack`.
 
-`furl push` uploads derived sidecars only for pushed ref tips (branch and tag
-tips: tip manifest `dirs/`, its leaf `locs/`, and tip commit-log windows);
-historical sidecars are rebuilt lazily (Hub best-effort backfill or
-`furl backfill`). Sidecar prefixes bypass the per-remote last-push timestamp
-fast path so a tag created later on an older snapshot still uploads its tip
-sidecars on the next push.
+In v1 `furl push` uploaded derived sidecars only for pushed ref tips; in v2
+immutable history packs are the replication unit, so sidecars already packed
+alongside metadata replicate with their pack (including historical sidecars
+when backfilled). Missing derived sidecars are still rebuilt lazily (Hub
+best-effort backfill or `furl backfill`).
 
 `furl backfill [remote] [--remote [name]] [--all-snapshots] [--only dirs,locs,logs] [--dry-run] [--jobs N] [--json]`
 batch-adds or upgrades these sidecars (dirs, binary leaf accelerators, logs) for an existing repo/bucket. It is
 idempotent/resumable, writes only missing keys via `PutIfAbsent` with batch PUT
 presigning, never rewrites canonical VCS objects, and skips existing tags/keys.
 By default it targets branch/tag tip snapshots; `--all-snapshots` walks every
-`snapshots/` object.
+`commits/` object. In v2 these sidecars are members of `history/packs/` (all
+history packs are replicated by push; logical sidecar keys are resolved via
+`history/indexes/`).
 
 ## 6. Acceptance Tests
 

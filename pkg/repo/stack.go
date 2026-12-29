@@ -569,6 +569,9 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 		if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, newSnap, r.Cipher); serr == nil {
 			newRef = manifest.RefForSnapshot(newSnap, snap, newRef.UpdatedAt, newRef.UpdatedBy)
 		}
+		if ferr := r.FlushHistory(ctx); ferr != nil {
+			return nil, ferr
+		}
 		if _, werr := manifest.WriteRef(ctx, r.Local, branch, newRef, etag); werr != nil {
 			return res, fmt.Errorf("repo: update branch %q: %w", branch, werr)
 		}
@@ -850,6 +853,9 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	}
 	snapHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := r.FlushHistory(ctx); err != nil {
 		return "", nil, err
 	}
 	return snapHash, nil, nil

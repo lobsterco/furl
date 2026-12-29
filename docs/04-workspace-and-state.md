@@ -209,7 +209,7 @@ not re-read the file; writes invalidate the cache.
   full fsync.
 - If `.furl/state/` is deleted or corrupted: stat caches rebuild by scanning
   and hashing the working tree; pack indexes rebuild from local store/index sync
-  and remote `indexes/` on demand; checkouts re-register from `checkout.json`
+  and remote `chunks/indexes/` (and history index files) on demand; checkouts re-register from `checkout.json`
   files under `.furl/work/`; chunk cache is just `.furl/cache/`.
 
 ---

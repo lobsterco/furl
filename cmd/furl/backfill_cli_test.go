@@ -1,9 +1,8 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,16 +17,25 @@ func TestBackfillCLIJSONDryRunIdempotentAndHelp(t *testing.T) {
 	writeDemoFile(t, dir, "src/a.txt", "hello\n")
 	mustFurl(t, bin, dir, nil, "commit", "base")
 
-	// Remove accelerator sidecars from the local store to simulate a pre-upgrade repo.
-	localStore := filepath.Join(dir, ".furl", "local-store")
-	for _, sub := range []string{"dirs", "locs"} {
-		root := filepath.Join(localStore, sub)
-		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				_ = os.Remove(path)
+	// Remove accelerator sidecars from the local store to simulate missing
+	// derived metadata (packed history objects are tombstoned logically).
+	opened, err := repo.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"dirs/", "locs/"} {
+		infos, lerr := opened.Local.List(context.Background(), sub)
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		for _, info := range infos {
+			if derr := opened.Local.Delete(context.Background(), info.Key); derr != nil {
+				t.Fatal(derr)
 			}
-			return nil
-		})
+		}
+	}
+	if err := opened.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	dryOut := mustFurl(t, bin, dir, nil, "backfill", "--dry-run", "--json")

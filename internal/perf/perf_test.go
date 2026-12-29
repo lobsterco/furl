@@ -206,8 +206,8 @@ func TestPerfBigBlobPushAndDedup(t *testing.T) {
 	}
 	pushDur := time.Since(start)
 
-	_, firstBytes := prefixBytes(t, ctx, raw, "packs/")
-	firstPacks, _ := prefixBytes(t, ctx, raw, "packs/")
+	_, firstBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
+	firstPacks, _ := prefixBytes(t, ctx, raw, "chunks/packs/")
 
 	// Append 1 MiB: content-defined chunking should invalidate only the tail.
 	appendRandom(t, blob, 1<<20)
@@ -222,7 +222,7 @@ func TestPerfBigBlobPushAndDedup(t *testing.T) {
 	}
 	repushDur := time.Since(start)
 
-	secondPacks, secondBytes := prefixBytes(t, ctx, raw, "packs/")
+	secondPacks, secondBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
 	uploaded := secondBytes - firstBytes
 	ratio := 100 * (1 - float64(uploaded)/float64(size))
 
@@ -297,8 +297,8 @@ func TestPerfManyFiles(t *testing.T) {
 	}
 	pushDur := time.Since(start)
 
-	packObjects, packBytes := prefixBytes(t, ctx, raw, "packs/")
-	indexObjects, _ := prefixBytes(t, ctx, raw, "indexes/")
+	packObjects, packBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
+	indexObjects, _ := prefixBytes(t, ctx, raw, "chunks/indexes/")
 	manifestObjects, _ := prefixBytes(t, ctx, raw, "manifests/")
 
 	// Change one file: snapshot cost and upload should be small.
@@ -315,7 +315,7 @@ func TestPerfManyFiles(t *testing.T) {
 		t.Fatalf("incremental push: %v", err)
 	}
 	oneChangePushDur := time.Since(start)
-	_, afterBytes := prefixBytes(t, ctx, raw, "packs/")
+	_, afterBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
 	oneChangeUploadKB := 1024 * mb(afterBytes-packBytes)
 
 	report(t, [][3]string{
@@ -567,7 +567,7 @@ func TestPerfMLCheckpointPartialMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	v1PushDur := time.Since(start)
-	_, v1PackBytes := prefixBytes(t, ctx, raw, "packs/")
+	_, v1PackBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
 
 	// Fine-tune last layer (1/16 = 6.25% of bytes) + add head.bias.
 	writeCheckpoint(true)
@@ -588,7 +588,7 @@ func TestPerfMLCheckpointPartialMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	v2PushDur := time.Since(start)
-	_, v2PackBytes := prefixBytes(t, ctx, raw, "packs/")
+	_, v2PackBytes := prefixBytes(t, ctx, raw, "chunks/packs/")
 	deltaPackBytes := v2PackBytes - v1PackBytes
 	dedupSavingsPct := 100 * (1 - float64(deltaPackBytes)/float64(v1Size))
 

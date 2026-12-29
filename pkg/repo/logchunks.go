@@ -43,7 +43,7 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 			if pf := store.AsGetPrefetcher(readSt); pf != nil && n > 1 {
 				keys := make([]string, n)
 				for i, h := range hashes {
-					keys[i] = "snapshots/" + h + ".json"
+					keys[i] = "commits/" + h + ".json"
 				}
 				_ = pf.PrefetchGetURLs(ctx, keys)
 			}

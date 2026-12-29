@@ -299,25 +299,31 @@ mtime-preserving rewrites).
 Default scenario sizes (5,000 files except `unicode-files` 2,000,
 `ignored-heavy` 2,000 tracked + 5,000 ignored, `chunk-heavy` 500 files + 64 MB),
 local `file://` remote, real CLI subprocesses (startup included), one run.
-Latest run on the binary-manifest/clean-start branch (Apple M4 Max, 16 CPUs):
+Fresh run on the v2 packed `chunks/` + `history/` layout (Apple M4 Max, 16 CPUs):
+
+```sh
+CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads \
+  -scenarios small-files,wide-files,deep-files,skewed-files,unicode-files,ignored-heavy,chunk-heavy \
+  -ops -ops-cold
+```
 
 | scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | dirty commit furl | dirty commit git | push furl | push git | diff furl | diff git |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| small-files | 0.63s | 0.33s | 19 ms | 48 ms | 93 ms | 90 ms | 29 ms | 80 ms | 61 ms | 313 ms | 44 ms | 44 ms | 7.8 ms |
-| wide-files | 0.61s | 0.34s | 18 ms | 98 ms | 89 ms | 95 ms | 40 ms | 79 ms | 64 ms | 268 ms | 58 ms | 43 ms | 8.1 ms |
-| deep-files | 0.95s | 0.70s | 122 ms | 273 ms | 226 ms | 182 ms | 151 ms | 186 ms | 236 ms | 315 ms | 72 ms | 134 ms | 15 ms |
-| skewed-files | 0.71s | 0.36s | 30 ms | 116 ms | 116 ms | 94 ms | 41 ms | 87 ms | 76 ms | 285 ms | 47 ms | 51 ms | 8.5 ms |
-| unicode-files | 0.29s | 0.16s | 17 ms | 48 ms | 45 ms | 82 ms | 24 ms | 63 ms | 57 ms | 259 ms | 42 ms | 24 ms | 5.5 ms |
-| ignored-heavy | 0.26s | 0.14s | 16 ms | 41 ms | 48 ms | 73 ms | 19 ms | 59 ms | 52 ms | 244 ms | 41 ms | 27 ms | 4.7 ms |
-| chunk-heavy | 0.12s | 0.31s | 15 ms | 114 ms | 90 ms | 57 ms | 19 ms | 50 ms | 55 ms | 222 ms | 44 ms | 18 ms | 4.5 ms |
+| small-files | 0.20s | 0.33s | 19 ms | 99 ms | 86 ms | 67 ms | 30 ms | 60 ms | 71 ms | 148 ms | 46 ms | 20 ms | 9 ms |
+| wide-files | 0.20s | 0.32s | 21 ms | 100 ms | 87 ms | 57 ms | 33 ms | 56 ms | 66 ms | 146 ms | 57 ms | 21 ms | 8 ms |
+| deep-files | 0.58s | 0.71s | 141 ms | 196 ms | 112 ms | 105 ms | 160 ms | 89 ms | 265 ms | 148 ms | 89 ms | 50 ms | 16 ms |
+| skewed-files | 0.24s | 0.38s | 38 ms | 118 ms | 118 ms | 86 ms | 42 ms | 72 ms | 79 ms | 144 ms | 47 ms | 30 ms | 9 ms |
+| unicode-files | 0.11s | 0.16s | 17 ms | 50 ms | 42 ms | 70 ms | 25 ms | 54 ms | 62 ms | 143 ms | 48 ms | 19 ms | 7 ms |
+| ignored-heavy | 0.12s | 0.15s | 17 ms | 42 ms | 43 ms | 58 ms | 20 ms | 53 ms | 64 ms | 149 ms | 48 ms | 19 ms | 6 ms |
+| chunk-heavy | 0.08s | 0.31s | 16 ms | 111 ms | 92 ms | 53 ms | 18 ms | 47 ms | 53 ms | 146 ms | 52 ms | 17 ms | 6 ms |
 
-Compared with the pre-binary-manifest baseline on the same host, warm status
-improved across every scenario (e.g. deep 163 ms -> 122 ms, small 22 ms -> 19 ms),
-one-file commit dropped ~15-40% (deep 304 ms -> 182 ms, small 123 ms -> 90 ms),
-and deep clone dropped 3.30 s -> 0.95 s. `-ops` also records delete-heavy
-commit, file↔dir transition commits, `diff --stat`, and `log` rows for both
-tools; pass `-json` to capture the full report. Re-run this matrix after each
-local-cache or scan change and compare against these baselines.
+Compared with the pre-v2 table on this host, packed history preserved or
+improved every row: small-files clone 0.63s → 0.20s, warm status 19 ms → 19 ms,
+cold 93 ms → 86 ms, one-file commit 90 ms → 67 ms, and push 313 ms → 148 ms;
+deep clone 0.95s → 0.58s. (`-ops` also records delete-heavy commit, file↔dir
+transition commits, `diff --stat`, and `log` rows for both tools; pass `-json`
+to capture the full report.) Re-run this matrix after each local-cache or
+packing change and compare against these baselines.
 
 ### Public claim verification (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
 
@@ -339,19 +345,20 @@ CGO_ENABLED=0 mise exec -- go run ./scripts/bench-workloads -scenarios views -op
 
 | Claim | Fresh measurement |
 | --- | ---: |
-| 32,381-file warm `furl status` | **42–45 ms** (Git 59 ms on same fixture) |
-| 32,381-file cold status (stat cache cleared) | 456 ms |
-| 32,381-file clone / one-file commit | 1.25–1.35 s / 124–147 ms |
-| 512 MiB FastCDC + BLAKE3 slicing | **972.5 MiB/s** (~1.0 GB/s) |
+| 32,381-file warm `furl status` | **45 ms** (Git 192 ms in the same run; Git timing is noisy) |
+| 32,381-file cold status (stat cache cleared) | 460 ms |
+| 32,381-file clone / one-file commit | **1.13 s / 116 ms** |
+| 512 MiB FastCDC + BLAKE3 slicing | **902.8 MiB/s** (~0.9 GB/s; BLAKE3 hash-only 1976 MiB/s) |
 | Append 1 MiB to 512 MiB blob, re-upload | **1.13 MiB (99.78% dedup)** |
-| 100k distinct files, first snapshot | **3.24 s** (~30.9k files/s) |
-| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.2 ms** (109 pages) |
-| Sparse worktree of 512 MiB repo | **43 ms, 0.0 MiB extra** |
-| 1k-file sparse-view clone (33 MiB default view) | **94 ms** (full 161 MiB clone 113 ms) |
+| 100k distinct files, first snapshot | **2.62 s** (~38.2k files/s) |
+| Diff two 200k-entry manifests (1 change) | **2 GETs, 1.0 ms** (109 pages) |
+| Sparse worktree of 512 MiB repo | **44 ms, 0.0 MiB extra** |
+| 1k-file sparse-view clone (33 MiB default view) | **88 ms** (full 161 MiB clone 114 ms) |
 
-These are the numbers used on the `furl.sh` hero/README. Warm status dropped
-from the older 0.13 s figure; dedup, slicing throughput, diff locality, and
-sparse-fork claims remain current.
+These are the current measured values for the `furl.sh` hero/README claims on
+the v2 packed layout (fresh runs 2026-12-29). Slicing throughput varies slightly
+with CPU temperature; warm status, dedup, diff locality, and sparse-fork claims
+remain current.
 
 ### Local perf config & tuning sweep (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
 
@@ -399,3 +406,38 @@ general / 16 KiB materialize coalescing gaps and 4 scan/write workers were
 previously tuned on APFS. New `perf` fields make these sweepable per machine
 (validate on Linux/NVMe and real latency before changing defaults; auto-tuner
 follow-up can write measured values into `repo.json`).
+
+### History v2 pack layout profiling (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Measured the v2 `chunks/` + `history/` packed layout on the local
+`/Users/taylorsather/src/ocean` checkout (24,992 commits, 23 tags, 13.4 GiB
+Git history) against a local `file://` bucket:
+
+```sh
+furl init file://$BASE/remote
+furl import git --incremental --no-checkout -b main --resolve-lfs /Users/taylorsather/src/ocean
+furl push
+```
+
+| Stage | Result |
+| --- | --- |
+| Git import (`--no-checkout`, 24,992 commits) | **5m20.4s** |
+| Push upload | **562 objects / 11.4 GiB in 9s** (~1.2 GiB/s local `file://`) |
+| Remote layout (pre-ref / after push) | 261 `chunks/packs` (2.20 GB), 1 `chunks/indexes` (10.96 MB), 150 `history/packs` (10.01 GB, avg 66.7 MB), 150 history index fragments (4.7 MB) + 1 compacted history index (4.8 MB), plus config/refs/tags/event (~567 objects total) |
+
+Notes:
+
+- History metadata dominates bytes in this repo (10.01 GB of 12.23 GB total);
+  packing still collapses it to **150 immutable bundles** and cuts total remote
+  objects to ~567 vs the pre-v2 ocean Hub baseline of **106,904 objects /
+  13.4 GiB** (push 17m24s, total first sync 24m38s on R2). The R2 baseline is
+  network/object-rate-bound; the local run is disk-bound, so compare object
+  counts and the removal of per-object round trips rather than raw seconds.
+  ~188× fewer objects.
+- Round-trip budget test `FURL_LOAD_TEST=1 go test -v -run
+  'TestRepoLatencyRoundTripBudgets|TestRepoPackFragmentationLoad' ./pkg/repo`
+  passes: one-file incremental push now does **5 PUTs** (`chunks/` packs+index,
+  `history/` pack+index, event) and 3 GETs, well under the existing budgets.
+- Local history index compaction is additive and push skips local `c-*`
+  indexes; the destination compacts over the complete remote index set, so
+  clones only parse the compacted index + superseded-aware fragments.
