@@ -207,7 +207,7 @@ func TestTortureCorruptionAndStateDBRecovery(t *testing.T) {
 
 	// Corrupt the pack on disk and wipe the chunk cache so reads must hit the pack.
 	_ = os.RemoveAll(workspace.CacheDir(dir))
-	packDir := filepath.Join(workspace.LocalStoreDir(dir), "packs")
+	packDir := filepath.Join(workspace.LocalStoreDir(dir), "chunks", "packs")
 	packEntries, err := os.ReadDir(packDir)
 	if err != nil || len(packEntries) == 0 {
 		t.Fatalf("expected packs in %s: %v", packDir, err)

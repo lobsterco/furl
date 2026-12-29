@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
+	"github.com/lobsterco/furl/pkg/history"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/repo"
 	"github.com/lobsterco/furl/pkg/store"
@@ -52,7 +53,7 @@ type snapshotReadCounter struct {
 }
 
 func (c *snapshotReadCounter) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
-	if strings.HasPrefix(key, "snapshots/") {
+	if strings.HasPrefix(key, "commits/") {
 		c.mu.Lock()
 		c.gets++
 		c.mu.Unlock()
@@ -102,12 +103,14 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	counting := &snapshotReadCounter{Store: remoteFS}
+	remoteView := history.Wrap(remoteFS)
+	emptyView := history.Wrap(emptyLocal)
+	counting := &snapshotReadCounter{Store: remoteView}
 	gitToFurl := map[string]string{}
 	furlAncestors := map[string][]string{}
 	manifestByGit := map[string]string{}
 	ix, err := newExistingGitIndex(ctx, gitIndexSources{
-		local:   emptyLocal,
+		local:   emptyView,
 		remote:  counting,
 		content: counting,
 	}, srcGit, gitToFurl, furlAncestors, manifestByGit)
@@ -563,10 +566,11 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
-	remoteStore, err := store.NewLocalFS(remoteDir)
+	remoteFS, err := store.NewLocalFS(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	remoteStore := history.Wrap(remoteFS)
 	remoteChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, ref.Snapshot, nil)
 	if err != nil || len(remoteChunk.Entries) != 4 {
 		t.Fatalf("remote log chunk after push = %+v err=%v", remoteChunk, err)
@@ -604,10 +608,11 @@ func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
 	}
 	seed.Close()
 
-	remoteStore, err := store.NewLocalFS(remoteDir)
+	remoteFS, err := store.NewLocalFS(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	remoteStore := history.Wrap(remoteFS)
 	remoteMain, _, err := manifest.ReadRef(ctx, remoteStore, "main")
 	if err != nil {
 		t.Fatal(err)

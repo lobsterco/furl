@@ -30,6 +30,8 @@ type sidecarGateStore struct {
 	store.Store
 	sidecarSeen chan struct{}
 	seenOnce    sync.Once
+	seenHistory atomic.Bool
+	seenHistIdx atomic.Bool
 	failPacks   atomic.Bool
 	err         error
 }
@@ -43,13 +45,18 @@ func newSidecarGateStore(base store.Store) *sidecarGateStore {
 }
 
 func (s *sidecarGateStore) notePut(key string) {
-	if strings.HasPrefix(key, "dirs/") || strings.HasPrefix(key, "locs/") {
+	if strings.HasPrefix(key, "history/packs/") {
+		s.seenHistory.Store(true)
+	} else if strings.HasPrefix(key, "history/indexes/") {
+		s.seenHistIdx.Store(true)
+	}
+	if s.seenHistory.Load() && s.seenHistIdx.Load() {
 		s.seenOnce.Do(func() { close(s.sidecarSeen) })
 	}
 }
 
 func (s *sidecarGateStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
-	if strings.HasPrefix(key, "packs/") && s.failPacks.Load() {
+	if strings.HasPrefix(key, "chunks/packs/") && s.failPacks.Load() {
 		select {
 		case <-s.sidecarSeen:
 			return "", s.err
@@ -120,7 +127,7 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 	}
 
 	// The new sidecars should already be on the remote from before the crash.
-	dirInfos, err := raw.List(ctx, "dirs/")
+	dirInfos, err := logicalView(t, raw, nil).List(ctx, "dirs/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,23 +207,20 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			locsView := logicalView(t, raw, nil)
 			locsKeys := []string{manifest.LeafAcceleratorKey(snapObj.Manifest)}
 			for _, locsKey := range locsKeys {
-				if _, _, err := raw.Get(ctx, locsKey); err != nil {
+				if _, _, err := locsView.Get(ctx, locsKey); err != nil {
 					t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
 				}
 			}
 			for _, locsKey := range locsKeys {
 				switch mode {
 				case "corrupt":
-					if err := raw.Delete(ctx, locsKey); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := raw.PutIfAbsent(ctx, locsKey, bytes.NewReader([]byte("not-a-valid-locs-sidecar"))); err != nil {
-						t.Fatal(err)
-					}
+					restore := corruptPackedMember(t, ctx, raw, nil, locsKey, nil)
+					defer restore()
 				case "delete":
-					if err := raw.Delete(ctx, locsKey); err != nil {
+					if err := locsView.Delete(ctx, locsKey); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -286,11 +290,11 @@ func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *te
 		t.Fatalf("alice chunk location: loc=%+v ok=%v err=%v", oldLoc, ok, err)
 	}
 
-	oldPacks, err := raw.List(ctx, "packs/")
+	oldPacks, err := raw.List(ctx, "chunks/packs/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldIndexInfos, err := raw.List(ctx, "indexes/")
+	oldIndexInfos, err := raw.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,10 +327,10 @@ func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *te
 	if _, err := charlie.Commit(ctx, "v1", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "packs/", 4, "test"); err != nil {
+	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "chunks/packs/", 4, "test"); err != nil {
 		t.Fatal(err)
 	}
-	newIndexInfos, err := charlie.Local.List(ctx, "indexes/")
+	newIndexInfos, err := charlie.Local.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +344,7 @@ func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *te
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
-		key := fmt.Sprintf("indexes/zzzz-new-%02d.idx", i)
+		key := fmt.Sprintf("chunks/indexes/zzzz-new-%02d.idx", i)
 		if _, perr := raw.PutIfAbsent(ctx, key, bytes.NewReader(b)); perr != nil {
 			t.Fatal(perr)
 		}
@@ -354,7 +358,7 @@ func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *te
 		}
 	}
 	for i, b := range oldIndexData {
-		key := fmt.Sprintf("indexes/0000-old-%02d.idx", i)
+		key := fmt.Sprintf("chunks/indexes/0000-old-%02d.idx", i)
 		if _, perr := raw.PutIfAbsent(ctx, key, bytes.NewReader(b)); perr != nil {
 			t.Fatal(perr)
 		}
@@ -443,11 +447,11 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldPacks, err := raw.List(ctx, "packs/")
+	oldPacks, err := raw.List(ctx, "chunks/packs/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldIndexes, err := raw.List(ctx, "indexes/")
+	oldIndexes, err := raw.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,10 +479,10 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 	if _, err := charlie.Commit(ctx, "v1", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "packs/", 4, "test"); err != nil {
+	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "chunks/packs/", 4, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "indexes/", 4, "test"); err != nil {
+	if _, err := copyPrefixConcurrent(ctx, charlie.Local, raw, "chunks/indexes/", 4, "test"); err != nil {
 		t.Fatal(err)
 	}
 	for _, info := range oldPacks {
@@ -493,7 +497,7 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 	}
 
 	// Confirm the locs sidecar still points at a missing pack.
-	locs, err := manifest.ReadLeafChunkLocs(ctx, raw, aliceSnapObj.Manifest)
+	locs, err := manifest.ReadLeafChunkLocs(ctx, logicalView(t, raw, nil), aliceSnapObj.Manifest)
 	if err != nil {
 		t.Fatalf("read remote locs sidecar: %v", err)
 	}
@@ -505,7 +509,7 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 		t.Fatal("expected locs sidecar to reference at least one pack")
 	}
 	for _, ph := range referencedPacks {
-		if _, _, err := raw.Get(ctx, "packs/"+ph+".pack"); !errors.Is(err, store.ErrNotFound) {
+		if _, _, err := raw.Get(ctx, "chunks/packs/"+ph+".pack"); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("expected old pack %s to be deleted, Get err = %v", ph, err)
 		}
 	}
@@ -586,7 +590,7 @@ func (s *listCountingStore) indexListCount() int {
 	defer s.mu.Unlock()
 	n := 0
 	for _, p := range s.prefixes {
-		if strings.HasPrefix(p, "indexes/") {
+		if strings.HasPrefix(p, "chunks/indexes/") {
 			n++
 		}
 	}
@@ -742,7 +746,7 @@ func TestSyncIndexesFromRunsInParallelAndPrefetchesGetURLs(t *testing.T) {
 		}
 		wantChunks[chunkHash] = packHash
 	}
-	infos, err := remote.List(ctx, "indexes/")
+	infos, err := remote.List(ctx, "chunks/indexes/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -833,11 +837,11 @@ func TestLayeredPrefetchGetURLsSkipsLocalKeys(t *testing.T) {
 	}
 
 	// Mixed local + remote keys -> only missing keys forwarded to remote.
-	if err := ly.PrefetchGetURLs(ctx, []string{"manifests/local-a.zst", "manifests/remote-c.zst", "packs/remote-d.pack"}); err != nil {
+	if err := ly.PrefetchGetURLs(ctx, []string{"manifests/local-a.zst", "manifests/remote-c.zst", "chunks/packs/remote-d.pack"}); err != nil {
 		t.Fatalf("PrefetchGetURLs partial-local: %v", err)
 	}
 	got := remote.prefetchedKeys()
-	if len(got) != 1 || len(got[0]) != 2 || got[0][0] != "manifests/remote-c.zst" || got[0][1] != "packs/remote-d.pack" {
+	if len(got) != 1 || len(got[0]) != 2 || got[0][0] != "manifests/remote-c.zst" || got[0][1] != "chunks/packs/remote-d.pack" {
 		t.Fatalf("partial-local forwarded %v, want [[manifests/remote-c.zst packs/remote-d.pack]]", got)
 	}
 }

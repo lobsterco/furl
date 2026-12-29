@@ -286,7 +286,7 @@ func shortSnap(h string) string {
 }
 
 func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
-	objs, err := st.List(ctx, "snapshots/"+prefix)
+	objs, err := st.List(ctx, "commits/"+prefix)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -296,10 +296,10 @@ func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef s
 	seen := make(map[string]struct{}, len(objs))
 	var matches []string
 	for _, o := range objs {
-		if !strings.HasPrefix(o.Key, "snapshots/") || !strings.HasSuffix(o.Key, ".json") {
+		if !strings.HasPrefix(o.Key, "commits/") || !strings.HasSuffix(o.Key, ".json") {
 			continue
 		}
-		hash := strings.TrimSuffix(strings.TrimPrefix(o.Key, "snapshots/"), ".json")
+		hash := strings.TrimSuffix(strings.TrimPrefix(o.Key, "commits/"), ".json")
 		if len(hash) != 64 || !isHexString(hash) || !strings.HasPrefix(hash, prefix) {
 			continue
 		}
@@ -421,6 +421,9 @@ func (r *Repo) ensureNewBranchName(ctx context.Context, name string) error {
 // createLocalRef creates a brand-new local branch ref using create-once
 // semantics so concurrent branch creation cannot overwrite an existing ref.
 func (r *Repo) createLocalRef(ctx context.Context, branch, snap string) error {
+	if err := r.FlushHistory(ctx); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
 	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}

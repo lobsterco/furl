@@ -40,7 +40,7 @@ func WriteIndexWithCipher(ctx context.Context, st store.Store, packs []PackInfo,
 	for _, p := range packs {
 		idx.Packs = append(idx.Packs, IndexPack{PackHash: p.PackHash, PackSize: p.PackSize, Chunks: p.Entries})
 	}
-	return writeIndexObject(ctx, st, idx, "indexes/", cipher)
+	return writeIndexObject(ctx, st, idx, "chunks/indexes/", cipher)
 }
 
 // IndexEntry is a flattened chunk-to-pack location used to build compacted
@@ -118,7 +118,7 @@ func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries 
 	for _, ph := range packHashes {
 		idx.Packs = append(idx.Packs, IndexPack{PackHash: ph, Chunks: byPack[ph]})
 	}
-	return writeIndexObject(ctx, st, idx, "indexes/c-", cipher)
+	return writeIndexObject(ctx, st, idx, "chunks/indexes/c-", cipher)
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix string, cipher *furlcrypto.Cipher) (string, error) {

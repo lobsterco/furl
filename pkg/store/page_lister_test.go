@@ -101,8 +101,8 @@ func collectPages(t *testing.T, pl PageLister, prefix string, limit int) ([]stri
 
 func TestPageListerRetryStoreMakesOneCallPerPage(t *testing.T) {
 	keys := []string{
-		"packs/a.pack", "packs/b.pack", "packs/c.pack",
-		"packs/d.pack", "packs/e.pack",
+		"chunks/packs/a.pack", "chunks/packs/b.pack", "chunks/packs/c.pack",
+		"chunks/packs/d.pack", "chunks/packs/e.pack",
 	}
 	base := &pagedMockStore{keys: keys}
 	wrapped := WithRetry(base, RetryPolicy{
@@ -115,7 +115,7 @@ func TestPageListerRetryStoreMakesOneCallPerPage(t *testing.T) {
 	if pl == nil {
 		t.Fatal("AsPageLister(RetryStore) = nil, want PageLister")
 	}
-	got, pages := collectPages(t, pl, "packs/", 2)
+	got, pages := collectPages(t, pl, "chunks/packs/", 2)
 	if strings.Join(got, ",") != strings.Join(keys, ",") {
 		t.Fatalf("keys = %v, want %v", got, keys)
 	}
@@ -132,7 +132,7 @@ func TestPageListerRetryStoreMakesOneCallPerPage(t *testing.T) {
 
 func TestPageListerRetryStoreRetriesTransientFailure(t *testing.T) {
 	base := &pagedMockStore{
-		keys:          []string{"packs/a.pack", "packs/b.pack"},
+		keys:          []string{"chunks/packs/a.pack", "chunks/packs/b.pack"},
 		failFirstPage: true,
 	}
 	wrapped := WithRetry(base, RetryPolicy{
@@ -145,7 +145,7 @@ func TestPageListerRetryStoreRetriesTransientFailure(t *testing.T) {
 	if pl == nil {
 		t.Fatal("AsPageLister(RetryStore) = nil, want PageLister")
 	}
-	items, truncated, err := pl.ListPage(context.Background(), "packs/", "", 2)
+	items, truncated, err := pl.ListPage(context.Background(), "chunks/packs/", "", 2)
 	if err != nil {
 		t.Fatalf("ListPage: %v", err)
 	}
@@ -207,7 +207,7 @@ type pageUnwrapper struct {
 func (u *pageUnwrapper) Unwrap() Store { return u.base }
 
 func TestPageListerUnwrapsWrappersAndFallsBackForNonPagedStores(t *testing.T) {
-	base := &pagedMockStore{keys: []string{"packs/a.pack", "packs/b.pack"}}
+	base := &pagedMockStore{keys: []string{"chunks/packs/a.pack", "chunks/packs/b.pack"}}
 	wrapped := &pageUnwrapper{Store: base, base: base}
 	pl := AsPageLister(wrapped)
 	if pl == nil {
@@ -217,7 +217,7 @@ func TestPageListerUnwrapsWrappersAndFallsBackForNonPagedStores(t *testing.T) {
 		t.Fatalf("AsPageLister(unwrapper) = %T, want *pagedMockStore", pl)
 	}
 
-	only := &listOnlyStore{keys: []string{"packs/a.pack", "packs/b.pack", "packs/c.pack"}}
+	only := &listOnlyStore{keys: []string{"chunks/packs/a.pack", "chunks/packs/b.pack", "chunks/packs/c.pack"}}
 	rs := WithRetry(only, RetryPolicy{
 		MaxAttempts: 2,
 		BaseDelay:   time.Millisecond,
@@ -228,11 +228,11 @@ func TestPageListerUnwrapsWrappersAndFallsBackForNonPagedStores(t *testing.T) {
 	if fallback == nil {
 		t.Fatal("AsPageLister(RetryStore{listOnlyStore}) = nil, want fallback PageLister")
 	}
-	items, truncated, err := fallback.ListPage(context.Background(), "packs/", "", 2)
+	items, truncated, err := fallback.ListPage(context.Background(), "chunks/packs/", "", 2)
 	if err != nil {
 		t.Fatalf("fallback ListPage: %v", err)
 	}
-	if len(items) != 2 || !truncated || items[1].Key != "packs/b.pack" {
+	if len(items) != 2 || !truncated || items[1].Key != "chunks/packs/b.pack" {
 		t.Fatalf("fallback ListPage = %v truncated=%v, want first 2 keys and truncated", items, truncated)
 	}
 	if only.listAfterCalls.Load() != 1 || only.listCalls.Load() != 0 {
@@ -248,10 +248,10 @@ func TestPageListerS3SubStoreTranslatesPrefixAndBoundsRequests(t *testing.T) {
 		if q.Get("list-type") != "2" {
 			t.Errorf("list-type = %q, want 2", q.Get("list-type"))
 		}
-		if got, want := q.Get("prefix"), "root/repo/packs/"; got != want {
+		if got, want := q.Get("prefix"), "root/repo/chunks/packs/"; got != want {
 			t.Errorf("prefix = %q, want %q", got, want)
 		}
-		if got, want := q.Get("start-after"), "root/repo/packs/a.pack"; got != want {
+		if got, want := q.Get("start-after"), "root/repo/chunks/packs/a.pack"; got != want {
 			t.Errorf("start-after = %q, want %q", got, want)
 		}
 		if got, want := q.Get("max-keys"), "3"; got != want {
@@ -261,24 +261,24 @@ func TestPageListerS3SubStoreTranslatesPrefixAndBoundsRequests(t *testing.T) {
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Name>bucket</Name>
-  <Prefix>root/repo/packs/</Prefix>
+  <Prefix>root/repo/chunks/packs/</Prefix>
   <KeyCount>3</KeyCount>
   <MaxKeys>3</MaxKeys>
   <IsTruncated>false</IsTruncated>
   <Contents>
-    <Key>root/repo/packs/b.pack</Key>
+    <Key>root/repo/chunks/packs/b.pack</Key>
     <LastModified>2024-01-01T00:00:00.000Z</LastModified>
     <ETag>"etag-b"</ETag>
     <Size>1</Size>
   </Contents>
   <Contents>
-    <Key>root/repo/packs/c.pack</Key>
+    <Key>root/repo/chunks/packs/c.pack</Key>
     <LastModified>2024-01-01T00:00:00.000Z</LastModified>
     <ETag>"etag-c"</ETag>
     <Size>1</Size>
   </Contents>
   <Contents>
-    <Key>root/repo/packs/d.pack</Key>
+    <Key>root/repo/chunks/packs/d.pack</Key>
     <LastModified>2024-01-01T00:00:00.000Z</LastModified>
     <ETag>"etag-d"</ETag>
     <Size>1</Size>
@@ -302,7 +302,7 @@ func TestPageListerS3SubStoreTranslatesPrefixAndBoundsRequests(t *testing.T) {
 	if pl == nil {
 		t.Fatal("AsPageLister(SubStore) = nil, want PageLister")
 	}
-	items, truncated, err := pl.ListPage(context.Background(), "packs/", "packs/a.pack", 2)
+	items, truncated, err := pl.ListPage(context.Background(), "chunks/packs/", "chunks/packs/a.pack", 2)
 	if err != nil {
 		t.Fatalf("ListPage: %v", err)
 	}
@@ -312,7 +312,7 @@ func TestPageListerS3SubStoreTranslatesPrefixAndBoundsRequests(t *testing.T) {
 	if !truncated {
 		t.Fatal("truncated = false, want true when 3 items returned for limit 2")
 	}
-	if len(items) != 2 || items[0].Key != "packs/b.pack" || items[1].Key != "packs/c.pack" {
+	if len(items) != 2 || items[0].Key != "chunks/packs/b.pack" || items[1].Key != "chunks/packs/c.pack" {
 		t.Fatalf("items = %+v, want packs/b.pack and packs/c.pack with prefix stripped", items)
 	}
 }

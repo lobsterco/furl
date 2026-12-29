@@ -10,7 +10,7 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-func TestPushUploadsOnlyTipDerivedSidecars(t *testing.T) {
+func TestPushReplicatesPackedHistoryAndTipSidecars(t *testing.T) {
 	ctx := context.Background()
 	remoteDir := filepath.Join(t.TempDir(), "remote")
 	remoteURI := "file://" + remoteDir
@@ -56,10 +56,11 @@ func TestPushUploadsOnlyTipDerivedSidecars(t *testing.T) {
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
-	remote, err := store.NewLocalFS(remoteDir)
+	remoteFS, err := store.NewLocalFS(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	remote := logicalView(t, remoteFS, nil)
 	mustExist := func(key string) {
 		t.Helper()
 		rc, _, gerr := remote.Get(ctx, key)
@@ -80,11 +81,17 @@ func TestPushUploadsOnlyTipDerivedSidecars(t *testing.T) {
 	}
 
 	mustExist(manifest.DirIndexKey(s2.Manifest))
-	mustMissing(manifest.DirIndexKey(s1.Manifest))
 	mustExist(manifest.LeafAcceleratorKey(s2.Manifest))
-	mustMissing(manifest.LeafAcceleratorKey(s1.Manifest))
 	mustExist(manifest.CommitLogChunkKey(snap2))
-	mustMissing(manifest.CommitLogChunkKey(snap1))
+	// History packs are the replication unit: metadata is never uploaded as
+	// loose logical keys on the remote.
+	if infos, err := remoteFS.List(ctx, "dirs/"); err != nil || len(infos) != 0 {
+		t.Fatalf("loose dirs/ objects uploaded to remote: %d err=%v", len(infos), err)
+	}
+	if infos, err := remoteFS.List(ctx, "manifests/"); err != nil || len(infos) != 0 {
+		t.Fatalf("loose manifests/ objects uploaded to remote: %d err=%v", len(infos), err)
+	}
+	_ = mustMissing
 
 	// A tag created later on an older snapshot must upload that tag tip's
 	// sidecars on the next push even though their local mtimes predate lastPush.

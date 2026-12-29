@@ -379,13 +379,13 @@ func (r *Repo) fetchChunkForLeaf(ctx context.Context, hash, locHash string, side
 // uningested index will arrive to re-point the row, repairing the cached
 // location via UpsertChunkLocation for subsequent reads.
 func (r *Repo) scanIndexesForChunk(ctx context.Context, hash string, deadPacks map[string]struct{}) ([]byte, bool, error) {
-	infos, err := r.Content.List(ctx, "indexes/")
+	infos, err := r.Content.List(ctx, "chunks/indexes/")
 	if err != nil {
 		return nil, false, nil
 	}
 	sort.SliceStable(infos, func(i, j int) bool {
-		ci := strings.HasPrefix(strings.TrimPrefix(infos[i].Key, "indexes/"), "c-")
-		cj := strings.HasPrefix(strings.TrimPrefix(infos[j].Key, "indexes/"), "c-")
+		ci := strings.HasPrefix(strings.TrimPrefix(infos[i].Key, "chunks/indexes/"), "c-")
+		cj := strings.HasPrefix(strings.TrimPrefix(infos[j].Key, "chunks/indexes/"), "c-")
 		if ci != cj {
 			return ci
 		}

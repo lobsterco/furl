@@ -91,8 +91,8 @@ func TestCloneUsesLeafLocsSidecarsWithoutIndexDownloads(t *testing.T) {
 	defer cloned.Close()
 
 	counts := rec.counts()
-	if counts["indexes/"] != 0 {
-		t.Fatalf("clone fetched %d indexes/ objects, want 0 (locs sidecars should resolve current chunks): %v", counts["indexes/"], counts)
+	if counts["chunks/indexes/"] != 0 {
+		t.Fatalf("clone fetched %d indexes/ objects, want 0 (locs sidecars should resolve current chunks): %v", counts["chunks/indexes/"], counts)
 	}
 	if counts["locs/"] == 0 {
 		t.Fatalf("clone did not use locs sidecars: %v", counts)

@@ -14,6 +14,7 @@ import (
 	"github.com/lobsterco/furl/internal/config"
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/history"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"golang.org/x/sync/errgroup"
@@ -143,6 +144,10 @@ func (r *Repo) AddRemote(ctx context.Context, name string, rc workspace.RemoteCo
 	if err != nil {
 		return err
 	}
+	st = history.Wrap(st)
+	if hs, ok := st.(*history.Store); ok {
+		hs.SetCipher(r.Cipher)
+	}
 	oldDefault := r.Cfg.DefaultRemote
 	if r.Cfg.Remotes == nil {
 		r.Cfg.Remotes = map[string]workspace.RemoteConfig{}
@@ -232,6 +237,10 @@ func (r *Repo) SetRemoteURL(ctx context.Context, name string, rc workspace.Remot
 	st, err := openRemoteConfig(ctx, rc)
 	if err != nil {
 		return err
+	}
+	st = history.Wrap(st)
+	if hs, ok := st.(*history.Store); ok {
+		hs.SetCipher(r.Cipher)
 	}
 	r.Cfg.Remotes[name] = rc
 	r.Cfg.Normalize()
@@ -410,6 +419,10 @@ func (r *Repo) openRemoteByName(ctx context.Context, name string) (store.Store, 
 	if err != nil {
 		return nil, "", err
 	}
+	st = history.Wrap(st)
+	if hs, ok := st.(*history.Store); ok {
+		hs.SetCipher(r.Cipher)
+	}
 	r.cacheRemoteStore(trimmed, st)
 	return st, trimmed, nil
 }
@@ -504,7 +517,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			snapCopyErr = copyObj("snapshots/" + snapHash + ".json")
+			snapCopyErr = copyObj("commits/" + snapHash + ".json")
 		}()
 		go func() {
 			defer wg.Done()
@@ -557,7 +570,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 			<-specCh
 		}
 	} else {
-		if err := copyObj("snapshots/" + snapHash + ".json"); err != nil {
+		if err := copyObj("commits/" + snapHash + ".json"); err != nil {
 			return nil, nil, err
 		}
 		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
@@ -703,7 +716,7 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 			continue
 		}
 		visited[cur] = true
-		snapKey := "snapshots/" + cur + ".json"
+		snapKey := "commits/" + cur + ".json"
 		copied, err := copyObj(snapKey)
 		if err != nil {
 			return err
@@ -735,7 +748,7 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 			}
 		}
 	}
-	return nil
+	return r.FlushHistory(ctx)
 }
 
 // writeRepoConfigToStore ensures config.json exists in r.Local and writes it

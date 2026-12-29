@@ -10,13 +10,29 @@ All keys are POSIX-style relative paths with forward slashes, no leading `/`, no
 
 ```text
 config.json                   # immutable repo format config (created at init)
-packs/<blake3>.pack           # immutable chunk packs
-indexes/<blake3>.idx          # immutable pack indexes (one written per push)
-manifests/<blake3>.zst        # immutable Prolly manifest roots & leaves
-snapshots/<blake3>.json       # immutable snapshot records
+keys/<id>.age                 # key-recipient envelopes (control/delete)
 refs/branches/<name>          # mutable branch ref (CAS via CompareAndSwap)
 refs/tags.pack                # one packed, zstd-compressed JSON map of all tags (CAS)
+events/<id>.json              # append-only push events (cursor-listed via ListAfter)
+
+chunks/
+  packs/<blake3>.pack         # immutable chunk packs (file bytes)
+  indexes/<blake3>.idx        # immutable chunk pack index fragments
+  indexes/c-<blake3>.idx      # compacted multi-pack chunk index
+
+history/
+  packs/<blake3>.pack         # immutable history packs (commits, manifests, sidecars, logs)
+  indexes/<blake3>.idx        # immutable history index fragments
+  indexes/c-<blake3>.idx      # compacted history index
+  tombstones/<logical-key>    # GC tombstones for logically deleted history objects
 ```
+
+Logical history objects keep their types and are resolved through
+`history/indexes/` to a range inside a history pack: `commits/<hash>.json`
+(commit records), `manifests/<hash>.zst`, `dirs/<hash>.zst`,
+`locs/<hash>.zst`, and `logs/<hash>.zst`. Loose logical metadata objects are
+never written in v2; the pack/index format is specified in
+[`docs/10-blob-layout-v2.md`](10-blob-layout-v2.md).
 
 Branch names may contain `/` (e.g., `refs/branches/exp/run-14`). Validate ref names to reject empty segments, `.`, `..`, whitespace, control characters, and leading/trailing `/`.
 

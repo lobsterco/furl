@@ -21,7 +21,7 @@ func TestHubAuthErrorsHintLogin(t *testing.T) {
 			srv.Close()
 			t.Fatalf("NewHub: %v", err)
 		}
-		_, _, err = h.Get(context.Background(), "packs/x.pack")
+		_, _, err = h.Get(context.Background(), "chunks/packs/x.pack")
 		srv.Close()
 		if err == nil {
 			t.Fatalf("status %d: expected error", code)

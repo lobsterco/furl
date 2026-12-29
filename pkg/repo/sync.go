@@ -18,6 +18,7 @@ import (
 
 	"github.com/lobsterco/furl/internal/workspace"
 	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/history"
 	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/view"
@@ -240,7 +241,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err != nil {
 		return err
 	}
-	r.Cipher = cipher
+	r.setCipher(cipher)
 
 	// Tag refs are independent of the snapshot/manifest reads and of the
 	// working-tree checkout; start syncing them now so their round trips
@@ -275,6 +276,9 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
 	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot, ref.Manifest)
 	if err != nil {
+		return err
+	}
+	if err := r.FlushHistory(ctx); err != nil {
 		return err
 	}
 	if err := r.hydrateViewDefsAt(ctx, r.Dir, entries, nil); err != nil {
@@ -422,6 +426,9 @@ func (r *Repo) recordPushSuccess(remoteName string, rc workspace.RemoteConfig) {
 }
 
 func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts PushOptions) error {
+	if err := r.FlushHistory(ctx); err != nil {
+		return err
+	}
 	dst, dstName, err := r.openRemoteByName(ctx, remoteName)
 	if err != nil {
 		return err
@@ -497,60 +504,13 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 		// Mirror from local + default remote when pushing to a secondary remote,
 		// unless default remote is unreachable/offline (in which case local-only
 		// uploads still proceed cleanly).
-		if _, listErr := r.Remote.List(ctx, "snapshots/"); listErr == nil {
+		if _, listErr := r.Remote.List(ctx, "commits/"); listErr == nil {
 			src = r.Content
 		}
 	}
-	prefixes := []string{"packs/", "indexes/", "manifests/", "snapshots/"}
-	for _, sidecarPrefix := range []string{"dirs/", "locs/", "logs/"} {
-		if infos, lerr := src.List(ctx, sidecarPrefix); lerr == nil && len(infos) > 0 {
-			prefixes = append(prefixes, sidecarPrefix)
-		}
-	}
-	// Derived sidecars are best-effort accelerators: upload sidecars for the
-	// pushed ref tips (branch + tags) so Hub/browse/clone fast paths work
-	// immediately, but don't upload every ancestor's historical accelerators.
-	// Missing historical sidecars are rebuilt lazily (Hub best-effort backfill
-	// or `furl backfill`).
-	var allowedSidecars map[string]struct{}
-	if localSnap != nil && localSnap.Manifest != "" {
-		allowedSidecars = make(map[string]struct{})
-		addTip := func(snapHash string, snap *manifest.Snapshot) bool {
-			if snap == nil || snap.Manifest == "" {
-				return false
-			}
-			root, lerr := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
-			if lerr != nil {
-				return false
-			}
-			allowedSidecars[manifest.DirIndexKey(snap.Manifest)] = struct{}{}
-			allowedSidecars[manifest.CommitLogChunkKey(snapHash)] = struct{}{}
-			if len(root.Pages) == 0 {
-				allowedSidecars[manifest.LeafAcceleratorKey(snap.Manifest)] = struct{}{}
-			} else {
-				for _, page := range root.Pages {
-					allowedSidecars[manifest.LeafAcceleratorKey(page.Hash)] = struct{}{}
-				}
-			}
-			return true
-		}
-		if !addTip(localRef.Snapshot, localSnap) {
-			allowedSidecars = nil
-		} else if tags, terr := manifest.ListTags(ctx, r.Local); terr != nil {
-			allowedSidecars = nil
-		} else {
-			for _, tr := range tags {
-				if tr.Snapshot == "" || tr.Snapshot == localRef.Snapshot {
-					continue
-				}
-				snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, tr.Snapshot, r.Cipher)
-				if serr != nil || !addTip(tr.Snapshot, snap) {
-					allowedSidecars = nil
-					break
-				}
-			}
-		}
-	}
+	// Physical pack domains are the replication unit: chunks/ for file bytes
+	// and history/ for immutable VCS metadata (commits, manifests, sidecars).
+	prefixes := []string{"chunks/packs/", "chunks/indexes/", "history/packs/", "history/indexes/"}
 	includeKeys := r.Cipher != nil
 	if !includeKeys {
 		if keyInfos, lerr := r.Local.List(ctx, "keys/"); lerr != nil || len(keyInfos) > 0 {
@@ -565,28 +525,26 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 	for i, prefix := range prefixes {
 		i, prefix := i, prefix
 		prefixConc := conc
-		// Tiny immutable metadata objects (manifests ~2KB, snapshots ~500B,
-		// sidecars) are latency-bound rather than bandwidth-bound; scale
-		// concurrency higher than large 32 MiB pack uploads so initial monorepo
-		// pushes fly.
-		if (prefix == "manifests/" || prefix == "snapshots/" || prefix == "dirs/" || prefix == "locs/" || prefix == "logs/") && prefixConc < 64 {
-			prefixConc = 64
+		switch prefix {
+		case "chunks/indexes/", "history/indexes/":
+			if prefixConc < 64 {
+				prefixConc = 64
+			}
+		case "history/packs/":
+			if prefixConc < 32 {
+				prefixConc = 32
+			}
 		}
 		uploadGroup.Go(func() error {
-			var allow func(string) bool
-			sidecar := prefix == "dirs/" || prefix == "locs/" || prefix == "logs/"
-			if allowedSidecars != nil && sidecar {
-				allow = func(key string) bool {
-					_, ok := allowedSidecars[key]
-					return ok
-				}
-			}
 			since := lastPush
-			if sidecar {
-				// Sidecars are uploaded selectively (tip + tag tips) and historical
-				// ones may never have been pushed, so don't time-skip old keys as if
-				// a prior push had uploaded every sidecar.
-				since = time.Time{}
+			var allow func(string) bool
+			if prefix == "history/indexes/" {
+				// Local compacted indexes are derived from uncompacted fragments
+				// that are also uploaded; the destination compacts remotely over
+				// the complete remote set, so skip shipping local c-* objects.
+				allow = func(key string) bool {
+					return !strings.HasPrefix(strings.TrimPrefix(key, "history/indexes/"), "c-")
+				}
 			}
 			_, listing, err := copyPrefixConcurrentListingSinceFiltered(uploadCtx, src, dst, prefix, prefixConc, "push", since, allow)
 			if err != nil {
@@ -596,14 +554,19 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 			return nil
 		})
 	}
-	// All packs, indexes, manifests, and snapshots must finish uploading before
-	// the remote branch ref is CAS-updated below.
+	// All packs, indexes, and metadata must finish uploading before the remote
+	// branch ref is CAS-updated below.
 	if err := uploadGroup.Wait(); err != nil {
 		return err
 	}
+	if err := history.RefreshStore(ctx, dst); err != nil && !errors.Is(err, store.ErrNotFound) {
+		// Refresh is advisory; the ref CAS below is the source of truth.
+		_ = err
+	}
+	_ = history.MaybeCompactStore(ctx, dst)
 	var remoteIndexInfos []store.ObjectInfo
 	for i, prefix := range prefixes {
-		if prefix == "indexes/" {
+		if prefix == "chunks/indexes/" {
 			remoteIndexInfos = remoteInfosByPrefix[i]
 			break
 		}
@@ -698,10 +661,10 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 		uncompacted     []store.ObjectInfo
 	)
 	for _, info := range infos {
-		if !strings.HasPrefix(info.Key, "indexes/") || !strings.HasSuffix(info.Key, ".idx") {
+		if !strings.HasPrefix(info.Key, "chunks/indexes/") || !strings.HasSuffix(info.Key, ".idx") {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimPrefix(info.Key, "indexes/"), "c-") {
+		if strings.HasPrefix(strings.TrimPrefix(info.Key, "chunks/indexes/"), "c-") {
 			if !hasCompacted ||
 				info.LastModified.After(newestCompacted.LastModified) ||
 				(info.LastModified.Equal(newestCompacted.LastModified) && info.Size > newestCompacted.Size) ||
@@ -873,7 +836,7 @@ func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store
 
 	// Check which packs dst already has so we skip any source remote whose
 	// referenced packs are already mirrored (and never fail when it is offline).
-	dstPackObjs, err := dst.List(ctx, "packs/")
+	dstPackObjs, err := dst.List(ctx, "chunks/packs/")
 	if err != nil {
 		return fmt.Errorf("repo: list destination packs: %w", err)
 	}
@@ -885,7 +848,7 @@ func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store
 	for srcName, packHashes := range neededBySource {
 		needsCopy := false
 		for ph := range packHashes {
-			if _, present := dstPacks["packs/"+ph+".pack"]; !present {
+			if _, present := dstPacks["chunks/packs/"+ph+".pack"]; !present {
 				needsCopy = true
 				break
 			}
@@ -902,7 +865,7 @@ func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store
 		}
 		// Copy indexes before packs so an interrupted pack copy leaves dst
 		// missing a pack and ensures retry re-copies both cleanly.
-		for _, prefix := range []string{"indexes/", "packs/"} {
+		for _, prefix := range []string{"chunks/indexes/", "chunks/packs/"} {
 			if _, err := copyPrefixConcurrent(ctx, srcStore, dst, prefix, conc, "push"); err != nil {
 				return fmt.Errorf("repo: mirror %s from %s: %w", strings.TrimSuffix(prefix, "/"), srcName, err)
 			}
@@ -953,7 +916,7 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 	}
 	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Snapshot, r.Cipher)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("pull: check ancestor: %w", err)
 	}
 	if !ok {
 		mergeTarget := "remote/" + branch
@@ -1030,7 +993,7 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		}
 	}
 	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
-		return "", err
+		return "", fmt.Errorf("pull: apply snapshot: %w", err)
 	}
 	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
 		return "", err

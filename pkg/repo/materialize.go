@@ -249,7 +249,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 				seenPacks := make(map[string]struct{}, len(coalesced))
 				packKeys := make([]string, 0, len(coalesced))
 				for _, rg := range coalesced {
-					key := "packs/" + rg.PackHash + ".pack"
+					key := "chunks/packs/" + rg.PackHash + ".pack"
 					if _, ok := seenPacks[key]; ok {
 						continue
 					}
@@ -302,7 +302,7 @@ func (r *Repo) fetchChunksBatch(ctx context.Context, plan *chunkFetchPlan, hashe
 			sr := sr
 			rg := sr.rg
 			wg.Go(func() error {
-				rc, err := sr.st.GetRange(wctx, "packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
+				rc, err := sr.st.GetRange(wctx, "chunks/packs/"+rg.PackHash+".pack", rg.Offset, rg.Length)
 				if err != nil {
 					if errors.Is(err, store.ErrNotFound) {
 						// Stale locs/index entry pointing at a pruned pack: leave
@@ -1275,6 +1275,9 @@ func (r *Repo) isDirty(ctx context.Context) (bool, error) {
 
 // setLocalRef writes the local branch ref to snap, creating it if needed.
 func (r *Repo) setLocalRef(ctx context.Context, branch, snap string) error {
+	if err := r.FlushHistory(ctx); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
 	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}

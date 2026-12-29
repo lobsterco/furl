@@ -52,7 +52,7 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 	if _, err := dstBase.PutIfAbsent(ctx, "manifests/a.zst", strings.NewReader("manifest-manifests/a.zst")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := src.PutIfAbsent(ctx, "packs/p1.pack", strings.NewReader("packdata")); err != nil {
+	if _, err := src.PutIfAbsent(ctx, "chunks/packs/p1.pack", strings.NewReader("packdata")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -68,16 +68,16 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 		t.Fatalf("expected zero dst.List calls for small manifests/ batch, got %v", dst.listPrefixes)
 	}
 
-	// packs/ must STILL call dst.List("packs/") so large packs are never re-uploaded speculatively.
-	copiedPacks, _, err := copyPrefixConcurrentListing(ctx, src, dst, "packs/", 16, "push")
+	// packs/ must STILL call dst.List("chunks/packs/") so large packs are never re-uploaded speculatively.
+	copiedPacks, _, err := copyPrefixConcurrentListing(ctx, src, dst, "chunks/packs/", 16, "push")
 	if err != nil {
 		t.Fatalf("copy packs: %v", err)
 	}
 	if copiedPacks != 1 {
 		t.Fatalf("copiedPacks=%d, want 1", copiedPacks)
 	}
-	if len(dst.listPrefixes) != 1 || dst.listPrefixes[0] != "packs/" {
-		t.Fatalf("expected dst.List(\"packs/\"), got %v", dst.listPrefixes)
+	if len(dst.listPrefixes) != 1 || dst.listPrefixes[0] != "chunks/packs/" {
+		t.Fatalf("expected dst.List(\"chunks/packs/\"), got %v", dst.listPrefixes)
 	}
 
 	// Moderate snapshots/ batch (950 objects) uploads directly without listing dst
@@ -85,12 +85,12 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 	dst.listPrefixes = nil
 	dst.prefetchBatches = nil
 	for i := 0; i < 950; i++ {
-		key := fmt.Sprintf("snapshots/s%04d.json", i)
+		key := fmt.Sprintf("commits/s%04d.json", i)
 		if _, err := src.PutIfAbsent(ctx, key, strings.NewReader(`{"version":1}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	copiedSnaps, _, err := copyPrefixConcurrentListing(ctx, src, dst, "snapshots/", 64, "push")
+	copiedSnaps, _, err := copyPrefixConcurrentListing(ctx, src, dst, "commits/", 64, "push")
 	if err != nil {
 		t.Fatalf("copy 950 snapshots: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 	if !useDirectMetaUpload("dirs/", 1, 1) || !useDirectMetaUpload("locs/", 1, 1) || !useDirectMetaUpload("logs/", 1, 1) {
 		t.Fatal("expected sidecar prefixes to use direct upload")
 	}
-	if useDirectMetaUpload("snapshots/", smallMetaDirectLimit+1, 1) || useDirectMetaUpload("packs/", 1, 1) {
+	if useDirectMetaUpload("commits/", smallMetaDirectLimit+1, 1) || useDirectMetaUpload("chunks/packs/", 1, 1) {
 		t.Fatal("expected large or pack prefixes to require remote listing")
 	}
 }

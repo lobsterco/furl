@@ -62,7 +62,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	_ = snap1
 
 	// Simulate a pre-upgrade bucket with no accelerator sidecars.
-	deleteAccelerators(t, ctx, raw)
+	deleteAccelerators(t, ctx, alice.Remote)
 
 	// Dry run must report work without writing anything.
 	dry, err := alice.Backfill(ctx, BackfillOptions{Remote: true, DryRun: true})
@@ -73,7 +73,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		t.Fatalf("dry-run report = %+v", dry)
 	}
 	for _, prefix := range []string{"dirs/", "locs/", "logs/"} {
-		if infos, err := raw.List(ctx, prefix); err != nil || len(infos) != 0 {
+		if infos, err := logicalView(t, raw, nil).List(ctx, prefix); err != nil || len(infos) != 0 {
 			t.Fatalf("dry-run wrote %s keys: %d err=%v", prefix, len(infos), err)
 		}
 	}
@@ -89,14 +89,15 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("backfill report = %+v", rep)
 	}
-	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, raw, snap2, nil)
+	remoteView := logicalView(t, raw, nil)
+	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteView, snap2, nil)
 	if err != nil || len(logChunk.Entries) != 3 || logChunk.Anchor != snap2 {
 		t.Fatalf("backfilled log chunk = %+v err=%v", logChunk, err)
 	}
-	if _, _, err := raw.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
+	if _, _, err := remoteView.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
 		t.Fatalf("expected dirs sidecar on remote: %v", err)
 	}
-	idx, err := manifest.ReadDirIndexSealed(ctx, raw, snap2Obj.Manifest, nil)
+	idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, snap2Obj.Manifest, nil)
 	if err != nil {
 		t.Fatalf("ReadDirIndexSealed after backfill: %v", err)
 	}
@@ -104,7 +105,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		t.Fatalf("backfilled dir index missing README entry: %+v", idx.ReadmeEntry)
 	}
 	// All leaf accelerators for the tip manifest should exist and be readable.
-	root, err := manifest.LoadSealed(ctx, raw, snap2Obj.Manifest, nil)
+	root, err := manifest.LoadSealed(ctx, remoteView, snap2Obj.Manifest, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		}
 	}
 	for _, lh := range leafHashes {
-		acc, err := manifest.ReadLeafAcceleratorSealed(ctx, raw, lh, nil)
+		acc, err := manifest.ReadLeafAcceleratorSealed(ctx, remoteView, lh, nil)
 		if err != nil {
 			t.Fatalf("ReadLeafAcceleratorSealed(%s): %v", lh, err)
 		}
@@ -135,7 +136,7 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	}
 
 	// Selective --only: delete locs and confirm dirs-only does not recreate them.
-	deleteAccelerators(t, ctx, raw)
+	deleteAccelerators(t, ctx, alice.Remote)
 	onlyDirs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"dirs"}})
 	if err != nil {
 		t.Fatalf("dirs-only Backfill: %v", err)
@@ -143,18 +144,18 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if onlyDirs.DirsWritten == 0 || onlyDirs.LocsWritten != 0 {
 		t.Fatalf("dirs-only report = %+v", onlyDirs)
 	}
-	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) != 0 {
+	if infos, err := logicalView(t, raw, nil).List(ctx, "locs/"); err != nil || len(infos) != 0 {
 		t.Fatalf("dirs-only wrote locs keys: %d err=%v", len(infos), err)
 	}
 	onlyLocs, err := alice.Backfill(ctx, BackfillOptions{Remote: true, Objects: []string{"locs"}})
 	if err != nil || onlyLocs.LocsWritten == 0 || onlyLocs.DirsWritten != 0 || onlyLocs.LogsWritten != 0 {
 		t.Fatalf("locs-only Backfill = %+v err=%v", onlyLocs, err)
 	}
-	if infos, lerr := raw.List(ctx, "logs/"); lerr != nil {
+	if infos, lerr := alice.Remote.List(ctx, "logs/"); lerr != nil {
 		t.Fatal(lerr)
 	} else {
 		for _, info := range infos {
-			if derr := raw.Delete(ctx, info.Key); derr != nil {
+			if derr := alice.Remote.Delete(ctx, info.Key); derr != nil {
 				t.Fatal(derr)
 			}
 		}
@@ -184,7 +185,7 @@ func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	deleteAccelerators(t, ctx, raw)
+	deleteAccelerators(t, ctx, alice.Remote)
 
 	bob, err := Open(aliceDir)
 	if err != nil {
@@ -217,10 +218,11 @@ func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
 		t.Fatalf("concurrent Backfill: %v", err)
 	}
 	// The result must be readable after racing PutIfAbsent writers.
-	if infos, err := raw.List(ctx, "dirs/"); err != nil || len(infos) == 0 {
+	after := logicalView(t, raw, nil)
+	if infos, err := after.List(ctx, "dirs/"); err != nil || len(infos) == 0 {
 		t.Fatalf("dirs after concurrent backfill = %d err=%v", len(infos), err)
 	}
-	if infos, err := raw.List(ctx, "locs/"); err != nil || len(infos) == 0 {
+	if infos, err := after.List(ctx, "locs/"); err != nil || len(infos) == 0 {
 		t.Fatalf("locs after concurrent backfill = %d err=%v", len(infos), err)
 	}
 }
@@ -549,15 +551,16 @@ func TestCommitWritesBinaryAccelerators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	remoteView := logicalView(t, raw, nil)
 	for _, key := range []string{
 		manifest.DirIndexKey(snapObj.Manifest),
 		manifest.LeafAcceleratorKey(snapObj.Manifest),
 	} {
-		if _, _, err := raw.Get(ctx, key); err != nil {
+		if _, _, err := remoteView.Get(ctx, key); err != nil {
 			t.Fatalf("expected %s on remote after commit, got %v", key, err)
 		}
 	}
-	if idx, err := manifest.ReadDirIndexSealed(ctx, raw, snapObj.Manifest, nil); err != nil || idx == nil {
+	if idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, snapObj.Manifest, nil); err != nil || idx == nil {
 		t.Fatalf("new reader dirs = %+v err=%v", idx, err)
 	}
 }

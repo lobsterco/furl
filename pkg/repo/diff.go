@@ -535,7 +535,7 @@ func (r *Repo) entryNeedsRemoteFetch(e manifest.Entry) bool {
 		return false
 	}
 	seenPacks := map[string]bool{}
-	localPacksDir := filepath.Join(workspace.LocalStoreDir(r.RepoRoot), "packs")
+	localPacksDir := filepath.Join(workspace.LocalStoreDir(r.RepoRoot), "chunks", "packs")
 	for _, h := range e.Chunks {
 		if _, err := os.Stat(r.Cache.Path(h)); err == nil {
 			continue

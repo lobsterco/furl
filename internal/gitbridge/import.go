@@ -689,6 +689,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		}
 	}
 
+	if err := r.FlushHistory(ctx); err != nil {
+		return nil, fmt.Errorf("gitbridge: flush history packs: %w", err)
+	}
+
 	// 6. Write imported branch and tag refs.
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
@@ -959,7 +963,7 @@ func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
 	if pf := store.AsGetPrefetcher(ix.content); pf != nil {
 		keys := make([]string, len(missing))
 		for i, hash := range missing {
-			keys[i] = "snapshots/" + hash + ".json"
+			keys[i] = "commits/" + hash + ".json"
 		}
 		_ = pf.PrefetchGetURLs(ix.ctx, keys)
 	}

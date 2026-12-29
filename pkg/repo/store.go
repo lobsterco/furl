@@ -187,7 +187,7 @@ const (
 // makes direct upload safe.
 func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
 	switch prefix {
-	case "manifests/", "snapshots/", "dirs/", "locs/", "logs/", "keys/":
+	case "manifests/", "commits/", "dirs/", "locs/", "logs/", "keys/":
 		return count <= smallMetaDirectLimit && totalBytes <= smallMetaMaxBytes
 	default:
 		return false
@@ -237,7 +237,7 @@ func copyPrefixConcurrentListingSinceFiltered(ctx context.Context, src, dst stor
 	// PutIfAbsent is idempotent and skips ErrAlreadyExists without paginating
 	// tens of thousands of remote keys. This is critical for ephemeral CI
 	// mirror pushes whose local delta is tiny while remote history is huge.
-	if len(filteredSrc) == 0 && prefix != "indexes/" {
+	if len(filteredSrc) == 0 && prefix != "chunks/indexes/" && prefix != "history/indexes/" {
 		return 0, nil, nil
 	}
 

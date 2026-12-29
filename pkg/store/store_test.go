@@ -19,10 +19,10 @@ func RunStoreContractTests(t *testing.T, s Store) {
 	ctx := context.Background()
 
 	t.Run("missing key", func(t *testing.T) {
-		if _, _, err := s.Get(ctx, "packs/nope"); !errors.Is(err, ErrNotFound) {
+		if _, _, err := s.Get(ctx, "chunks/packs/nope"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("Get missing: want ErrNotFound, got %v", err)
 		}
-		if _, err := s.GetRange(ctx, "packs/nope", 0, 4); !errors.Is(err, ErrNotFound) {
+		if _, err := s.GetRange(ctx, "chunks/packs/nope", 0, 4); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("GetRange missing: want ErrNotFound, got %v", err)
 		}
 	})
@@ -54,7 +54,7 @@ func RunStoreContractTests(t *testing.T, s Store) {
 	})
 
 	t.Run("range", func(t *testing.T) {
-		key := "packs/range.bin"
+		key := "chunks/packs/range.bin"
 		if _, err := s.PutIfAbsent(ctx, key, strings.NewReader("0123456789")); err != nil {
 			t.Fatal(err)
 		}
@@ -135,12 +135,12 @@ func RunStoreContractTests(t *testing.T, s Store) {
 	})
 
 	t.Run("list and delete", func(t *testing.T) {
-		for _, k := range []string{"indexes/b.idx", "indexes/a.idx", "packs/z.pack"} {
+		for _, k := range []string{"chunks/indexes/b.idx", "chunks/indexes/a.idx", "chunks/packs/z.pack"} {
 			if _, err := s.PutIfAbsent(ctx, k, strings.NewReader(k)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		infos, err := s.List(ctx, "indexes/")
+		infos, err := s.List(ctx, "chunks/indexes/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,17 +148,17 @@ func RunStoreContractTests(t *testing.T, s Store) {
 		for _, i := range infos {
 			keys = append(keys, i.Key)
 		}
-		want := []string{"indexes/a.idx", "indexes/b.idx"}
+		want := []string{"chunks/indexes/a.idx", "chunks/indexes/b.idx"}
 		if strings.Join(keys, ",") != strings.Join(want, ",") {
 			t.Fatalf("list = %v, want %v", keys, want)
 		}
-		if err := s.Delete(ctx, "indexes/a.idx"); err != nil {
+		if err := s.Delete(ctx, "chunks/indexes/a.idx"); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Delete(ctx, "indexes/a.idx"); err != nil {
+		if err := s.Delete(ctx, "chunks/indexes/a.idx"); err != nil {
 			t.Fatalf("delete must be idempotent: %v", err)
 		}
-		infos, _ = s.List(ctx, "indexes/")
+		infos, _ = s.List(ctx, "chunks/indexes/")
 		if len(infos) != 1 {
 			t.Fatalf("after delete want 1 object, got %d", len(infos))
 		}
@@ -203,7 +203,7 @@ func TestValidateKey(t *testing.T) {
 			t.Fatalf("key %q should be invalid", k)
 		}
 	}
-	good := []string{"config.json", "packs/abc.pack", "refs/branches/exp/run-1"}
+	good := []string{"config.json", "chunks/packs/abc.pack", "refs/branches/exp/run-1"}
 	for _, k := range good {
 		if err := ValidateKey(k); err != nil {
 			t.Fatalf("key %q should be valid: %v", k, err)
@@ -250,10 +250,10 @@ func TestHubRejectsUnsafePresignedRequests(t *testing.T) {
 	}
 	for _, tc := range []string{"bad-scheme", "bad-method"} {
 		mode = tc
-		if _, _, err := h.Get(context.Background(), "packs/x.pack"); err == nil {
+		if _, _, err := h.Get(context.Background(), "chunks/packs/x.pack"); err == nil {
 			t.Fatalf("mode %s: expected unsafe presigned request to be rejected", tc)
 		}
-		if _, err := h.GetRange(context.Background(), "packs/x.pack", 0, 4); err == nil {
+		if _, err := h.GetRange(context.Background(), "chunks/packs/x.pack", 0, 4); err == nil {
 			t.Fatalf("mode %s: expected unsafe presigned range to be rejected", tc)
 		}
 	}

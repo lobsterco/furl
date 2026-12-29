@@ -30,14 +30,14 @@ type packCountingStore struct {
 var errInjectedPackFetch = errors.New("injected pack fetch failure")
 
 func (c *packCountingStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
-	if strings.HasPrefix(key, "packs/") && c.failPacks.Load() {
+	if strings.HasPrefix(key, "chunks/packs/") && c.failPacks.Load() {
 		return nil, "", errInjectedPackFetch
 	}
 	rc, tag, err := c.Store.Get(ctx, key)
 	if err != nil {
 		return nil, "", err
 	}
-	if strings.HasPrefix(key, "packs/") {
+	if strings.HasPrefix(key, "chunks/packs/") {
 		c.packReads.Add(1)
 		return &countingReader{ReadCloser: rc, counter: &c.packBytes}, tag, nil
 	}
@@ -45,14 +45,14 @@ func (c *packCountingStore) Get(ctx context.Context, key string) (io.ReadCloser,
 }
 
 func (c *packCountingStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
-	if strings.HasPrefix(key, "packs/") && c.failPacks.Load() {
+	if strings.HasPrefix(key, "chunks/packs/") && c.failPacks.Load() {
 		return nil, errInjectedPackFetch
 	}
 	rc, err := c.Store.GetRange(ctx, key, offset, length)
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(key, "packs/") {
+	if strings.HasPrefix(key, "chunks/packs/") {
 		c.packReads.Add(1)
 		return &countingReader{ReadCloser: rc, counter: &c.packBytes}, nil
 	}
@@ -386,5 +386,48 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	})
 	if !errors.Is(err, errInjectedPackFetch) {
 		t.Fatalf("expected errInjectedPackFetch to propagate from writeHeaderPrefix, got %v", err)
+	}
+}
+
+// Regression: local blobs in a repo that also has a remote must be classified
+// as locally available (chunks live under local-store/chunks/packs/), so a
+// large local change diffs normally instead of falling into the remote-stat
+// size guard.
+func TestDiffLocalBlobsWithRemoteUsesLocalPacks(t *testing.T) {
+	ctx := context.Background()
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	dir := t.TempDir()
+	r, err := Init(dir, "file://"+remoteDir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	payload := deterministicNoise(9876, 128<<10)
+	writeFile(t, dir, "weights/blob.bin", payload)
+	s1 := mustSnap(t, r, "v1")
+	writeFile(t, dir, "weights/blob.bin", append(append([]byte(nil), payload...), []byte("changed-tail\n")...))
+	s2 := mustSnap(t, r, "v2")
+
+	counter := &packCountingStore{Store: r.Remote}
+	r.Remote = counter
+	r.Content.remote = counter
+
+	rep, err := r.Diff(ctx, DiffOptions{
+		From:           s1,
+		To:             s2,
+		MaxRemoteBytes: 1024,
+	})
+	if err != nil {
+		t.Fatalf("Diff local large blob: %v", err)
+	}
+	if len(rep.Files) != 1 {
+		t.Fatalf("expected 1 diff, got %+v", rep.Files)
+	}
+	if rep.Files[0].Adapter == "stat" {
+		t.Fatalf("local blob misclassified as remote: %+v", rep.Files[0])
+	}
+	if got := counter.packBytes.Load(); got != 0 {
+		t.Fatalf("local diff fetched %d remote pack bytes, want 0", got)
 	}
 }

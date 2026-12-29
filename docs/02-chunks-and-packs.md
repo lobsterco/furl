@@ -53,7 +53,7 @@ func ChunkReader(r io.Reader, opts Options, fn func(hash [32]byte, raw []byte) e
 
 ---
 
-## 3. `.pack` Binary Format (`packs/<pack_hash>.pack`)
+## 3. `.pack` Binary Format (`chunks/packs/<pack_hash>.pack`)
 
 A `.pack` file bundles one or more chunks into a single immutable object targeting **8 MiB** (flush once buffered pack bytes ≥ 8 MiB; single chunks are always accepted even if they push a pack slightly over 8 MiB, up to ~16 MiB). The target is a local client setting (`repo.json` `perf.pack_target_bytes`, 256 KiB–16 MiB); it never changes the pack format or existing packs.
 
@@ -103,13 +103,13 @@ The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entir
 - `compression`: `0` = raw (uncompressed), `1` = zstd.
 - **Deduplication within a pack:** `PackWriter` tracks hashes already written into the current open pack so duplicate chunks within the same push are written only once.
 - **Integrity verification on read:** `ReadChunk` MUST verify that `blake3(decompressed_bytes) == expected_hash` and `len(decompressed_bytes) == raw_len`, returning `ErrCorruptChunk` on any mismatch.
-- **Index rebuildability:** Because the footer is self-describing and fixed-size trailer sits at the last 12 bytes, `ReadPackFooter(store, packKey, packSize)` can reconstruct any pack's entries via 2 small `GetRange` calls even if `indexes/` is lost.
+- **Index rebuildability:** Because the footer is self-describing and fixed-size trailer sits at the last 12 bytes, `ReadPackFooter(store, packKey, packSize)` can reconstruct any pack's entries via 2 small `GetRange` calls even if `chunks/indexes/` is lost.
 
 ---
 
-## 4. `.idx` Format (`indexes/<idx_hash>.idx`)
+## 4. `.idx` Format (`chunks/indexes/<idx_hash>.idx`)
 
-When a push finishes uploading one or more `.pack` files, it writes **one** immutable index object `indexes/<idx_hash>.idx` (zstd-compressed canonical JSON; `<idx_hash>` is BLAKE3-256 of the compressed `.idx` bytes).
+When a push finishes uploading one or more `.pack` files, it writes **one** immutable index object `chunks/indexes/<idx_hash>.idx` (zstd-compressed canonical JSON; `<idx_hash>` is BLAKE3-256 of the compressed `.idx` bytes).
 
 ```json
 {
@@ -134,7 +134,7 @@ When a push finishes uploading one or more `.pack` files, it writes **one** immu
 
 ### Lookup & Download Flow
 
-1. Client lists `indexes/`, downloads any `.idx` key not yet recorded in local `ingested.json`, and inserts all chunk locations into the local binary pack index (`pack/index.snap` + `.log`).
+1. Client lists `chunks/indexes/`, downloads any `.idx` key not yet recorded in local `ingested.json`, and inserts all chunk locations into the local binary pack index (`pack/index.snap` + `.log`).
 2. To fetch a set of needed chunks (e.g., for `pull`, `fetch`, or `diff`):
    - Resolve each `chunk_hash` → `(pack_hash, offset, stored_len, raw_len, compression)` from the local binary pack index.
    - **Coalesce adjacent ranges** within the same pack if gap ≤ 64 KiB and merged range ≤ 4 MiB (turns 16 small range GETs into 1 S3 GET). The materialization path uses a tighter 16 KiB gap (`materializeCoalesceGap`) for large sparse clone workloads, trading a few more range requests for roughly half the wasted bytes; `chunk.Coalesce` retains the 64 KiB default for other callers. Both gaps and the max range are local `repo.json` `perf` knobs.

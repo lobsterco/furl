@@ -112,7 +112,7 @@ func TestRetryStoreRewindsAndRecovers(t *testing.T) {
 	// PutIfAbsent fails twice mid-stream (consuming 4 bytes each time); retry must rewind and store full payload!
 	flaky.failRemaining.Store(2)
 	payload := []byte("hello-resumable-retry-payload!")
-	etag, err := rs.PutIfAbsent(ctx, "packs/p1.pack", bytes.NewReader(payload))
+	etag, err := rs.PutIfAbsent(ctx, "chunks/packs/p1.pack", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("PutIfAbsent retry failed: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestRetryStoreRewindsAndRecovers(t *testing.T) {
 
 	// Verify stored bytes were NOT truncated by earlier failed reads.
 	flaky.failRemaining.Store(1)
-	rc, _, err := rs.Get(ctx, "packs/p1.pack")
+	rc, _, err := rs.Get(ctx, "chunks/packs/p1.pack")
 	if err != nil {
 		t.Fatalf("Get retry failed: %v", err)
 	}
@@ -135,10 +135,10 @@ func TestRetryStoreRewindsAndRecovers(t *testing.T) {
 	// CompareAndSwap also rewinds & recovers.
 	flaky.failRemaining.Store(2)
 	payload2 := []byte("updated-cas-body-12345")
-	if _, err := rs.CompareAndSwap(ctx, "packs/p1.pack", etag, bytes.NewReader(payload2)); err != nil {
+	if _, err := rs.CompareAndSwap(ctx, "chunks/packs/p1.pack", etag, bytes.NewReader(payload2)); err != nil {
 		t.Fatalf("CAS retry failed: %v", err)
 	}
-	rc2, _, err := local.Get(ctx, "packs/p1.pack")
+	rc2, _, err := local.Get(ctx, "chunks/packs/p1.pack")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestRetryStoreRewindsAndRecovers(t *testing.T) {
 	// Non-seekable reader does NOT retry and returns the real underlying error immediately.
 	flaky.calls.Store(0)
 	flaky.failRemaining.Store(3)
-	_, err = rs.PutIfAbsent(ctx, "packs/nonseek.pack", io.NopCloser(bytes.NewReader(payload)))
+	_, err = rs.PutIfAbsent(ctx, "chunks/packs/nonseek.pack", io.NopCloser(bytes.NewReader(payload)))
 	if err == nil || !IsRetryable(err) {
 		t.Fatalf("expected original transient error for non-seekable reader, got %v", err)
 	}

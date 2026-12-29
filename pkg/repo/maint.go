@@ -72,7 +72,7 @@ func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto
 	indexes := map[string]*chunk.Index{}
 	var errs []string
 
-	infos, err := st.List(ctx, "indexes/")
+	infos, err := st.List(ctx, "chunks/indexes/")
 	if err != nil {
 		return chunks, indexes, []string{fmt.Sprintf("list indexes: %v", err)}
 	}
@@ -477,19 +477,19 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 
 	isLive := func(key string) bool {
 		switch {
-		case strings.HasPrefix(key, "snapshots/"):
-			h := strings.TrimSuffix(strings.TrimPrefix(key, "snapshots/"), ".json")
+		case strings.HasPrefix(key, "commits/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "commits/"), ".json")
 			_, ok := liveSnaps[h]
 			return ok
 		case strings.HasPrefix(key, "manifests/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".zst")
 			_, ok := liveManifests[h]
 			return ok
-		case strings.HasPrefix(key, "packs/"):
-			h := strings.TrimSuffix(strings.TrimPrefix(key, "packs/"), ".pack")
+		case strings.HasPrefix(key, "chunks/packs/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "chunks/packs/"), ".pack")
 			_, ok := livePacks[h]
 			return ok
-		case strings.HasPrefix(key, "indexes/"):
+		case strings.HasPrefix(key, "chunks/indexes/"):
 			_, ok := liveIndexes[key]
 			return ok
 		case strings.HasPrefix(key, "dirs/"):
@@ -516,7 +516,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		OlderThan: grace.String(),
 	}
 
-	for _, prefix := range []string{"snapshots/", "manifests/", "packs/", "indexes/", "dirs/", "locs/", "logs/"} {
+	for _, prefix := range []string{"commits/", "manifests/", "chunks/packs/", "chunks/indexes/", "dirs/", "locs/", "logs/"} {
 		objs, err := st.List(ctx, prefix)
 		if err != nil {
 			return nil, err
@@ -534,10 +534,10 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 					return nil, fmt.Errorf("clean: delete %s: %w", obj.Key, err)
 				}
 				if !isRemote {
-					if strings.HasPrefix(obj.Key, "packs/") {
-						h := strings.TrimSuffix(strings.TrimPrefix(obj.Key, "packs/"), ".pack")
+					if strings.HasPrefix(obj.Key, "chunks/packs/") {
+						h := strings.TrimSuffix(strings.TrimPrefix(obj.Key, "chunks/packs/"), ".pack")
 						_ = r.DB.DeletePackIndex(h)
-					} else if strings.HasPrefix(obj.Key, "indexes/") {
+					} else if strings.HasPrefix(obj.Key, "chunks/indexes/") {
 						_ = r.DB.DeleteIngestedIndex(obj.Key)
 					}
 				}

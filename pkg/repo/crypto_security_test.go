@@ -12,6 +12,7 @@ import (
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/manifest"
+	"github.com/lobsterco/furl/pkg/store"
 	"github.com/lobsterco/furl/pkg/storetest"
 	"github.com/lobsterco/furl/pkg/view"
 )
@@ -217,24 +218,16 @@ func TestEncryptedCiphertextSwapAndTamperAttacks(t *testing.T) {
 	_ = rc1.Close()
 
 	m2Key := "manifests/" + snap2.Manifest + ".zst"
-	rc2, m2ETag, err := r.Remote.Get(ctx, m2Key)
+	rawRemote, err := store.NewLocalFS(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2Orig, _ := io.ReadAll(rc2)
-	_ = rc2.Close()
-
-	if _, err := r.Remote.CompareAndSwap(ctx, m2Key, m2ETag, bytes.NewReader(m1Bytes)); err != nil {
-		t.Fatal(err)
-	}
+	restore := corruptPackedMember(t, ctx, rawRemote, r.Cipher, m2Key, m1Bytes)
 	if _, err := manifest.LoadSealed(ctx, r.Remote, snap2.Manifest, r.Cipher); err == nil || !strings.Contains(err.Error(), "decrypt") {
+		restore()
 		t.Fatalf("manifest AAD swap attack was NOT rejected: err=%v", err)
 	}
-	// Restore original manifest2.
-	_, curTag, _ := r.Remote.Get(ctx, m2Key)
-	if _, err := r.Remote.CompareAndSwap(ctx, m2Key, curTag, bytes.NewReader(m2Orig)); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 
 	// 2. Event AAD swap attack: overwrite event[1] with valid ciphertext from event[0].
 	evObjs, err := r.Remote.List(ctx, "events/")
@@ -257,7 +250,7 @@ func TestEncryptedCiphertextSwapAndTamperAttacks(t *testing.T) {
 	_, _ = r.Remote.CompareAndSwap(ctx, evObjs[1].Key, curETag, bytes.NewReader(e1Orig))
 
 	// 3. Encrypted pack tamper detected by `check --deep --remote`.
-	packObjs, err := r.Remote.List(ctx, "packs/")
+	packObjs, err := r.Remote.List(ctx, "chunks/packs/")
 	if err != nil || len(packObjs) == 0 {
 		t.Fatal("expected encrypted packs")
 	}

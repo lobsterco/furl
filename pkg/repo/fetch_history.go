@@ -186,6 +186,9 @@ func (r *Repo) FetchHistory(ctx context.Context, opts FetchHistoryOptions) (*Fet
 			return nil, err
 		}
 	}
+	if err := r.FlushHistory(ctx); err != nil {
+		return nil, err
+	}
 	return &FetchHistoryReport{
 		Refs:         len(targets),
 		Snapshots:    len(f.selectedSnapshots),
@@ -390,7 +393,7 @@ func (f *historyFetcher) fetchRef(ctx context.Context, snapHash string, depth in
 }
 
 func (f *historyFetcher) loadSnapshot(ctx context.Context, hash string) (*manifest.Snapshot, error) {
-	if _, err := f.copyObject(ctx, "snapshots/"+hash+".json", true); err != nil {
+	if _, err := f.copyObject(ctx, "commits/"+hash+".json", true); err != nil {
 		return nil, err
 	}
 	snap, err := manifest.ReadSnapshotSealed(ctx, f.r.Local, hash, f.r.Cipher)
@@ -513,7 +516,7 @@ func (r *Repo) localPackAvailable(ctx context.Context, packHash string, cache ma
 	if cached, ok := cache[packHash]; ok {
 		return cached
 	}
-	available, err := r.localHasObject(ctx, "packs/"+packHash+".pack")
+	available, err := r.localHasObject(ctx, "chunks/packs/"+packHash+".pack")
 	if err != nil {
 		available = false
 	}

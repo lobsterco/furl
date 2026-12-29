@@ -180,7 +180,7 @@ func TestCheckDetectsCorruptPack(t *testing.T) {
 	}
 
 	// Flip 1 bit in the pack payload and verify `check --deep` catches it.
-	packDir := filepath.Join(workspace.LocalStoreDir(dir), "packs")
+	packDir := filepath.Join(workspace.LocalStoreDir(dir), "chunks", "packs")
 	entries, err := os.ReadDir(packDir)
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("expected pack file: %v", err)

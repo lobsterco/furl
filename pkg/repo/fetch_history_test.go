@@ -55,7 +55,7 @@ func TestFetchHistoryPointPathScopedAndOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bob.Close()
-	if _, _, err := bob.Local.Get(ctx, "snapshots/"+snapOld+".json"); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := bob.Local.Get(ctx, "commits/"+snapOld+".json"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("old snapshot unexpectedly local before history fetch: %v", err)
 	}
 
