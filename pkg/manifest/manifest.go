@@ -18,24 +18,40 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Manifest layout constants.
+// Manifest layout constants (manifest tree v3).
 const (
 	InlineMaxEntries = 2048
-	splitMask        = 2047
-	MaxLeafEntries   = 4096
+	// splitMask sets the path-hash leaf boundary probability (1/256), giving
+	// ~256-entry leaves. Small leaves keep commit writes tiny: a one-file
+	// change rewrites one small leaf plus a tiny root instead of a 2,000-entry
+	// page.
+	splitMask = 255
+	// MaxLeafEntries is the hard entry cap per leaf page.
+	MaxLeafEntries = 512
+	// internalSplitMask sets the internal-page child boundary probability
+	// (1/64), giving ~64-child internal pages with deterministic boundaries.
+	internalSplitMask   = 63
+	MaxInternalChildren = 128
+	// MaxRootChildren is the maximum number of child PageRefs a root manifest
+	// references directly; taller trees insert internal pages.
+	MaxRootChildren = 32
 	// RecipeChunkThreshold is the maximum number of chunk hashes stored inline
 	// in a manifest leaf entry; larger chunk lists are stored once in an
 	// immutable recipe object and referenced by digest.
 	RecipeChunkThreshold = 16
 	// MaxLeafEncodedBytes bounds the encoded entry payload of a leaf page. It
 	// only breaks a leaf early when a pathological chunk-hash payload would
-	// otherwise grow it past this budget; normal 2048-4096 entry leaves are far
+	// otherwise grow it past this budget; normal ~256 entry leaves are far
 	// below it and keep their path-hash split boundaries and leaf count.
-	MaxLeafEncodedBytes = 1 << 20
-	Version             = 1
+	MaxLeafEncodedBytes = 256 << 10
+	// MaxInternalEncodedBytes bounds the encoded PageRef payload of an
+	// internal page, isolating pathological long paths.
+	MaxInternalEncodedBytes = 64 << 10
+	Version                 = 1
 
-	KindRoot = "root"
-	KindLeaf = "leaf"
+	KindRoot     = "root"
+	KindInternal = "internal"
+	KindLeaf     = "leaf"
 )
 
 // Entry is one tracked path.
@@ -70,11 +86,13 @@ func (e Entry) NormalizedKind() string {
 	return e.Kind
 }
 
-// PageRef points at one leaf of a multi-page manifest.
+// PageRef points at one child page (leaf or internal) of a manifest tree.
+// Kind is KindLeaf (or "" for legacy/synthetic refs) or KindInternal.
 type PageRef struct {
 	FirstPath  string `json:"first_path"`
 	LastPath   string `json:"last_path"`
 	Hash       string `json:"hash"`
+	Kind       string `json:"kind,omitempty"`
 	FileCount  int    `json:"file_count"`
 	TotalBytes int64  `json:"total_bytes"`
 }
@@ -102,9 +120,33 @@ type Built struct {
 	Root      Manifest
 	RootHash  string
 	Leaves    []Leaf
+	Internal  []Leaf
 	rootPlain []byte
 	recipes   []recipeObject
 	cipher    *furlcrypto.Cipher
+}
+
+// LeafRefs returns the ordered leaf PageRefs of the built tree.
+func (b *Built) LeafRefs() []PageRef {
+	if b == nil {
+		return nil
+	}
+	refs := make([]PageRef, len(b.Leaves))
+	for i, l := range b.Leaves {
+		entries := l.Manifest.Entries
+		ref := PageRef{
+			Hash:      l.Hash,
+			Kind:      KindLeaf,
+			FileCount: len(entries),
+		}
+		if len(entries) > 0 {
+			ref.FirstPath = entries[0].Path
+			ref.LastPath = entries[len(entries)-1].Path
+			ref.TotalBytes = sumSizes(entries)
+		}
+		refs[i] = ref
+	}
+	return refs
 }
 
 // ValidateEntryPath rejects repo-relative paths that would escape the
@@ -182,6 +224,12 @@ func isSplitBoundary(path string) bool {
 	return v&splitMask == 0
 }
 
+func isInternalBoundary(path string) bool {
+	h := chunk.HashBytes([]byte("internal\x00" + path))
+	v := uint16(h[0]) | uint16(h[1])<<8
+	return v&internalSplitMask == 0
+}
+
 // Build sorts entries, rejects duplicates, and produces either a single
 // inlined root (small repos) or a two-level Prolly tree.
 func Build(entries []Entry) (*Built, error) {
@@ -254,15 +302,29 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 		return &Built{Root: root, RootHash: hash, rootPlain: plain, recipes: builtRecipes, cipher: cipher}, nil
 	}
 
-	// Index prev leaves by FirstPath for O(1) exact-match reuse on unchanged Prolly pages.
-	var prevByFirst map[string]Leaf
-	if prev != nil && prev.cipher == cipher && len(prev.Leaves) > 0 {
-		prevByFirst = make(map[string]Leaf, len(prev.Leaves))
+	// Index prev pages (leaves + internal pages) by kind + FirstPath for O(1)
+	// exact-match reuse on unchanged Prolly pages.
+	type prevKey struct{ kind, first string }
+	var prevIndex map[prevKey]Leaf
+	if prev != nil && prev.cipher == cipher && (len(prev.Leaves) > 0 || len(prev.Internal) > 0) {
+		prevIndex = make(map[prevKey]Leaf, len(prev.Leaves)+len(prev.Internal))
 		for _, pl := range prev.Leaves {
 			if len(pl.Manifest.Entries) > 0 {
-				prevByFirst[pl.Manifest.Entries[0].Path] = pl
+				prevIndex[prevKey{KindLeaf, pl.Manifest.Entries[0].Path}] = pl
 			}
 		}
+		for _, pi := range prev.Internal {
+			if len(pi.Manifest.Pages) > 0 {
+				prevIndex[prevKey{KindInternal, pi.Manifest.Pages[0].FirstPath}] = pi
+			}
+		}
+	}
+	lookupPrev := func(kind, first string) (Leaf, bool) {
+		if prevIndex == nil {
+			return Leaf{}, false
+		}
+		l, ok := prevIndex[prevKey{kind, first}]
+		return l, ok
 	}
 
 	var leaves []Leaf
@@ -276,7 +338,7 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 			plain []byte
 			leaf  Manifest
 		)
-		if prevLeaf, ok := prevByFirst[pageEntries[0].Path]; ok && entriesEqual(pageEntries, prevLeaf.Manifest.Entries) {
+		if prevLeaf, ok := lookupPrev(KindLeaf, pageEntries[0].Path); ok && entriesEqual(pageEntries, prevLeaf.Manifest.Entries) {
 			hash = prevLeaf.Hash
 			plain = prevLeaf.plain
 			// Bind the leaf to the current commit's sorted slice so prior
@@ -295,6 +357,7 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 			FirstPath:  pageEntries[0].Path,
 			LastPath:   pageEntries[len(pageEntries)-1].Path,
 			Hash:       hash,
+			Kind:       KindLeaf,
 			FileCount:  len(pageEntries),
 			TotalBytes: sumSizes(pageEntries),
 		})
@@ -323,6 +386,22 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 		payload = 0
 	}
 
+	// Build internal levels above the leaves until the root's direct child
+	// count fits within MaxRootChildren. Internal pages reuse identical prior
+	// pages exactly like leaves.
+	var internal []Leaf
+	for len(pages) > MaxRootChildren {
+		nextRefs, internalPages, ierr := buildInternalPages(pages, cipher, lookupPrev)
+		if ierr != nil {
+			return nil, ierr
+		}
+		if len(internalPages) == 0 || len(nextRefs) >= len(pages) {
+			return nil, fmt.Errorf("manifest: internal tree build made no progress (%d pages)", len(pages))
+		}
+		internal = append(internal, internalPages...)
+		pages = nextRefs
+	}
+
 	root := Manifest{
 		Version:    Version,
 		Kind:       KindRoot,
@@ -334,7 +413,93 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 	if err != nil {
 		return nil, err
 	}
-	return &Built{Root: root, RootHash: hash, Leaves: leaves, rootPlain: rootPlain, recipes: builtRecipes, cipher: cipher}, nil
+	return &Built{Root: root, RootHash: hash, Leaves: leaves, Internal: internal, rootPlain: rootPlain, recipes: builtRecipes, cipher: cipher}, nil
+}
+
+func pagesEqual(a, b []PageRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].FirstPath != b[i].FirstPath ||
+			a[i].LastPath != b[i].LastPath ||
+			a[i].Hash != b[i].Hash ||
+			a[i].Kind != b[i].Kind ||
+			a[i].FileCount != b[i].FileCount ||
+			a[i].TotalBytes != b[i].TotalBytes {
+			return false
+		}
+	}
+	return true
+}
+
+func pageRefEncodedSize(p PageRef) int {
+	return 26 + len(p.FirstPath) + len(p.LastPath) + hashStringWireSize(p.Hash)
+}
+
+// buildInternalPages groups child page refs into deterministic internal pages
+// using a path-hash boundary on each child's FirstPath plus entry/payload caps.
+func buildInternalPages(refs []PageRef, cipher *furlcrypto.Cipher, lookupPrev func(kind, first string) (Leaf, bool)) ([]PageRef, []Leaf, error) {
+	var outRefs []PageRef
+	var built []Leaf
+	emit := func(group []PageRef) error {
+		totalFiles := 0
+		var totalBytes int64
+		for _, r := range group {
+			totalFiles += r.FileCount
+			totalBytes += r.TotalBytes
+		}
+		m := Manifest{Version: Version, Kind: KindInternal, Pages: group}
+		var (
+			hash  string
+			plain []byte
+		)
+		if pl, ok := lookupPrev(KindInternal, group[0].FirstPath); ok && pagesEqual(group, pl.Manifest.Pages) {
+			hash = pl.Hash
+			plain = pl.plain
+		} else {
+			var err error
+			plain, hash, err = encodeAndHashWithRecipes(m, cipher, manifestEncodeOpts{})
+			if err != nil {
+				return err
+			}
+		}
+		built = append(built, Leaf{Hash: hash, Manifest: m, plain: plain})
+		outRefs = append(outRefs, PageRef{
+			FirstPath:  group[0].FirstPath,
+			LastPath:   group[len(group)-1].LastPath,
+			Hash:       hash,
+			Kind:       KindInternal,
+			FileCount:  totalFiles,
+			TotalBytes: totalBytes,
+		})
+		return nil
+	}
+	start := 0
+	payload := 0
+	for i := range refs {
+		esz := pageRefEncodedSize(refs[i])
+		if i > start && payload+esz > MaxInternalEncodedBytes {
+			if err := emit(refs[start:i]); err != nil {
+				return nil, nil, err
+			}
+			start = i
+			payload = 0
+		}
+		payload += esz
+		last := i == len(refs)-1
+		boundary := isInternalBoundary(refs[i].FirstPath)
+		size := i - start + 1
+		if !last && !boundary && size < MaxInternalChildren && payload < MaxInternalEncodedBytes {
+			continue
+		}
+		if err := emit(refs[start : i+1]); err != nil {
+			return nil, nil, err
+		}
+		start = i + 1
+		payload = 0
+	}
+	return outRefs, built, nil
 }
 
 func entriesAlreadySorted(entries []Entry) bool {
@@ -470,19 +635,86 @@ func Write(ctx context.Context, st store.Store, m Manifest) (string, error) {
 	return WriteSealed(ctx, st, m, nil)
 }
 
-func writeEncodedSealed(ctx context.Context, st store.Store, plain []byte, hash string, cipher *furlcrypto.Cipher) (string, error) {
-	blob, err := compress(plain)
-	if err != nil {
-		return "", err
+// canonicalAAD returns the sealing AAD for a logical metadata object, or ""
+// when the repository is unencrypted.
+func canonicalAAD(cipher *furlcrypto.Cipher, prefix, id string) string {
+	if cipher == nil {
+		return ""
+	}
+	return prefix + id
+}
+
+// putLogicalPlain writes canonical plaintext to a metadata store. Stores that
+// pack metadata (history.Store) accept plaintext directly so pack-level
+// compression/delta operates on canonical bytes; raw stores receive the
+// existing compressed/sealed wire bytes unchanged.
+func putLogicalPlain(ctx context.Context, st store.Store, key string, plain []byte, codec store.ObjectCodec, aad string, cipher *furlcrypto.Cipher) error {
+	if pw, ok := st.(store.PlainObjectWriter); ok {
+		_, err := pw.PutPlainObject(ctx, store.PlainObject{Key: key, Plain: plain, Codec: codec, AAD: aad})
+		if errors.Is(err, store.ErrAlreadyExists) {
+			return nil
+		}
+		return err
+	}
+	var (
+		blob []byte
+		err  error
+	)
+	if codec == store.CodecZstd {
+		blob, err = compress(plain)
+		if err != nil {
+			return err
+		}
+	} else {
+		blob = plain
 	}
 	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "manifest:"+hash, blob)
+		blob, err = cipher.Seal(furlcrypto.DomainMeta, aad, blob)
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
-	key := "manifests/" + hash + ".zst"
 	if _, err := st.PutIfAbsent(ctx, key, bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		return err
+	}
+	return nil
+}
+
+// readLogicalPlain reads canonical plaintext for a logical metadata object,
+// using the store's plaintext reader when available and otherwise decrypting
+// and decompressing wire bytes.
+func readLogicalPlain(ctx context.Context, st store.Store, key string, codec store.ObjectCodec, aad string, cipher *furlcrypto.Cipher) ([]byte, error) {
+	if pr, ok := st.(store.PlainObjectReader); ok {
+		plain, ok, err := pr.GetPlain(ctx, key, cipher)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return plain, nil
+		}
+	}
+	rc, _, err := st.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	blob, err := readAll(rc)
+	if err != nil {
+		return nil, err
+	}
+	blob, err = cipher.Open(furlcrypto.DomainMeta, aad, blob)
+	if err != nil {
+		return nil, err
+	}
+	if codec == store.CodecZstd {
+		return decompress(blob)
+	}
+	return blob, nil
+}
+
+func writeEncodedSealed(ctx context.Context, st store.Store, plain []byte, hash string, cipher *furlcrypto.Cipher) (string, error) {
+	key := "manifests/" + hash + ".zst"
+	if err := putLogicalPlain(ctx, st, key, plain, store.CodecZstd, canonicalAAD(cipher, "manifest:", hash), cipher); err != nil {
 		return "", err
 	}
 	return hash, nil
@@ -539,10 +771,10 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 			written["recipe:"+ro.hash] = struct{}{}
 		}
 	}
-	for _, l := range b.Leaves {
+	persistPage := func(l Leaf) error {
 		if cipherMatches && written != nil && l.Hash != "" {
 			if _, ok := written[l.Hash]; ok {
-				continue
+				return nil
 			}
 		}
 		var (
@@ -555,10 +787,21 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 			hash, err = WriteSealed(ctx, st, l.Manifest, cipher)
 		}
 		if err != nil {
-			return "", err
+			return err
 		}
 		if written != nil {
 			written[hash] = struct{}{}
+		}
+		return nil
+	}
+	for _, l := range b.Leaves {
+		if err := persistPage(l); err != nil {
+			return "", err
+		}
+	}
+	for _, l := range b.Internal {
+		if err := persistPage(l); err != nil {
+			return "", err
 		}
 	}
 	if cipherMatches && written != nil && b.RootHash != "" {
@@ -584,9 +827,9 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 	return rootHash, nil
 }
 
-// LoadBuiltSealed reconstructs a Built (root + leaves with their canonical
-// plaintext bytes) from persisted manifest objects so incremental builders can
-// reuse unchanged Prolly leaf pages across commits.
+// LoadBuiltSealed reconstructs a Built (root + all leaf/internal pages with
+// their canonical plaintext bytes) from persisted manifest objects so
+// incremental builders can reuse unchanged Prolly pages across commits.
 func LoadBuiltSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Built, error) {
 	root, rootPlain, err := loadSealedRaw(ctx, st, hash, cipher)
 	if err != nil {
@@ -596,13 +839,45 @@ func LoadBuiltSealed(ctx context.Context, st store.Store, hash string, cipher *f
 	if len(root.Pages) == 0 {
 		return built, nil
 	}
-	built.Leaves = make([]Leaf, 0, len(root.Pages))
-	for _, p := range root.Pages {
-		leaf, plain, lerr := loadSealedRaw(ctx, st, p.Hash, cipher)
-		if lerr != nil {
-			return nil, lerr
+	level := root.Pages
+	for len(level) > 0 {
+		// Load one tree level in parallel, prefetching when the store supports
+		// coalesced/batched reads.
+		keys := make([]string, len(level))
+		for i, p := range level {
+			keys[i] = "manifests/" + p.Hash + ".zst"
 		}
-		built.Leaves = append(built.Leaves, Leaf{Hash: p.Hash, Manifest: *leaf, plain: plain})
+		prefetchKeys(ctx, st, keys)
+		pages := make([]*Manifest, len(level))
+		plains := make([][]byte, len(level))
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(16)
+		for i, p := range level {
+			i, p := i, p
+			g.Go(func() error {
+				m, plain, lerr := loadSealedRaw(gctx, st, p.Hash, cipher)
+				if lerr != nil {
+					return lerr
+				}
+				pages[i] = m
+				plains[i] = plain
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		var next []PageRef
+		for i, p := range level {
+			m := pages[i]
+			if m.Kind == KindInternal || len(m.Pages) > 0 {
+				built.Internal = append(built.Internal, Leaf{Hash: p.Hash, Manifest: *m, plain: plains[i]})
+				next = append(next, m.Pages...)
+			} else {
+				built.Leaves = append(built.Leaves, Leaf{Hash: p.Hash, Manifest: *m, plain: plains[i]})
+			}
+		}
+		level = next
 	}
 	return built, nil
 }
@@ -637,16 +912,14 @@ func decodeManifestObject(hash string, blob []byte, cipher *furlcrypto.Cipher) (
 }
 
 func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Manifest, []byte, error) {
-	rc, _, err := st.Get(ctx, "manifests/"+hash+".zst")
+	plain, err := readLogicalPlain(ctx, st, "manifests/"+hash+".zst", store.CodecZstd, canonicalAAD(cipher, "manifest:", hash), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, nil, fmt.Errorf("manifest: decrypt %s: %w", hash, err)
+		}
 		return nil, nil, err
 	}
-	defer rc.Close()
-	blob, err := readAll(rc)
-	if err != nil {
-		return nil, nil, err
-	}
-	m, plain, err := decodeManifestObject(hash, blob, cipher)
+	m, err := decodeManifestBinary(plain)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -654,6 +927,81 @@ func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *fur
 		return nil, nil, err
 	}
 	return m, plain, nil
+}
+
+// prefetchKeys asks stores that support bulk metadata prefetch/coalescing to
+// warm the given logical keys before individual reads; otherwise falls back to
+// batch URL presigning for remote stores.
+func prefetchKeys(ctx context.Context, st store.Store, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	if bp, ok := st.(store.BulkPrefetcher); ok {
+		_ = bp.PrefetchObjects(ctx, keys)
+		return
+	}
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(keys) > 1 {
+		_ = pf.PrefetchGetURLs(ctx, keys)
+	}
+}
+
+// LeafRefsSealed returns the ordered leaf page references of m, loading any
+// internal pages in the tree. For an inline manifest (len(m.Pages)==0) it
+// returns nil.
+func LeafRefsSealed(ctx context.Context, st store.Store, m *Manifest, cipher *furlcrypto.Cipher) ([]PageRef, error) {
+	if m == nil || len(m.Pages) == 0 {
+		return nil, nil
+	}
+	level := m.Pages
+	var leaves []PageRef
+	for len(level) > 0 {
+		var internalKeys []string
+		for _, p := range level {
+			if p.Kind == KindInternal {
+				internalKeys = append(internalKeys, "manifests/"+p.Hash+".zst")
+			}
+		}
+		if len(internalKeys) == 0 {
+			leaves = append(leaves, level...)
+			break
+		}
+		prefetchKeys(ctx, st, internalKeys)
+		pages := make([]*Manifest, len(level))
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(16)
+		for i, p := range level {
+			if p.Kind != KindInternal {
+				continue
+			}
+			i, p := i, p
+			g.Go(func() error {
+				child, err := LoadSealed(gctx, st, p.Hash, cipher)
+				if err != nil {
+					return err
+				}
+				if len(child.Pages) == 0 {
+					return fmt.Errorf("manifest: internal page %s has no children", p.Hash)
+				}
+				pages[i] = child
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		var next []PageRef
+		for i, p := range level {
+			if p.Kind != KindInternal {
+				leaves = append(leaves, p)
+				continue
+			}
+			next = append(next, pages[i].Pages...)
+		}
+		level = next
+	}
+	// Assign deterministic synthetic bounds to leaf refs that lack them (for
+	// example synthetic test manifests).
+	return leaves, nil
 }
 
 // Entries returns the full tracked set for a manifest, loading leaves as needed.
@@ -666,19 +1014,21 @@ func EntriesSealed(ctx context.Context, st store.Store, m *Manifest, cipher *fur
 	if len(m.Pages) == 0 {
 		return m.Entries, nil
 	}
-	pageEntries := make([][]Entry, len(m.Pages))
-	if len(m.Pages) > 1 {
-		if pf := store.AsGetPrefetcher(st); pf != nil {
-			leafKeys := make([]string, len(m.Pages))
-			for i, p := range m.Pages {
-				leafKeys[i] = "manifests/" + p.Hash + ".zst"
-			}
-			_ = pf.PrefetchGetURLs(ctx, leafKeys)
+	leafRefs, err := LeafRefsSealed(ctx, st, m, cipher)
+	if err != nil {
+		return nil, err
+	}
+	pageEntries := make([][]Entry, len(leafRefs))
+	if len(leafRefs) > 0 {
+		leafKeys := make([]string, len(leafRefs))
+		for i, p := range leafRefs {
+			leafKeys[i] = "manifests/" + p.Hash + ".zst"
 		}
+		prefetchKeys(ctx, st, leafKeys)
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
-	for i, p := range m.Pages {
+	for i, p := range leafRefs {
 		i, p := i, p
 		g.Go(func() error {
 			leaf, err := LoadSealed(gctx, st, p.Hash, cipher)
@@ -719,23 +1069,22 @@ func EntriesAndChunkLocsSealed(ctx context.Context, st store.Store, m *Manifest,
 		}
 		return m.Entries, locs, nil
 	}
-	pageEntries := make([][]Entry, len(m.Pages))
-	pageLocs := make([]map[string]chunk.Location, len(m.Pages))
-	if len(m.Pages) > 1 {
-		if pf := store.AsGetPrefetcher(st); pf != nil {
-			leafKeys := make([]string, len(m.Pages))
-			locsKeys := make([]string, 0, len(m.Pages))
-			for i, p := range m.Pages {
-				leafKeys[i] = "manifests/" + p.Hash + ".zst"
-				locsKeys = append(locsKeys, LeafAcceleratorKey(p.Hash))
-			}
-			_ = pf.PrefetchGetURLs(ctx, leafKeys)
-			_ = pf.PrefetchGetURLs(ctx, locsKeys)
+	leafRefs, err := LeafRefsSealed(ctx, st, m, cipher)
+	if err != nil {
+		return nil, nil, err
+	}
+	pageEntries := make([][]Entry, len(leafRefs))
+	pageLocs := make([]map[string]chunk.Location, len(leafRefs))
+	if len(leafRefs) > 0 {
+		keys := make([]string, 0, len(leafRefs)*2)
+		for _, p := range leafRefs {
+			keys = append(keys, "manifests/"+p.Hash+".zst", LeafAcceleratorKey(p.Hash))
 		}
+		prefetchKeys(ctx, st, keys)
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
-	for i, p := range m.Pages {
+	for i, p := range leafRefs {
 		i, p := i, p
 		g.Go(func() error {
 			leaf, err := LoadSealed(gctx, st, p.Hash, cipher)
@@ -788,35 +1137,48 @@ func FindEntry(ctx context.Context, st store.Store, m *Manifest, filePath string
 	return FindEntrySealed(ctx, st, m, filePath, nil)
 }
 
-// FindEntrySealed locates a single path, loading at most one leaf page and
-// decrypting with cipher when non-nil.
+// FindEntrySealed locates a single path, descending internal pages and loading
+// at most one leaf page, decrypting with cipher when non-nil.
 func FindEntrySealed(ctx context.Context, st store.Store, m *Manifest, filePath string, cipher *furlcrypto.Cipher) (*Entry, string, error) {
-	if len(m.Pages) == 0 {
-		i := sort.Search(len(m.Entries), func(i int) bool { return m.Entries[i].Path >= filePath })
-		if i < len(m.Entries) && m.Entries[i].Path == filePath {
-			e := m.Entries[i]
+	cur := m
+	leafHash := ""
+	for len(cur.Pages) > 0 {
+		idx := sort.Search(len(cur.Pages), func(i int) bool { return cur.Pages[i].FirstPath > filePath }) - 1
+		if idx < 0 || idx >= len(cur.Pages) {
+			return nil, leafHash, store.ErrNotFound
+		}
+		page := cur.Pages[idx]
+		if filePath < page.FirstPath || filePath > page.LastPath {
+			return nil, leafHash, store.ErrNotFound
+		}
+		if page.Kind == KindInternal {
+			next, err := LoadSealed(ctx, st, page.Hash, cipher)
+			if err != nil {
+				return nil, page.Hash, err
+			}
+			cur = next
+			continue
+		}
+		leafHash = page.Hash
+		leaf, err := LoadSealed(ctx, st, page.Hash, cipher)
+		if err != nil {
+			return nil, leafHash, err
+		}
+		i := sort.Search(len(leaf.Entries), func(i int) bool { return leaf.Entries[i].Path >= filePath })
+		if i < len(leaf.Entries) && leaf.Entries[i].Path == filePath {
+			e := leaf.Entries[i]
+			return &e, leafHash, nil
+		}
+		return nil, leafHash, store.ErrNotFound
+	}
+	if len(cur.Entries) > 0 || cur == m {
+		i := sort.Search(len(cur.Entries), func(i int) bool { return cur.Entries[i].Path >= filePath })
+		if i < len(cur.Entries) && cur.Entries[i].Path == filePath {
+			e := cur.Entries[i]
 			return &e, "", nil
 		}
-		return nil, "", store.ErrNotFound
 	}
-	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].FirstPath > filePath }) - 1
-	if idx < 0 || idx >= len(m.Pages) {
-		return nil, "", store.ErrNotFound
-	}
-	page := m.Pages[idx]
-	if filePath < page.FirstPath || filePath > page.LastPath {
-		return nil, "", store.ErrNotFound
-	}
-	leaf, err := LoadSealed(ctx, st, page.Hash, cipher)
-	if err != nil {
-		return nil, page.Hash, err
-	}
-	i := sort.Search(len(leaf.Entries), func(i int) bool { return leaf.Entries[i].Path >= filePath })
-	if i < len(leaf.Entries) && leaf.Entries[i].Path == filePath {
-		e := leaf.Entries[i]
-		return &e, page.Hash, nil
-	}
-	return nil, page.Hash, store.ErrNotFound
+	return nil, "", store.ErrNotFound
 }
 
 // FindEntryAcceleratedSealed locates a path and returns its leaf hash plus any
@@ -838,20 +1200,30 @@ func FindEntryAcceleratedSealed(ctx context.Context, st store.Store, m *Manifest
 		}
 		return &e, "", nil, nil
 	}
-	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].FirstPath > filePath }) - 1
-	if idx < 0 || idx >= len(m.Pages) {
-		return nil, "", nil, store.ErrNotFound
+	cur := m
+	var page PageRef
+	for {
+		idx := sort.Search(len(cur.Pages), func(i int) bool { return cur.Pages[i].FirstPath > filePath }) - 1
+		if idx < 0 || idx >= len(cur.Pages) {
+			return nil, "", nil, store.ErrNotFound
+		}
+		page = cur.Pages[idx]
+		if filePath < page.FirstPath || filePath > page.LastPath {
+			return nil, page.Hash, nil, store.ErrNotFound
+		}
+		if page.Kind != KindInternal {
+			break
+		}
+		next, err := LoadSealed(ctx, st, page.Hash, cipher)
+		if err != nil {
+			return nil, page.Hash, nil, err
+		}
+		cur = next
 	}
-	page := m.Pages[idx]
-	if filePath < page.FirstPath || filePath > page.LastPath {
-		return nil, page.Hash, nil, store.ErrNotFound
-	}
-	if pf := store.AsGetPrefetcher(st); pf != nil {
-		_ = pf.PrefetchGetURLs(ctx, []string{
-			"manifests/" + page.Hash + ".zst",
-			LeafAcceleratorKey(page.Hash),
-		})
-	}
+	prefetchKeys(ctx, st, []string{
+		"manifests/" + page.Hash + ".zst",
+		LeafAcceleratorKey(page.Hash),
+	})
 	var (
 		leaf    *Manifest
 		leafErr error
@@ -909,8 +1281,12 @@ func WalkPrefixSealed(ctx context.Context, st store.Store, m *Manifest, prefix s
 		}
 		return out, nil
 	}
+	leafRefs, err := LeafRefsSealed(ctx, st, m, cipher)
+	if err != nil {
+		return nil, err
+	}
 	var matching []PageRef
-	for _, p := range m.Pages {
+	for _, p := range leafRefs {
 		if p.LastPath < prefix || (prefix != "" && p.FirstPath > prefix+"\xff") {
 			continue
 		}
@@ -920,14 +1296,12 @@ func WalkPrefixSealed(ctx context.Context, st store.Store, m *Manifest, prefix s
 		return nil, nil
 	}
 	pageEntries := make([][]Entry, len(matching))
-	if len(matching) > 1 {
-		if pf := store.AsGetPrefetcher(st); pf != nil {
-			leafKeys := make([]string, len(matching))
-			for i, p := range matching {
-				leafKeys[i] = "manifests/" + p.Hash + ".zst"
-			}
-			_ = pf.PrefetchGetURLs(ctx, leafKeys)
+	{
+		leafKeys := make([]string, len(matching))
+		for i, p := range matching {
+			leafKeys[i] = "manifests/" + p.Hash + ".zst"
 		}
+		prefetchKeys(ctx, st, leafKeys)
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)

@@ -10,6 +10,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 )
 
 // Sentinel errors. Backends must map their native failures onto these so
@@ -143,6 +145,60 @@ func AsGetPrefetcher(s Store) GetPrefetcher {
 		s = u.Unwrap()
 	}
 	return nil
+}
+
+// BulkPrefetcher is optionally implemented by metadata stores that pack
+// logical objects and can coalesce nearby pack ranges for a batch of logical
+// keys (for example a manifest tree walk: internal pages, leaves, sidecars,
+// and recipes). Prefetching is advisory: subsequent Get calls must still work
+// if prefetch is skipped or fails.
+type BulkPrefetcher interface {
+	PrefetchObjects(ctx context.Context, keys []string) error
+}
+
+// ObjectCodec describes how a logical metadata object's canonical plaintext
+// bytes are framed (compressed) for loose storage.
+type ObjectCodec uint8
+
+const (
+	// CodecRaw stores canonical plaintext bytes unchanged.
+	CodecRaw ObjectCodec = iota
+	// CodecZstd stores canonical plaintext bytes zstd-compressed.
+	CodecZstd
+)
+
+// PlainObject is a logical metadata object supplied as canonical plaintext,
+// plus the codec/sealing metadata that loose-object storage would apply.
+// AAD is empty for unsealed objects; when non-empty the object is sealed with
+// the repository cipher (DomainMeta) using AAD when writing wire bytes.
+type PlainObject struct {
+	Key   string
+	Plain []byte
+	Codec ObjectCodec
+	AAD   string
+}
+
+// PlainObjectWriter is optionally implemented by metadata stores that pack
+// logical metadata and can encode canonical plaintext directly instead of
+// accepting already-compressed/sealed wire bytes.
+type PlainObjectWriter interface {
+	PutPlainObject(ctx context.Context, obj PlainObject) (etag string, err error)
+}
+
+// PlainObjectSource is optionally implemented by metadata stores that can
+// export a logical metadata object as canonical plaintext plus codec/AAD
+// metadata for a metadata-preserving copy.
+type PlainObjectSource interface {
+	GetPlainObject(ctx context.Context, key string) (PlainObject, bool, error)
+}
+
+// PlainObjectReader is optionally implemented by metadata stores that can
+// return canonical plaintext bytes for a logical key. cipher is the caller's
+// repository cipher; ok is false when the object is not available as plaintext
+// under that cipher (the caller should fall back to Get plus its own
+// decryption/decompression, which preserves cipher separation).
+type PlainObjectReader interface {
+	GetPlain(ctx context.Context, key string, cipher *furlcrypto.Cipher) (plain []byte, ok bool, err error)
 }
 
 // PageLister is an optional capability implemented by stores that can

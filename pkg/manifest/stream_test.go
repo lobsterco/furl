@@ -80,8 +80,9 @@ func TestEntryStreamMatchesEntriesSealed(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("stream yielded %d entries, want %d in identical order", len(got), len(want))
 			}
-			if cs.total() != len(root.Pages) {
-				t.Fatalf("stream loaded %d objects, want exactly %d leaves", cs.total(), len(root.Pages))
+			wantObjects := len(built.Leaves) + len(built.Internal)
+			if cs.total() != wantObjects {
+				t.Fatalf("stream loaded %d objects, want exactly %d (internal+leaves)", cs.total(), wantObjects)
 			}
 		})
 	}
@@ -106,14 +107,15 @@ func TestEntryStreamSkipLeafAndLazyLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	skip := func(p PageRef) bool { return p.LastPath < "src/" }
+	leafRefs := built.LeafRefs()
 	skipped := map[int]bool{}
-	for i, p := range root.Pages {
+	for i, p := range leafRefs {
 		if skip(p) {
 			skipped[i] = true
 		}
 	}
-	if len(skipped) == 0 || len(skipped) == len(root.Pages) {
-		t.Fatalf("test manifest pages not split across data/src: %d/%d skipped", len(skipped), len(root.Pages))
+	if len(skipped) == 0 || len(skipped) == len(leafRefs) {
+		t.Fatalf("test manifest pages not split across data/src: %d/%d skipped", len(skipped), len(leafRefs))
 	}
 	var want []Entry
 	for i, leaf := range built.Leaves {
@@ -135,8 +137,9 @@ func TestEntryStreamSkipLeafAndLazyLookup(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("skipped stream yielded %d entries, want %d", len(got), len(want))
 	}
-	if cs.total() != len(root.Pages)-len(skipped) {
-		t.Fatalf("stream loaded %d leaves, want %d", cs.total(), len(root.Pages)-len(skipped))
+	wantObjects := len(built.Internal) + len(leafRefs) - len(skipped)
+	if cs.total() != wantObjects {
+		t.Fatalf("stream loaded %d objects, want %d (internal pages + unskipped leaves)", cs.total(), wantObjects)
 	}
 
 	// A path inside a skipped leaf is reported as potentially skipped and can

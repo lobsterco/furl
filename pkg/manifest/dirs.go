@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -243,20 +242,7 @@ func WriteDirIndexSealed(ctx context.Context, st store.Store, idx *DirIndex, cip
 	if err != nil {
 		return err
 	}
-	blob, err := compress(plain)
-	if err != nil {
-		return err
-	}
-	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "dirs:"+idx.ManifestHash, blob)
-		if err != nil {
-			return err
-		}
-	}
-	if _, err := st.PutIfAbsent(ctx, DirIndexKey(idx.ManifestHash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return err
-	}
-	return nil
+	return putLogicalPlain(ctx, st, DirIndexKey(idx.ManifestHash), plain, store.CodecZstd, canonicalAAD(cipher, "dirs:", idx.ManifestHash), cipher)
 }
 
 // ReadDirIndex loads an unencrypted directory summary sidecar.
@@ -266,22 +252,12 @@ func ReadDirIndex(ctx context.Context, st store.Store, manifestHash string) (*Di
 
 // ReadDirIndexSealed loads and validates an optionally encrypted dir sidecar.
 func ReadDirIndexSealed(ctx context.Context, st store.Store, manifestHash string, cipher *furlcrypto.Cipher) (*DirIndex, error) {
-	rc, _, err := st.Get(ctx, DirIndexKey(manifestHash))
+	plain, err := readLogicalPlain(ctx, st, DirIndexKey(manifestHash), store.CodecZstd, canonicalAAD(cipher, "dirs:", manifestHash), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, fmt.Errorf("manifest: decrypt dirs %s: %w", manifestHash, err)
+		}
 		return nil, err
-	}
-	defer rc.Close()
-	blob, err := readAll(rc)
-	if err != nil {
-		return nil, err
-	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "dirs:"+manifestHash, blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt dirs %s: %w", manifestHash, err)
-	}
-	plain, err := decompress(blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decompress dirs %s: %w", manifestHash, err)
 	}
 	idx, err := decodeDirIndexBinary(plain)
 	if err != nil {

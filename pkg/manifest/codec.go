@@ -35,8 +35,8 @@ package manifest
 //
 //	offset size  field
 //	0      8     magic "FURLMFMT"
-//	8      4     format version (u32 = 2)
-//	12     1     kind (0 = root, 1 = leaf)
+//	8      4     format version (u32 = 3)
+//	12     1     kind (0 = root, 1 = leaf, 2 = internal)
 //	13     3     reserved (must be zero)
 //	16     8     total_files (u64)
 //	24     8     total_bytes (i64)
@@ -48,8 +48,15 @@ package manifest
 // PageRef record:
 //
 //	u32 first_path_len | u32 last_path_len | hash-string hash |
+//	u8 kind (0 = leaf, 1 = internal) |
 //	u64 file_count | i64 total_bytes |
 //	first_path bytes | last_path bytes
+//
+// Manifests form a deterministic content-defined B-tree: a root either inlines
+// entries (small repos), references leaf pages, or references internal pages
+// whose children are internal or leaf pages. Leaf pages hold entries; internal
+// pages reference child page ranges. Page references carry FirstPath/LastPath
+// bounds so prefix lookups and diffs descend only overlapping subtrees.
 //
 // Entry record:
 //
@@ -139,14 +146,14 @@ const (
 	dirIndexFormatMagic     = "FURLDIRM"
 	acceleratorFormatMagic  = "FURLLOCA"
 	recipeFormatMagic       = "FURLRCPE"
-	manifestCodecVersion    = 2
+	manifestCodecVersion    = 3
 	dirIndexCodecVersion    = 3
 	acceleratorCodecVersion = 3
 	recipeCodecVersion      = 1
 	manifestHeaderSize      = 40
 	dirIndexHeaderSize      = 40
 	recipeHeaderSize        = 20
-	pageRefHeaderSize       = 25
+	pageRefHeaderSize       = 26
 	entryHeaderSize         = 29
 	dirChildHeaderSize      = 28
 
@@ -748,12 +755,17 @@ func encodeManifestWithRecipes(m Manifest, opts manifestEncodeOpts) ([]byte, err
 	if m.Version != Version {
 		return nil, fmt.Errorf("manifest: unsupported version %d", m.Version)
 	}
+	if err := validateManifestShape(&m); err != nil {
+		return nil, err
+	}
 	var kind byte
 	switch m.Kind {
 	case KindRoot:
 		kind = 0
 	case KindLeaf:
 		kind = 1
+	case KindInternal:
+		kind = 2
 	default:
 		return nil, fmt.Errorf("manifest: unsupported kind %q", m.Kind)
 	}
@@ -782,11 +794,21 @@ func encodeManifestWithRecipes(m Manifest, opts manifestEncodeOpts) ([]byte, err
 		if p.FileCount < 0 {
 			return nil, fmt.Errorf("manifest: negative file count")
 		}
+		var pkind byte
+		switch p.Kind {
+		case "", KindLeaf:
+			pkind = 0
+		case KindInternal:
+			pkind = 1
+		default:
+			return nil, fmt.Errorf("manifest: unsupported page kind %q", p.Kind)
+		}
 		w.u32(uint32(len(p.FirstPath)))
 		w.u32(uint32(len(p.LastPath)))
 		if err := w.hashString(p.Hash); err != nil {
 			return nil, err
 		}
+		w.u8(pkind)
 		w.u64(uint64(p.FileCount))
 		w.i64(p.TotalBytes)
 		w.rawString(p.FirstPath)
@@ -843,14 +865,24 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 			firstLen, ok1 := r.u32()
 			lastLen, ok2 := r.u32()
 			h, ok3 := r.hashString(arena)
+			pk, okp := r.u8()
 			fileCount, ok4 := r.u64()
 			totalBytes, ok5 := r.i64()
 			first, ok6 := r.strRawBytesFor(firstLen)
 			last, ok7 := r.strRawBytesFor(lastLen)
-			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) || fileCount > math.MaxInt {
+			if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && okp) || fileCount > math.MaxInt {
 				return nil, fmt.Errorf("manifest: invalid page record")
 			}
-			pages[i] = PageRef{FirstPath: first, LastPath: last, Hash: h, FileCount: int(fileCount), TotalBytes: totalBytes}
+			var pkind string
+			switch pk {
+			case 0:
+				pkind = KindLeaf
+			case 1:
+				pkind = KindInternal
+			default:
+				return nil, fmt.Errorf("manifest: unsupported page kind %d", pk)
+			}
+			pages[i] = PageRef{FirstPath: first, LastPath: last, Hash: h, Kind: pkind, FileCount: int(fileCount), TotalBytes: totalBytes}
 		}
 	}
 	var entries []Entry
@@ -873,6 +905,8 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 		kindStr = KindRoot
 	case 1:
 		kindStr = KindLeaf
+	case 2:
+		kindStr = KindInternal
 	default:
 		return nil, fmt.Errorf("manifest: unsupported kind %d", kind)
 	}
@@ -891,15 +925,57 @@ func decodeManifestBinary(data []byte) (*Manifest, error) {
 }
 
 func validateManifest(m *Manifest) error {
-	if m.Version != Version {
-		return fmt.Errorf("manifest: unsupported version %d", m.Version)
+	if err := validateManifestShape(m); err != nil {
+		return err
 	}
 	for _, e := range m.Entries {
 		if err := ValidateEntryPath(e.Path); err != nil {
 			return err
 		}
 	}
-	for _, p := range m.Pages {
+	return nil
+}
+
+func validateManifestShape(m *Manifest) error {
+	if m.Version != Version {
+		return fmt.Errorf("manifest: unsupported version %d", m.Version)
+	}
+	switch m.Kind {
+	case KindRoot:
+		if len(m.Entries) > 0 && len(m.Pages) > 0 {
+			return fmt.Errorf("manifest: root cannot mix inline entries and pages")
+		}
+	case KindLeaf:
+		if len(m.Pages) > 0 {
+			return fmt.Errorf("manifest: leaf page cannot reference child pages")
+		}
+	case KindInternal:
+		if len(m.Entries) > 0 || len(m.Pages) == 0 {
+			return fmt.Errorf("manifest: internal page must have child pages only")
+		}
+	default:
+		return fmt.Errorf("manifest: unsupported kind %q", m.Kind)
+	}
+	pageKind := ""
+	for i, p := range m.Pages {
+		if p.Hash == "" {
+			return fmt.Errorf("manifest: page %d missing hash", i)
+		}
+		k := p.Kind
+		if k == "" {
+			k = KindLeaf
+		}
+		if k != KindLeaf && k != KindInternal {
+			return fmt.Errorf("manifest: page %d unsupported kind %q", i, p.Kind)
+		}
+		if pageKind == "" {
+			pageKind = k
+		} else if pageKind != k {
+			return fmt.Errorf("manifest: page level mixes leaf and internal refs")
+		}
+		if p.FileCount < 0 {
+			return fmt.Errorf("manifest: page %d negative file count", i)
+		}
 		if p.FirstPath != "" {
 			if err := ValidateEntryPath(p.FirstPath); err != nil {
 				return err
@@ -908,6 +984,18 @@ func validateManifest(m *Manifest) error {
 		if p.LastPath != "" && p.LastPath != "\xff" {
 			if err := ValidateEntryPath(p.LastPath); err != nil {
 				return err
+			}
+		}
+		if p.FirstPath != "" && p.LastPath != "" && p.LastPath != "\xff" && p.FirstPath > p.LastPath {
+			return fmt.Errorf("manifest: page %d first path exceeds last path", i)
+		}
+		if i > 0 {
+			prev := m.Pages[i-1]
+			if prev.FirstPath >= p.FirstPath {
+				return fmt.Errorf("manifest: page paths not strictly sorted")
+			}
+			if prev.LastPath != "" && prev.LastPath != "\xff" && p.FirstPath != "" && prev.LastPath >= p.FirstPath {
+				return fmt.Errorf("manifest: overlapping page ranges")
 			}
 		}
 	}

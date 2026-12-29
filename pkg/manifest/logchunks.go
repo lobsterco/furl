@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,40 +53,17 @@ func WriteCommitLogChunkSealed(ctx context.Context, st store.Store, chunk *Commi
 	if err != nil {
 		return err
 	}
-	blob, err := compress(plain)
-	if err != nil {
-		return err
-	}
-	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "logs:v1:"+v.Anchor, blob)
-		if err != nil {
-			return err
-		}
-	}
-	if _, err := st.PutIfAbsent(ctx, CommitLogChunkKey(v.Anchor), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return err
-	}
-	return nil
+	return putLogicalPlain(ctx, st, CommitLogChunkKey(v.Anchor), plain, store.CodecZstd, canonicalAAD(cipher, "logs:v1:", v.Anchor), cipher)
 }
 
 // ReadCommitLogChunkSealed loads and validates a commit-log chunk sidecar.
 func ReadCommitLogChunkSealed(ctx context.Context, st store.Store, anchor string, cipher *furlcrypto.Cipher) (*CommitLogChunk, error) {
-	rc, _, err := st.Get(ctx, CommitLogChunkKey(anchor))
+	plain, err := readLogicalPlain(ctx, st, CommitLogChunkKey(anchor), store.CodecZstd, canonicalAAD(cipher, "logs:v1:", anchor), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, fmt.Errorf("manifest: decrypt commit log %s: %w", anchor, err)
+		}
 		return nil, err
-	}
-	defer rc.Close()
-	blob, err := readAll(rc)
-	if err != nil {
-		return nil, err
-	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "logs:v1:"+anchor, blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt commit log %s: %w", anchor, err)
-	}
-	plain, err := decompress(blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decompress commit log %s: %w", anchor, err)
 	}
 	var chunk CommitLogChunk
 	if err := json.Unmarshal(plain, &chunk); err != nil {

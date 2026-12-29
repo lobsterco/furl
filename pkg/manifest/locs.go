@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -105,40 +104,17 @@ func WriteLeafAcceleratorSealed(ctx context.Context, st store.Store, acc *LeafAc
 	if err != nil {
 		return err
 	}
-	blob, err := compress(plain)
-	if err != nil {
-		return err
-	}
-	if cipher != nil {
-		blob, err = cipher.Seal(furlcrypto.DomainMeta, "locs:"+v2.Hash, blob)
-		if err != nil {
-			return err
-		}
-	}
-	if _, err := st.PutIfAbsent(ctx, LeafAcceleratorKey(v2.Hash), bytes.NewReader(blob)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return err
-	}
-	return nil
+	return putLogicalPlain(ctx, st, LeafAcceleratorKey(v2.Hash), plain, store.CodecZstd, canonicalAAD(cipher, "locs:", v2.Hash), cipher)
 }
 
 // ReadLeafAcceleratorSealed loads and validates a binary leaf accelerator.
 func ReadLeafAcceleratorSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*LeafAccelerator, error) {
-	rc, _, err := st.Get(ctx, LeafAcceleratorKey(hash))
+	plain, err := readLogicalPlain(ctx, st, LeafAcceleratorKey(hash), store.CodecZstd, canonicalAAD(cipher, "locs:", hash), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, fmt.Errorf("manifest: decrypt leaf accelerator %s: %w", hash, err)
+		}
 		return nil, err
-	}
-	defer rc.Close()
-	blob, err := readAll(rc)
-	if err != nil {
-		return nil, err
-	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "locs:"+hash, blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt leaf accelerator %s: %w", hash, err)
-	}
-	plain, err := decompress(blob)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decompress leaf accelerator %s: %w", hash, err)
 	}
 	accp, err := decodeLeafAcceleratorBinary(plain)
 	if err != nil {

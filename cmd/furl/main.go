@@ -87,8 +87,10 @@ func main() {
 	defer signal.Stop(sigCh)
 
 	var (
-		sigMu  sync.Mutex
-		gotSig os.Signal
+		sigMu    sync.Mutex
+		gotSig   os.Signal
+		msgOnce  sync.Once
+		sigMsgOK = make(chan struct{})
 	)
 	done := make(chan struct{})
 	go func() {
@@ -100,6 +102,7 @@ func main() {
 			cancel()
 			ep := stderrPalette()
 			fmt.Fprintf(os.Stderr, "\n%s %s\n", ep.boldYellow("furl:"), "interrupted — press Ctrl-C again to force quit")
+			msgOnce.Do(func() { close(sigMsgOK) })
 			select {
 			case sig2 := <-sigCh:
 				os.Exit(signalExitCode(sig2))
@@ -116,6 +119,8 @@ func main() {
 	sig := gotSig
 	sigMu.Unlock()
 	if sig != nil && err != nil && ctx.Err() != nil {
+		// Ensure the graceful-interrupt guidance is written before exit.
+		<-sigMsgOK
 		os.Exit(signalExitCode(sig))
 	}
 	if err != nil {
@@ -208,6 +213,8 @@ func dispatch(args []string) error {
 		return handleHelpErr(cmdClean(normalizeSubcommandHelp(rest)))
 	case "backfill":
 		return handleHelpErr(cmdBackfill(normalizeSubcommandHelp(rest)))
+	case "compact":
+		return handleHelpErr(cmdCompact(normalizeSubcommandHelp(rest)))
 	case "key":
 		return handleHelpErr(cmdKey(rest))
 	case "verify":
@@ -307,6 +314,7 @@ Identity, Security & Maintenance:
   check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
   backfill [remote] [--all-snapshots] upgrade accelerator sidecars (dirs, locs, commit logs)
+  compact [remote] [--all] [--remote] delta-pack cold history metadata packs (local by default)
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
   update [--check] [--version TAG] [--force] [--json]  self-update the furl binary from GitHub Releases
 
@@ -3384,4 +3392,59 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+func cmdCompact(args []string) error {
+	fs := newFlagSet("compact")
+	remote := fs.Bool("remote", false, "compact history packs in the remote bucket")
+	all := fs.Bool("all", false, "include hot/tip packs and large packs (full compaction)")
+	hot := fs.Int("hot-packs", 1, "keep the newest N packs uncompacted (default 1)")
+	noDelete := fs.Bool("no-delete", false, "keep replaced packs/indexes (additive only)")
+	noDelta := fs.Bool("no-delta", false, "disable delta/dictionary encoding (recompress full members only)")
+	targetMB := fs.Int("target-mb", 160, "target output pack size in MiB")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("compact accepts at most one remote name (got %q)", pos[1])
+	}
+	remoteName := ""
+	if len(pos) == 1 {
+		remoteName = pos[0]
+	}
+	if *hot < 0 {
+		return fmt.Errorf("compact: --hot-packs must be >= 0")
+	}
+	if *targetMB <= 0 {
+		return fmt.Errorf("compact: --target-mb must be > 0")
+	}
+	r, err := open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	rep, err := r.Compact(commandContext(), repo.CompactOptions{
+		Remote:      *remote || remoteName != "",
+		RemoteName:  remoteName,
+		All:         *all,
+		HotPacks:    *hot,
+		Delta:       !*noDelta,
+		DeleteOld:   !*noDelete,
+		TargetBytes: int64(*targetMB) << 20,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	fmt.Printf("compact: %d batch(es), %d -> %d pack(s), %d member(s), %s -> %s, deleted %d pack(s) and %d index(es)\n",
+		rep.Batches, rep.InputPacks, rep.OutputPacks, rep.Members,
+		humanBytes(rep.InputBytes), humanBytes(rep.OutputBytes),
+		rep.DeletedPacks, rep.DeletedIndexes)
+	return nil
 }

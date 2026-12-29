@@ -277,7 +277,7 @@ func openRepoRaw(repoRoot, dir string, info workspace.CheckoutInfo, allowDeferre
 	if err != nil {
 		return nil, err
 	}
-	return &Repo{
+	r := &Repo{
 		RepoRoot: repoRoot,
 		Dir:      dir,
 		Cfg:      cfg,
@@ -287,7 +287,26 @@ func openRepoRaw(repoRoot, dir string, info workspace.CheckoutInfo, allowDeferre
 		Content:  &layered{local: local, remote: remote},
 		DB:       db,
 		Cache:    cache,
-	}, nil
+	}
+	r.configureHistoryStore(local, false)
+	if remote != nil {
+		r.configureHistoryStore(remote, true)
+	}
+	return r, nil
+}
+
+// configureHistoryStore applies local perf knobs (range coalescing and the
+// bounded metadata cache) to a history-pack store wrapper.
+func (r *Repo) configureHistoryStore(st store.Store, diskCache bool) {
+	hs, ok := history.AsStore(st)
+	if !ok {
+		return
+	}
+	pc := r.PerfConfig()
+	hs.SetCoalesce(pc.CoalesceGapBytes, pc.CoalesceMaxRangeBytes)
+	if diskCache && r.RepoRoot != "" {
+		hs.SetCacheDir(filepath.Join(workspace.CacheDir(r.RepoRoot), "meta"), history.DefaultDiskCacheBytes)
+	}
 }
 
 // deferredErrorStore allows pure-local commands (status, ls, tree, log, commit)
@@ -1214,6 +1233,11 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		for _, leaf := range prevBuilt.Leaves {
 			if leaf.Hash != "" {
 				writtenManifests[leaf.Hash] = struct{}{}
+			}
+		}
+		for _, page := range prevBuilt.Internal {
+			if page.Hash != "" {
+				writtenManifests[page.Hash] = struct{}{}
 			}
 		}
 		if prevBuilt.RootHash != "" {

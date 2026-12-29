@@ -362,6 +362,15 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl clean --older-than 48h",
 		},
 	},
+	"compact": {
+		Synopsis: "furl compact [remote] [flags]",
+		Summary:  "Delta/dictionary-pack cold history metadata packs with geometric pack-size progression. Live commit packs stay full-member; cold packs are combined into bounded output packs with bounded delta chains, a cumulative compacted index supersedes the inputs, and replaced packs/indexes are deleted after the index is durable (resumable after crashes). Local storage by default; pass --remote or a named remote for a bucket. --all also compacts hot/tip packs.",
+		Examples: []string{
+			"furl compact",
+			"furl compact --all",
+			"furl compact r2 --json",
+		},
+	},
 	"backfill": {
 		Synopsis: "furl backfill [remote] [flags]",
 		Summary:  "Batch-add or upgrade derived immutable accelerator sidecars (dir indexes, binary leaf accelerators, compact commit-log window chunks) for a local repo or remote bucket. Never rewrites canonical VCS objects; safe, idempotent, and resumable.",

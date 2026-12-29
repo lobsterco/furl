@@ -419,10 +419,16 @@ func (f *historyFetcher) processTree(ctx context.Context, snapHash string, snap 
 	if err != nil {
 		return err
 	}
-	if len(root.Pages) == 0 {
-		return f.processEntriesForLeaf(ctx, rootHash, root.Entries)
+	return f.processManifestNode(ctx, rootHash, root)
+}
+
+// processManifestNode copies selected pages of a manifest tree node and
+// descends internal pages until leaf pages are reached.
+func (f *historyFetcher) processManifestNode(ctx context.Context, nodeHash string, node *manifest.Manifest) error {
+	if len(node.Pages) == 0 {
+		return f.processEntriesForLeaf(ctx, nodeHash, node.Entries)
 	}
-	for _, page := range root.Pages {
+	for _, page := range node.Pages {
 		if !f.sel.pageMayMatch(page) {
 			continue
 		}
@@ -430,11 +436,17 @@ func (f *historyFetcher) processTree(ctx context.Context, snapHash string, snap 
 			return err
 		}
 		f.selectedManifests[page.Hash] = struct{}{}
-		leaf, err := manifest.LoadSealed(ctx, f.r.Local, page.Hash, f.r.Cipher)
+		child, err := manifest.LoadSealed(ctx, f.r.Local, page.Hash, f.r.Cipher)
 		if err != nil {
 			return err
 		}
-		if err := f.processEntriesForLeaf(ctx, page.Hash, leaf.Entries); err != nil {
+		if page.Kind == manifest.KindInternal || child.Kind == manifest.KindInternal || (len(child.Pages) > 0 && len(child.Entries) == 0) {
+			if err := f.processManifestNode(ctx, page.Hash, child); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := f.processEntriesForLeaf(ctx, page.Hash, child.Entries); err != nil {
 			return err
 		}
 	}

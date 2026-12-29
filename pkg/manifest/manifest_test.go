@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -107,8 +109,11 @@ func TestBuildProllyStability(t *testing.T) {
 	if changed > 2 {
 		t.Fatalf("inserting one file changed %d leaves (want <= 2)", changed)
 	}
-	if unchanged < len(first.Leaves)-1 {
-		t.Fatalf("only %d of %d leaves stayed stable", unchanged, len(first.Leaves))
+	if len(second.Leaves) > len(first.Leaves)+1 {
+		t.Fatalf("inserting one path-boundary file grew leaves from %d to %d (want <= +1)", len(first.Leaves), len(second.Leaves))
+	}
+	if unchanged < len(first.Leaves)-2 {
+		t.Fatalf("only %d of %d leaves stayed stable (want at least %d)", unchanged, len(first.Leaves), len(first.Leaves)-2)
 	}
 }
 
@@ -152,6 +157,7 @@ func TestDiffSkipsIdenticalLeaves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cs.reset()
 	changes, err := DiffManifests(ctx, cs, rootA, rootB, aHash, bHash)
 	if err != nil {
 		t.Fatal(err)
@@ -159,8 +165,10 @@ func TestDiffSkipsIdenticalLeaves(t *testing.T) {
 	if len(changes) != 1 || changes[0].Kind != ChangeModified {
 		t.Fatalf("want exactly 1 modified change, got %+v", changes)
 	}
+	// Only the changed internal path pages (A+B) and the changed leaf (A+B) may
+	// be fetched; unchanged subtrees are skipped by hash at every level.
 	if cs.total() > 4 {
-		t.Fatalf("diff fetched %d leaves; identical leaves must be skipped (%v)", cs.total(), cs.gets)
+		t.Fatalf("diff fetched %d pages; identical leaves/subtrees must be skipped (%v)", cs.total(), cs.gets)
 	}
 }
 
@@ -539,8 +547,9 @@ func TestBuildIncrementalMatchesFullAndReusesLeaves(t *testing.T) {
 				t.Fatalf("h1=%s != RootHash=%s", h1, b1.RootHash)
 			}
 			firstPuts := cs.puts
-			if firstPuts != len(b1.Leaves)+1 {
-				t.Fatalf("first persist puts=%d, want %d", firstPuts, len(b1.Leaves)+1)
+			wantPuts := len(b1.Leaves) + len(b1.Internal) + 1
+			if firstPuts != wantPuts {
+				t.Fatalf("first persist puts=%d, want %d (leaves=%d internal=%d root)", firstPuts, wantPuts, len(b1.Leaves), len(b1.Internal))
 			}
 
 			// Mutate 1 file, delete 1 file, add 1 file.
@@ -666,9 +675,9 @@ func TestLoadBuiltSealedRoundTripsForIncrementalReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBuiltSealed: %v", err)
 	}
-	if loaded.RootHash != b1.RootHash || len(loaded.Leaves) != len(b1.Leaves) {
-		t.Fatalf("loaded built root/leaves mismatch: root=%s leaves=%d want root=%s leaves=%d",
-			loaded.RootHash, len(loaded.Leaves), b1.RootHash, len(b1.Leaves))
+	if loaded.RootHash != b1.RootHash || len(loaded.Leaves) != len(b1.Leaves) || len(loaded.Internal) != len(b1.Internal) {
+		t.Fatalf("loaded built root/leaves mismatch: root=%s leaves=%d internal=%d want root=%s leaves=%d internal=%d",
+			loaded.RootHash, len(loaded.Leaves), len(loaded.Internal), b1.RootHash, len(b1.Leaves), len(b1.Internal))
 	}
 	next := append([]Entry(nil), base...)
 	next[5000].Size++
@@ -688,5 +697,127 @@ func TestLoadBuiltSealedRoundTripsForIncrementalReuse(t *testing.T) {
 		if bFromLoaded.Leaves[i].Hash != bFromOrig.Leaves[i].Hash {
 			t.Fatalf("loaded incremental leaf %d hash mismatch", i)
 		}
+	}
+}
+
+func TestThreeLevelTreeShapeAndLookupDepth(t *testing.T) {
+	ctx := context.Background()
+	entries := mkEntries(12000)
+	built, err := Build(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(built.Leaves) <= MaxRootChildren {
+		t.Fatalf("test setup: want > %d leaves, got %d", MaxRootChildren, len(built.Leaves))
+	}
+	if len(built.Internal) == 0 {
+		t.Fatal("expected internal pages for a tall manifest tree")
+	}
+	if len(built.Root.Pages) == 0 || built.Root.Pages[0].Kind != KindInternal {
+		t.Fatalf("root should reference internal pages, got %+v", built.Root.Pages[:min(1, len(built.Root.Pages))])
+	}
+	if len(built.Root.Pages) > MaxRootChildren {
+		t.Fatalf("root references %d children, want <= %d", len(built.Root.Pages), MaxRootChildren)
+	}
+	// Leaf page sizes are small and bounded by the entry/payload caps.
+	for _, leaf := range built.Leaves {
+		n := len(leaf.Manifest.Entries)
+		if n == 0 || n > MaxLeafEntries {
+			t.Fatalf("leaf entry count %d outside (0,%d]", n, MaxLeafEntries)
+		}
+	}
+	// Internal pages only reference children and stay within the fanout cap.
+	for _, page := range built.Internal {
+		if page.Manifest.Kind != KindInternal || len(page.Manifest.Entries) != 0 {
+			t.Fatalf("non-internal page in Internal: %+v", page.Manifest.Kind)
+		}
+		if len(page.Manifest.Pages) == 0 || len(page.Manifest.Pages) > MaxInternalChildren {
+			t.Fatalf("internal page child count %d outside bounds", len(page.Manifest.Pages))
+		}
+	}
+
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := PersistAll(ctx, st, built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := Load(ctx, st, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Entries(ctx, st, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, sortedCopy(entries)) {
+		t.Fatalf("tree entries mismatch: got %d want %d", len(got), len(entries))
+	}
+	// Single-path lookup walks internal pages + one leaf.
+	cs := &countingStore{Store: st}
+	target := sortedCopy(entries)[len(entries)/2]
+	cs.reset()
+	e, leafHash, err := FindEntrySealed(ctx, cs, root, target.Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e == nil || e.Path != target.Path || leafHash == "" {
+		t.Fatalf("FindEntrySealed = %+v hash=%q", e, leafHash)
+	}
+	if cs.total() != maxTreeDepthBuilt(built) {
+		t.Fatalf("lookup loaded %d objects, want %d (internal path + leaf): %v", cs.total(), maxTreeDepthBuilt(built), cs.gets)
+	}
+	// Prefix walk returns the same subset as a linear filter.
+	prefix := "src/pkg001/"
+	walked, err := WalkPrefixSealed(ctx, st, root, prefix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []Entry
+	for _, e := range sortedCopy(entries) {
+		if strings.HasPrefix(e.Path, prefix) {
+			want = append(want, e)
+		}
+	}
+	if !reflect.DeepEqual(walked, want) {
+		t.Fatalf("prefix walk got %d want %d", len(walked), len(want))
+	}
+	// Changing one file rewrites at most one leaf and the internal path to root.
+	mod := append([]Entry(nil), entries...)
+	mod[6000].FileHash = "deadbeef"
+	next, err := BuildIncrementalWithCipher(mod, built, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reusedInternal := 0
+	firstInternals := map[string]bool{}
+	for _, p := range built.Internal {
+		firstInternals[p.Hash] = true
+	}
+	for _, p := range next.Internal {
+		if firstInternals[p.Hash] {
+			reusedInternal++
+		}
+	}
+	if reusedInternal == 0 {
+		t.Fatal("expected unchanged internal pages to be reused")
+	}
+	if len(next.Leaves) != len(built.Leaves) {
+		t.Fatalf("leaf count changed: %d -> %d", len(built.Leaves), len(next.Leaves))
+	}
+	reusedLeaves := 0
+	firstLeaves := map[string]bool{}
+	for _, l := range built.Leaves {
+		firstLeaves[l.Hash] = true
+	}
+	for _, l := range next.Leaves {
+		if firstLeaves[l.Hash] {
+			reusedLeaves++
+		}
+	}
+	if len(next.Leaves)-reusedLeaves > 2 {
+		t.Fatalf("one-file change rewrote %d leaves", len(next.Leaves)-reusedLeaves)
 	}
 }

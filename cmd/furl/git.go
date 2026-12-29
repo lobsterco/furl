@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/lobsterco/furl/internal/gitbridge"
+	"github.com/lobsterco/furl/pkg/history"
+	"github.com/lobsterco/furl/pkg/repo"
 )
 
 func cmdImport(args []string) error {
@@ -42,6 +44,7 @@ func cmdImportGit(args []string) error {
 	resolveLFS := fs.Bool("resolve-lfs", false, "dereference Git LFS pointers into native FastCDC chunks")
 	noCheckout := fs.Bool("no-checkout", false, "import history/refs without materializing working tree")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	noCompact := fs.Bool("no-compact", false, "skip post-import delta compaction of cold history packs")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -81,6 +84,16 @@ func cmdImportGit(args []string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if !*noCompact {
+		// Opportunistic cold-history compaction after bulk import: live commit
+		// packs stay full; cold packs are delta-packed geometrically. Best-effort:
+		// compaction never fails the import.
+		_, _ = r.Compact(commandContext(), repo.CompactOptions{
+			Delta:     true,
+			HotPacks:  history.DefaultCompactHotPacks,
+			DeleteOld: true,
+		})
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
