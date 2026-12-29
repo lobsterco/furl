@@ -6,10 +6,14 @@
 
 ## 1. Canonical Encoding
 
-Bytes on the wire are **canonical little-endian binary** for the large/hot
-content-addressed objects and **UTF-8 JSON** for small signed/metadata objects.
-Exact byte layouts live in `pkg/manifest/codec.go` (the authoritative reference)
-and are summarized here.
+Bytes on the wire are **canonical little-endian binary** for every
+content-addressed object — manifests, directory sidecars, leaf accelerators,
+recipes, commit records, commit-log chunks, history indexes, chunk indexes, and
+chunk pack footers — and **UTF-8 JSON** for mutable/small metadata (branch refs,
+tag maps, events) plus CLI/Hub JSON views. Exact byte layouts live in
+`pkg/manifest/codec.go`, `pkg/manifest/snapshot_codec.go`,
+`pkg/manifest/logchunks.go`, `pkg/history/index_codec.go`, and
+`pkg/chunk/codec.go` (the authoritative references) and are summarized here.
 
 All logical metadata keys below live as members of immutable `history/packs/`
 objects (resolved through `history/indexes/`, see
@@ -73,24 +77,49 @@ the logical objects, not loose remote objects.
   duplicated: canonical manifest leaves own entries, and readers that need both
   fetch leaf manifest + accelerator in parallel. AAD is `locs:<hash>`.
 - **Commit records / snapshots** (`commits/<hash>.json`, kind `commit` in history
-  packs): Uncompressed canonical JSON (`encoding/json.Marshal` of `Snapshot`;
-  `meta` keys sorted by Go's map marshaling). Signatures are over this JSON
-  payload, so commit records stay JSON. The commit/snapshot hash is
-  **BLAKE3-256 of those exact JSON bytes**. The CLI calls these commits; the
-  storage key is `commits/` (the `Snapshot` Go type and some Hub wire fields
-  retain the older name).
+  packs): Uncompressed canonical binary (`magic "FURLSNPS"`, format version 2;
+  the `.json` key suffix is kept only as the logical key name — payloads are
+  binary-only). Layout (`pkg/manifest/snapshot_codec.go`):
+  `magic | u32 version=2 | u32 flags (bit0 = signature present) | u32 schema
+  version (Snapshot.Version) | u32 reserved | hash-string manifest | u32
+  parent_count + parent hash-strings | u32 meta_count + sorted (key,value)
+  strings (duplicate/unsorted keys rejected) | u32 ancestor_count + ancestor
+  hash-strings | i64 created_unix_seconds + u32 created_nanos (UTC) | string
+  author | string author_name | string author_email | string message |
+  optional signature `format`/`public_key`/`signature` strings`. Strings are
+  u32 length-prefixed UTF-8; hash strings use the manifest codec tags (tag 1 =
+  32 raw digest bytes), so each of the up-to-49 ancestor hints shrinks from 64
+  hex chars to 32 bytes. The commit/snapshot hash is **BLAKE3-256 (keyed when
+  encrypted) of those exact canonical bytes**. SSHSIG signatures cover the same
+  canonical bytes with the signature fields omitted (`SigningPayload`); AAD is
+  `snapshot:<hash>`. The CLI calls these commits; the `Snapshot` Go type and
+  some Hub wire fields retain the older name. `EncodeSnapshotJSON` /
+  `DecodeSnapshotJSON` provide the explicit JSON view for CLI/Hub JSON output
+  (Go struct JSON tags are retained for that purpose).
 - **Branch refs** (`refs/branches/<name>`): Uncompressed JSON (small, CAS).
 - **Tag refs** (`refs/tags.pack`): One zstd-compressed JSON map (`version: 1`,
   compact `s/m/t/u` fields) covering every tag, written with CAS.
-- **Commit-log chunks** (`logs/<anchor>.zst`): zstd-compressed JSON summaries
-  (kept JSON; snapshots are signed JSON).
+- **Commit-log chunks** (`logs/<anchor>.zst`): zstd-compressed canonical binary
+  pages (`magic "FURLLGCH"`, version 2) of up to 50 first-parent commit
+  **summaries** (`hash`, schema version, manifest, parents, timestamp, author
+  fields, message, optional signature). Ancestor hints and commit `meta` are
+  deliberately omitted from pages (v2) so backfilling every snapshot stays
+  proportional to display/traversal fields instead of embedding ~1.6 KB of
+  ancestor digests per entry; readers needing them fetch the snapshot record.
+  AAD remains `logs:v1:<anchor>`. Decoders validate magic/version/flags/
+  reserved, bounded counts, UTF-8, duplicate entry hashes, anchor == first
+  entry hash, and trailing bytes.
 
 ### Clean-start format policy
 
-There is no JSON↔binary compatibility shim for manifests/dir sidecars/leaf
-accelerators: format changes are bump-on-magic/version, and pre-release repos
-are reset rather than migrated. Snapshots/refs/tags/logs remain JSON for
-simplicity and signature stability.
+There is no JSON↔binary compatibility shim for manifests, dir sidecars, leaf
+accelerators, recipes, commit records, commit-log chunks, history indexes,
+chunk indexes, or chunk pack footers: format changes bump magic/version
+(`FURLMFMT` v3, `FURLDIRM` v3, `FURLLOCA` v3, `FURLRCPE` v1, `FURLSNPS` v2,
+`FURLLGCH` v2, `FURLHIDX` v3, `FURLCHIX` v2, `FURLCPFT` v2, pack header v2),
+and pre-release repos are reset rather than migrated. Refs, tag maps, and event
+records remain JSON; Go struct JSON views for CLI/Hub output are explicit
+(`EncodeSnapshotJSON`).
 
 ---
 
@@ -232,14 +261,19 @@ For `furl tree <prefix>` or sparse view expansion: skip any `PageRef` where `pag
 ## 4. Snapshot & Ref Schemas
 
 ```go
+// Stored as canonical binary FURLSNPS v2; JSON tags are for CLI/Hub JSON views.
 type Snapshot struct {
-    Version   int               `json:"version"` // always 1
-    Parents   []string          `json:"parents"` // [] for root commit, [p] for normal, [p1, p2] for merge
-    Manifest  string            `json:"manifest"`
-    CreatedAt time.Time         `json:"created_at"` // UTC RFC3339
-    Author    string            `json:"author"`
-    Message   string            `json:"message"`
-    Meta      map[string]string `json:"meta,omitempty"`
+    Version     int               `json:"version"` // schema version, always 1
+    Parents     []string          `json:"parents"` // nil for root commit, [p] for normal, [p1, p2] for merge
+    Manifest    string            `json:"manifest"`
+    CreatedAt   time.Time         `json:"created_at"` // encoded as Unix seconds/nanos, decoded UTC
+    Author      string            `json:"author"`
+    AuthorName  string            `json:"author_name,omitempty"`
+    AuthorEmail string            `json:"author_email,omitempty"`
+    Message     string            `json:"message"`
+    Meta        map[string]string `json:"meta,omitempty"`
+    Signature   *Signature        `json:"signature,omitempty"`
+    Ancestors   []string          `json:"ancestors,omitempty"` // up to 49 first-parent hints (32 raw bytes each)
 }
 
 type Ref struct {
@@ -269,16 +303,17 @@ traversal when a sidecar is absent or corrupt.
   manifest leaves hold entries. AAD is `locs:<hash>`. Accelerator v1 (combined
   entries+locs) and legacy JSON locs are intentionally unreadable (clean-start
   format).
-- **`logs/<anchorSnapshot>.zst`:** compact JSON commit-log window of up to 50
-  first-parent commit summaries starting at `anchorSnapshot` (newest first),
-  plus `next`. AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot
-  reads.
+- **`logs/<anchorSnapshot>.zst`:** canonical binary (`FURLLGCH` v2) commit-log
+  window of up to 50 first-parent commit summaries starting at
+  `anchorSnapshot` (newest first), plus `next`. Summaries omit Ancestors and
+  Meta; AAD is `logs:v1:<anchor>`. Missing chunks fall back to snapshot reads.
 
 Encrypted repos seal each sidecar under the repository cipher with the AAD
-above. Manifests, dirs, and leaf accelerators are binary-only (no JSON
-fallback). Legacy transition code is gone: no v1 JSON locs dual-write/fallback,
-no `ancestors/` snapshot sidecars (hints stay embedded in snapshots), and no
-loose `refs/tags/<name>` reads — tags live only in `refs/tags.pack`.
+above. Manifests, dirs, leaf accelerators, commit records, and log chunks are
+binary-only (no JSON fallback). Legacy transition code is gone: no v1 JSON
+locs dual-write/fallback, no `ancestors/` snapshot sidecars (hints stay
+embedded in snapshots), and no loose `refs/tags/<name>` reads — tags live only
+in `refs/tags.pack`.
 
 In v1 `furl push` uploaded derived sidecars only for pushed ref tips; in v2
 immutable history packs are the replication unit, so sidecars already packed
@@ -305,3 +340,5 @@ history packs are replicated by push; logical sidecar keys are resolved via
 6. **Binary hashes / elided file hashes (v2):** canonical 64-char hex digests encode as 32-byte binary tags and derived `file_hash` values are omitted/re-derived on decode; synthetic/non-canonical values round-trip explicitly; encode/decode/encode is byte-stable.
 7. **Recipe indirection:** entries with >`RecipeChunkThreshold` chunks reference a canonical `FURLRCPE` object under `manifests/<hash>.rcp`; `LoadSealed` resolves chunks and `RecipeHash()`, `Decode` exposes the unresolved reference, missing/tampered recipes fail, encrypted recipes use AAD `recipe:<hash>`, and clone/fetch/clean/check copy and preserve live recipes.
 8. **Payload-bounded splitting:** normal manifests keep the reference leaf count/boundaries; pathological 16-chunk-entry leaves split under `MaxLeafEncodedBytes` without losing entries.
+9. **Binary commit records (`FURLSNPS` v2):** encode/decode round-trips every field (parents, manifest, UTC timestamp, structured author, message, sorted meta, signature, ancestor hints); encoding is deterministic across map iteration order; SSHSIG signing/verification covers the canonical bytes without the signature; corrupt magic/version/flags/reserved/UTF-8/trailing bytes are rejected; `FuzzDecodeSnapshotBinary` fuzzes the decoder. Legacy JSON snapshots are rejected.
+10. **Commit-log chunks (`FURLLGCH` v2):** binary pages round-trip display/traversal fields and signatures, omit `Ancestors`/`Meta`, reject corrupt magic/version/flags/counts/duplicate hashes/anchor mismatch/trailing bytes, and stay sealed under `logs:v1:<anchor>`; `FuzzDecodeCommitLogChunkBinary` fuzzes the decoder.

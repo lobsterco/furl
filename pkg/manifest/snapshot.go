@@ -46,12 +46,11 @@ func (s Snapshot) DisplayAuthor() string {
 	}
 }
 
-// SigningPayload returns the canonical JSON bytes of the snapshot excluding
-// its Signature field so the signature covers every semantic field.
+// SigningPayload returns the canonical binary commit record bytes of the
+// snapshot excluding its Signature field so the signature covers every semantic
+// field. The stored record is encoded the same way (EncodeSnapshot).
 func (s Snapshot) SigningPayload() ([]byte, error) {
-	unsigned := s
-	unsigned.Signature = nil
-	return json.Marshal(unsigned)
+	return encodeSnapshotRecord(s, false)
 }
 
 // Sign attaches an OpenSSH SSHSIG signature to the snapshot.
@@ -134,8 +133,10 @@ func BuildAncestors(parentHash string, parent *Snapshot) []string {
 	return out
 }
 
-// EncodeSnapshot renders canonical snapshot JSON.
-func EncodeSnapshot(s Snapshot) ([]byte, error) { return json.Marshal(s) }
+// EncodeSnapshot renders the canonical binary commit record (magic FURLSNPS;
+// see snapshot_codec.go). Its BLAKE3 hash (keyed when the repo has a cipher) is
+// the commit hash.
+func EncodeSnapshot(s Snapshot) ([]byte, error) { return encodeSnapshotRecord(s, true) }
 
 // WriteSnapshot stores an unencrypted snapshot and returns its hash.
 func WriteSnapshot(ctx context.Context, st store.Store, s Snapshot) (string, error) {
@@ -170,11 +171,11 @@ func ReadSnapshotSealed(ctx context.Context, st store.Store, hash string, cipher
 		}
 		return nil, err
 	}
-	var s Snapshot
-	if err := json.Unmarshal(plain, &s); err != nil {
+	s, err := decodeSnapshotBinary(plain)
+	if err != nil {
 		return nil, fmt.Errorf("manifest: decode snapshot %s: %w", hash, err)
 	}
-	return &s, nil
+	return s, nil
 }
 
 func refKey(kind, name string) string { return "refs/" + kind + "/" + name }
