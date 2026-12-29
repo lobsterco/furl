@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -85,6 +86,47 @@ func TestBinaryDecodeRejectsMalformed(t *testing.T) {
 	}
 	if _, err := decodeManifestBinary(evil); err == nil {
 		t.Fatal("accepted traversal path")
+	}
+}
+
+func TestBinaryManifestRejectsNonCanonicalHashStrings(t *testing.T) {
+	mk := func(tag uint8, val string) []byte {
+		var w binaryWriter
+		w.rawString(manifestFormatMagic)
+		w.u32(manifestCodecVersion)
+		w.u8(1) // leaf
+		w.buf = append(w.buf, 0, 0, 0)
+		w.u64(0)
+		w.i64(0)
+		w.u32(1) // entries
+		w.u32(0) // pages
+		w.u32(1) // path_len
+		w.u32(420)
+		w.i64(0)
+		w.u32(1) // kind_len
+		w.u32(0) // link_len
+		w.u8(0)  // flags
+		w.u32(0) // chunk_count
+		w.rawString("a")
+		w.rawString("f")
+		w.u8(tag)
+		if tag == hashTagString {
+			w.u32(uint32(len(val)))
+			w.rawString(val)
+		}
+		return w.buf
+	}
+	// Tag 2 must not encode a canonical lowercase digest or an empty string.
+	for _, val := range []string{strings.Repeat("a", 64), ""} {
+		if _, err := decodeManifestBinary(mk(hashTagString, val)); err == nil {
+			t.Fatalf("accepted non-canonical hash-string tag 2 value %q", val)
+		}
+	}
+	// A regular non-canonical string is legal and round-trips.
+	v := mk(hashTagString, "synthetic")
+	got, err := decodeManifestBinary(v)
+	if err != nil || got.Entries[0].FileHash != "synthetic" {
+		t.Fatalf("noncanonical hash string decode = %+v err=%v", got, err)
 	}
 }
 
@@ -212,6 +254,16 @@ func TestBinaryLeafAcceleratorRoundTrip(t *testing.T) {
 func FuzzDecodeManifestBinary(f *testing.F) {
 	seed, _ := Encode(Manifest{Version: Version, Kind: KindLeaf, Entries: []Entry{{Path: "a", Mode: 0o644, Size: 1, FileHash: "h", Chunks: []string{"c"}}}})
 	f.Add(seed)
+	if recipeSeed, err := Encode(Manifest{Version: Version, Kind: KindLeaf, Entries: []Entry{{
+		Path: "big", Mode: 0o644, Size: 2, FileHash: testChunkHash("fh"), recipeHash: testChunkHash("recipe"),
+	}}}); err == nil {
+		f.Add(recipeSeed)
+	}
+	if elidedSeed, err := Encode(Manifest{Version: Version, Kind: KindLeaf, Entries: []Entry{{
+		Path: "e", Mode: 0o644, Size: 1, FileHash: mustFileHashForChunks([]string{testChunkHash("e")}), Chunks: []string{testChunkHash("e")},
+	}}}); err == nil {
+		f.Add(elidedSeed)
+	}
 	f.Add([]byte("FURLMFMT"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		m, err := decodeManifestBinary(data)

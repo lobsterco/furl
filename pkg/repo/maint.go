@@ -352,9 +352,11 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		return nil, fmt.Errorf("clean: aborting before delete (could not list refs): %w", err)
 	}
 
-	// Mark every reachable snapshot, manifest (root + leaf), and chunk hash.
+	// Mark every reachable snapshot, manifest (root + leaf), chunk-list recipe,
+	// and chunk hash.
 	liveSnaps := map[string]struct{}{}
 	liveManifests := map[string]struct{}{}
+	liveRecipes := map[string]struct{}{}
 	liveChunks := map[string]struct{}{}
 
 	var queue []string
@@ -442,6 +444,9 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			}
 		}
 		for _, e := range entries {
+			if rh := e.RecipeHash(); rh != "" {
+				liveRecipes[rh] = struct{}{}
+			}
 			for _, ch := range e.Chunks {
 				liveChunks[ch] = struct{}{}
 			}
@@ -480,6 +485,10 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		case strings.HasPrefix(key, "commits/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "commits/"), ".json")
 			_, ok := liveSnaps[h]
+			return ok
+		case strings.HasPrefix(key, "manifests/") && strings.HasSuffix(key, ".rcp"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".rcp")
+			_, ok := liveRecipes[h]
 			return ok
 		case strings.HasPrefix(key, "manifests/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".zst")

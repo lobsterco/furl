@@ -23,7 +23,16 @@ const (
 	InlineMaxEntries = 2048
 	splitMask        = 2047
 	MaxLeafEntries   = 4096
-	Version          = 1
+	// RecipeChunkThreshold is the maximum number of chunk hashes stored inline
+	// in a manifest leaf entry; larger chunk lists are stored once in an
+	// immutable recipe object and referenced by digest.
+	RecipeChunkThreshold = 16
+	// MaxLeafEncodedBytes bounds the encoded entry payload of a leaf page. It
+	// only breaks a leaf early when a pathological chunk-hash payload would
+	// otherwise grow it past this budget; normal 2048-4096 entry leaves are far
+	// below it and keep their path-hash split boundaries and leaf count.
+	MaxLeafEncodedBytes = 1 << 20
+	Version             = 1
 
 	KindRoot = "root"
 	KindLeaf = "leaf"
@@ -38,7 +47,16 @@ type Entry struct {
 	FileHash   string   `json:"file_hash"`
 	Chunks     []string `json:"chunks,omitempty"`
 	LinkTarget string   `json:"link_target,omitempty"`
+
+	// recipeHash is the content-addressed chunk-list recipe referenced by the
+	// encoded manifest entry (empty when chunks are inline). Load populates
+	// both recipeHash and Chunks; Decode exposes the unresolved wire form.
+	recipeHash string
 }
+
+// RecipeHash returns the chunk-list recipe digest referenced by this entry,
+// or "" when its chunk list is stored inline.
+func (e Entry) RecipeHash() string { return e.recipeHash }
 
 // IsSymlink reports whether the entry is a symbolic link.
 func (e Entry) IsSymlink() bool { return e.Kind == "symlink" }
@@ -85,6 +103,7 @@ type Built struct {
 	RootHash  string
 	Leaves    []Leaf
 	rootPlain []byte
+	recipes   []recipeObject
 	cipher    *furlcrypto.Cipher
 }
 
@@ -151,17 +170,10 @@ func Encode(m Manifest) ([]byte, error) {
 }
 
 // Decode parses a binary manifest. Decoded strings are independent of data.
+// Recipe-backed entries are returned in their unresolved wire form (Chunks nil,
+// RecipeHash set); use Load/LoadSealed to resolve recipes from a store.
 func Decode(data []byte) (*Manifest, error) {
 	return decodeManifestBinary(bytes.Clone(data))
-}
-
-// Manifests are addressed by the (optionally keyed) BLAKE3 digest of their canonical binary encoding.
-func hashOf(m Manifest, cipher *furlcrypto.Cipher) (string, error) {
-	b, err := Encode(m)
-	if err != nil {
-		return "", err
-	}
-	return chunk.Hex(cipher.ChunkID(b)), nil
 }
 
 func isSplitBoundary(path string) bool {
@@ -193,6 +205,10 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 	}
 
 	var totalBytes int64
+	var (
+		recipeIndex map[int]string
+		recipes     map[string]recipeObject
+	)
 	for i, e := range sorted {
 		if err := ValidateEntryPath(e.Path); err != nil {
 			return nil, err
@@ -201,6 +217,26 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 			return nil, fmt.Errorf("manifest: duplicate path %q", e.Path)
 		}
 		totalBytes += e.Size
+		if len(e.Chunks) > RecipeChunkThreshold {
+			plain, err := encodeRecipe(e.Chunks)
+			if err != nil {
+				return nil, err
+			}
+			hash := chunk.Hex(cipher.ChunkID(plain))
+			if recipeIndex == nil {
+				recipeIndex = make(map[int]string)
+				recipes = make(map[string]recipeObject)
+			}
+			recipeIndex[i] = hash
+			recipes[hash] = recipeObject{hash: hash, plain: plain}
+		}
+	}
+	builtRecipes := make([]recipeObject, 0, len(recipes))
+	for _, ro := range recipes {
+		builtRecipes = append(builtRecipes, ro)
+	}
+	if len(builtRecipes) > 1 {
+		sort.Slice(builtRecipes, func(i, j int) bool { return builtRecipes[i].hash < builtRecipes[j].hash })
 	}
 
 	if len(sorted) <= InlineMaxEntries {
@@ -211,11 +247,11 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 			TotalBytes: totalBytes,
 			Entries:    sorted,
 		}
-		plain, hash, err := encodeAndHash(root, cipher)
+		plain, hash, err := encodeAndHashWithRecipes(root, cipher, manifestEncodeOpts{recipeIndex: recipeIndex})
 		if err != nil {
 			return nil, err
 		}
-		return &Built{Root: root, RootHash: hash, rootPlain: plain, cipher: cipher}, nil
+		return &Built{Root: root, RootHash: hash, rootPlain: plain, recipes: builtRecipes, cipher: cipher}, nil
 	}
 
 	// Index prev leaves by FirstPath for O(1) exact-match reuse on unchanged Prolly pages.
@@ -232,14 +268,9 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 	var leaves []Leaf
 	var pages []PageRef
 	start := 0
-	for i := 0; i < len(sorted); i++ {
-		last := i == len(sorted)-1
-		boundary := isSplitBoundary(sorted[i].Path)
-		size := i - start + 1
-		if !last && !boundary && size < MaxLeafEntries {
-			continue
-		}
-		pageEntries := sorted[start : i+1]
+	payload := 0
+	emitLeaf := func(start, end int) error {
+		pageEntries := sorted[start : end+1]
 		var (
 			hash  string
 			plain []byte
@@ -254,9 +285,9 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 		} else {
 			leaf = Manifest{Version: Version, Kind: KindLeaf, Entries: pageEntries}
 			var err error
-			plain, hash, err = encodeAndHash(leaf, cipher)
+			plain, hash, err = encodeAndHashWithRecipes(leaf, cipher, manifestEncodeOpts{recipeIndex: recipeIndex, recipeBase: start})
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		leaves = append(leaves, Leaf{Hash: hash, Manifest: leaf, plain: plain})
@@ -267,7 +298,29 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 			FileCount:  len(pageEntries),
 			TotalBytes: sumSizes(pageEntries),
 		})
+		return nil
+	}
+	for i := 0; i < len(sorted); i++ {
+		esz := entryEncodedSize(&sorted[i])
+		if i > start && payload+esz > MaxLeafEncodedBytes {
+			if err := emitLeaf(start, i-1); err != nil {
+				return nil, err
+			}
+			start = i
+			payload = 0
+		}
+		payload += esz
+		last := i == len(sorted)-1
+		boundary := isSplitBoundary(sorted[i].Path)
+		size := i - start + 1
+		if !last && !boundary && size < MaxLeafEntries && payload < MaxLeafEncodedBytes {
+			continue
+		}
+		if err := emitLeaf(start, i); err != nil {
+			return nil, err
+		}
 		start = i + 1
+		payload = 0
 	}
 
 	root := Manifest{
@@ -277,11 +330,11 @@ func BuildIncrementalWithCipher(entries []Entry, prev *Built, cipher *furlcrypto
 		TotalBytes: totalBytes,
 		Pages:      pages,
 	}
-	rootPlain, hash, err := encodeAndHash(root, cipher)
+	rootPlain, hash, err := encodeAndHashWithRecipes(root, cipher, manifestEncodeOpts{})
 	if err != nil {
 		return nil, err
 	}
-	return &Built{Root: root, RootHash: hash, Leaves: leaves, rootPlain: rootPlain, cipher: cipher}, nil
+	return &Built{Root: root, RootHash: hash, Leaves: leaves, rootPlain: rootPlain, recipes: builtRecipes, cipher: cipher}, nil
 }
 
 func entriesAlreadySorted(entries []Entry) bool {
@@ -293,12 +346,48 @@ func entriesAlreadySorted(entries []Entry) bool {
 	return true
 }
 
-func encodeAndHash(m Manifest, cipher *furlcrypto.Cipher) ([]byte, string, error) {
-	plain, err := Encode(m)
+func encodeAndHashWithRecipes(m Manifest, cipher *furlcrypto.Cipher, opts manifestEncodeOpts) ([]byte, string, error) {
+	plain, err := encodeManifestWithRecipes(m, opts)
 	if err != nil {
 		return nil, "", err
 	}
 	return plain, chunk.Hex(cipher.ChunkID(plain)), nil
+}
+
+// entryEncodedSize estimates the encoded v2 entry payload size for leaf
+// payload budgeting. It matches the writer's wire sizes closely enough to
+// isolate pathological leaves without affecting normal leaf splits.
+func entryEncodedSize(e *Entry) int {
+	n := entryHeaderSize + len(e.Path) + len(e.Kind) + len(e.LinkTarget)
+	if len(e.Chunks) > RecipeChunkThreshold {
+		return n + hashStringWireSize(e.FileHash) + 1 + 32
+	}
+	if len(e.FileHash) != 64 {
+		n += hashStringWireSize(e.FileHash)
+	}
+	if len(e.Chunks) > 0 {
+		n++ // chunk list mode byte
+		if len(e.Chunks) == 1 {
+			n += 32
+		} else if allCanonicalHashes(e.Chunks) {
+			n += len(e.Chunks) * 32
+		} else {
+			for _, c := range e.Chunks {
+				n += hashStringWireSize(c)
+			}
+		}
+	}
+	return n
+}
+
+func hashStringWireSize(s string) int {
+	if s == "" {
+		return 1
+	}
+	if _, ok := decodeCanonicalHash(s); ok {
+		return 1 + 32
+	}
+	return 1 + 4 + len(s)
 }
 
 func entriesEqual(a, b []Entry) bool {
@@ -427,6 +516,29 @@ func PersistAllSealedKnown(ctx context.Context, st store.Store, b *Built, cipher
 	if !cipherMatches && len(b.Leaves) > 0 {
 		return "", fmt.Errorf("manifest: Built cipher does not match PersistAllSealedKnown cipher for multi-leaf manifest")
 	}
+	if !cipherMatches && len(b.recipes) > 0 {
+		// Inline Built encoded with recipe refs keyed by a different cipher:
+		// rebuild with the requested cipher so recipe digests and manifest hash
+		// stay consistent.
+		rebuilt, err := BuildWithCipher(b.Root.Entries, cipher)
+		if err != nil {
+			return "", err
+		}
+		return PersistAllSealedKnown(ctx, st, rebuilt, cipher, written)
+	}
+	for _, ro := range b.recipes {
+		if written != nil {
+			if _, ok := written["recipe:"+ro.hash]; ok {
+				continue
+			}
+		}
+		if err := writeRecipeSealed(ctx, st, ro, cipher); err != nil {
+			return "", err
+		}
+		if written != nil {
+			written["recipe:"+ro.hash] = struct{}{}
+		}
+	}
 	for _, l := range b.Leaves {
 		if cipherMatches && written != nil && l.Hash != "" {
 			if _, ok := written[l.Hash]; ok {
@@ -508,6 +620,22 @@ func LoadSealed(ctx context.Context, st store.Store, hash string, cipher *furlcr
 
 // loadSealedRaw returns both the decoded manifest and its canonical plaintext
 // bytes so incremental builders can reuse leaf plaintext without re-encoding.
+func decodeManifestObject(hash string, blob []byte, cipher *furlcrypto.Cipher) (*Manifest, []byte, error) {
+	blob, err := cipher.Open(furlcrypto.DomainMeta, "manifest:"+hash, blob)
+	if err != nil {
+		return nil, nil, fmt.Errorf("manifest: decrypt %s: %w", hash, err)
+	}
+	plain, err := decompress(blob)
+	if err != nil {
+		return nil, nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
+	}
+	m, err := decodeManifestBinary(plain)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, plain, nil
+}
+
 func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Manifest, []byte, error) {
 	rc, _, err := st.Get(ctx, "manifests/"+hash+".zst")
 	if err != nil {
@@ -518,16 +646,11 @@ func loadSealedRaw(ctx context.Context, st store.Store, hash string, cipher *fur
 	if err != nil {
 		return nil, nil, err
 	}
-	blob, err = cipher.Open(furlcrypto.DomainMeta, "manifest:"+hash, blob)
+	m, plain, err := decodeManifestObject(hash, blob, cipher)
 	if err != nil {
-		return nil, nil, fmt.Errorf("manifest: decrypt %s: %w", hash, err)
+		return nil, nil, err
 	}
-	plain, err := decompress(blob)
-	if err != nil {
-		return nil, nil, fmt.Errorf("manifest: decompress %s: %w", hash, err)
-	}
-	m, err := decodeManifestBinary(plain)
-	if err != nil {
+	if err := resolveRecipesSealed(ctx, st, m, cipher); err != nil {
 		return nil, nil, err
 	}
 	return m, plain, nil

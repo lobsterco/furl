@@ -16,31 +16,59 @@ objects (resolved through `history/indexes/`, see
 [`docs/10-blob-layout-v2.md`](10-blob-layout-v2.md)); the key names describe
 the logical objects, not loose remote objects.
 
-- **Manifests** (`manifests/<hash>.zst`): Binary manifest v1 (`magic "FURLMFMT"`,
-  u32 version = 1, kind byte, fixed header counts, then sorted `PageRef` records
-  and `Entry` records; strings are u32 length-prefixed UTF-8, hashes stay ASCII
-  hex for zero-copy views). Compressed with zstd. The manifest hash is
-  **BLAKE3-256 of the uncompressed canonical binary bytes**.
-  - `Entry` record: path, mode, size, kind, link_target, file_hash, and
-    `chunk_count` chunk hashes (see `codec.go` for field order/offsets).
-  - `PageRef` record: first_path, last_path, hash, file_count, total_bytes.
-  - Decoding validates magic/version/reserved bytes, every length against the
-    remaining buffer, UTF-8, trailing bytes, and `ValidateEntryPath` on all
-    paths. Decoded strings/chunk slices are zero-copy views into the caller's
-    buffer (the public `Decode` clones its input; `LoadSealed` decodes its
-    freshly decompressed buffer).
-- **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v2
-  (`magic "FURLDIRM"`, version 2) with totals, view paths, optional readme
-  entry, and sorted directory/child records. v2 drops redundant child `path`
-  strings (reconstructed from parent dir + name), encodes child kind as a byte
-  enum, and varint-encodes child counts/size/files. Same validation/zero-copy
-  rules.
-- **Leaf accelerators** (`locs/<leafHash>.zst`): Binary leaf accelerator v2
-  (`magic "FURLLOCA"`, version 2) containing the leaf hash, sorted pack hashes,
-  and sorted chunk-location records with varint-encoded pack index/offset/
-  length fields. Entries are **not** duplicated: canonical manifest leaves own
-  entries, and readers that need both fetch leaf manifest + accelerator in
-  parallel. AAD is `locs:<hash>`.
+- **Manifests** (`manifests/<hash>.zst`): Binary manifest v2 (`magic "FURLMFMT"`,
+  u32 wire version = 2, kind byte, fixed header counts, then sorted `PageRef`
+  records and `Entry` records; strings are u32 length-prefixed UTF-8). Compressed
+  with zstd. The manifest hash is **BLAKE3-256 of the uncompressed canonical
+  binary bytes** (keyed BLAKE3 on encrypted repositories).
+  - **Binary digests:** every digest field (page hash, entry `file_hash`,
+    entry chunk hashes, recipe reference, dir-index hashes, leaf-accelerator
+    hashes/keys) uses the hash-string codec: one tag byte (`0` empty, `1` =
+    32 raw digest bytes, decoded as lowercase 64-char hex, `2` = u32 length +
+    UTF-8 string for non-canonical synthetic values). Tag 2 is rejected if it
+    would encode as tag 1, so every value has one canonical encoding. Decoder
+    hex strings are bump-allocated in per-decode arena blocks (zero-copy
+    string views, no per-hash allocation).
+  - **Chunk hash lists:** `u8 mode` (`0` = `count*32` raw digest bytes, `1` =
+    per-chunk hash-strings for non-canonical lists), encoded only when
+    `count > 0`.
+  - `Entry` record: path, mode, size, kind, link_target, flags, chunk_count,
+    optional `file_hash`, then either a recipe reference or the chunk list
+    (see `codec.go` for exact field order/offsets). `flags` bit 0 means the
+    chunk list lives in a recipe object (chunk_count must be 0); bit 1 means
+    `file_hash` is elided and derived on decode from the inline chunk digests
+    (`BLAKE3` over concatenated 32-byte digests) or `BLAKE3(link_target)` when
+    there are no chunks. Recipe entries and non-canonical/fake file hashes keep
+    an explicit `file_hash`. Bits 2–7 must be zero.
+  - **Chunk-list recipes** (`manifests/<hash>.rcp`, history kind `recipe`):
+    binary `FURLRCPE` version 1, stored uncompressed as canonical binary
+    (digest payloads are incompressible); header has magic, u32 version, zero
+    reserved word, u32 chunk_count (> 0), then the chunk hash list. Entries
+    with more than `RecipeChunkThreshold` (16) chunk hashes reference a recipe
+    by digest instead of repeating the list in every rewritten leaf page.
+    Recipes are content-addressed by BLAKE3 of their uncompressed canonical
+    bytes (keyed when encrypted) and sealed with AAD `recipe:<hash>` on
+    encrypted repos. `LoadSealed` resolves recipes into `Entry.Chunks` and keeps
+    `Entry.RecipeHash()`; `Decode` returns the raw unresolved wire form.
+  - `PageRef` record: first_path, last_path, binary hash, file_count,
+    total_bytes.
+  - Decoding validates magic/version/reserved bytes/flags, every length and
+    count against the remaining buffer, UTF-8, trailing bytes, canonical tag-2
+    rules, and `ValidateEntryPath` on all paths. Decoded path/string views alias
+    the caller's buffer (public `Decode` clones its input; `LoadSealed` decodes
+    its freshly decompressed buffer); hex digest strings live in arena blocks.
+- **Directory sidecars** (`dirs/<manifestHash>.zst`): Binary dir index v3
+  (`magic "FURLDIRM"`, wire version 3) with totals, view paths, optional readme
+  entry (inline chunks), and sorted directory/child records using hash-string
+  hashes and the v2 entry record. v3 also drops redundant child `path` strings
+  (reconstructed from parent dir + name), encodes child kind as a byte enum, and
+  varint-encodes child counts/size/files. Same validation/zero-copy rules.
+- **Leaf accelerators** (`locs/<leafHash>.zst`): Binary leaf accelerator v3
+  (`magic "FURLLOCA"`, wire version 3) containing the leaf hash, sorted pack
+  hashes, and sorted chunk-location records with hash-string chunk keys and
+  varint-encoded pack index/offset/length fields. Entries are **not**
+  duplicated: canonical manifest leaves own entries, and readers that need both
+  fetch leaf manifest + accelerator in parallel. AAD is `locs:<hash>`.
 - **Commit records / snapshots** (`commits/<hash>.json`, kind `commit` in history
   packs): Uncompressed canonical JSON (`encoding/json.Marshal` of `Snapshot`;
   `meta` keys sorted by Go's map marshaling). Signatures are over this JSON
@@ -119,25 +147,39 @@ type Manifest struct {
 Constants:
 ```go
 const (
-    InlineMaxEntries = 2048 // <= 2048 files -> inline directly in root (0 leaf objects)
-    SplitMask        = 2047 // split boundary when uint16(blake3(path)[0..2]) & 2047 == 0 (avg ~2048)
-    MaxLeafEntries   = 4096 // hard cap per leaf page
+    InlineMaxEntries    = 2048     // <= 2048 files -> inline directly in root (0 leaf objects)
+    SplitMask           = 2047     // split boundary when uint16(blake3(path)[0..2]) & 2047 == 0 (avg ~2048)
+    MaxLeafEntries      = 4096     // hard cap per leaf page
+    RecipeChunkThreshold = 16      // > 16 chunks -> chunk list stored in a recipe object
+    MaxLeafEncodedBytes = 1 << 20  // pathological encoded-payload cap (normal leaves stay unchanged)
 )
 ```
 
 Given `entries []Entry`:
 1. Sort `entries` strictly ascending by `Entry.Path` (byte-wise UTF-8). Reject duplicate paths.
 2. Compute `totalFiles = len(entries)` and `totalBytes = sum(e.Size)`.
+   Any entry with more than `RecipeChunkThreshold` chunks gets a canonical
+   chunk-list recipe (`manifests/<recipeHash>.rcp`) referenced from the encoded
+   leaf/root entry; the public `Entry.Chunks` stays populated in memory.
 3. **Inline fast path:** If `len(entries) <= InlineMaxEntries`:
    - Return single `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Entries: entries}` and 0 leaf objects.
-4. **Multi-leaf path:** Partition `entries` sequentially into leaves:
-   - Append `entries[i]` to current leaf `cur`.
-   - End `cur` after `entries[i]` if **any** of:
+4. **Multi-leaf path:** Partition `entries` sequentially into leaves, tracking
+   the encoded entry payload size (using v2 entry sizes, recipe refs included):
+   - If adding `entries[i]` to a non-empty current leaf would exceed
+     `MaxLeafEncodedBytes`, end the current leaf before `entries[i]` (this only
+     triggers for pathological chunk-hash payloads; normal 2048–4096 entry
+     leaves stay below the budget). A single oversized entry becomes its own
+     leaf.
+   - End the current leaf after `entries[i]` if **any** of:
      - `i == len(entries)-1` (last entry), OR
      - `len(cur) >= MaxLeafEntries`, OR
-     - `isSplitBoundary(entries[i].Path)` where `h := blake3.Sum256([]byte(path)); (uint16(h[0]) | uint16(h[1])<<8) & SplitMask == 0`.
-   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}` with `Encode` (canonical binary), compute `leafHash = blake3(binary)`, and record `PageRef{FirstPath: cur[0].Path, LastPath: cur[len(cur)-1].Path, Hash: leafHash, FileCount: len(cur), TotalBytes: sum(cur)}`.
+     - `isSplitBoundary(entries[i].Path)` where `h := blake3.Sum256([]byte(path)); (uint16(h[0]) | uint16(h[1])<<8) & SplitMask == 0`, OR
+     - the leaf's encoded payload budget was reached (isolating the heavy entry).
+   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}` with the v2 encoder (canonical binary), compute `leafHash = blake3(binary)`, and record `PageRef{FirstPath: cur[0].Path, LastPath: cur[len(cur)-1].Path, Hash: leafHash, FileCount: len(cur), TotalBytes: sum(cur)}`.
 5. Build root `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Pages: pageRefs}` and compute `rootHash = blake3(binary)`.
+   Normal manifests keep their exact previous leaf count/boundaries/round trips;
+   `pkg/manifest/recipe_test.go` asserts this and covers the pathological split
+   plus recipe indirection.
 
 ### Fast Manifest-vs-Manifest Diff (`DiffManifests`)
 
@@ -204,10 +246,10 @@ Accelerators are immutable, content-addressed sidecars that never participate in
 manifest/snapshot hashes. Readers fall back to canonical manifest/index
 traversal when a sidecar is absent or corrupt.
 
-- **`dirs/<manifestHash>.zst`:** binary `DirIndex` v1 for zero-manifest-walk
+- **`dirs/<manifestHash>.zst`:** binary `DirIndex` v3 for zero-manifest-walk
   tree browsing (directory tree metadata + README entry/leaf pointers, never
   file bytes).
-- **`locs/<leafHash>.zst`:** binary leaf accelerator v2: chunk locations only
+- **`locs/<leafHash>.zst`:** binary leaf accelerator v3: chunk locations only
   (compact varint fields) for range resolution and Hub lookups; canonical
   manifest leaves hold entries. AAD is `locs:<hash>`. Accelerator v1 (combined
   entries+locs) and legacy JSON locs are intentionally unreadable (clean-start
@@ -245,3 +287,6 @@ history packs are replicated by push; logical sidecar keys are resolved via
 3. **Zero-fetch skip in diff:** Diff the two 10,000-file manifests using a counting stub `Store`; assert `Get` is called only for the 2 roots + the changed leaf(s), NOT all leaves.
 4. **Prefix pruning:** `WalkPrefix("models/")` fetches only leaves overlapping `"models/"`.
 5. **Canonical determinism:** Building the same entries in shuffled input order yields byte-identical binary manifests and identical `rootHash`.
+6. **Binary hashes / elided file hashes (v2):** canonical 64-char hex digests encode as 32-byte binary tags and derived `file_hash` values are omitted/re-derived on decode; synthetic/non-canonical values round-trip explicitly; encode/decode/encode is byte-stable.
+7. **Recipe indirection:** entries with >`RecipeChunkThreshold` chunks reference a canonical `FURLRCPE` object under `manifests/<hash>.rcp`; `LoadSealed` resolves chunks and `RecipeHash()`, `Decode` exposes the unresolved reference, missing/tampered recipes fail, encrypted recipes use AAD `recipe:<hash>`, and clone/fetch/clean/check copy and preserve live recipes.
+8. **Payload-bounded splitting:** normal manifests keep the reference leaf count/boundaries; pathological 16-chunk-entry leaves split under `MaxLeafEncodedBytes` without losing entries.

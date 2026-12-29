@@ -15,7 +15,7 @@ import (
 // LeafAcceleratorVersion is the logical payload version reported by the
 // decoder (the struct's Version field). The on-disk binary layout version is
 // acceleratorCodecVersion in codec.go (magic "FURLLOCA").
-const LeafAcceleratorVersion = 2
+const LeafAcceleratorVersion = 3
 
 // CompactLoc is a compact chunk location within a leaf's pack list.
 type CompactLoc struct {

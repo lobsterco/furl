@@ -181,6 +181,22 @@ const (
 	smallMetaMaxBytes    = 32 << 20
 )
 
+// manifestObjectHash reports whether key names an encoded manifest object
+// (manifests/<hash>.zst) and returns its hash. Recipe objects share the
+// manifests/ namespace with a .rcp suffix and are not manifest objects.
+func manifestObjectHash(key string) (string, bool) {
+	const prefix = "manifests/"
+	const suffix = ".zst"
+	if len(key) <= len(prefix)+len(suffix) || !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, suffix) {
+		return "", false
+	}
+	hash := key[len(prefix) : len(key)-len(suffix)]
+	if strings.Contains(hash, "/") {
+		return "", false
+	}
+	return hash, true
+}
+
 // useDirectMetaUpload reports whether metadata prefixes should upload directly
 // via idempotent PutIfAbsent instead of paging the entire remote prefix to
 // compute a missing set. keys/ is not content-addressed but PutIfAbsent still

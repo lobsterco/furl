@@ -114,7 +114,13 @@ commit or batched into large history packs during Git import. A member's bytes
 are exactly the existing on-object bytes (existing compression/sealing/AAD);
 the pack footer and index objects are zstd JSON (sealed with the repository
 cipher on encrypted repos) and carry the `(key, kind, hash, offset,
-stored_len, raw_len)` lookup table.
+stored_len, raw_len)` lookup table. Manifest v2 adds a `recipe` member kind for
+chunk-list recipes stored as logical `manifests/<hash>.rcp` (uncompressed
+canonical `FURLRCPE`, sealed with AAD `recipe:<hash>` on encrypted repos);
+recipes stay in the same manifest metadata namespace, so history packing,
+Hub key/cache prefix handling, and push/clone replication require no new
+top-level prefix. See [`11-metadata-size-v3.md`](11-metadata-size-v3.md) for the
+measured manifest v2 design and results.
 
 ---
 
@@ -315,6 +321,8 @@ it cannot be changed from the `furl` repo). Land clean-start only.
 
 1. Audit/profiling harness additions + baseline capture (prefix counts,
    object/PUT/range metrics, ocean import+push script/repro instructions).
+   The follow-up manifest v2 metadata-size reduction is documented and measured
+   in [`11-metadata-size-v3.md`](11-metadata-size-v3.md).
 2. Metadata pack codec + bounded decoders/fuzz tests; deterministic writer;
    footer recovery; encryption semantics tests.
 3. Metadata index format + sync/merge/compaction + local binary cache; reuse

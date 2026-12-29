@@ -358,3 +358,52 @@ func TestMetadataReadsRunConcurrently(t *testing.T) {
 		t.Fatalf("metadata range reads serialized: maxInFlight=%d, want >=2", got)
 	}
 }
+
+func TestRecipeKindIsPackedUnderManifestsNamespace(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	hash := strings.Repeat("c", 64)
+	key := LogicalKey(KindRecipe, hash)
+	if key != "manifests/"+hash+".rcp" {
+		t.Fatalf("LogicalKey(recipe) = %q", key)
+	}
+	if kind, gotHash, ok := ParseLogicalKey(key); !ok || kind != KindRecipe || gotHash != hash {
+		t.Fatalf("ParseLogicalKey(%q) = (%q,%q,%v)", key, kind, gotHash, ok)
+	}
+	payload := []byte("recipe-bytes")
+	if _, err := hs.PutIfAbsent(ctx, key, bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Recipes share the manifests/ prefix with manifests (<hash>.zst); List
+	// returns both, and a fresh wrapper resolves the recipe through the pack.
+	fresh := Wrap(raw)
+	infos, err := fresh.List(ctx, "manifests/")
+	if err != nil || len(infos) != 1 || infos[0].Key != key {
+		t.Fatalf("List manifests/ = %+v err=%v", infos, err)
+	}
+	rc, _, err := fresh.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("recipe payload = %q, want %q", got, payload)
+	}
+	packs, err := raw.List(ctx, PacksPrefix)
+	if err != nil || len(packs) != 1 {
+		t.Fatalf("packs = %d err=%v", len(packs), err)
+	}
+	packHash := strings.TrimSuffix(strings.TrimPrefix(packs[0].Key, PacksPrefix), ".pack")
+	entries, err := ReadPackFooter(ctx, raw, packHash, packs[0].Size, nil)
+	if err != nil || len(entries) != 1 || entries[0].Kind != KindRecipe {
+		t.Fatalf("pack footer entries = %+v err=%v", entries, err)
+	}
+}
