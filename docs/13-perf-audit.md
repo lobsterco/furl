@@ -246,11 +246,11 @@ GET/range/PUT/LIST, bytes read via GET+range, alloc MB):
 | ls | recent / old-ref / dir | 0.86–8.2 | 0 | 0 | 0 | 0 | 0 | 1.2–2.0 |
 | diff | worktree / stat | 4.4 / 3.2 | 0 | 0 | 0 | 0 | 0 | 4.7 / 3.5 |
 | diff | commits (full) | 197.2 | 0 | 0 | 0 | 0 | 0 | 130.3 |
-| merge | auto-commit | 55.7 | 1 | 0 | 0 | 1 | 18,158 | 15.6 |
-| backfill | local | 10.3 | 0 | 0 | 0 | 0 | 0 | 2.7 |
-| check | local | 2.5 | 1 | 0 | 0 | 1 | 18,158 | 5.7 |
-| compact | remote | 35.1 | 17 | 26 | 2 | 6 | 353k | 22–33 |
-| clean | remote dry-run | 5.6 | 13 | 26 | 0 | 7 | 198k | 3.7 |
+| merge | auto-commit | 109.2 | 1 | 0 | 0 | 1 | 79,261 | 64.0 |
+| backfill | local | 11.6 | 0 | 0 | 0 | 0 | 0 | 4.8 |
+| check | local | 10.1 | 1 | 0 | 0 | 1 | 79,261 | 32.0 |
+| compact | remote | 37.4 | 17 | 26 | 2 | 6 | 1.58 MB | 37.1 |
+| clean | remote dry-run | 13.9 | 13 | 26 | 0 | 7 | 897 KB | 12.7 |
 | clone | full | 96.0 | 14 | 22 | 0 | 4 | 33.9 MB | 118.2 |
 | clone | sparse-view | 78.9 | 14 | 11 | 0 | 4 | 348 KB | 38.0 |
 | clone | metadata-only | 164.5 | 31 | 61 | 0 | 28 | 1.9 MB | 97.2 |
@@ -382,10 +382,12 @@ runs; timing rows note this where relevant):
   1.2 MiB), clone 92 ms, log 11 ms; failure recovery pass.
 - `FURL_LOAD_TEST=1 go test -run TestHistoryIndexColdFirstReadBudget ./pkg/history`:
   **21–23 ms** (budget 60 ms; JSON v2 measured ~120 ms).
-- Fuzz smoke (5 s each): `FuzzDecodeIndexBinary` (~294k execs),
-  `FuzzParseIndex` (~344k), `FuzzDecodeChunkIndex` (~510k),
-  `FuzzDecodeChunkPackFooter` (~434k), `FuzzDecodeSnapshotBinary` (~181k),
-  `FuzzDecodeCommitLogChunkBinary` (~127k) — all PASS.
+- Fuzz smoke (5 s each, 11 targets): `FuzzDecodeManifestBinary` (~468k execs),
+  `FuzzDecodeDirIndexBinary` (~436k), `FuzzDecodeLeafAcceleratorBinary`
+  (~379k), `FuzzDecodeRecipeBinary` (~84k), `FuzzDecodeSnapshotBinary` (~319k),
+  `FuzzDecodeCommitLogChunkBinary` (~197k), `FuzzDecodeChunkIndex` (~467k),
+  `FuzzDecodeChunkPackFooter` (~368k), `FuzzDecodeIndexBinary` (~368k),
+  `FuzzParseIndex` (~371k), `FuzzDecodePackFooter` (~429k) — all PASS.
 - `FURL_PERF=1 go test -run
   'TestPerf(ChunkThroughput|BigBlobPushAndDedup|DiffLocality|SparseFork|ManyFiles)$' ./internal/perf`:
   PASS — 512 MiB slicing 919.1 MiB/s (hash-only 1953 MiB/s), append dedup
