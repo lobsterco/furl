@@ -439,3 +439,140 @@ func TestCompactResumesAfterCrashBeforeDelete(t *testing.T) {
 		t.Fatalf("indexes after resume = %d err=%v, want 1", len(indexes), err)
 	}
 }
+
+func TestCompactKeepsHotPackFullAndProducesGeometricOutputPacks(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	shared := compactTestPayload(51, 8192, 0)
+	var keys []string
+	var payloads [][]byte
+	for i := 0; i < 12; i++ {
+		p := append([]byte(nil), shared...)
+		p[len(p)/2] = byte(i + 1)
+		payloads = append(payloads, p)
+		keys = append(keys, putCommitPlain(t, ctx, hs, p, nil))
+	}
+	if _, err := raw.List(ctx, PacksPrefix); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := hs.Compact(ctx, CompactOptions{
+		Delta:        true,
+		HotPacks:     1,
+		TargetBytes:  20 << 10,
+		MinPackBytes: 1 << 20,
+		DeleteOld:    true,
+		MaxBatches:   1,
+	})
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if rep.Batches != 1 {
+		t.Fatalf("batches = %d, want 1", rep.Batches)
+	}
+	if len(rep.HotSkipped) != 1 {
+		t.Fatalf("hot skipped = %v, want 1 pack", rep.HotSkipped)
+	}
+	if rep.OutputPacks < 1 || rep.OutputPacks >= rep.InputPacks {
+		t.Fatalf("geometric output packs = %d from %d inputs; want fewer", rep.OutputPacks, rep.InputPacks)
+	}
+	hotHash := strings.TrimPrefix(rep.HotSkipped[0], "")
+	packsAfter, err := raw.List(ctx, PacksPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hotStillPresent := false
+	for _, info := range packsAfter {
+		if strings.Contains(info.Key, hotHash) {
+			hotStillPresent = true
+		}
+	}
+	if !hotStillPresent {
+		t.Fatal("hot/tip pack was compacted or deleted")
+	}
+	// The hot pack remains full-member (no delta entries).
+	for _, info := range packsAfter {
+		if !strings.Contains(info.Key, hotHash) {
+			continue
+		}
+		entries, ferr := ReadPackFooter(ctx, raw, hotHash, info.Size, nil)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		for _, e := range entries {
+			if e.Codec == memberCodecDeltaZstd {
+				t.Fatalf("hot pack entry %s was delta encoded", e.Key)
+			}
+		}
+	}
+	fresh := Wrap(raw)
+	for i, key := range keys {
+		got, ok, err := fresh.GetPlain(ctx, key, nil)
+		if err != nil || !ok || !bytes.Equal(got, payloads[i]) {
+			t.Fatalf("member %d after geometric compaction: ok=%v err=%v", i, ok, err)
+		}
+	}
+}
+
+func TestCompactedIndexSupersedesListsStayBounded(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	shared := compactTestPayload(61, 2048, 0)
+	makeBatch := func(start int) []string {
+		var keys []string
+		for i := 0; i < 4; i++ {
+			p := append([]byte(nil), shared...)
+			p[len(p)/2] = byte(start + i + 1)
+			keys = append(keys, putCommitPlain(t, ctx, hs, p, nil))
+		}
+		return keys
+	}
+	allKeys := makeBatch(0)
+	opts := CompactOptions{
+		Delta: true, HotPacks: 0, TargetBytes: 4 << 20, MinPackBytes: 4 << 20, DeleteOld: true,
+	}
+	if _, err := hs.Compact(ctx, opts); err != nil {
+		t.Fatalf("compact 1: %v", err)
+	}
+	allKeys = append(allKeys, makeBatch(10)...)
+	if _, err := hs.Compact(ctx, opts); err != nil {
+		t.Fatalf("compact 2: %v", err)
+	}
+	indexes, err := raw.List(ctx, IndexesPrefix)
+	if err != nil || len(indexes) != 1 {
+		t.Fatalf("indexes after compaction = %d err=%v, want 1", len(indexes), err)
+	}
+	rc, _, err := raw.Get(ctx, indexes[0].Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	doc, err := ParseIndex(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Supersedes) > 6 {
+		t.Fatalf("Supersedes grew unbounded: %d entries (%v)", len(doc.Supersedes), doc.Supersedes)
+	}
+	entryCount := 0
+	for _, p := range doc.Packs {
+		entryCount += len(p.Entries)
+	}
+	if entryCount != len(allKeys) {
+		t.Fatalf("compacted index entries = %d, want %d", entryCount, len(allKeys))
+	}
+	fresh := Wrap(raw)
+	for i, k := range allKeys {
+		if _, ok, err := fresh.GetPlain(ctx, k, nil); err != nil || !ok {
+			t.Fatalf("member %d unreadable: ok=%v err=%v", i, ok, err)
+		}
+	}
+}

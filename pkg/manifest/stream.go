@@ -302,11 +302,23 @@ func HasPathPrefixMatchingSealed(ctx context.Context, st store.Store, m *Manifes
 	}
 	upper := prefix + "\xff"
 	idx := sort.Search(len(leafRefs), func(i int) bool { return leafRefs[i].LastPath >= prefix })
-	for ; idx < len(leafRefs); idx++ {
-		page := leafRefs[idx]
-		if page.FirstPath > upper {
+	matchRefs := leafRefs[idx:]
+	end := 0
+	for _, p := range matchRefs {
+		if p.FirstPath > upper {
 			break
 		}
+		end++
+	}
+	matchRefs = matchRefs[:end]
+	if len(matchRefs) > 1 {
+		keys := make([]string, len(matchRefs))
+		for i, p := range matchRefs {
+			keys[i] = "manifests/" + p.Hash + ".zst"
+		}
+		prefetchKeys(ctx, st, keys)
+	}
+	for _, page := range matchRefs {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}

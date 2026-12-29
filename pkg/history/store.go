@@ -81,6 +81,7 @@ type Store struct {
 var _ store.Store = (*Store)(nil)
 var _ store.PlainObjectWriter = (*Store)(nil)
 var _ store.PlainObjectReader = (*Store)(nil)
+var _ store.PlainObjectSource = (*Store)(nil)
 var _ store.BulkPrefetcher = (*Store)(nil)
 
 // Wrap returns a history-pack-aware store over base.
@@ -1539,6 +1540,21 @@ func (s *Store) PrefetchObjects(ctx context.Context, keys []string) error {
 		}
 		if cur != nil {
 			spans = append(spans, *cur)
+		}
+	}
+	if pf := store.AsGetPrefetcher(s.base); pf != nil {
+		seenPacks := map[string]struct{}{}
+		var packKeys []string
+		for _, sp := range spans {
+			key := PacksPrefix + sp.packHash + ".pack"
+			if _, dup := seenPacks[key]; dup {
+				continue
+			}
+			seenPacks[key] = struct{}{}
+			packKeys = append(packKeys, key)
+		}
+		if len(packKeys) > 0 {
+			_ = pf.PrefetchGetURLs(ctx, packKeys)
 		}
 	}
 	g, gctx := errgroup.WithContext(ctx)

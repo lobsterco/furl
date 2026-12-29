@@ -1,6 +1,6 @@
 # 11 — History Metadata Size Reduction (Manifest v2 + Chunk-List Recipes)
 
-Status: **implemented** on top of the v2 packed history layout (`docs/10`).
+Status: **implemented** on top of the v2 packed history layout (`docs/10`), and subsequently extended by the v4 metadata overhaul ([`12-metadata-size-v4.md`](12-metadata-size-v4.md): 3-level small-page manifest tree, plaintext/delta history packs, range coalescing, geometric compaction).
 Clean-start format change: manifests bump `FURLMFMT` wire version to 2, dirs to
 `FURLDIRM` v3, leaf accelerators to `FURLLOCA` v3, and add `FURLRCPE` recipe
 objects (history kind `recipe`). There are no legacy shims; pre-release buckets

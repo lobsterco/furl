@@ -1,6 +1,6 @@
 # 03 — Manifests, Snapshots, Refs, and Ignore Rules (`pkg/manifest`)
 
-`pkg/manifest` defines the immutable snapshot graph and the 2-level content-defined Prolly tree manifest.
+`pkg/manifest` defines the immutable snapshot graph and the 4-level-capable content-defined Prolly tree manifest (root → internal pages → leaf pages; small repos inline in the root or root → leaves).
 
 ---
 
@@ -16,8 +16,8 @@ objects (resolved through `history/indexes/`, see
 [`docs/10-blob-layout-v2.md`](10-blob-layout-v2.md)); the key names describe
 the logical objects, not loose remote objects.
 
-- **Manifests** (`manifests/<hash>.zst`): Binary manifest v2 (`magic "FURLMFMT"`,
-  u32 wire version = 2, kind byte, fixed header counts, then sorted `PageRef`
+- **Manifests** (`manifests/<hash>.zst`): Binary manifest v3 (`magic "FURLMFMT"`,
+  u32 wire version = 3, kind byte (`0` root, `1` leaf, `2` internal), fixed header counts, then sorted `PageRef`
   records and `Entry` records; strings are u32 length-prefixed UTF-8). Compressed
   with zstd. The manifest hash is **BLAKE3-256 of the uncompressed canonical
   binary bytes** (keyed BLAKE3 on encrypted repositories).
@@ -50,8 +50,11 @@ the logical objects, not loose remote objects.
     bytes (keyed when encrypted) and sealed with AAD `recipe:<hash>` on
     encrypted repos. `LoadSealed` resolves recipes into `Entry.Chunks` and keeps
     `Entry.RecipeHash()`; `Decode` returns the raw unresolved wire form.
-  - `PageRef` record: first_path, last_path, binary hash, file_count,
-    total_bytes.
+  - `PageRef` record: first_path, last_path, binary hash, kind byte
+    (`0` leaf, `1` internal), file_count, total_bytes. Pages in one manifest
+    must all share the same child kind; page ranges must be strictly sorted and
+    non-overlapping. Root cannot mix inline entries with pages; leaf pages hold
+    entries only; internal pages hold child pages only.
   - Decoding validates magic/version/reserved bytes/flags, every length and
     count against the remaining buffer, UTF-8, trailing bytes, canonical tag-2
     rules, and `ValidateEntryPath` on all paths. Decoded path/string views alias
@@ -109,7 +112,7 @@ simplicity and signature stability.
 
 ---
 
-## 3. 2-Level Prolly Manifest Algorithm
+## 3. Content-Defined Prolly Manifest Tree (v3)
 
 ### Go Types (logical schema; encoded by `codec.go`)
 
@@ -127,14 +130,15 @@ type Entry struct {
 type PageRef struct {
     FirstPath  string `json:"first_path"`
     LastPath   string `json:"last_path"`
-    Hash       string `json:"hash"`        // manifest hash of leaf object
+    Hash       string `json:"hash"`        // manifest hash of child page
+    Kind       string `json:"kind,omitempty"` // "leaf" or "internal"
     FileCount  int    `json:"file_count"`
     TotalBytes int64  `json:"total_bytes"`
 }
 
 type Manifest struct {
     Version    int       `json:"version"`               // always 1
-    Kind       string    `json:"kind"`                  // "root" or "leaf"
+    Kind       string    `json:"kind"`                  // "root", "internal", or "leaf"
     TotalFiles int       `json:"total_files,omitempty"` // set on root
     TotalBytes int64     `json:"total_bytes,omitempty"` // set on root
     Entries    []Entry   `json:"entries,omitempty"`     // set on leaf, OR on root when inlined
@@ -147,11 +151,15 @@ type Manifest struct {
 Constants:
 ```go
 const (
-    InlineMaxEntries    = 2048     // <= 2048 files -> inline directly in root (0 leaf objects)
-    SplitMask           = 2047     // split boundary when uint16(blake3(path)[0..2]) & 2047 == 0 (avg ~2048)
-    MaxLeafEntries      = 4096     // hard cap per leaf page
+    InlineMaxEntries     = 2048    // <= 2048 files -> inline directly in root
+    splitMask            = 255     // leaf boundary when path hash & 255 == 0 (avg ~256 entries)
+    MaxLeafEntries       = 512     // hard cap per leaf page
+    internalSplitMask    = 63      // internal child boundary (avg ~64 children)
+    MaxInternalChildren  = 128     // hard cap per internal page
+    MaxRootChildren      = 32      // root directly references at most 32 children
     RecipeChunkThreshold = 16      // > 16 chunks -> chunk list stored in a recipe object
-    MaxLeafEncodedBytes = 1 << 20  // pathological encoded-payload cap (normal leaves stay unchanged)
+    MaxLeafEncodedBytes  = 256 << 10 // pathological encoded-payload cap
+    MaxInternalEncodedBytes = 64 << 10 // pathological internal page payload cap
 )
 ```
 
@@ -163,23 +171,30 @@ Given `entries []Entry`:
    leaf/root entry; the public `Entry.Chunks` stays populated in memory.
 3. **Inline fast path:** If `len(entries) <= InlineMaxEntries`:
    - Return single `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Entries: entries}` and 0 leaf objects.
-4. **Multi-leaf path:** Partition `entries` sequentially into leaves, tracking
-   the encoded entry payload size (using v2 entry sizes, recipe refs included):
+4. **Multi-leaf path:** Partition `entries` sequentially into leaves (~256
+   entries average), tracking encoded entry payload size:
    - If adding `entries[i]` to a non-empty current leaf would exceed
-     `MaxLeafEncodedBytes`, end the current leaf before `entries[i]` (this only
-     triggers for pathological chunk-hash payloads; normal 2048–4096 entry
-     leaves stay below the budget). A single oversized entry becomes its own
-     leaf.
+     `MaxLeafEncodedBytes`, end the current leaf before `entries[i]`. A single
+     oversized entry becomes its own leaf.
    - End the current leaf after `entries[i]` if **any** of:
      - `i == len(entries)-1` (last entry), OR
      - `len(cur) >= MaxLeafEntries`, OR
-     - `isSplitBoundary(entries[i].Path)` where `h := blake3.Sum256([]byte(path)); (uint16(h[0]) | uint16(h[1])<<8) & SplitMask == 0`, OR
-     - the leaf's encoded payload budget was reached (isolating the heavy entry).
-   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}` with the v2 encoder (canonical binary), compute `leafHash = blake3(binary)`, and record `PageRef{FirstPath: cur[0].Path, LastPath: cur[len(cur)-1].Path, Hash: leafHash, FileCount: len(cur), TotalBytes: sum(cur)}`.
-5. Build root `Manifest{Version: 1, Kind: "root", TotalFiles: totalFiles, TotalBytes: totalBytes, Pages: pageRefs}` and compute `rootHash = blake3(binary)`.
-   Normal manifests keep their exact previous leaf count/boundaries/round trips;
-   `pkg/manifest/recipe_test.go` asserts this and covers the pathological split
-   plus recipe indirection.
+     - `isSplitBoundary(entries[i].Path)` where `h := chunk.HashBytes([]byte(path)); (uint16(h[0]) | uint16(h[1])<<8) & splitMask == 0`, OR
+     - the leaf's encoded payload budget was reached.
+   - Serialize each leaf `Manifest{Version: 1, Kind: "leaf", Entries: cur}` with
+     the v3 encoder, compute `leafHash = blake3(binary)`, and record `PageRef{FirstPath, LastPath, Hash, Kind: "leaf", FileCount, TotalBytes}`.
+5. **Internal levels:** While there are more than `MaxRootChildren` page refs,
+   group consecutive refs into internal pages: split after a ref when
+   `isInternalBoundary(ref.FirstPath)` (`blake3("internal\x00"+path) & 63 == 0`),
+   `MaxInternalChildren`, or the internal page payload cap is reached.
+   Serialize `Manifest{Kind: "internal", Pages: childRefs}` and record a
+   `Kind: "internal"` parent ref with subtree totals. Repeat until the root has
+   ≤`MaxRootChildren` direct children (3 levels for typical large repos; more
+   for very large ones).
+6. Build root `Manifest{Version: 1, Kind: "root", TotalFiles, TotalBytes, Pages}` and compute `rootHash = blake3(binary)`.
+   Incremental builds reuse identical leaf and internal pages by `(kind, FirstPath)`
+   exact match; single-path lookups descend one page per level plus one leaf;
+   diffs hash-prune identical subtrees at every level without loading them.
 
 ### Fast Manifest-vs-Manifest Diff (`DiffManifests`)
 

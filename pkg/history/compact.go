@@ -523,19 +523,25 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	// Build the new cumulative compacted index: all active packs except
 	// selected ones, plus the new output packs.
 	supersedes := append([]string(nil), state.activeIndexKey...)
-	supersedes = append(supersedes, state.superseded...)
-	sort.Strings(supersedes)
-	dedup := supersedes[:0]
 	selectedSet := map[string]bool{}
 	for _, ap := range selected {
 		selectedSet[ap.hash] = true
 	}
+	var supersededPacks []string
+	if !opts.DeleteOld {
+		// Keep forwarding previously superseded objects when deletion is
+		// disabled; with deletion enabled cleanup already removed them so
+		// Supersedes lists stay bounded.
+		supersedes = append(supersedes, state.superseded...)
+		supersededPacks = append(supersededPacks, state.supersededPacks...)
+	}
+	sort.Strings(supersedes)
+	dedup := supersedes[:0]
 	for i, k := range supersedes {
 		if i == 0 || k != supersedes[i-1] {
 			dedup = append(dedup, k)
 		}
 	}
-	supersededPacks := append([]string(nil), state.supersededPacks...)
 	for h := range selectedSet {
 		supersededPacks = append(supersededPacks, h)
 	}

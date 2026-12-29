@@ -185,6 +185,13 @@ type PlainObjectWriter interface {
 	PutPlainObject(ctx context.Context, obj PlainObject) (etag string, err error)
 }
 
+// PlainObjectSource is optionally implemented by metadata stores that can
+// export a logical metadata object as canonical plaintext plus codec/AAD
+// metadata for a metadata-preserving copy.
+type PlainObjectSource interface {
+	GetPlainObject(ctx context.Context, key string) (PlainObject, bool, error)
+}
+
 // PlainObjectReader is optionally implemented by metadata stores that can
 // return canonical plaintext bytes for a logical key. cipher is the caller's
 // repository cipher; ok is false when the object is not available as plaintext

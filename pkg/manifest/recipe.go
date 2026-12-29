@@ -135,6 +135,16 @@ func writeRecipeSealed(ctx context.Context, st store.Store, ro recipeObject, cip
 	return putLogicalPlain(ctx, st, RecipeKey(ro.hash), ro.plain, store.CodecRaw, canonicalAAD(cipher, "recipe:", ro.hash), cipher)
 }
 
+// ManifestPlainRecipeRefs returns the sorted unique chunk-list recipe digests
+// referenced by a manifest's canonical plaintext bytes.
+func ManifestPlainRecipeRefs(plain []byte) ([]string, error) {
+	m, err := decodeManifestBinary(plain)
+	if err != nil {
+		return nil, err
+	}
+	return m.recipeRefs(), nil
+}
+
 // ManifestObjectRecipeRefs returns the sorted unique chunk-list recipe
 // digests referenced by the encoded manifest object bytes for hash (the
 // sealed/compressed bytes stored under manifests/<hash>.zst). Copy paths use

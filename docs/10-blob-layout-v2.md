@@ -156,12 +156,23 @@ stay loose (`config.json`, `keys/`, `refs/` including `refs/tags.pack`,
   immutable, `PutIfAbsent`). Builds that cover the exact same member set in
   canonical order produce the same key; otherwise key is still content-addressed
   and duplicates are benign.
-- **Member bytes:** each entry stores the object's **existing on-object bytes
-  unchanged** (canonical binary or canonical signed JSON, with its existing
-  zstd/encryption semantics and per-kind AAD such as `locs:<hash>`). Pack
-  framing must not change object hashing or signatures. Entry flags record
-  member compression/encryption as today (`raw` / `zstd`; sealed) so readers
-  decode with existing `manifest` / `chunk` helpers.
+- **Member bytes (v4 `FURLHIST` v2):** members store **canonical uncompressed
+  plaintext** bytes (binary manifests/sidecars/recipes or canonical JSON
+  commits/logs) plus per-member codec/sealing metadata instead of already
+  compressed/sealed wire frames. Entry fields: `codec` (`0` raw plaintext,
+  `1` zstd(plaintext), `2` zstd with raw dictionary = earlier base member's
+  plaintext, `3` opaque wire fallback), `flags` bit 0 = payload sealed with
+  the repo cipher (AAD derived from kind/hash: `manifest:`, `snapshot:` for
+  commits, `recipe:`, `dirs:`, `locs:`, `logs:v1:`), `raw_len` = plaintext
+  length, `base_offset` = earlier delta base member offset in the same pack
+  (bounded chain depth 4, base ≤512 KiB), `hint` = content-similarity hint for
+  compaction clustering. Delta operates on canonical plaintext (never ciphertext
+  or existing zstd frames); payloads are sealed after encoding; readers verify
+  decoded length and BLAKE3 object hashes for content-addressed kinds. Generic
+  copy-path `PutIfAbsent` wire bytes are normalized back to plaintext (or stored
+  opaquely if non-canonical). `Get` reconstructs loose wire bytes for existing
+  readers, and `GetPlain` exposes canonical plaintext only to a matching repo
+  cipher. See [`12-metadata-size-v4.md`](12-metadata-size-v4.md).
 - **Footer:** self-describing sorted member table `(kind, hash, offset,
   stored_len, raw_len, compression, flags)` encoded canonically (bounded
   decoder + fuzz target), with `footer_len` + reversed-magic trailer at the end
@@ -221,9 +232,15 @@ stay loose (`config.json`, `keys/`, `refs/` including `refs/tags.pack`,
 
 ### 3.5 Compaction, GC, and deletion
 
-- **Trigger:** local `Flush` compacts every 8 index fragments; push calls a
-  best-effort `MaybeCompact` on the destination history store, modelled on
-  `maybeCompactRemoteIndexes`. Compaction is additive and never fails a push.
+- **Trigger:** local `Flush` compacts every 8 index fragments (index-only,
+  keeping commit critical path free of delta CPU); bulk `import git` runs a
+  best-effort local cold-pack compaction (`furl compact` for explicit
+  local/remote runs); push calls a best-effort `MaybeCompact` on the destination
+  history store, modelled on `maybeCompactRemoteIndexes`. Cold-pack compaction is
+  geometric (smallest size class, 4× factor, bounded output packs, hot/tip packs
+  kept full), publishes a cumulative compacted index with `Supersedes` and
+  `SupersedesPacks`, then deletes replaced packs/indexes; it is idempotent and
+  resumable after crashes (`docs/12`).
 - **Async:** Hub runs compaction/GC jobs out-of-band (queue/worker or Cloud Run
   job) and exposes/records job status; clients can poll or ignore it.
 - **GC:** physical pack deletion/compaction jobs (Hub async + explicit CLI) are

@@ -28,12 +28,33 @@ func (r *Repo) copyManifestTree(ctx context.Context, src, dst store.Store, rootH
 	}
 	copyOne := func(ctx context.Context, hash string) ([]byte, error) {
 		key := "manifests/" + hash + ".zst"
-		if rc, _, err := dst.Get(ctx, key); err == nil {
-			_, _ = io.Copy(io.Discard, rc)
-			_ = rc.Close()
+		if h, ok := dst.(interface{ Has(string) bool }); ok {
+			if h.Has(key) {
+				return nil, nil
+			}
+		} else if ex, err := objectExists(ctx, dst, key); err == nil && ex {
 			return nil, nil
-		} else if !errors.Is(err, store.ErrNotFound) {
+		} else if err != nil {
 			return nil, err
+		}
+		// Prefer canonical plaintext copies between packed history stores (no
+		// wire recompression/re-sealing round trip).
+		if so, ok := src.(store.PlainObjectSource); ok {
+			if obj, ok, gerr := so.GetPlainObject(ctx, key); gerr == nil && ok {
+				if pw, ok := dst.(store.PlainObjectWriter); ok {
+					if _, perr := pw.PutPlainObject(ctx, obj); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+						return nil, perr
+					}
+					refs, rerr := manifest.ManifestPlainRecipeRefs(obj.Plain)
+					if rerr != nil {
+						return nil, rerr
+					}
+					if err := r.copyRecipeRefs(ctx, src, dst, refs); err != nil {
+						return nil, err
+					}
+					return obj.Plain, nil
+				}
+			}
 		}
 		rc, _, err := src.Get(ctx, key)
 		if err != nil {
@@ -155,4 +176,44 @@ func walkManifestTree(ctx context.Context, st store.Store, root *manifest.Manife
 		out = append(out, child.Entries...)
 	}
 	return out, nil
+}
+
+// copyRecipeRefs copies chunk-list recipe objects referenced by a manifest from
+// src into dst, preferring plaintext copies between history stores.
+func (r *Repo) copyRecipeRefs(ctx context.Context, src, dst store.Store, refs []string) error {
+	for _, ref := range refs {
+		key := manifest.RecipeKey(ref)
+		exists := false
+		if h, ok := dst.(interface{ Has(string) bool }); ok {
+			exists = h.Has(key)
+		} else if ex, err := objectExists(ctx, dst, key); err == nil {
+			exists = ex
+		}
+		if exists {
+			continue
+		}
+		if so, ok := src.(store.PlainObjectSource); ok {
+			if obj, ok, gerr := so.GetPlainObject(ctx, key); gerr == nil && ok {
+				if pw, ok := dst.(store.PlainObjectWriter); ok {
+					if _, perr := pw.PutPlainObject(ctx, obj); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+						return perr
+					}
+					continue
+				}
+			}
+		}
+		rc, _, err := src.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("repo: copy recipe %s: %w", ref, err)
+		}
+		data, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if _, perr := dst.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+			return perr
+		}
+	}
+	return nil
 }
