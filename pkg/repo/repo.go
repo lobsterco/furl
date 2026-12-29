@@ -1216,6 +1216,11 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 				writtenManifests[leaf.Hash] = struct{}{}
 			}
 		}
+		for _, page := range prevBuilt.Internal {
+			if page.Hash != "" {
+				writtenManifests[page.Hash] = struct{}{}
+			}
+		}
 		if prevBuilt.RootHash != "" {
 			writtenManifests[prevBuilt.RootHash] = struct{}{}
 		}

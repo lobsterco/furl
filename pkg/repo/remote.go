@@ -555,9 +555,10 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		return locs, nil
 	}
 	var (
-		snap *manifest.Snapshot
-		m    *manifest.Manifest
-		err  error
+		snap       *manifest.Snapshot
+		m          *manifest.Manifest
+		err        error
+		loadedHash string
 	)
 	if manifestHint != "" {
 		specCtx, cancelSpec := context.WithCancel(ctx)
@@ -604,13 +605,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 			if err != nil {
 				return nil, nil, err
 			}
-			if len(m.Pages) == 0 {
-				locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
-				if lerr != nil {
-					return nil, nil, lerr
-				}
-				return m.Entries, locs, nil
-			}
+			loadedHash = snap.Manifest
 		} else {
 			m, err = manifest.LoadSealed(ctx, r.Local, manifestHint, r.Cipher)
 			if err != nil {
@@ -618,6 +613,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 				<-specCh
 				return nil, nil, err
 			}
+			loadedHash = manifestHint
 			if len(m.Pages) == 0 {
 				res := <-specCh
 				if res.err != nil {
@@ -643,59 +639,50 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(m.Pages) == 0 {
-			locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
-			if lerr != nil {
-				return nil, nil, lerr
-			}
-			return m.Entries, locs, nil
+		loadedHash = snap.Manifest
+	}
+	if len(m.Pages) == 0 {
+		locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+		if lerr != nil {
+			return nil, nil, lerr
+		}
+		return m.Entries, locs, nil
+	}
+	if loadedHash != snap.Manifest {
+		if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+			return nil, nil, err
+		}
+		m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
-	if pf := store.AsGetPrefetcher(st); pf != nil {
-		keys := make([]string, 0, len(m.Pages)*3)
-		for _, page := range m.Pages {
-			keys = append(keys,
-				"manifests/"+page.Hash+".zst",
-				manifest.LeafAcceleratorKey(page.Hash),
-			)
+	// Ensure every internal/leaf page in the manifest tree is local; prefetch
+	// + coalesced range reads keep this bounded for packed history.
+	if err := r.copyManifestTree(ctx, st, r.Local, snap.Manifest); err != nil {
+		return nil, nil, err
+	}
+	leafRefs, err := manifest.LeafRefsSealed(ctx, r.Local, m, r.Cipher)
+	if err != nil {
+		return nil, nil, err
+	}
+	if pf := store.AsGetPrefetcher(st); pf != nil && len(leafRefs) > 0 {
+		keys := make([]string, 0, len(leafRefs))
+		for _, page := range leafRefs {
+			keys = append(keys, manifest.LeafAcceleratorKey(page.Hash))
 		}
 		if len(keys) > 0 {
 			_ = pf.PrefetchGetURLs(ctx, keys)
 		}
 	}
-	pageEntries := make([][]manifest.Entry, len(m.Pages))
-	pageLocs := make([]map[string]chunk.Location, len(m.Pages))
+	pageEntries := make([][]manifest.Entry, len(leafRefs))
+	pageLocs := make([]map[string]chunk.Location, len(leafRefs))
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(32)
-	for i, page := range m.Pages {
+	for i, page := range leafRefs {
 		i, page := i, page
 		g.Go(func() error {
-			key := "manifests/" + page.Hash + ".zst"
-			var data []byte
-			if rc, _, err := r.Local.Get(gctx, key); err == nil {
-				data, err = io.ReadAll(rc)
-				_ = rc.Close()
-				if err != nil {
-					return err
-				}
-			} else {
-				rc, _, err := st.Get(gctx, key)
-				if err != nil {
-					return err
-				}
-				data, err = io.ReadAll(rc)
-				_ = rc.Close()
-				if err != nil {
-					return err
-				}
-				if _, perr := r.Local.PutIfAbsent(gctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
-					return perr
-				}
-			}
-			if err := r.copyManifestRecipeDeps(gctx, st, r.Local, page.Hash, data); err != nil {
-				return err
-			}
 			leaf, err := manifest.LoadSealed(gctx, r.Local, page.Hash, r.Cipher)
 			if err != nil {
 				return err
@@ -804,19 +791,11 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 		if err != nil {
 			return err
 		}
-		// Copy manifest root + leaf pages for the target snapshot (and any newly copied snapshot).
-		if cur == snapHash || copied {
-			if _, err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+		// Copy manifest root + all descendant pages for the target snapshot (and
+		// any newly copied snapshot).
+		if (cur == snapHash || copied) && snap.Manifest != "" {
+			if err := r.copyManifestTree(ctx, st, r.Local, snap.Manifest); err != nil {
 				return err
-			}
-			m, err := manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
-			if err != nil {
-				return err
-			}
-			for _, page := range m.Pages {
-				if _, err := copyObj("manifests/" + page.Hash + ".zst"); err != nil {
-					return err
-				}
 			}
 		}
 		if copied {

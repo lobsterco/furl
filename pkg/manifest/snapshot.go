@@ -149,15 +149,8 @@ func WriteSnapshotSealed(ctx context.Context, st store.Store, s Snapshot, cipher
 		return "", err
 	}
 	hash := chunk.Hex(cipher.ChunkID(plain))
-	wire := plain
-	if cipher != nil {
-		wire, err = cipher.Seal(furlcrypto.DomainMeta, "snapshot:"+hash, plain)
-		if err != nil {
-			return "", err
-		}
-	}
 	key := "commits/" + hash + ".json"
-	if _, err := st.PutIfAbsent(ctx, key, bytes.NewReader(wire)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+	if err := putLogicalPlain(ctx, st, key, plain, store.CodecRaw, canonicalAAD(cipher, "snapshot:", hash), cipher); err != nil {
 		return "", err
 	}
 	return hash, nil
@@ -170,18 +163,12 @@ func ReadSnapshot(ctx context.Context, st store.Store, hash string) (*Snapshot, 
 
 // ReadSnapshotSealed loads and optionally decrypts a snapshot by hash.
 func ReadSnapshotSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Snapshot, error) {
-	rc, _, err := st.Get(ctx, "commits/"+hash+".json")
+	plain, err := readLogicalPlain(ctx, st, "commits/"+hash+".json", store.CodecRaw, canonicalAAD(cipher, "snapshot:", hash), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, fmt.Errorf("manifest: decrypt snapshot %s: %w", hash, err)
+		}
 		return nil, err
-	}
-	defer rc.Close()
-	wire, err := readAll(rc)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := cipher.Open(furlcrypto.DomainMeta, "snapshot:"+hash, wire)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt snapshot %s: %w", hash, err)
 	}
 	var s Snapshot
 	if err := json.Unmarshal(plain, &s); err != nil {

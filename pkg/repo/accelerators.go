@@ -118,7 +118,7 @@ func writeManifestAccelerators(ctx context.Context, writeSt store.Store, built *
 	go func() {
 		defer wg.Done()
 		idx := manifest.BuildDirIndex(built.RootHash, entries)
-		idx.SetReadmeLeafFromPages(built.Root.Pages)
+		idx.SetReadmeLeafFromPages(built.LeafRefs())
 		dirErr = manifest.WriteDirIndexSealed(ctx, writeSt, idx, cipher)
 	}()
 	if len(pending) > 0 {
@@ -158,9 +158,13 @@ func WriteAcceleratorsForManifest(ctx context.Context, readSt, writeSt store.Sto
 		built := &manifest.Built{Root: *root, RootHash: manifestHash}
 		return writeManifestAccelerators(ctx, writeSt, built, root.Entries, cipher, staticAccelLookup(lookup))
 	}
-	built := &manifest.Built{Root: *root, RootHash: manifestHash}
+	leafRefs, err := manifest.LeafRefsSealed(ctx, readSt, root, cipher)
+	if err != nil {
+		return err
+	}
+	built := &manifest.Built{Root: *root, RootHash: manifestHash, Leaves: make([]manifest.Leaf, 0, len(leafRefs))}
 	var all []manifest.Entry
-	for _, p := range root.Pages {
+	for _, p := range leafRefs {
 		leaf, lerr := manifest.LoadSealed(ctx, readSt, p.Hash, cipher)
 		if lerr != nil {
 			return lerr

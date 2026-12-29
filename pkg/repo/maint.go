@@ -267,16 +267,14 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 		if len(root.Pages) == 0 {
 			entries = root.Entries
 		} else {
-			for _, page := range root.Pages {
-				if _, ok := seenManifests[page.Hash]; !ok {
-					seenManifests[page.Hash] = struct{}{}
-				}
-				leaf, lerr := manifest.LoadSealed(ctx, objStore, page.Hash, r.Cipher)
-				if lerr != nil {
-					report.Errors = append(report.Errors, fmt.Sprintf("manifest leaf %s: %v", page.Hash, lerr))
-					continue
-				}
-				entries = append(entries, leaf.Entries...)
+			var werr error
+			entries, werr = walkManifestTree(ctx, objStore, root, r.Cipher, seenManifests, func(page manifest.PageRef, lerr error) error {
+				report.Errors = append(report.Errors, fmt.Sprintf("manifest page %s: %v", page.Hash, lerr))
+				return nil
+			})
+			if werr != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("manifest %s: %v", snap.Manifest, werr))
+				continue
 			}
 		}
 
@@ -434,13 +432,12 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		if len(root.Pages) == 0 {
 			entries = root.Entries
 		} else {
-			for _, page := range root.Pages {
-				liveManifests[page.Hash] = struct{}{}
-				leaf, lerr := manifest.LoadSealed(ctx, ancestryStore, page.Hash, r.Cipher)
-				if lerr != nil {
-					return nil, fmt.Errorf("clean: aborting before delete (unreadable leaf %s): %w", page.Hash, lerr)
-				}
-				entries = append(entries, leaf.Entries...)
+			var werr error
+			entries, werr = walkManifestTree(ctx, ancestryStore, root, r.Cipher, liveManifests, func(page manifest.PageRef, lerr error) error {
+				return fmt.Errorf("clean: aborting before delete (unreadable manifest page %s): %w", page.Hash, lerr)
+			})
+			if werr != nil {
+				return nil, werr
 			}
 		}
 		for _, e := range entries {

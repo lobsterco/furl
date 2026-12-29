@@ -28,8 +28,11 @@ type EntryStream struct {
 
 	inlineIdx int
 
-	// nextPage is the index of the next leaf page to consider sequentially.
-	nextPage int
+	// leafRefs holds the flattened leaf page references of a multi-level tree.
+	leafRefs     []PageRef
+	leavesLoaded bool
+	leavesErr    error
+	nextPage     int
 	// loadedPageIdx/curLeaf hold the leaf currently being iterated.
 	loadedPageIdx int
 	curLeaf       []Entry
@@ -55,6 +58,26 @@ func NewEntryStream(ctx context.Context, st store.Store, m *Manifest, cipher *fu
 		loadedPageIdx: -1,
 		lazyPageIdx:   -1,
 	}
+}
+
+// ensureLeafRefs flattens internal pages into ordered leaf refs once. The
+// caller holds s.mu.
+func (s *EntryStream) ensureLeafRefs() error {
+	if s.leavesLoaded || s.leavesErr != nil {
+		return s.leavesErr
+	}
+	if len(s.root.Pages) == 0 {
+		s.leavesLoaded = true
+		return nil
+	}
+	leaves, err := LeafRefsSealed(s.ctx, s.st, s.root, s.cipher)
+	if err != nil {
+		s.leavesErr = err
+		return err
+	}
+	s.leafRefs = leaves
+	s.leavesLoaded = true
+	return nil
 }
 
 // Next advances to the next entry in path order. It returns false at the end of
@@ -85,13 +108,18 @@ func (s *EntryStream) Next() bool {
 			s.curIdx++
 			return true
 		}
-		if s.nextPage >= len(s.root.Pages) {
+		if err := s.ensureLeafRefs(); err != nil {
+			s.err = err
+			s.done = true
+			return false
+		}
+		if s.nextPage >= len(s.leafRefs) {
 			s.done = true
 			return false
 		}
 		idx := s.nextPage
 		s.nextPage++
-		page := s.root.Pages[idx]
+		page := s.leafRefs[idx]
 		if s.skipLeaf != nil && s.skipLeaf(page) {
 			continue
 		}
@@ -148,6 +176,9 @@ func (s *EntryStream) Lookup(path string) (Entry, bool, error) {
 	if idx < 0 {
 		return Entry{}, false, nil
 	}
+	if err := s.ensureLeafRefs(); err != nil {
+		return Entry{}, false, err
+	}
 	var entries []Entry
 	switch idx {
 	case s.loadedPageIdx:
@@ -155,7 +186,7 @@ func (s *EntryStream) Lookup(path string) (Entry, bool, error) {
 	case s.lazyPageIdx:
 		entries = s.lazyLeaf
 	default:
-		leaf, err := LoadSealed(s.ctx, s.st, s.root.Pages[idx].Hash, s.cipher)
+		leaf, err := LoadSealed(s.ctx, s.st, s.leafRefs[idx].Hash, s.cipher)
 		if err != nil {
 			return Entry{}, false, err
 		}
@@ -177,19 +208,32 @@ func (s *EntryStream) CouldBeSkipped(path string) bool {
 	if s.skipLeaf == nil || len(s.root.Pages) == 0 {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLeafRefs(); err != nil {
+		return true
+	}
 	idx := s.pageContaining(path)
 	if idx < 0 {
 		return false
 	}
-	return s.skipLeaf(s.root.Pages[idx])
+	return s.skipLeaf(s.leafRefs[idx])
 }
 
 func (s *EntryStream) pageContaining(path string) int {
-	idx := sort.Search(len(s.root.Pages), func(i int) bool { return s.root.Pages[i].FirstPath > path }) - 1
-	if idx < 0 || idx >= len(s.root.Pages) {
+	if s.leavesErr != nil || len(s.root.Pages) == 0 {
 		return -1
 	}
-	page := s.root.Pages[idx]
+	if !s.leavesLoaded {
+		if err := s.ensureLeafRefs(); err != nil {
+			return -1
+		}
+	}
+	idx := sort.Search(len(s.leafRefs), func(i int) bool { return s.leafRefs[i].FirstPath > path }) - 1
+	if idx < 0 || idx >= len(s.leafRefs) {
+		return -1
+	}
+	page := s.leafRefs[idx]
 	if path < page.FirstPath || path > page.LastPath {
 		return -1
 	}
@@ -223,7 +267,11 @@ func HasPathPrefixMatchingSealed(ctx context.Context, st store.Store, m *Manifes
 			}
 			return false, nil
 		}
-		for _, page := range m.Pages {
+		leafRefs, err := LeafRefsSealed(ctx, st, m, cipher)
+		if err != nil {
+			return false, err
+		}
+		for _, page := range leafRefs {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -248,10 +296,14 @@ func HasPathPrefixMatchingSealed(ctx context.Context, st store.Store, m *Manifes
 		}
 		return false, nil
 	}
+	leafRefs, err := LeafRefsSealed(ctx, st, m, cipher)
+	if err != nil {
+		return false, err
+	}
 	upper := prefix + "\xff"
-	idx := sort.Search(len(m.Pages), func(i int) bool { return m.Pages[i].LastPath >= prefix })
-	for ; idx < len(m.Pages); idx++ {
-		page := m.Pages[idx]
+	idx := sort.Search(len(leafRefs), func(i int) bool { return leafRefs[i].LastPath >= prefix })
+	for ; idx < len(leafRefs); idx++ {
+		page := leafRefs[idx]
 		if page.FirstPath > upper {
 			break
 		}

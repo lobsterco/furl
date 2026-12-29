@@ -29,6 +29,41 @@ func testCipher(t *testing.T) *furlcrypto.Cipher {
 	return c
 }
 
+// maxTreeDepth returns the number of page objects a single-path lookup loads
+// from a Built tree: internal pages along the path plus one leaf.
+func maxTreeDepth(root Manifest) int {
+	internal := map[string]Manifest{}
+	// Callers pass built.Root only; the helper below is overridden by
+	// maxTreeDepthBuilt when internal pages are available.
+	_ = internal
+	return maxTreeDepthPages(root.Pages, nil)
+}
+
+func maxTreeDepthBuilt(b *Built) int {
+	if b == nil {
+		return 0
+	}
+	internal := make(map[string]Manifest, len(b.Internal))
+	for _, p := range b.Internal {
+		internal[p.Hash] = p.Manifest
+	}
+	return maxTreeDepthPages(b.Root.Pages, internal)
+}
+
+func maxTreeDepthPages(pages []PageRef, internal map[string]Manifest) int {
+	if len(pages) == 0 {
+		return 0
+	}
+	if pages[0].Kind != KindInternal {
+		return 1
+	}
+	m, ok := internal[pages[0].Hash]
+	if !ok {
+		return 2
+	}
+	return 1 + maxTreeDepthPages(m.Pages, internal)
+}
+
 func sortedCopy(entries []Entry) []Entry {
 	out := make([]Entry, len(entries))
 	copy(out, entries)
@@ -133,8 +168,11 @@ func TestFindEntrySealedLoadsSingleLeaf(t *testing.T) {
 			if leafHash == "" {
 				t.Fatal("expected a leaf page hash for multi-leaf manifest")
 			}
-			if cs.total() != 1 {
-				t.Fatalf("FindEntrySealed loaded %d objects (%v), want exactly 1 leaf", cs.total(), cs.gets)
+			// A single-path lookup walks internal pages (none for a two-level
+			// root, one or more for a taller tree) plus exactly one leaf page.
+			maxDepth := maxTreeDepthBuilt(built)
+			if cs.total() != maxDepth {
+				t.Fatalf("FindEntrySealed loaded %d objects (%v), want %d (internal path + 1 leaf)", cs.total(), cs.gets, maxDepth)
 			}
 			if cs.gets["manifests/"+leafHash+".zst"] != 1 {
 				t.Fatalf("expected 1 get for leaf %s, got %v", leafHash, cs.gets)

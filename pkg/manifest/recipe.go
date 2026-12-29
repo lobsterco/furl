@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -113,18 +112,12 @@ func (m *Manifest) recipeRefs() []string {
 }
 
 func loadRecipeSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) ([]string, error) {
-	rc, _, err := st.Get(ctx, RecipeKey(hash))
+	plain, err := readLogicalPlain(ctx, st, RecipeKey(hash), store.CodecRaw, canonicalAAD(cipher, "recipe:", hash), cipher)
 	if err != nil {
+		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
+			return nil, fmt.Errorf("manifest: decrypt recipe %s: %w", hash, err)
+		}
 		return nil, fmt.Errorf("manifest: load recipe %s: %w", hash, err)
-	}
-	defer rc.Close()
-	wire, err := readAll(rc)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := cipher.Open(furlcrypto.DomainMeta, "recipe:"+hash, wire)
-	if err != nil {
-		return nil, fmt.Errorf("manifest: decrypt recipe %s: %w", hash, err)
 	}
 	if got := chunk.Hex(cipher.ChunkID(plain)); got != hash {
 		return nil, fmt.Errorf("manifest: recipe %s hash mismatch (%s)", hash, got)
@@ -139,18 +132,7 @@ func loadRecipeSealed(ctx context.Context, st store.Store, hash string, cipher *
 func writeRecipeSealed(ctx context.Context, st store.Store, ro recipeObject, cipher *furlcrypto.Cipher) error {
 	// Recipe objects are stored uncompressed: chunk-digest payloads are
 	// incompressible, so zstd would only add framing CPU/bytes.
-	wire := ro.plain
-	if cipher != nil {
-		var err error
-		wire, err = cipher.Seal(furlcrypto.DomainMeta, "recipe:"+ro.hash, wire)
-		if err != nil {
-			return err
-		}
-	}
-	if _, err := st.PutIfAbsent(ctx, RecipeKey(ro.hash), bytes.NewReader(wire)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return err
-	}
-	return nil
+	return putLogicalPlain(ctx, st, RecipeKey(ro.hash), ro.plain, store.CodecRaw, canonicalAAD(cipher, "recipe:", ro.hash), cipher)
 }
 
 // ManifestObjectRecipeRefs returns the sorted unique chunk-list recipe

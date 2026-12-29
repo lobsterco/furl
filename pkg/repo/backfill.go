@@ -237,11 +237,16 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 		dirV1Key := manifest.DirIndexKey(mh)
 		needDirs := want["dirs"] && !hasKey(existingDirs, dirV1Key)
-		leafHashes := make([]string, 0, len(root.Pages))
+		leafRefs, lerr := manifest.LeafRefsSealed(ctx, target, root, r.Cipher)
+		if lerr != nil {
+			addErr("read manifest tree %s: %v", mh, lerr)
+			continue
+		}
+		leafHashes := make([]string, 0, len(leafRefs))
 		if len(root.Pages) == 0 {
 			leafHashes = append(leafHashes, mh)
 		} else {
-			for _, p := range root.Pages {
+			for _, p := range leafRefs {
 				leafHashes = append(leafHashes, p.Hash)
 			}
 		}
@@ -271,7 +276,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		// manifests whose accelerator is missing (for entries).
 		needLeafSet := map[string]bool{}
 		if needDirs && len(root.Pages) > 0 {
-			for _, p := range root.Pages {
+			for _, p := range leafRefs {
 				needLeafSet[p.Hash] = true
 			}
 		}
@@ -322,7 +327,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		if len(root.Pages) == 0 {
 			allEntries = root.Entries
 		} else if needDirs {
-			for _, p := range root.Pages {
+			for _, p := range leafRefs {
 				if leaf := leaves[p.Hash]; leaf != nil {
 					allEntries = append(allEntries, leaf.Entries...)
 				}
@@ -373,7 +378,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 		if needDirs {
 			idx := manifest.BuildDirIndex(mh, allEntries)
-			idx.SetReadmeLeafFromPages(root.Pages)
+			idx.SetReadmeLeafFromPages(leafRefs)
 			if opts.DryRun {
 				rep.DirsWritten++
 			} else {

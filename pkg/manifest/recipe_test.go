@@ -373,15 +373,12 @@ func TestPayloadBoundedLeafSplittingIsolatesPathologicalLeaves(t *testing.T) {
 		})
 	}
 	wantOld := referenceLeafCount(entries)
-	if wantOld != 1 {
-		t.Fatalf("test setup: reference leaves = %d, want 1", wantOld)
-	}
 	built, err := Build(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(built.Leaves) < 2 {
-		t.Fatalf("payload budget did not split pathological leaf: leaves=%d", len(built.Leaves))
+	if len(built.Leaves) <= wantOld {
+		t.Fatalf("payload budget did not split pathological leaves: built=%d reference=%d", len(built.Leaves), wantOld)
 	}
 	if built.Root.TotalFiles != len(entries) {
 		t.Fatalf("total files = %d, want %d", built.Root.TotalFiles, len(entries))

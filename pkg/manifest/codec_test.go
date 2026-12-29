@@ -42,7 +42,7 @@ func TestBinaryManifestRoundTripAndValidation(t *testing.T) {
 
 	root := Manifest{
 		Version: Version, Kind: KindRoot, TotalFiles: 5000, TotalBytes: 1234,
-		Pages: []PageRef{{FirstPath: "a", LastPath: "m", Hash: "p1", FileCount: 2, TotalBytes: 5}},
+		Pages: []PageRef{{FirstPath: "a", LastPath: "m", Hash: "p1", Kind: KindLeaf, FileCount: 2, TotalBytes: 5}},
 	}
 	rd, err := Encode(root)
 	if err != nil {
@@ -284,4 +284,47 @@ func FuzzDecodeManifestBinary(f *testing.F) {
 			t.Fatalf("second decode mismatch: %v", err)
 		}
 	})
+}
+
+func TestBinaryInternalPageRoundTripAndValidation(t *testing.T) {
+	internal := Manifest{
+		Version: Version, Kind: KindInternal, TotalFiles: 10, TotalBytes: 20,
+		Pages: []PageRef{
+			{FirstPath: "a", LastPath: "m", Hash: "h1", Kind: KindLeaf, FileCount: 5, TotalBytes: 10},
+			{FirstPath: "n", LastPath: "z", Hash: "h2", Kind: KindLeaf, FileCount: 5, TotalBytes: 10},
+		},
+	}
+	enc, err := Encode(internal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, &internal) {
+		t.Fatalf("internal round-trip mismatch: %+v", got)
+	}
+	// Mixed leaf/internal child levels are rejected.
+	bad := internal
+	bad.Pages = []PageRef{{FirstPath: "a", LastPath: "m", Hash: "h1", Kind: KindInternal, FileCount: 5}}
+	bad.Pages = append(bad.Pages, PageRef{FirstPath: "n", LastPath: "z", Hash: "h2", Kind: KindLeaf, FileCount: 5})
+	if _, err := Encode(bad); err == nil {
+		t.Fatal("expected mixed page kinds to fail validation")
+	}
+	// Internal pages cannot carry inline entries.
+	bad2 := internal
+	bad2.Entries = []Entry{{Path: "a", Kind: "file", FileHash: "h"}}
+	if _, err := Encode(bad2); err == nil {
+		t.Fatal("expected internal page with entries to fail validation")
+	}
+	// Overlapping/unsorted page ranges are rejected.
+	bad3 := internal
+	bad3.Pages = []PageRef{
+		{FirstPath: "b", LastPath: "m", Hash: "h1", Kind: KindLeaf, FileCount: 5},
+		{FirstPath: "a", LastPath: "z", Hash: "h2", Kind: KindLeaf, FileCount: 5},
+	}
+	if _, err := Encode(bad3); err == nil {
+		t.Fatal("expected unsorted page refs to fail validation")
+	}
 }
