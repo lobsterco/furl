@@ -203,10 +203,14 @@ delta CPU on the commit critical path. Compaction enables delta.
   similar members are adjacent (single-pass, no full-plaintext buffering), and
   fed to a streaming pack writer with delta enabled. Memory is bounded by
   ~input pack bytes + output pack buffer.
-- **Publish + GC:** new packs are written `PutIfAbsent`; a cumulative compacted
-  index is written that lists all active packs plus the new packs, supersedes
-  all active index docs, and records `SupersedesPacks` for replaced packs. Only
-  then are old packs/index objects deleted. `Compact` first runs a resumable GC
+- **Publish + GC:** new packs are written `PutIfAbsent`; then a cumulative
+  index fragment (non-`c-` prefix, carrying `Supersedes` all active index docs
+  and `SupersedesPacks` for replaced packs) lists all active packs plus the new
+  packs. It is written as a normal fragment rather than `c-` so incremental push
+  (which skips local `c-*` indexes) ships an index covering compacted packs to
+  remotes; readers treat any doc with `Supersedes` as authoritative and ingest
+  it newest-first, overriding stale locations. Only after the index is durable
+  are old packs/index objects deleted. `Compact` first runs a resumable GC
   of `SupersedesPacks`/superseded index keys from the active index, so a crash
   between publish and delete completes on re-run; recomputation is
   deterministic/idempotent unencrypted (encrypted packs use fresh AEAD nonces).

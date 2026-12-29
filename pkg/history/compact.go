@@ -572,19 +572,12 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	for _, o := range outputs {
 		doc.Packs = append(doc.Packs, IndexPack{PackHash: o.PackHash, PackSize: o.PackSize, Entries: o.Entries})
 	}
-	// Write a small non-compacted fragment describing the new output packs
-	// first, so incremental push (which skips local c-* cumulative indexes)
-	// always ships an index covering the new packs to remotes, and so a crash
-	// before the compacted index leaves both old and new packs addressable.
-	fragDoc := IndexDoc{Version: IndexVersion}
-	for _, o := range outputs {
-		fragDoc.Packs = append(fragDoc.Packs, IndexPack{PackHash: o.PackHash, PackSize: o.PackSize, Entries: o.Entries})
-	}
-	fragKey, _, err := writeIndexObject(ctx, s.base, fragDoc, "", cipher)
-	if err != nil {
-		return false, err
-	}
-	key, _, err := writeIndexObject(ctx, s.base, doc, "c-", cipher)
+	// Write one cumulative index fragment (non-c- prefix) describing ALL active
+	// packs plus the new outputs, with Supersedes/SupersedesPacks for replaced
+	// index docs/packs. Keeping it non-c- means incremental push ships it (push
+	// skips local c-* indexes that remote index compaction will regenerate), so
+	// remotes always receive an index covering every compacted pack.
+	key, _, err := writeIndexObject(ctx, s.base, doc, "", cipher)
 	if err != nil {
 		return false, err
 	}
@@ -595,10 +588,8 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	s.packOffsets = map[string]map[int64]*location{}
 	s.packSizes = map[string]int64{}
 	now := time.Now().UTC()
-	s.ingestDocLocked(&fragDoc, now, false)
 	s.ingestDocLocked(&doc, now, true)
 	s.loadedIndexKeys[key] = struct{}{}
-	s.loadedIndexKeys[fragKey] = struct{}{}
 	s.loaded = true
 	s.mu.Unlock()
 

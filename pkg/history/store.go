@@ -278,90 +278,86 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 		s.lastRefresh = time.Now()
 		return nil
 	}
-	var compacted, fragments []store.ObjectInfo
-	for _, info := range infos {
-		if isCompactedIndexKey(info.Key) {
-			compacted = append(compacted, info)
-		} else {
-			fragments = append(fragments, info)
+	var (
+		newDocs []struct {
+			info store.ObjectInfo
+			doc  *IndexDoc
 		}
-	}
-	// Parse every not-yet-ingested index document first so supersedes from any
-	// compacted index can skip obsolete compacted/fragment documents.
-	type parsedDoc struct {
-		info store.ObjectInfo
-		doc  *IndexDoc
-	}
-	var newCompacted, newFragments []parsedDoc
-	parse := func(info store.ObjectInfo) (*IndexDoc, error) {
+		uncompactedCount int
+	)
+	for _, info := range infos {
+		if _, seen := s.loadedIndexKeys[info.Key]; seen {
+			if !isCompactedIndexKey(info.Key) {
+				if _, covered := s.supersededIndexKey[info.Key]; !covered {
+					uncompactedCount++
+				}
+			}
+			continue
+		}
 		data, rerr := s.readRawLocked(ctx, info.Key)
 		if rerr != nil {
-			return nil, rerr
+			return rerr
 		}
 		doc, perr := ParseIndex(data, s.cipher)
 		if perr != nil {
-			return nil, fmt.Errorf("history: parse %s: %w", info.Key, perr)
+			return fmt.Errorf("history: parse %s: %w", info.Key, perr)
 		}
 		for _, k := range doc.Supersedes {
 			s.supersededIndexKey[k] = struct{}{}
 		}
-		return doc, nil
+		newDocs = append(newDocs, struct {
+			info store.ObjectInfo
+			doc  *IndexDoc
+		}{info: info, doc: doc})
 	}
-	for _, info := range compacted {
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			continue
-		}
-		doc, perr := parse(info)
-		if perr != nil {
-			return perr
-		}
-		newCompacted = append(newCompacted, parsedDoc{info: info, doc: doc})
+	// Authoritative/cumulative docs (c-* compacted indexes, or any fragment
+	// carrying Supersedes, such as a compacted pack-index rewrite) are ingested
+	// newest-first and override stale locations from older packs. Ordinary
+	// fragments only fill keys not already covered.
+	type parsedDoc = struct {
+		info store.ObjectInfo
+		doc  *IndexDoc
 	}
-	for _, info := range fragments {
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			continue
+	var cumulative, ordinary []parsedDoc
+	for _, pd := range newDocs {
+		if isCompactedIndexKey(pd.info.Key) || len(pd.doc.Supersedes) > 0 {
+			cumulative = append(cumulative, pd)
+		} else {
+			ordinary = append(ordinary, pd)
 		}
-		doc, perr := parse(info)
-		if perr != nil {
-			return perr
-		}
-		newFragments = append(newFragments, parsedDoc{info: info, doc: doc})
 	}
-	// Ingest compacted indexes newest-first and let them override stale
-	// locations (e.g. after a compaction replaced old packs). Skip any compacted
-	// document superseded by another compacted document.
-	sort.SliceStable(newCompacted, func(i, j int) bool {
-		a, b := newCompacted[i].info, newCompacted[j].info
+	sort.SliceStable(cumulative, func(i, j int) bool {
+		a, b := cumulative[i].info, cumulative[j].info
 		if !a.LastModified.Equal(b.LastModified) {
 			return a.LastModified.After(b.LastModified)
 		}
 		return a.Key < b.Key
 	})
-	for _, pd := range newCompacted {
+	for _, pd := range cumulative {
 		s.loadedIndexKeys[pd.info.Key] = struct{}{}
 		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
 			continue
 		}
 		s.ingestDocLocked(pd.doc, pd.info.LastModified, true)
 	}
-	uncompactedCount := 0
-	for _, info := range fragments {
-		if _, covered := s.supersededIndexKey[info.Key]; covered {
-			s.loadedIndexKeys[info.Key] = struct{}{}
-			continue
-		}
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			uncompactedCount++
-			continue
-		}
-		uncompactedCount++
-	}
-	for _, pd := range newFragments {
+	for _, pd := range ordinary {
 		s.loadedIndexKeys[pd.info.Key] = struct{}{}
 		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
 			continue
 		}
+		uncompactedCount++
 		s.ingestDocLocked(pd.doc, pd.info.LastModified, false)
+	}
+	for _, info := range infos {
+		if isCompactedIndexKey(info.Key) {
+			continue
+		}
+		if _, seen := s.loadedIndexKeys[info.Key]; seen {
+			continue
+		}
+		if _, covered := s.supersededIndexKey[info.Key]; covered {
+			s.loadedIndexKeys[info.Key] = struct{}{}
+		}
 	}
 	if !s.loaded {
 		s.fragmentCount = uncompactedCount

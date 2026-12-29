@@ -435,17 +435,8 @@ func TestCompactResumesAfterCrashBeforeDelete(t *testing.T) {
 		t.Fatalf("packs after resume = %d err=%v, want 1", len(packs), err)
 	}
 	indexes, err := raw.List(ctx, IndexesPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	compactedCount := 0
-	for _, info := range indexes {
-		if strings.Contains(info.Key, "/c-") {
-			compactedCount++
-		}
-	}
-	if compactedCount != 1 {
-		t.Fatalf("compacted indexes after resume = %d (all=%d), want 1", compactedCount, len(indexes))
+	if err != nil || len(indexes) != 1 {
+		t.Fatalf("indexes after resume = %d err=%v, want 1", len(indexes), err)
 	}
 }
 
@@ -555,19 +546,10 @@ func TestCompactedIndexSupersedesListsStayBounded(t *testing.T) {
 		t.Fatalf("compact 2: %v", err)
 	}
 	indexes, err := raw.List(ctx, IndexesPrefix)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(indexes) != 1 {
+		t.Fatalf("indexes after compaction = %d err=%v, want 1", len(indexes), err)
 	}
-	var compactedInfo *store.ObjectInfo
-	for i := range indexes {
-		if strings.Contains(indexes[i].Key, "/c-") {
-			compactedInfo = &indexes[i]
-		}
-	}
-	if compactedInfo == nil {
-		t.Fatalf("no compacted index after compaction (indexes=%d)", len(indexes))
-	}
-	rc, _, err := raw.Get(ctx, compactedInfo.Key)
+	rc, _, err := raw.Get(ctx, indexes[0].Key)
 	if err != nil {
 		t.Fatal(err)
 	}
