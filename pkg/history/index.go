@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	IndexVersion     = 1
+	IndexVersion     = 2
 	compactThreshold = 8
 	compactOverlap   = 5 * time.Minute
 )
@@ -29,6 +29,10 @@ type IndexDoc struct {
 	// this (compacted) index, letting readers skip redundant fragments/old
 	// compacted indexes without list heuristics.
 	Supersedes []string `json:"supersedes,omitempty"`
+	// SupersedesPacks lists physical pack hashes replaced by this compacted
+	// index (fully covered by the new packs). It lets resumable GC delete packs
+	// even if a crash happened after publishing the index but before deletion.
+	SupersedesPacks []string `json:"supersedes_packs,omitempty"`
 }
 
 // IndexPack lists the history objects contained in one pack.
@@ -155,6 +159,7 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 		}
 		packLen := p.PackSize // 0 means unknown for compacted/index-merged docs
 		seen := make(map[string]struct{}, len(p.Entries))
+		byOffset := make(map[int64]Entry, len(p.Entries))
 		for _, e := range p.Entries {
 			if err := validateEntry(e, packLen); err != nil {
 				return nil, err
@@ -163,6 +168,10 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 				return nil, fmt.Errorf("%w: duplicate entry %q in index", ErrCorruptPack, e.Key)
 			}
 			seen[e.Key] = struct{}{}
+			if _, dup := byOffset[e.Offset]; dup {
+				return nil, fmt.Errorf("%w: duplicate entry offset %d in index", ErrCorruptPack, e.Offset)
+			}
+			byOffset[e.Offset] = e
 		}
 		sorted := append([]Entry(nil), p.Entries...)
 		sort.Slice(sorted, func(i, j int) bool {
@@ -177,6 +186,23 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 				return nil, fmt.Errorf("%w: overlapping entry %q in index", ErrCorruptPack, e.Key)
 			}
 			prevEnd = e.Offset + e.StoredLen
+		}
+		// Validate bounded delta chains within this pack.
+		depthMemo := make(map[int64]int, len(p.Entries))
+		for _, e := range sorted {
+			if e.Codec != memberCodecDeltaZstd {
+				depthMemo[e.Offset] = 0
+				continue
+			}
+			base, ok := byOffset[e.BaseOffset]
+			if !ok {
+				return nil, fmt.Errorf("%w: entry %q delta base %d missing from index pack", ErrCorruptPack, e.Key, e.BaseOffset)
+			}
+			d := depthMemo[base.Offset] + 1
+			if base.Codec == memberCodecOpaque || d > MaxDeltaChainDepth {
+				return nil, fmt.Errorf("%w: entry %q delta chain invalid in index", ErrCorruptPack, e.Key)
+			}
+			depthMemo[e.Offset] = d
 		}
 	}
 	return &doc, nil

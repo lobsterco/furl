@@ -32,9 +32,9 @@ func TestStorePacksMetadataAndReadsByRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	hs := Wrap(raw)
-	hash := strings.Repeat("a", 64)
-	key := logicalKeyFor(t, KindCommit, hash)
 	payload := []byte(`{"version":1,"message":"hello"}`)
+	hash := hashHex(payload)
+	key := logicalKeyFor(t, KindCommit, hash)
 
 	if _, err := hs.PutIfAbsent(ctx, key, bytes.NewReader(payload)); err != nil {
 		t.Fatalf("PutIfAbsent: %v", err)
@@ -366,15 +366,15 @@ func TestRecipeKindIsPackedUnderManifestsNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	hs := Wrap(raw)
-	hash := strings.Repeat("c", 64)
+	payload := []byte("recipe-bytes")
+	hash := hashHex(payload)
 	key := LogicalKey(KindRecipe, hash)
-	if key != "manifests/"+hash+".rcp" {
+	if !strings.HasSuffix(key, ".rcp") || key != "manifests/"+hash+".rcp" {
 		t.Fatalf("LogicalKey(recipe) = %q", key)
 	}
 	if kind, gotHash, ok := ParseLogicalKey(key); !ok || kind != KindRecipe || gotHash != hash {
 		t.Fatalf("ParseLogicalKey(%q) = (%q,%q,%v)", key, kind, gotHash, ok)
 	}
-	payload := []byte("recipe-bytes")
 	if _, err := hs.PutIfAbsent(ctx, key, bytes.NewReader(payload)); err != nil {
 		t.Fatal(err)
 	}

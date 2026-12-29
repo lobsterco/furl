@@ -685,7 +685,7 @@ func putLogicalPlain(ctx context.Context, st store.Store, key string, plain []by
 // and decompressing wire bytes.
 func readLogicalPlain(ctx context.Context, st store.Store, key string, codec store.ObjectCodec, aad string, cipher *furlcrypto.Cipher) ([]byte, error) {
 	if pr, ok := st.(store.PlainObjectReader); ok {
-		plain, ok, err := pr.GetPlain(ctx, key)
+		plain, ok, err := pr.GetPlain(ctx, key, cipher)
 		if err != nil {
 			return nil, err
 		}

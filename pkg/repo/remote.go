@@ -148,6 +148,7 @@ func (r *Repo) AddRemote(ctx context.Context, name string, rc workspace.RemoteCo
 	if hs, ok := st.(*history.Store); ok {
 		hs.SetCipher(r.Cipher)
 	}
+	r.configureHistoryStore(st, true)
 	oldDefault := r.Cfg.DefaultRemote
 	if r.Cfg.Remotes == nil {
 		r.Cfg.Remotes = map[string]workspace.RemoteConfig{}
@@ -242,6 +243,7 @@ func (r *Repo) SetRemoteURL(ctx context.Context, name string, rc workspace.Remot
 	if hs, ok := st.(*history.Store); ok {
 		hs.SetCipher(r.Cipher)
 	}
+	r.configureHistoryStore(st, true)
 	r.Cfg.Remotes[name] = rc
 	r.Cfg.Normalize()
 	if err := workspace.SaveRepoConfig(r.RepoRoot, *r.Cfg); err != nil {
@@ -423,6 +425,7 @@ func (r *Repo) openRemoteByName(ctx context.Context, name string) (store.Store, 
 	if hs, ok := st.(*history.Store); ok {
 		hs.SetCipher(r.Cipher)
 	}
+	r.configureHistoryStore(st, true)
 	r.cacheRemoteStore(trimmed, st)
 	return st, trimmed, nil
 }

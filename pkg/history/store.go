@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
 	"github.com/zeebo/blake3"
+	"golang.org/x/sync/errgroup"
 )
 
 type location struct {
@@ -24,13 +26,28 @@ type location struct {
 type pendingObject struct {
 	kind    string
 	hash    string
-	data    []byte
+	plain   []byte
+	wire    []byte
+	opaque  bool
+	etag    string
 	created time.Time
 }
 
+func (p pendingObject) size() int64 {
+	if p.opaque {
+		return int64(len(p.wire))
+	}
+	return int64(len(p.plain))
+}
+
+const (
+	defaultCoalesceGap = 64 << 10
+	defaultCoalesceMax = 4 << 20
+)
+
 // Store wraps an underlying store.Store, transparently packing immutable
 // history metadata under history/packs/ and resolving logical metadata keys
-// (snapshots/, manifests/, dirs/, locs/, logs/) through the history index.
+// (commits/, manifests/, dirs/, locs/, logs/) through the history index.
 // All other keys (config.json, keys/, refs/, events/, chunks/, ...) pass
 // through unchanged.
 type Store struct {
@@ -40,38 +57,65 @@ type Store struct {
 	cipher      *furlcrypto.Cipher
 	targetBytes int64
 
-	loaded          bool
-	loadedIndexKeys map[string]struct{}
-	entries         map[string]location
-	modTimes        map[string]time.Time
-	tombstones      map[string]struct{}
-	fragmentCount   int
-	pending         map[string]pendingObject
-	pendingBytes    int64
-	lastRefresh     time.Time
-	missSuppressed  bool
+	loaded             bool
+	loadedIndexKeys    map[string]struct{}
+	supersededIndexKey map[string]struct{}
+	entries            map[string]*location
+	packOffsets        map[string]map[int64]*location
+	packSizes          map[string]int64
+	modTimes           map[string]time.Time
+	tombstones         map[string]struct{}
+	fragmentCount      int
+	pending            map[string]pendingObject
+	pendingBytes       int64
+	lastRefresh        time.Time
+	missSuppressed     bool
+
+	memberCache *byteLRU
+	rangeCache  *byteLRU
+	diskCache   *diskCache
+	coalesceGap int64
+	coalesceMax int64
 }
 
 var _ store.Store = (*Store)(nil)
+var _ store.PlainObjectWriter = (*Store)(nil)
+var _ store.PlainObjectReader = (*Store)(nil)
+var _ store.BulkPrefetcher = (*Store)(nil)
 
 // Wrap returns a history-pack-aware store over base.
 func Wrap(base store.Store) *Store {
 	return &Store{
-		base:            base,
-		targetBytes:     DefaultPackTargetBytes,
-		loadedIndexKeys: map[string]struct{}{},
-		entries:         map[string]location{},
-		modTimes:        map[string]time.Time{},
-		tombstones:      map[string]struct{}{},
-		pending:         map[string]pendingObject{},
+		base:               base,
+		targetBytes:        DefaultPackTargetBytes,
+		loadedIndexKeys:    map[string]struct{}{},
+		supersededIndexKey: map[string]struct{}{},
+		entries:            map[string]*location{},
+		packOffsets:        map[string]map[int64]*location{},
+		packSizes:          map[string]int64{},
+		modTimes:           map[string]time.Time{},
+		tombstones:         map[string]struct{}{},
+		pending:            map[string]pendingObject{},
+		memberCache:        newByteLRU(DefaultMemberCacheBytes),
+		rangeCache:         newByteLRU(DefaultRangeCacheBytes),
+		coalesceGap:        defaultCoalesceGap,
+		coalesceMax:        defaultCoalesceMax,
 	}
 }
 
-// SetCipher sets the cipher used to seal/read pack footers and index objects.
+// SetCipher sets the cipher used to seal/read pack footers, indexes, and
+// member payloads.
 func (s *Store) SetCipher(cipher *furlcrypto.Cipher) {
 	s.mu.Lock()
 	s.cipher = cipher
 	s.mu.Unlock()
+}
+
+func (s *Store) getCipher() *furlcrypto.Cipher {
+	s.mu.Lock()
+	c := s.cipher
+	s.mu.Unlock()
+	return c
 }
 
 // SetTargetBytes sets the pack flush target, clamped to supported bounds.
@@ -88,6 +132,34 @@ func (s *Store) SetTargetBytes(n int64) {
 	s.mu.Lock()
 	s.targetBytes = n
 	s.mu.Unlock()
+}
+
+// SetCacheLimits bounds the in-memory decoded-member and raw-range caches.
+func (s *Store) SetCacheLimits(memberBytes, rangeBytes int64) {
+	s.memberCache.setMax(memberBytes)
+	s.rangeCache.setMax(rangeBytes)
+}
+
+// SetCacheDir enables a bounded on-disk decoded-member cache rooted at dir.
+func (s *Store) SetCacheDir(dir string, maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultDiskCacheBytes
+	}
+	s.diskCache = newDiskCache(dir, maxBytes)
+}
+
+// SetCoalesce tunes range coalescing for PrefetchObjects: spans separated by
+// at most gapBytes with a merged size of at most maxRangeBytes are read in one
+// range GET.
+func (s *Store) SetCoalesce(gapBytes, maxRangeBytes int64) {
+	if gapBytes < 0 {
+		gapBytes = 0
+	}
+	if maxRangeBytes <= 0 {
+		maxRangeBytes = defaultCoalesceMax
+	}
+	s.coalesceGap = gapBytes
+	s.coalesceMax = maxRangeBytes
 }
 
 // Unwrap exposes the underlying physical store for maintenance/copying.
@@ -153,14 +225,32 @@ func (s *Store) refreshTombstonesLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) ingestDocLocked(doc *IndexDoc, modified time.Time) {
+func (s *Store) ingestDocLocked(doc *IndexDoc, modified time.Time, prefer bool) {
+	for _, k := range doc.Supersedes {
+		if s.supersededIndexKey != nil {
+			s.supersededIndexKey[k] = struct{}{}
+		}
+	}
 	for _, p := range doc.Packs {
+		if p.PackSize > 0 {
+			s.packSizes[p.PackHash] = p.PackSize
+		}
+		offs := s.packOffsets[p.PackHash]
+		if offs == nil {
+			offs = make(map[int64]*location, len(p.Entries))
+			s.packOffsets[p.PackHash] = offs
+		}
 		for _, e := range p.Entries {
-			if _, exists := s.entries[e.Key]; exists {
+			entry := e
+			loc := offs[e.Offset]
+			if loc == nil || loc.Key != entry.Key || loc.Hash != entry.Hash {
+				loc = &location{Entry: entry, PackHash: p.PackHash}
+				offs[e.Offset] = loc
+			}
+			if _, exists := s.entries[e.Key]; exists && !prefer {
 				continue
 			}
-			entry := e
-			s.entries[e.Key] = location{Entry: entry, PackHash: p.PackHash}
+			s.entries[e.Key] = loc
 			if !modified.IsZero() {
 				s.modTimes[e.Key] = modified
 			}
@@ -187,9 +277,6 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 		s.lastRefresh = time.Now()
 		return nil
 	}
-	// Parse compacted indexes first so their Supersedes sets let us skip
-	// covered fragments. All compacted indexes are loaded to tolerate
-	// independent clients compacting concurrently.
 	var compacted, fragments []store.ObjectInfo
 	for _, info := range infos {
 		if isCompactedIndexKey(info.Key) {
@@ -198,41 +285,82 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 			fragments = append(fragments, info)
 		}
 	}
-	superseded := map[string]struct{}{}
-	ingestOne := func(info store.ObjectInfo) error {
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			return nil
+	// Parse every not-yet-ingested index document first so supersedes from any
+	// compacted index can skip obsolete compacted/fragment documents.
+	type parsedDoc struct {
+		info store.ObjectInfo
+		doc  *IndexDoc
+	}
+	var newCompacted, newFragments []parsedDoc
+	parse := func(info store.ObjectInfo) (*IndexDoc, error) {
+		data, rerr := s.readRawLocked(ctx, info.Key)
+		if rerr != nil {
+			return nil, rerr
 		}
-		data, err := s.readRawLocked(ctx, info.Key)
-		if err != nil {
-			return err
-		}
-		doc, err := ParseIndex(data, s.cipher)
-		if err != nil {
-			return fmt.Errorf("history: parse %s: %w", info.Key, err)
+		doc, perr := ParseIndex(data, s.cipher)
+		if perr != nil {
+			return nil, fmt.Errorf("history: parse %s: %w", info.Key, perr)
 		}
 		for _, k := range doc.Supersedes {
-			superseded[k] = struct{}{}
+			s.supersededIndexKey[k] = struct{}{}
 		}
-		s.ingestDocLocked(doc, info.LastModified)
-		s.loadedIndexKeys[info.Key] = struct{}{}
-		return nil
+		return doc, nil
 	}
 	for _, info := range compacted {
-		if err := ingestOne(info); err != nil {
-			return err
+		if _, seen := s.loadedIndexKeys[info.Key]; seen {
+			continue
 		}
+		doc, perr := parse(info)
+		if perr != nil {
+			return perr
+		}
+		newCompacted = append(newCompacted, parsedDoc{info: info, doc: doc})
+	}
+	for _, info := range fragments {
+		if _, seen := s.loadedIndexKeys[info.Key]; seen {
+			continue
+		}
+		doc, perr := parse(info)
+		if perr != nil {
+			return perr
+		}
+		newFragments = append(newFragments, parsedDoc{info: info, doc: doc})
+	}
+	// Ingest compacted indexes newest-first and let them override stale
+	// locations (e.g. after a compaction replaced old packs). Skip any compacted
+	// document superseded by another compacted document.
+	sort.SliceStable(newCompacted, func(i, j int) bool {
+		a, b := newCompacted[i].info, newCompacted[j].info
+		if !a.LastModified.Equal(b.LastModified) {
+			return a.LastModified.After(b.LastModified)
+		}
+		return a.Key < b.Key
+	})
+	for _, pd := range newCompacted {
+		s.loadedIndexKeys[pd.info.Key] = struct{}{}
+		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
+			continue
+		}
+		s.ingestDocLocked(pd.doc, pd.info.LastModified, true)
 	}
 	uncompactedCount := 0
 	for _, info := range fragments {
-		if _, covered := superseded[info.Key]; covered {
+		if _, covered := s.supersededIndexKey[info.Key]; covered {
 			s.loadedIndexKeys[info.Key] = struct{}{}
 			continue
 		}
-		uncompactedCount++
-		if err := ingestOne(info); err != nil {
-			return err
+		if _, seen := s.loadedIndexKeys[info.Key]; seen {
+			uncompactedCount++
+			continue
 		}
+		uncompactedCount++
+	}
+	for _, pd := range newFragments {
+		s.loadedIndexKeys[pd.info.Key] = struct{}{}
+		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
+			continue
+		}
+		s.ingestDocLocked(pd.doc, pd.info.LastModified, false)
 	}
 	if !s.loaded {
 		s.fragmentCount = uncompactedCount
@@ -252,12 +380,13 @@ func (s *Store) rebuildFromPacksLocked(ctx context.Context) error {
 			continue
 		}
 		hash := strings.TrimSuffix(strings.TrimPrefix(info.Key, PacksPrefix), ".pack")
+		s.packSizes[hash] = info.Size
 		entries, err := ReadPackFooter(ctx, s.base, hash, info.Size, s.cipher)
 		if err != nil {
 			return err
 		}
 		doc := &IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: hash, PackSize: info.Size, Entries: entries}}}
-		s.ingestDocLocked(doc, info.LastModified)
+		s.ingestDocLocked(doc, info.LastModified, false)
 	}
 	return nil
 }
@@ -292,11 +421,18 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	members := make([]member, 0, len(keys))
+	members := make([]packMember, 0, len(keys))
 	revived := make([]string, 0)
 	for _, k := range keys {
 		p := s.pending[k]
-		members = append(members, member{key: k, kind: p.kind, hash: p.hash, data: p.data})
+		members = append(members, packMember{
+			key:    k,
+			kind:   p.kind,
+			hash:   p.hash,
+			plain:  p.plain,
+			wire:   p.wire,
+			opaque: p.opaque,
+		})
 		if _, tomb := s.tombstones[k]; tomb {
 			revived = append(revived, k)
 		}
@@ -329,11 +465,15 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 			return fmt.Errorf("history: clear tombstone %s: %w", k, err)
 		}
 	}
-	s.ingestDocLocked(&doc, now)
+	s.ingestDocLocked(&doc, now, false)
+	// Newly flushed members (including revived keys that were tombstoned but
+	// still present in s.entries from an older pack) must point at the new pack.
 	for _, e := range info.Entries {
-		s.entries[e.Key] = location{Entry: e, PackHash: info.PackHash}
-		if s.modTimes[e.Key].IsZero() {
-			s.modTimes[e.Key] = now
+		if loc := s.packOffsets[info.PackHash][e.Offset]; loc != nil {
+			s.entries[e.Key] = loc
+			if s.modTimes[e.Key].IsZero() {
+				s.modTimes[e.Key] = now
+			}
 		}
 	}
 	s.loadedIndexKeys[idxKey] = struct{}{}
@@ -341,7 +481,7 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 	s.pending = map[string]pendingObject{}
 	s.pendingBytes = 0
 	if s.fragmentCount >= compactThreshold {
-		// Best-effort: compaction must never make a successful flush fail.
+		// Best-effort: index compaction must never make a successful flush fail.
 		_ = s.maybeCompactLocked(ctx)
 	}
 	return nil
@@ -399,7 +539,20 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 			if !ok {
 				existing = IndexPack{PackHash: p.PackHash, PackSize: p.PackSize}
 			}
-			existing.Entries = append(existing.Entries, p.Entries...)
+			// Dedupe entries within the same pack (multiple index docs may list
+			// the same pack) but keep all packs' entries even when logical keys
+			// repeat across packs: delta bases must remain addressable.
+			seen := map[int64]struct{}{}
+			for _, e := range existing.Entries {
+				seen[e.Offset] = struct{}{}
+			}
+			for _, e := range p.Entries {
+				if _, dup := seen[e.Offset]; dup {
+					continue
+				}
+				seen[e.Offset] = struct{}{}
+				existing.Entries = append(existing.Entries, e)
+			}
 			if p.PackSize > 0 {
 				existing.PackSize = p.PackSize
 			}
@@ -409,45 +562,8 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 	if len(packsByHash) == 0 {
 		return nil
 	}
-	type flatPackEntry struct {
-		packHash string
-		entry    Entry
-	}
-	seenKeys := map[string]struct{}{}
-	var flat []flatPackEntry
-	packHashesUnsorted := make([]string, 0, len(packsByHash))
+	packHashes := make([]string, 0, len(packsByHash))
 	for h := range packsByHash {
-		packHashesUnsorted = append(packHashesUnsorted, h)
-	}
-	sort.Strings(packHashesUnsorted)
-	for _, h := range packHashesUnsorted {
-		for _, e := range packsByHash[h].Entries {
-			if _, dup := seenKeys[e.Key]; dup {
-				continue
-			}
-			seenKeys[e.Key] = struct{}{}
-			flat = append(flat, flatPackEntry{packHash: h, entry: e})
-		}
-	}
-	sort.Slice(flat, func(i, j int) bool {
-		if flat[i].entry.Key != flat[j].entry.Key {
-			return flat[i].entry.Key < flat[j].entry.Key
-		}
-		return flat[i].packHash < flat[j].packHash
-	})
-	byPack := map[string]IndexPack{}
-	for _, fe := range flat {
-		ip := byPack[fe.packHash]
-		ip.PackHash = fe.packHash
-		ip.PackSize = packsByHash[fe.packHash].PackSize
-		ip.Entries = append(ip.Entries, fe.entry)
-		byPack[fe.packHash] = ip
-	}
-	if len(byPack) == 0 {
-		return nil
-	}
-	packHashes := make([]string, 0, len(byPack))
-	for h := range byPack {
 		packHashes = append(packHashes, h)
 	}
 	sort.Strings(packHashes)
@@ -460,7 +576,7 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 	}
 	doc := IndexDoc{Version: IndexVersion, Supersedes: dedupSup}
 	for _, h := range packHashes {
-		ip := byPack[h]
+		ip := packsByHash[h]
 		sort.Slice(ip.Entries, func(i, j int) bool { return ip.Entries[i].Key < ip.Entries[j].Key })
 		doc.Packs = append(doc.Packs, ip)
 	}
@@ -469,9 +585,119 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 		return err
 	}
 	s.loadedIndexKeys[key] = struct{}{}
-	s.ingestDocLocked(&doc, time.Now().UTC())
+	s.ingestDocLocked(&doc, time.Now().UTC(), true)
 	s.fragmentCount = 0
 	return nil
+}
+
+// canonicalWire reconstructs the loose-object wire bytes for a logical member
+// from its canonical plaintext (compression per kind + AEAD sealing).
+func canonicalWire(kind, hash string, plain []byte, cipher *furlcrypto.Cipher) ([]byte, error) {
+	out := plain
+	if logicalCompressed(kind) {
+		comp, err := zstdCompress(plain)
+		if err != nil {
+			return nil, err
+		}
+		out = comp
+	}
+	if cipher != nil {
+		return cipher.Seal(furlcrypto.DomainMeta, aadFor(kind, hash), out)
+	}
+	return out, nil
+}
+
+// normalizeWire converts loose wire bytes for a logical key into canonical
+// plaintext when possible. ok=false means the bytes are not a canonical
+// compressed/sealed form for this kind and must be stored as opaque wire.
+func normalizeWire(kind, hash string, data []byte, cipher *furlcrypto.Cipher) (plain []byte, ok bool) {
+	if cipher != nil {
+		opened, err := cipher.Open(furlcrypto.DomainMeta, aadFor(kind, hash), data)
+		if err != nil {
+			return nil, false
+		}
+		data = opened
+	} else if furlcrypto.IsSealed(data) {
+		return nil, false
+	}
+	if logicalCompressed(kind) {
+		dec, err := zstdDecompress(data)
+		if err != nil {
+			return nil, false
+		}
+		return dec, true
+	}
+	return append([]byte(nil), data...), true
+}
+
+func (s *Store) checkPutLocked(key string) error {
+	if err := s.ensureLoadedLocked(context.Background()); err != nil {
+		return err
+	}
+	if _, pending := s.pending[key]; pending {
+		return store.ErrAlreadyExists
+	}
+	if _, tomb := s.tombstones[key]; !tomb {
+		if _, exists := s.entries[key]; exists {
+			return store.ErrAlreadyExists
+		}
+	}
+	return nil
+}
+
+// PutPlainObject accepts canonical plaintext for a logical metadata object,
+// letting the pack layer compress/delta/seal it directly.
+func (s *Store) PutPlainObject(ctx context.Context, obj store.PlainObject) (string, error) {
+	if err := store.ValidateKey(obj.Key); err != nil {
+		return "", err
+	}
+	kind, hash, ok := ParseLogicalKey(obj.Key)
+	if !ok {
+		return "", fmt.Errorf("history: PutPlainObject requires logical metadata key %q", obj.Key)
+	}
+	wantCodec := store.CodecRaw
+	if logicalCompressed(kind) {
+		wantCodec = store.CodecZstd
+	}
+	if obj.Codec != wantCodec {
+		return "", fmt.Errorf("history: %s codec %d does not match kind %s", obj.Key, obj.Codec, kind)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(ctx); err != nil {
+		return "", err
+	}
+	if s.cipher != nil {
+		if obj.AAD != aadFor(kind, hash) {
+			return "", fmt.Errorf("history: %s AAD does not match kind/hash", obj.Key)
+		}
+	} else if obj.AAD != "" {
+		return "", fmt.Errorf("history: %s sealed AAD provided to unencrypted repository", obj.Key)
+	}
+	if _, pending := s.pending[obj.Key]; pending {
+		return "", store.ErrAlreadyExists
+	}
+	if _, tomb := s.tombstones[obj.Key]; !tomb {
+		if _, exists := s.entries[obj.Key]; exists {
+			return "", store.ErrAlreadyExists
+		}
+	}
+	plain := append([]byte(nil), obj.Plain...)
+	created := time.Now().UTC()
+	s.pending[obj.Key] = pendingObject{
+		kind:    kind,
+		hash:    hash,
+		plain:   plain,
+		etag:    hashHex(plain),
+		created: created,
+	}
+	s.pendingBytes += int64(len(plain))
+	if s.pendingBytes >= s.targetBytes {
+		if err := s.flushPendingLocked(ctx); err != nil {
+			return "", err
+		}
+	}
+	return hashHex(plain), nil
 }
 
 func (s *Store) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
@@ -481,6 +707,10 @@ func (s *Store) PutIfAbsent(ctx context.Context, key string, r io.Reader) (strin
 	kind, hash, ok := ParseLogicalKey(key)
 	if !ok {
 		return s.base.PutIfAbsent(ctx, key, r)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -495,27 +725,52 @@ func (s *Store) PutIfAbsent(ctx context.Context, key string, r io.Reader) (strin
 			return "", store.ErrAlreadyExists
 		}
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return "", err
-	}
 	created := time.Now().UTC()
-	s.pending[key] = pendingObject{kind: kind, hash: hash, data: data, created: created}
-	s.pendingBytes += int64(len(data))
-	etag := hashHex(data)
+	p := pendingObject{kind: kind, hash: hash, etag: hashHex(data), created: created}
+	if plain, ok := normalizeWire(kind, hash, data, s.cipher); ok {
+		p.plain = plain
+	} else {
+		p.opaque = true
+		p.wire = append([]byte(nil), data...)
+	}
+	s.pending[key] = p
+	s.pendingBytes += p.size()
 	if s.pendingBytes >= s.targetBytes {
 		if err := s.flushPendingLocked(ctx); err != nil {
 			return "", err
 		}
 	}
-	return etag, nil
+	return p.etag, nil
+}
+
+// GetPlainObject returns canonical plaintext plus codec/AAD metadata for a
+// logical metadata key, enabling metadata-preserving copies between packed
+// history stores without wire recompression.
+func (s *Store) GetPlainObject(ctx context.Context, key string) (store.PlainObject, bool, error) {
+	kind, hash, ok := ParseLogicalKey(key)
+	if !ok {
+		return store.PlainObject{}, false, nil
+	}
+	plain, ok, err := s.GetPlain(ctx, key, s.getCipher())
+	if err != nil || !ok {
+		return store.PlainObject{}, ok, err
+	}
+	codec := store.CodecRaw
+	if logicalCompressed(kind) {
+		codec = store.CodecZstd
+	}
+	aad := ""
+	if s.getCipher() != nil {
+		aad = aadFor(kind, hash)
+	}
+	return store.PlainObject{Key: key, Plain: plain, Codec: codec, AAD: aad}, true, nil
 }
 
 type metaResolution struct {
-	pending     bool
-	pendingData []byte
-	etag        string
-	loc         location
+	pending    bool
+	pendingObj pendingObject
+	etag       string
+	loc        *location
 }
 
 // resolveMetaLocked resolves a logical metadata key to either a buffered
@@ -527,7 +782,7 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 		return metaResolution{}, err
 	}
 	if p, ok := s.pending[key]; ok {
-		return metaResolution{pending: true, pendingData: append([]byte(nil), p.data...), etag: hashHex(p.data)}, nil
+		return metaResolution{pending: true, pendingObj: p, etag: p.etag}, nil
 	}
 	if _, tomb := s.tombstones[key]; tomb {
 		return metaResolution{}, store.ErrNotFound
@@ -548,7 +803,7 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 				s.missSuppressed = true
 			}
 			if p, pok := s.pending[key]; pok {
-				return metaResolution{pending: true, pendingData: append([]byte(nil), p.data...), etag: hashHex(p.data)}, nil
+				return metaResolution{pending: true, pendingObj: p, etag: p.etag}, nil
 			}
 			loc, ok = s.entries[key]
 			if !ok {
@@ -564,46 +819,35 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 	return metaResolution{etag: loc.Hash, loc: loc}, nil
 }
 
-func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
-	if err := store.ValidateKey(key); err != nil {
-		return nil, "", err
-	}
-	if _, _, ok := ParseLogicalKey(key); !ok {
-		s.mu.Lock()
-		s.missSuppressed = false
-		s.mu.Unlock()
-		return s.base.Get(ctx, key)
-	}
-	s.mu.Lock()
-	res, err := s.resolveMetaLocked(ctx, key, true)
-	s.mu.Unlock()
-	if err != nil {
-		return nil, "", err
-	}
-	if res.pending {
-		return io.NopCloser(bytes.NewReader(res.pendingData)), res.etag, nil
-	}
-	kind, _, _ := ParseLogicalKey(key)
-	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
+func (s *Store) readMetaPlain(ctx context.Context, key string) (res metaResolution, plain []byte, opaque bool, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		packKey := PacksPrefix + res.loc.PackHash + ".pack"
-		data, rerr := readRangeAll(ctx, s.base, packKey, res.loc.Offset, res.loc.StoredLen)
-		if rerr == nil {
-			if int64(len(data)) != res.loc.StoredLen {
-				rerr = fmt.Errorf("%w: short read for %s (%d/%d bytes)", ErrCorruptPack, key, len(data), res.loc.StoredLen)
-			} else {
-				s.mu.Lock()
-				s.missSuppressed = false
-				s.mu.Unlock()
-				return io.NopCloser(bytes.NewReader(data)), res.etag, nil
+		s.mu.Lock()
+		res, err = s.resolveMetaLocked(ctx, key, true)
+		s.mu.Unlock()
+		if err != nil {
+			return metaResolution{}, nil, false, err
+		}
+		if res.pending {
+			if res.pendingObj.opaque {
+				return res, nil, true, nil
 			}
+			return res, res.pendingObj.plain, false, nil
+		}
+		plain, opaque, lerr := s.loadMemberPlain(ctx, res.loc.PackHash, res.loc, 0)
+		if lerr == nil {
+			s.mu.Lock()
+			s.missSuppressed = false
+			s.mu.Unlock()
+			return res, plain, opaque, nil
 		}
 		if attempt > 0 {
-			return nil, "", rerr
+			return metaResolution{}, nil, false, lerr
 		}
 		// A pack range read may fail because a newer index points elsewhere
 		// (remote recompact/mirror). Refresh and retry once if the location
 		// changed.
+		kind, _, _ := ParseLogicalKey(key)
+		canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
 		s.mu.Lock()
 		refreshAllowed := canonical || !s.missSuppressed
 		if refreshAllowed {
@@ -620,9 +864,82 @@ func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, string, err
 			}
 		}
 		s.mu.Unlock()
-		return nil, "", rerr
+		return metaResolution{}, nil, false, lerr
 	}
-	return nil, "", store.ErrNotFound
+	return metaResolution{}, nil, false, store.ErrNotFound
+}
+
+// GetPlain returns canonical plaintext for a logical metadata key. ok is false
+// when the key is not metadata or is stored opaquely (caller should fall back
+// to Get).
+func (s *Store) GetPlain(ctx context.Context, key string, cipher *furlcrypto.Cipher) ([]byte, bool, error) {
+	if err := store.ValidateKey(key); err != nil {
+		return nil, false, err
+	}
+	if _, _, ok := ParseLogicalKey(key); !ok {
+		return nil, false, nil
+	}
+	if !sameCipher(cipher, s.getCipher()) {
+		return nil, false, nil
+	}
+	res, plain, opaque, err := s.readMetaPlain(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if res.pending && res.pendingObj.opaque || opaque {
+		return nil, false, nil
+	}
+	return plain, true, nil
+}
+
+func sameCipher(a, b *furlcrypto.Cipher) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.MasterKey() == b.MasterKey()
+}
+
+func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if err := store.ValidateKey(key); err != nil {
+		return nil, "", err
+	}
+	kind, hash, ok := ParseLogicalKey(key)
+	if !ok {
+		s.mu.Lock()
+		s.missSuppressed = false
+		s.mu.Unlock()
+		return s.base.Get(ctx, key)
+	}
+	res, plain, opaque, err := s.readMetaPlain(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	if opaque {
+		if res.pending {
+			return io.NopCloser(bytes.NewReader(res.pendingObj.wire)), res.etag, nil
+		}
+		wire, werr := s.readOpaqueWire(ctx, key, res.loc)
+		if werr != nil {
+			return nil, "", werr
+		}
+		return io.NopCloser(bytes.NewReader(wire)), res.etag, nil
+	}
+	wire, err := canonicalWire(kind, hash, plain, s.getCipher())
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(wire)), res.etag, nil
+}
+
+func (s *Store) readOpaqueWire(ctx context.Context, key string, loc *location) ([]byte, error) {
+	data, err := s.readPackRange(ctx, loc.PackHash, loc.Offset, loc.StoredLen)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != loc.StoredLen {
+		return nil, fmt.Errorf("%w: short read for %s (%d/%d bytes)", ErrCorruptPack, key, len(data), loc.StoredLen)
+	}
+	return data, nil
 }
 
 func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
@@ -690,8 +1007,8 @@ func (s *Store) collectMetaLocked(prefix string) []store.ObjectInfo {
 		}
 		out = append(out, store.ObjectInfo{
 			Key:          key,
-			Size:         int64(len(p.data)),
-			ETag:         hashHex(p.data),
+			Size:         p.size(),
+			ETag:         p.etag,
 			LastModified: p.created,
 		})
 	}
@@ -793,7 +1110,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	}
 	if p, ok := s.pending[key]; ok {
 		delete(s.pending, key)
-		s.pendingBytes -= int64(len(p.data))
+		s.pendingBytes -= p.size()
 		if s.pendingBytes < 0 {
 			s.pendingBytes = 0
 		}
@@ -887,15 +1204,9 @@ func (s *Store) PrefetchGetURLs(ctx context.Context, keys []string) error {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(keys))
 	for _, key := range keys {
-		if kind, hash, ok := ParseLogicalKey(key); ok {
-			_ = kind
-			_ = hash
+		if _, _, ok := ParseLogicalKey(key); ok {
 			loc, exists := s.entries[key]
 			if !exists {
-				if p, pending := s.pending[key]; pending {
-					_ = p
-					continue
-				}
 				continue
 			}
 			packKey := PacksPrefix + loc.PackHash + ".pack"
@@ -976,4 +1287,286 @@ func AsStore(st store.Store) (*Store, bool) {
 		cur = u.Unwrap()
 	}
 	return nil, false
+}
+
+// memberCacheKey identifies a decoded member by immutable pack location.
+func memberCacheKey(packHash string, off, storedLen, rawLen int64) string {
+	return packHash + "|" + strconv.FormatInt(off, 10) + "|" + strconv.FormatInt(storedLen, 10) + "|" + strconv.FormatInt(rawLen, 10)
+}
+
+func rangeCacheKey(packHash string, off, length int64) string {
+	return packHash + "|" + strconv.FormatInt(off, 10) + "|" + strconv.FormatInt(length, 10)
+}
+
+func (s *Store) readPackRange(ctx context.Context, packHash string, off, length int64) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	key := rangeCacheKey(packHash, off, length)
+	if v, ok := s.rangeCache.get(key); ok {
+		return v, nil
+	}
+	data, err := readRangeAll(ctx, s.base, PacksPrefix+packHash+".pack", off, length)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != length {
+		return nil, fmt.Errorf("%w: short pack range (%d/%d bytes)", ErrCorruptPack, len(data), length)
+	}
+	s.rangeCache.put(key, data)
+	return data, nil
+}
+
+// baseLocation resolves the delta base entry for loc within the same pack,
+// reading/validating the pack footer if the in-memory index did not carry the
+// base offset.
+func (s *Store) baseLocation(ctx context.Context, packHash string, loc *location) (*location, error) {
+	s.mu.Lock()
+	if offs := s.packOffsets[packHash]; offs != nil {
+		if base, ok := offs[loc.BaseOffset]; ok {
+			s.mu.Unlock()
+			return base, nil
+		}
+	}
+	packSize := s.packSizes[packHash]
+	cipher := s.cipher
+	s.mu.Unlock()
+	if packSize <= 0 {
+		return nil, fmt.Errorf("%w: delta base offset %d unknown for pack %s", ErrCorruptPack, loc.BaseOffset, packHash)
+	}
+	entries, err := ReadPackFooter(ctx, s.base, packHash, packSize, cipher)
+	if err != nil {
+		return nil, err
+	}
+	offs := make(map[int64]*location, len(entries))
+	for _, e := range entries {
+		entry := e
+		offs[entry.Offset] = &location{Entry: entry, PackHash: packHash}
+	}
+	s.mu.Lock()
+	s.packOffsets[packHash] = offs
+	base := offs[loc.BaseOffset]
+	s.mu.Unlock()
+	if base == nil {
+		return nil, fmt.Errorf("%w: delta base offset %d missing in pack %s", ErrCorruptPack, loc.BaseOffset, packHash)
+	}
+	return base, nil
+}
+
+// loadMemberPlain returns canonical plaintext (or opaque wire when opaque is
+// true) for a pack location, resolving delta bases recursively and caching
+// decoded members/dictionaries in bounded memory+disk caches.
+func (s *Store) loadMemberPlain(ctx context.Context, packHash string, loc *location, depth int) ([]byte, bool, error) {
+	if depth > MaxDeltaChainDepth {
+		return nil, false, fmt.Errorf("%w: delta chain too deep for %s", ErrCorruptPack, loc.Key)
+	}
+	if loc.Codec == memberCodecOpaque {
+		data, err := s.readPackRange(ctx, packHash, loc.Offset, loc.StoredLen)
+		if err != nil {
+			return nil, true, err
+		}
+		if int64(len(data)) != loc.RawLen {
+			return nil, true, fmt.Errorf("%w: opaque member %s length mismatch", ErrCorruptPack, loc.Key)
+		}
+		return data, true, nil
+	}
+	mkey := memberCacheKey(packHash, loc.Offset, loc.StoredLen, loc.RawLen)
+	if v, ok := s.memberCache.get(mkey); ok {
+		return v, false, nil
+	}
+	if s.diskCache != nil {
+		if v, ok := s.diskCache.get(mkey); ok && int64(len(v)) == loc.RawLen {
+			s.memberCache.put(mkey, v)
+			return v, false, nil
+		}
+	}
+	var basePlain []byte
+	if loc.Codec == memberCodecDeltaZstd {
+		base, err := s.baseLocation(ctx, packHash, loc)
+		if err != nil {
+			return nil, false, err
+		}
+		if base.Codec == memberCodecOpaque {
+			return nil, false, fmt.Errorf("%w: %s delta base is opaque", ErrCorruptPack, loc.Key)
+		}
+		bp, _, berr := s.loadMemberPlain(ctx, packHash, base, depth+1)
+		if berr != nil {
+			return nil, false, berr
+		}
+		basePlain = bp
+	}
+	payload, err := s.readPackRange(ctx, packHash, loc.Offset, loc.StoredLen)
+	if err != nil {
+		return nil, false, err
+	}
+	cipher := s.getCipher()
+	sealed := loc.Flags&entryFlagSealed != 0
+	if sealed {
+		opened, oerr := cipher.Open(furlcrypto.DomainMeta, aadFor(loc.Kind, loc.Hash), payload)
+		if oerr != nil {
+			return nil, false, fmt.Errorf("%w: decrypt member %s: %v", ErrCorruptPack, loc.Key, oerr)
+		}
+		payload = opened
+	} else if cipher != nil && loc.Codec != memberCodecOpaque {
+		return nil, false, fmt.Errorf("%w: unsealed member %s in encrypted pack", ErrCorruptPack, loc.Key)
+	}
+	var plain []byte
+	switch loc.Codec {
+	case memberCodecRaw:
+		plain = payload
+	case memberCodecZstd:
+		dec, derr := zstdDecompress(payload)
+		if derr != nil {
+			return nil, false, fmt.Errorf("%w: decompress member %s: %v", ErrCorruptPack, loc.Key, derr)
+		}
+		plain = dec
+	case memberCodecDeltaZstd:
+		dec, derr := zstdDecompressDict(payload, basePlain)
+		if derr != nil {
+			return nil, false, fmt.Errorf("%w: delta-decompress member %s: %v", ErrCorruptPack, loc.Key, derr)
+		}
+		plain = dec
+	default:
+		return nil, false, fmt.Errorf("%w: member %s unsupported codec %d", ErrCorruptPack, loc.Key, loc.Codec)
+	}
+	if int64(len(plain)) != loc.RawLen {
+		return nil, false, fmt.Errorf("%w: member %s decoded length %d != %d", ErrCorruptPack, loc.Key, len(plain), loc.RawLen)
+	}
+	if isContentAddressed(loc.Kind) {
+		sum := cipher.ChunkID(plain)
+		if got := fmt.Sprintf("%x", sum[:]); got != loc.Hash {
+			return nil, false, fmt.Errorf("%w: member %s hash mismatch (%s)", ErrCorruptPack, loc.Key, got)
+		}
+	}
+	s.memberCache.put(mkey, plain)
+	if s.diskCache != nil {
+		s.diskCache.put(mkey, plain)
+	}
+	return plain, false, nil
+}
+
+// PrefetchObjects resolves logical metadata keys to their pack locations and
+// coalesces nearby ranges in the same history pack (including delta bases and
+// dictionaries) into a small number of range reads, decoding requested members
+// into the bounded cache. Prefetch is advisory and never fails reads.
+func (s *Store) PrefetchObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	type req struct {
+		packHash string
+		loc      *location
+	}
+	s.mu.Lock()
+	if err := s.ensureLoadedLocked(ctx); err != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	seen := map[string]bool{}
+	var reqs []req
+	var add func(packHash string, loc *location, depth int)
+	add = func(packHash string, loc *location, depth int) {
+		k := packHash + "|" + strconv.FormatInt(loc.Offset, 10) + "|" + strconv.FormatInt(loc.StoredLen, 10)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		reqs = append(reqs, req{packHash: packHash, loc: loc})
+		if loc.Codec == memberCodecDeltaZstd && depth < MaxDeltaChainDepth {
+			if offs := s.packOffsets[packHash]; offs != nil {
+				if base, ok := offs[loc.BaseOffset]; ok {
+					add(packHash, base, depth+1)
+				}
+			}
+		}
+	}
+	for _, key := range keys {
+		if _, _, ok := ParseLogicalKey(key); !ok {
+			continue
+		}
+		if _, pending := s.pending[key]; pending {
+			continue
+		}
+		if _, tomb := s.tombstones[key]; tomb {
+			continue
+		}
+		if loc, ok := s.entries[key]; ok {
+			add(loc.PackHash, loc, 0)
+		}
+	}
+	gap := s.coalesceGap
+	maxRange := s.coalesceMax
+	s.mu.Unlock()
+
+	// Filter members already decoded in memory.
+	var need []req
+	for _, r := range reqs {
+		if _, ok := s.memberCache.get(memberCacheKey(r.packHash, r.loc.Offset, r.loc.StoredLen, r.loc.RawLen)); ok {
+			continue
+		}
+		need = append(need, r)
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	byPack := map[string][]*location{}
+	for _, r := range need {
+		byPack[r.packHash] = append(byPack[r.packHash], r.loc)
+	}
+	type span struct {
+		packHash string
+		start    int64
+		end      int64
+		locs     []*location
+	}
+	var spans []span
+	for packHash, locs := range byPack {
+		sort.Slice(locs, func(i, j int) bool { return locs[i].Offset < locs[j].Offset })
+		var cur *span
+		for _, loc := range locs {
+			start, end := loc.Offset, loc.Offset+loc.StoredLen
+			if cur != nil && start-cur.end <= gap && end-cur.start <= maxRange {
+				if end > cur.end {
+					cur.end = end
+				}
+				cur.locs = append(cur.locs, loc)
+				continue
+			}
+			if cur != nil {
+				spans = append(spans, *cur)
+			}
+			cur = &span{packHash: packHash, start: start, end: end, locs: []*location{loc}}
+		}
+		if cur != nil {
+			spans = append(spans, *cur)
+		}
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+	for _, sp := range spans {
+		sp := sp
+		g.Go(func() error {
+			data, err := readRangeAll(gctx, s.base, PacksPrefix+sp.packHash+".pack", sp.start, sp.end-sp.start)
+			if err != nil || int64(len(data)) != sp.end-sp.start {
+				return nil
+			}
+			s.rangeCache.put(rangeCacheKey(sp.packHash, sp.start, sp.end-sp.start), data)
+			for _, loc := range sp.locs {
+				lo := loc.Offset - sp.start
+				hi := lo + loc.StoredLen
+				if lo < 0 || hi > int64(len(data)) {
+					continue
+				}
+				s.rangeCache.put(rangeCacheKey(sp.packHash, loc.Offset, loc.StoredLen), data[lo:hi])
+			}
+			// Decode requested members (bases sort earlier by offset and decode
+			// first) to warm the member/dictionary cache.
+			for _, loc := range sp.locs {
+				_, _, _ = s.loadMemberPlain(gctx, sp.packHash, loc, 0)
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return nil
 }

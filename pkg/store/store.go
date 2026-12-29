@@ -10,6 +10,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 )
 
 // Sentinel errors. Backends must map their native failures onto these so
@@ -184,11 +186,12 @@ type PlainObjectWriter interface {
 }
 
 // PlainObjectReader is optionally implemented by metadata stores that can
-// return canonical plaintext bytes for a logical key. ok is false when the
-// object is not available as plaintext (the caller should fall back to Get
-// plus its own decryption/decompression).
+// return canonical plaintext bytes for a logical key. cipher is the caller's
+// repository cipher; ok is false when the object is not available as plaintext
+// under that cipher (the caller should fall back to Get plus its own
+// decryption/decompression, which preserves cipher separation).
 type PlainObjectReader interface {
-	GetPlain(ctx context.Context, key string) (plain []byte, ok bool, err error)
+	GetPlain(ctx context.Context, key string, cipher *furlcrypto.Cipher) (plain []byte, ok bool, err error)
 }
 
 // PageLister is an optional capability implemented by stores that can

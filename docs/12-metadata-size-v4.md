@@ -1,0 +1,236 @@
+# 12 — History Metadata v4 (3-level Prolly tree, delta packs, range coalescing, compaction)
+
+Status: **implemented**. Clean-start format change: manifest tree bumps
+`FURLMFMT` to v3, history packs to `FURLHIST` v2, and history indexes to v2.
+There are no legacy shims; pre-release buckets are reset. Built on top of
+[`11-metadata-size-v3.md`](11-metadata-size-v3.md) and
+[`10-blob-layout-v2.md`](10-blob-layout-v2.md).
+
+---
+
+## 1. Goals
+
+Baseline at `c9018fc` (manifest v2 + packed history v2), ocean local
+`file://` remote (`--resolve-lfs`, ~25k commits):
+
+| Stage / object group | Baseline |
+| --- | ---: |
+| Git import wall time | 382.0 s |
+| Local `file://` push wall time | 7 s |
+| Remote total | 427 objects / 7,523,998,324 B (7.007 GiB) |
+| `history/packs/` | 80 packs / **5,300,064,730 B (4.936 GiB)** |
+| `history/indexes/` | 81 objects / 9,447,349 B |
+
+Target: history metadata comfortably under 1 GB, without regressing
+clone/pull/status/commit/diff latency or breaking existing `FURL_LOAD_TEST`
+round-trip budgets.
+
+The v4 overhaul has four parts:
+
+1. **3-level content-defined Prolly manifest tree with small pages** — ~256
+   entry leaves, ~64-child internal pages, small root; fast small commits,
+   small roots, much less repeated entry data per changed leaf.
+2. **Pack-level delta/dictionary compression on canonical plaintext** — pack
+   v2 stores canonical plaintext member bytes (+ codec/sealing metadata),
+   compresses full members, and optionally delta-encodes members against an
+   earlier base in the same pack using zstd raw-dictionary mode with bounded
+   chain depth. Delta never runs on commit critical-path writes; it is used by
+   cold-history compaction.
+3. **Metadata range coalescing + bounded caches** — tree walks/sidecar loads
+   prefetch logical key sets, resolve them to pack locations, include delta
+   bases, coalesce nearby ranges (tunable gap/max-range), and warm bounded
+   memory+disk caches for ranges, decoded members, bases, and dictionaries.
+4. **Geometric cold-pack compaction** — small live packs stay full; cold packs
+   are merged with delta/dictionary encoding in bounded batches (geometric
+   pack-size progression, not all-in-one), published via a cumulative compacted
+   index with `Supersedes`/`SupersedesPacks`, then old packs/indexes are
+   deleted; the process is safe/resumable/idempotent.
+
+---
+
+## 2. Manifest tree v3 (`FURLMFMT` v3)
+
+### 2.1 Shape and tuning
+
+- **Leaf pages**: entries split at a deterministic path-hash boundary
+  (`splitMask = 255`, average ~256 entries), hard cap `MaxLeafEntries = 512`,
+  payload cap `MaxLeafEncodedBytes = 256 KiB` (isolates pathological long
+  chunk lists).
+- **Internal pages**: child `PageRef`s split at a deterministic boundary on the
+  first child path (`internalSplitMask = 63`, average ~64 children), cap
+  `MaxInternalChildren = 128`, payload cap `MaxInternalEncodedBytes = 64 KiB`.
+- **Root**: an inline entry list for small repos (`InlineMaxEntries = 2048`),
+  otherwise `<= MaxRootChildren = 32` direct children; taller trees insert
+  internal levels. Trees are balanced and content-defined, so one changed file
+  rewrites one small leaf (plus internal path pages and a tiny root), and
+  unchanged internal pages are reused exactly like leaves.
+- `PageRef` now carries a `Kind` (`leaf`/`internal`) and path bounds
+  (`FirstPath`/`LastPath`, `FileCount`, `TotalBytes`), so traversal can descend
+  without loading leaf pages and prune subtrees outside prefix/range queries.
+
+### 2.2 Codec + validation
+
+`FURLMFMT` v3 adds kind byte `2 = internal` and a kind byte per PageRef
+(`0 = leaf, 1 = internal`). Decoders validate magic/version/reserved bytes,
+page kind consistency per level, strictly increasing non-overlapping page path
+ranges, structural rules (leaf has no pages; internal has pages and no entries;
+root cannot mix inline entries with pages), entry paths/UTF-8, counts against
+remaining input, and trailing bytes. `Encode` validates structural shape too
+(but keeps accepting paths the decoder is explicitly tested to reject).
+Recipe/file-hash elision and binary 32-byte digests from v3 metadata
+([`11`](11-metadata-size-v3.md)) are unchanged. Existing fuzz targets cover the
+decoder; `TestBinaryInternalPageRoundTripAndValidation` adds internal-page and
+mixed-level cases.
+
+### 2.3 Tree consumers updated
+
+`EntriesSealed`, `EntriesAndChunkLocsSealed`, `FindEntrySealed`,
+`FindEntryAcceleratedSealed`, `WalkPrefixSealed`, `HasPathPrefix*`,
+`EntryStream` (lazy leaf flattening + `Lookup`/`CouldBeSkipped`),
+`DiffManifestsSealed` (hash-prunes identical internal subtrees without loading
+them, emits identical spans for path filtering), `LoadBuiltSealed` /
+incremental builder (reuses leaf and internal pages), `PersistAll*`
+(leaves → internal → root), plus repo consumers: clone metadata copy
+(`copyManifestTree`), secondary-remote metadata caching, `fetch history`
+recursive page selection, `backfill`, `WriteAcceleratorsForManifest`,
+`check`, `clean`, and accelerator/readme leaf selection.
+
+Per-file recipes for *all* files were measured and rejected: ocean entries are
+overwhelmingly single-chunk (112.4M of 113.6M), and their chunk digest is
+already 32 raw bytes; a recipe would add an indirection and object per file
+with no byte win. Recipes remain for `> RecipeChunkThreshold` (16) chunks.
+
+---
+
+## 3. History pack v2: canonical plaintext + delta/dictionary
+
+### 3.1 Plaintext abstraction
+
+Writers previously compressed+sealed wire bytes before handing them to
+`history.Store.PutIfAbsent`, so the pack layer could only see opaque frames.
+v4 adds optional store interfaces (`pkg/store`):
+
+- `PlainObjectWriter.PutPlainObject(ctx, PlainObject{Key, Plain, Codec, AAD})`
+  — manifest/snapshot/dir/loc/log/recipe writers supply canonical plaintext
+  plus the logical codec/sealing metadata. Raw stores still receive existing
+  compressed/sealed wire bytes unchanged (unit tests and loose behavior).
+- `PlainObjectReader.GetPlain(ctx, key, cipher)` — returns canonical plaintext
+  only when the caller's repository cipher matches the store cipher (preserving
+  cipher separation; an unencrypted reader cannot bypass encryption).
+- `PlainObjectSource.GetPlainObject` (implemented by `history.Store`) enables
+  metadata-preserving copies between packed stores.
+- `BulkPrefetcher.PrefetchObjects(ctx, keys)` — coalesced pack range prefetch.
+
+`history.Store.PutIfAbsent` still accepts wire bytes for generic copy paths and
+normalizes known kinds back to canonical plaintext (decrypt/decompress); bytes
+that do not normalize are stored as an explicit opaque member (never deltaed,
+never silently reshaped). `Get` reconstructs the original loose wire form
+(compression by kind + AEAD seal) so all existing readers/tests behave
+identically.
+
+### 3.2 Pack v2 member encoding
+
+`FURLHIST` v2 entries carry:
+
+- `codec`: `0 raw plaintext`, `1 zstd(plaintext)`, `2 zstd(dict=base plaintext)`,
+  `3 opaque wire`.
+- `flags`: bit 0 sealed (payload sealed with the repository cipher,
+  `DomainMeta`, AAD derived from kind/hash: `manifest:<hash>`,
+  `commits` → `snapshot:<hash>`, `recipe:<hash>`, `dirs:<hash>`, `locs:<hash>`,
+  `logs:v1:<anchor>`).
+- `raw_len` = canonical plaintext length; `stored_len` = encoded payload
+  length; optional `base_offset` for delta members in the same pack; `hint` =
+  deterministic content-similarity hint (sampled fixed windows) used only to
+  cluster delta candidates during compaction.
+
+Delta operates on **canonical uncompressed plaintext**: the encoder compresses
+the plaintext with a raw zstd dictionary equal to the base member's plaintext
+(`WithEncoderDictRaw`, dict id 1), picking delta only when smaller than the best
+full encoding. Delta bases are always earlier members in the same pack, chain
+depth is bounded (`MaxDeltaChainDepth = 4`), and bases are capped
+(`MaxDeltaBaseBytes = 512 KiB`). Footer and index validation reject missing/
+out-of-order bases, cycles, opaque bases, and over-depth chains. Decoding
+returns canonical plaintext, checks `len == raw_len`, and verifies keyed/unkeyed
+BLAKE3 `hash == entry.hash` for content-addressed kinds (commits, manifests,
+recipes). Sealing happens **after** encoding (never seal-then-delta); encrypted
+packs seal each encoded member payload and the footer/index, so no plaintext
+leaks.
+
+Live commit/import pack writes (`Delta=false`) compress full members only — no
+delta CPU on the commit critical path. Compaction enables delta.
+
+---
+
+## 4. Range coalescing + bounded caches
+
+- `history.Store.PrefetchObjects` resolves logical keys to pack locations under
+  the index lock, expands delta bases recursively within a pack, groups by
+  pack, sorts by offset, and coalesces spans with tunable gap/max-range
+  (`SetCoalesce`, defaults 64 KiB gap / 4 MiB range; wired from workspace perf
+  config for repo remote stores). Coalesced reads warm:
+  - a memory LRU of raw pack ranges (default 32 MiB),
+  - a memory LRU of decoded members / delta bases / dictionaries (default
+    64 MiB),
+  - an optional bounded disk cache of decoded members (default 256 MiB,
+    `<repoRoot>/.furl/cache/meta` for remote stores).
+- All cache lookups/bounds are separate locks from the index mutex; pack I/O
+  and decoding happen without holding the index lock.
+- Manifest tree walks prefetch internal pages per level then leaves (plus
+  leaf accelerators/recipes), and `EntriesSealed`/`WalkPrefix`/diff/prefix
+  helpers use `BulkPrefetcher` when available (falling back to batch presign).
+- Tests: `TestManifestTreeWalkCoalescesRangesAndCaches` (3-level tree, 2 ms
+  injected range latency: ≤4 range reads for ~80 leaves, 0 ranges on the cached
+  second walk), `TestPrefetchObjectsCoalescesDeltaBasesAndWarmsCache` (deep
+  delta chain fetched in 1 range), `TestCacheBoundsForMembersRangesAndDisk`
+  (tiny limits; memory/disk stay bounded).
+
+---
+
+## 5. Compaction policy
+
+`history.Compact(ctx, CompactOptions)` (CLI: `furl compact [remote] [--all]
+[--hot-packs N] [--no-delta] [--no-delete] [--target-mb N] [--json]`):
+
+- **Selection (geometric):** active packs from non-superseded indexes are
+  sorted by size; the newest `HotPacks` (default 1) are skipped as hot/tip
+  packs. Starting at the smallest eligible pack class, packs within a 4× size
+  factor are selected while total compressed input fits one output target
+  (`DefaultCompactTargetBytes`/`MaxInputBytes` 160 MiB, fanout ≤32), and merging
+  stops once the smallest eligible pack reaches `MinPackBytes` (target/2).
+  This is Git-style geometric pack-size progression, not all-in-one.
+- **Rewrite:** each selected old pack body is read with two range reads
+  (header+payload, trailer), members are sorted by `(kind, hint, hash)` so
+  similar members are adjacent (single-pass, no full-plaintext buffering), and
+  fed to a streaming pack writer with delta enabled. Memory is bounded by
+  ~input pack bytes + output pack buffer.
+- **Publish + GC:** new packs are written `PutIfAbsent`; a cumulative compacted
+  index is written that lists all active packs plus the new packs, supersedes
+  all active index docs, and records `SupersedesPacks` for replaced packs. Only
+  then are old packs/index objects deleted. `Compact` first runs a resumable GC
+  of `SupersedesPacks`/superseded index keys from the active index, so a crash
+  between publish and delete completes on re-run; recomputation is
+  deterministic/idempotent unencrypted (encrypted packs use fresh AEAD nonces).
+- **Concurrency/races documented:** normal commits/pushes are additive (new
+  pack + fragment). Readers that resolved an old location and hit a deleted
+  pack refresh indexes once and retry if the location changed; compacted
+  indexes override stale locations (preferred newest-first). Compaction assumes
+  a single active compactor per store; two concurrent compactors are still
+  additive/corruption-free (both write new packs/indexes), though one may
+  supersede the other's index and leave the loser's new packs unreferenced
+  orphans for later GC. Hub-side async jobs can reuse `pkg/history.Compact`.
+- **Opportunistic hook:** `furl import git` runs a best-effort local compaction
+  after import (disable with `--no-compact`); push uploads the already-compacted
+  local packs; remote compaction is explicit (`furl compact --remote`) or a
+  future Hub job hook.
+- **Tests:** `TestCompactDeltaPacksRoundTripAndChainBounds` (delta ratio, chain
+  bounds, round-trip, idempotent rerun), `TestCompactEncryptedDeltaSealsMembers`
+  (no plaintext leak, cipher separation, keyed hash verify),
+  `TestCompactCorruptionIsDetected` (corrupt delta payload / truncated pack),
+  `TestParseIndexRejectsInvalidDeltaChains` (missing base / over-depth chain),
+  `TestCompactResumesAfterCrashBeforeDelete`.
+
+---
+
+## 6. Measurements
+
+(filled in below after the ocean/perf runs)
