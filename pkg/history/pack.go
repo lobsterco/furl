@@ -302,6 +302,20 @@ func isContentAddressed(kind string) bool {
 	return false
 }
 
+// isValidPackHash reports whether s is a canonical lowercase 64-char hex digest.
+func isValidPackHash(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func validateEntry(e Entry, packLen int64) error {
 	if e.Key == "" || e.Kind == "" || e.Hash == "" {
 		return fmt.Errorf("%w: entry missing key/kind/hash", ErrCorruptPack)
@@ -389,6 +403,9 @@ func validateEntrySet(entries []Entry, payloadEnd int64) error {
 		}
 		if base.Codec == memberCodecOpaque {
 			return 0, fmt.Errorf("%w: entry %q delta base is opaque", ErrCorruptPack, e.Key)
+		}
+		if base.RawLen > MaxDeltaBaseBytes {
+			return 0, fmt.Errorf("%w: entry %q delta base %q exceeds %d bytes", ErrCorruptPack, e.Key, base.Key, MaxDeltaBaseBytes)
 		}
 		d, err := depth(base, seen)
 		if err != nil {
@@ -693,6 +710,9 @@ func decodeFooter(footerBytes []byte, cipher *furlcrypto.Cipher) ([]Entry, error
 // ReadPackFooter recovers a pack's member table from its trailing footer using
 // two small range reads, allowing history indexes to be rebuilt if lost.
 func ReadPackFooter(ctx context.Context, st store.Store, packHash string, packSize int64, cipher *furlcrypto.Cipher) ([]Entry, error) {
+	if !isValidPackHash(packHash) {
+		return nil, fmt.Errorf("%w: invalid pack hash %q", ErrCorruptPack, packHash)
+	}
 	packKey := PacksPrefix + packHash + ".pack"
 	if packSize < PackHeaderLen+packTrailerLen {
 		return nil, fmt.Errorf("%w: pack %s too small", ErrCorruptPack, packHash)

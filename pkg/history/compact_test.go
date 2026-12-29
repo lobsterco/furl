@@ -316,6 +316,39 @@ func TestCompactCorruptionIsDetected(t *testing.T) {
 	}
 }
 
+func TestParseIndexRejectsInvalidPackHashAndOversizedDeltaBase(t *testing.T) {
+	key := LogicalKey(KindCommit, strings.Repeat("a", 64))
+	base := Entry{
+		Key: key, Kind: KindCommit, Hash: strings.Repeat("a", 64),
+		Offset: 12, StoredLen: 10, RawLen: MaxDeltaBaseBytes + 1, Codec: memberCodecZstd,
+	}
+	delta := base
+	delta.Key = LogicalKey(KindCommit, strings.Repeat("b", 64))
+	delta.Hash = strings.Repeat("b", 64)
+	delta.Offset = 22
+	delta.RawLen = 10
+	delta.Codec = memberCodecDeltaZstd
+	delta.BaseOffset = 12
+	if _, err := ParseIndex(mustIndexPayload(t, IndexDoc{Version: IndexVersion, Packs: []IndexPack{{
+		PackHash: strings.Repeat("a", 64), PackSize: 100, Entries: []Entry{base, delta},
+	}}}), nil); err == nil {
+		t.Fatal("ParseIndex accepted delta base over MaxDeltaBaseBytes")
+	}
+	goodBase := base
+	goodBase.RawLen = 10
+	goodDelta := delta
+	goodDelta.BaseOffset = 12
+	doc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{
+		PackHash: "../../escape", PackSize: 100, Entries: []Entry{goodBase, goodDelta},
+	}}}
+	if _, err := ParseIndex(mustIndexPayload(t, doc), nil); err == nil {
+		t.Fatal("ParseIndex accepted non-hex/traversal pack hash")
+	}
+	if _, err := ReadPackFooter(context.Background(), nil, "../../escape", 100, nil); err == nil {
+		t.Fatal("ReadPackFooter accepted invalid pack hash")
+	}
+}
+
 func TestParseIndexRejectsInvalidDeltaChains(t *testing.T) {
 	key := LogicalKey(KindCommit, strings.Repeat("a", 64))
 	base := Entry{

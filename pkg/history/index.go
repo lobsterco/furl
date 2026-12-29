@@ -154,8 +154,8 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 		return nil, fmt.Errorf("%w: unsupported index version %d", ErrCorruptPack, doc.Version)
 	}
 	for _, p := range doc.Packs {
-		if p.PackHash == "" || p.PackSize < 0 {
-			return nil, fmt.Errorf("%w: invalid index pack", ErrCorruptPack)
+		if !isValidPackHash(p.PackHash) || p.PackSize < 0 {
+			return nil, fmt.Errorf("%w: invalid index pack %q", ErrCorruptPack, p.PackHash)
 		}
 		packLen := p.PackSize // 0 means unknown for compacted/index-merged docs
 		seen := make(map[string]struct{}, len(p.Entries))
@@ -199,7 +199,7 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 				return nil, fmt.Errorf("%w: entry %q delta base %d missing from index pack", ErrCorruptPack, e.Key, e.BaseOffset)
 			}
 			d := depthMemo[base.Offset] + 1
-			if base.Codec == memberCodecOpaque || d > MaxDeltaChainDepth {
+			if base.Codec == memberCodecOpaque || base.RawLen > MaxDeltaBaseBytes || d > MaxDeltaChainDepth {
 				return nil, fmt.Errorf("%w: entry %q delta chain invalid in index", ErrCorruptPack, e.Key)
 			}
 			depthMemo[e.Offset] = d

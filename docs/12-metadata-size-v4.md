@@ -148,11 +148,16 @@ the plaintext with a raw zstd dictionary equal to the base member's plaintext
 (`WithEncoderDictRaw`, dict id 1), picking delta only when smaller than the best
 full encoding. Delta bases are always earlier members in the same pack, chain
 depth is bounded (`MaxDeltaChainDepth = 4`), and bases are capped
-(`MaxDeltaBaseBytes = 512 KiB`). Footer and index validation reject missing/
-out-of-order bases, cycles, opaque bases, and over-depth chains. Decoding
+(`MaxDeltaBaseBytes = 512 KiB`, enforced by writers and rejected by footer/index
+validation). Footer and index validation reject missing/out-of-order bases,
+cycles, opaque bases, oversized bases, invalid pack hashes, and over-depth
+chains. Decoding
 returns canonical plaintext, checks `len == raw_len`, and verifies keyed/unkeyed
 BLAKE3 `hash == entry.hash` for content-addressed kinds (commits, manifests,
-recipes). Sealing happens **after** encoding (never seal-then-delta); encrypted
+recipes). Sidecar kinds (`dir`/`loc`/`log`) key by target hash rather than
+payload hash; on unencrypted repos they follow the existing trust-storage model
+(encrypted repos authenticate them via AEAD), and readers still validate their
+embedded target hashes/downstream chunk digests. Sealing happens **after** encoding (never seal-then-delta); encrypted
 packs seal each encoded member payload and the footer/index, so no plaintext
 leaks.
 
@@ -318,8 +323,33 @@ Same host, Go 1.27.3, `CGO_ENABLED=0`:
   `log`/`status` clean; local-store history bytes equal remote history bytes
   (3 packs + 1 cumulative index).
 
+### 6.2.1 Old-commit metadata reads (baseline vs v4)
+
+Cold fresh repo (`furl init file://remote`, empty state/cache) reading an old
+commit (`archive/crucible-preimport` snapshot, file
+`services/crucible/ARCHITECTURE.md`) from the local `file://` remote; same
+logical commit/file in both formats:
+
+| Operation | Baseline `c9018fc` | v4 | Notes |
+| --- | ---: | ---: | --- |
+| `cat <file> --ref <old snapshot>` cold wall (3 runs) | 80–90 ms | 170–180 ms | +~90 ms one-time cold index parse (8.6 MB v4 index vs 4.75 MB baseline compacted index); warm second cat 0 ms both (v4 uses 1 pack range vs baseline 6 thanks to member cache) |
+| `log -n 5 <old snapshot>` cold | 100 ms | 170 ms | same cold-open index parse |
+| `tree --ref <old snapshot> --depth 1` cold | 80 ms | 170 ms | same cold-open index parse |
+| `cat` with 20 ms injected per-request latency (counting store) | 247 ms, **1 GET + 6 range GETs + 2 lists** (5 history ranges + 1 chunk range) | 339 ms, **1 GET + 6 range GETs + 2 lists** (identical prefix split) | request counts and prefix split are identical; latency cost is identical (~180 ms) |
+| `cat` warm (same process, member cache) | 0 ms, 6 further ranges | 0 ms, 1 further range | v4 caches decoded members/delta bases |
+
+The v4 delta/3-level traversal does **not** add remote round trips for an
+old-commit file view; both formats issue the same physical requests. The
+remaining cold-wall delta is CPU spent parsing the larger cumulative index
+(more manifest pages + codec/hint fields) once per process; it is amortized for
+the life of a repo handle and improves subsequent reads.
+
 ### 6.3 Reviewer
 
-Independent `reviewer` subagent verdict and resolution are recorded at the end
-of the PR description / final report (review run on the complete branch diff
-against `c9018fc`).
+Independent `reviewer` subagent reviewed the complete branch diff against
+`c9018fc`: verdict **ship**, no blocking findings. Non-blocking follow-ups
+noted: disk-cache pack-hash path validation and oversized delta-base
+validation (both added with tests in the final commit), long-lived
+`loadedIndexKeys`/`supersededIndexKey` map pruning across many compaction
+cycles (left as follow-up), and explicit documentation of the unencrypted
+sidecar trust model (added in §3.2).
