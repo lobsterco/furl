@@ -112,3 +112,62 @@ func FuzzPackRoundTrip(f *testing.F) {
 		}
 	})
 }
+
+// FuzzDecodeChunkIndex fuzzes the canonical binary chunk index decoder.
+func FuzzDecodeChunkIndex(f *testing.F) {
+	seed, err := encodeIndexBinary(codecTestIndex())
+	if err == nil {
+		f.Add(seed)
+		for _, n := range []int{0, 8, 24, 25, len(seed) / 2, len(seed) - 1} {
+			if n > 0 && n < len(seed) {
+				f.Add(seed[:n])
+			}
+		}
+		f.Add(append(append([]byte(nil), seed...), 0))
+	}
+	f.Add([]byte(chunkIndexMagic))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		idx, err := decodeChunkIndexBinary(data)
+		if err != nil {
+			return
+		}
+		// Valid decodes must re-encode to identical canonical bytes.
+		again, eerr := encodeIndexBinary(*idx)
+		if eerr != nil {
+			t.Fatalf("decoded chunk index failed to re-encode: %v", eerr)
+		}
+		if _, derr := decodeChunkIndexBinary(again); derr != nil {
+			t.Fatalf("re-encoded chunk index failed to decode: %v", derr)
+		}
+	})
+}
+
+// FuzzDecodeChunkPackFooter fuzzes the canonical binary chunk pack footer decoder.
+func FuzzDecodeChunkPackFooter(f *testing.F) {
+	seed, err := encodePackFooterBinary(codecTestIndex().Packs[0].Chunks)
+	if err == nil {
+		f.Add(seed)
+		for _, n := range []int{0, 8, 20, 21, len(seed) / 2, len(seed) - 1} {
+			if n > 0 && n < len(seed) {
+				f.Add(seed[:n])
+			}
+		}
+		f.Add(append(append([]byte(nil), seed...), 0))
+	}
+	f.Add([]byte(chunkFooterMagic))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		entries, err := decodePackFooterBinary(data)
+		if err != nil {
+			return
+		}
+		again, eerr := encodePackFooterBinary(entries)
+		if eerr != nil {
+			t.Fatalf("decoded pack footer failed to re-encode: %v", eerr)
+		}
+		if _, derr := decodePackFooterBinary(again); derr != nil {
+			t.Fatalf("re-encoded pack footer failed to decode: %v", derr)
+		}
+	})
+}

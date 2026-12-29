@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +21,7 @@ const (
 	packTrailerMagic = "KCAPLRUF"
 	packHeaderLen    = 12
 	packTrailerLen   = 12
+	chunkPackVersion = uint16(2) // matches PackFooterVersion
 
 	// TargetPackBytes is the point a pack is flushed; MaxPackBytes is the
 	// hard ceiling a single oversized chunk may push a pack to.
@@ -53,11 +53,6 @@ type PackInfo struct {
 	PackHash string
 	PackSize int64
 	Entries  []PackEntry
-}
-
-type packFooter struct {
-	Version int         `json:"version"`
-	Entries []PackEntry `json:"entries"`
 }
 
 // PackWriter accumulates chunks and flushes them into immutable pack objects.
@@ -151,7 +146,7 @@ func (w *PackWriter) Has(hash string) bool {
 func (w *PackWriter) reset() {
 	w.buf.Reset()
 	w.buf.WriteString(packMagic)
-	_ = binary.Write(&w.buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&w.buf, binary.LittleEndian, chunkPackVersion)
 	_ = binary.Write(&w.buf, binary.LittleEndian, uint16(0))
 	w.entries = nil
 	w.seen = make(map[string]struct{})
@@ -206,24 +201,23 @@ func (w *PackWriter) Flush(ctx context.Context) error {
 	if len(w.entries) == 0 {
 		return nil
 	}
-	footer, err := json.Marshal(packFooter{Version: 1, Entries: w.entries})
+	footer, err := encodePackFooterBinary(w.entries)
 	if err != nil {
 		return err
 	}
-	compressedFooter := w.enc.EncodeAll(footer, nil)
 	if w.cipher != nil {
-		compressedFooter, err = w.cipher.Seal(furlcrypto.DomainChunk, "pack-footer", compressedFooter)
+		footer, err = w.cipher.Seal(furlcrypto.DomainChunk, "pack-footer", footer)
 		if err != nil {
 			return err
 		}
 	}
 	var tail [packTrailerLen]byte
-	binary.LittleEndian.PutUint32(tail[:4], uint32(len(compressedFooter)))
+	binary.LittleEndian.PutUint32(tail[:4], uint32(len(footer)))
 	copy(tail[4:], packTrailerMagic)
 
-	body := make([]byte, 0, w.buf.Len()+len(compressedFooter)+packTrailerLen)
+	body := make([]byte, 0, w.buf.Len()+len(footer)+packTrailerLen)
 	body = append(body, w.buf.Bytes()...)
-	body = append(body, compressedFooter...)
+	body = append(body, footer...)
 	body = append(body, tail[:]...)
 
 	sum := blake3.Sum256(body)
@@ -333,15 +327,24 @@ func ReadPackFooterWithCipher(ctx context.Context, st store.Store, packHash stri
 	if err != nil {
 		return nil, fmt.Errorf("chunk: decrypt pack %s footer: %w", packHash, err)
 	}
-	plain, err := decodeZstd(raw)
+	entries, err := decodePackFooterBinary(raw)
 	if err != nil {
 		return nil, err
 	}
-	var f packFooter
-	if err := json.Unmarshal(plain, &f); err != nil {
-		return nil, err
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("%w: pack %s footer is empty", ErrCorruptChunk, packHash)
 	}
-	return f.Entries, nil
+	payloadEnd := off
+	for i := range entries {
+		e := &entries[i]
+		if err := validateChunkEntry(e, 0); err != nil {
+			return nil, err
+		}
+		if e.Offset < packHeaderLen || e.Offset+e.StoredLen > payloadEnd {
+			return nil, fmt.Errorf("%w: pack %s entry %s out of payload bounds", ErrCorruptChunk, packHash, e.Hash)
+		}
+	}
+	return entries, nil
 }
 
 func readAllRange(ctx context.Context, st store.Store, key string, off, n int64) ([]byte, error) {

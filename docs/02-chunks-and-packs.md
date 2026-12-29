@@ -65,7 +65,7 @@ The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entir
 +-------------------------------------------------------+
 | Header (12 bytes)                                     |
 |   Magic:   "FURLPACK" (8 bytes)                       |
-|   Version: uint16 = 1 (2 bytes)                       |
+|   Version: uint16 = 2 (2 bytes)                       |
 |   Flags:   uint16 = 0 (2 bytes)                       |
 +-------------------------------------------------------+
 | Chunk 0 payload (stored_len_0 bytes, raw or zstd)     |
@@ -73,8 +73,8 @@ The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entir
 | ...                                                   |
 | Chunk N-1 payload                                     |
 +-------------------------------------------------------+
-| Footer (footer_len bytes, zstd-compressed JSON)       |
-|   JSON array of PackEntry (see below)                 |
+| Footer (footer_len bytes, canonical binary FURLCPFT)  |
+|   PackEntry records sorted by chunk hash (see below)  |
 +-------------------------------------------------------+
 | Trailer (12 bytes)                                    |
 |   footer_len: uint32 (4 bytes)                        |
@@ -82,25 +82,31 @@ The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entir
 +-------------------------------------------------------+
 ```
 
-### Footer JSON Schema (before zstd compression)
+### Footer Binary Layout (v2, `FURLCPFT`)
 
-```json
-{
-  "version": 1,
-  "entries": [
-    {
-      "hash": "<64-char-hex-blake3>",
-      "offset": 12,
-      "stored_len": 148290,
-      "raw_len": 262144,
-      "compression": 1
-    }
-  ]
-}
+Pack footers are canonical little-endian binary (no zstd framing; sealed with
+`DomainChunk`/`"pack-footer"` when the repository has a cipher). Exact decoder:
+`pkg/chunk/codec.go`.
+
+```text
+offset size  field
+0      8     magic "FURLCPFT"
+8      4     format version (u32 = PackFooterVersion = 2)
+12     4     reserved (must be zero)
+16     4     entry_count (u32, must be > 0 in a valid pack)
+20     ...   entry_count records sorted by chunk hash ascending
+             (strictly increasing; duplicates rejected):
+               hash-string hash   (u8 tag: 0 empty, 1 = 32 raw digest
+                                   bytes, 2 = u32 len + UTF-8 string)
+               uvarint offset
+               uvarint stored_len
+               uvarint raw_len
+               u8 compression (0 raw, 1 zstd)
 ```
 
 - `offset` is the byte offset from byte 0 of the `.pack` file (the first chunk always starts at offset `12`).
 - `compression`: `0` = raw (uncompressed), `1` = zstd.
+- Decoders validate magic/version/reserved bytes, counts against remaining input, UTF-8, canonical hash-string tags, strictly increasing hashes, and trailing bytes; `ReadPackFooter` additionally rejects entries outside the pack payload (`offset < 12` or `offset+stored_len > payloadEnd`).
 - **Deduplication within a pack:** `PackWriter` tracks hashes already written into the current open pack so duplicate chunks within the same push are written only once.
 - **Integrity verification on read:** `ReadChunk` MUST verify that `blake3(decompressed_bytes) == expected_hash` and `len(decompressed_bytes) == raw_len`, returning `ErrCorruptChunk` on any mismatch.
 - **Index rebuildability:** Because the footer is self-describing and fixed-size trailer sits at the last 12 bytes, `ReadPackFooter(store, packKey, packSize)` can reconstruct any pack's entries via 2 small `GetRange` calls even if `chunks/indexes/` is lost.
@@ -109,28 +115,29 @@ The pack's filename `<pack_hash>` is the lowercase hex **BLAKE3-256 of the entir
 
 ## 4. `.idx` Format (`chunks/indexes/<idx_hash>.idx`)
 
-When a push finishes uploading one or more `.pack` files, it writes **one** immutable index object `chunks/indexes/<idx_hash>.idx` (zstd-compressed canonical JSON; `<idx_hash>` is BLAKE3-256 of the compressed `.idx` bytes).
+When a push finishes uploading one or more `.pack` files, it writes **one** immutable index object `chunks/indexes/<idx_hash>.idx`: **zstd-compressed canonical binary** (`FURLCHIX` v2; `<idx_hash>` is BLAKE3-256 of the compressed `.idx` bytes). Compacted multi-pack indexes (`c-<hash>.idx`) use the same format with multiple pack records. The wire payload is sealed with `DomainMeta`/`"index"` when the repository has a cipher.
 
-```json
-{
-  "version": 1,
-  "packs": [
-    {
-      "pack_hash": "<64-char-hex-blake3>",
-      "pack_size": 8412901,
-      "chunks": [
-        {
-          "hash": "<64-char-hex-blake3>",
-          "offset": 12,
-          "stored_len": 148290,
-          "raw_len": 262144,
-          "compression": 1
-        }
-      ]
-    }
-  ]
-}
+```text
+offset size  field
+0      8     magic "FURLCHIX"
+8      4     format version (u32 = IndexVersion = 2)
+12     4     flags (must be zero)
+16     4     pack_count (u32)
+20     4     reserved (must be zero)
+24     ...   pack_count pack records:
+               hash-string pack_hash
+               u64 pack_size (int64)
+               u32 chunk_count
+               chunk_count records sorted by chunk hash ascending
+               (same entry record layout as the pack footer above)
 ```
+
+Decoding validates magic/version/flags/reserved, bounded counts, UTF-8, canonical
+hash-string tags, strictly increasing chunk hashes per pack, compression ids,
+pack bounds (when `pack_size > 0`), and trailing bytes. Encoding is
+deterministic: entries are sorted by hash per pack without mutating the caller's
+slice, so compacted index keys are stable. v1 zstd-JSON indexes are rejected
+(clean-start format bump; no legacy shim).
 
 ### Lookup & Download Flow
 
@@ -150,3 +157,4 @@ When a push finishes uploading one or more `.pack` files, it writes **one** immu
 3. **Pack round-trip & corruption detection:** Write 50 mixed chunks into a pack, read each via `GetRange`, flip 1 byte in stored payload, assert `ErrCorruptChunk`.
 4. **Footer recovery:** Read footer directly from the trailing bytes of a `.pack` and verify it matches all written `PackEntry` records.
 5. **Empty file handling:** Chunking `bytes.NewReader(nil)` yields 0 chunks and `blake3("")`.
+6. **Binary index/footer v2:** `TestChunkIndexBinaryRoundTrip`, `TestChunkIndexBinaryCanonicalDeterministic`, `TestChunkPackFooterBinaryRoundTrip`, `TestDecodeChunkIndexBinaryRejectsCorrupt`, `TestDecodeChunkIndexBinaryRejectsSemanticCorruption`, and `TestChunkPackFooterBinaryRejectsCorrupt` cover canonical ordering, bounded decoding, corrupt magic/version/flags/counts/UTF-8/trailing bytes, pack-bound rejection, and legacy JSON rejection. `FuzzDecodeChunkIndex` and `FuzzDecodeChunkPackFooter` fuzz both decoders.

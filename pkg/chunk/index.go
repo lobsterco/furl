@@ -3,7 +3,6 @@ package chunk
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -36,7 +35,7 @@ func WriteIndexWithCipher(ctx context.Context, st store.Store, packs []PackInfo,
 	if len(packs) == 0 {
 		return "", nil
 	}
-	idx := Index{Version: 1}
+	idx := Index{Version: IndexVersion}
 	for _, p := range packs {
 		idx.Packs = append(idx.Packs, IndexPack{PackHash: p.PackHash, PackSize: p.PackSize, Chunks: p.Entries})
 	}
@@ -114,7 +113,7 @@ func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries 
 		packHashes = append(packHashes, ph)
 	}
 	sort.Strings(packHashes)
-	idx := Index{Version: 1}
+	idx := Index{Version: IndexVersion}
 	for _, ph := range packHashes {
 		idx.Packs = append(idx.Packs, IndexPack{PackHash: ph, Chunks: byPack[ph]})
 	}
@@ -122,7 +121,7 @@ func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries 
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix string, cipher *furlcrypto.Cipher) (string, error) {
-	plain, err := json.Marshal(idx)
+	plain, err := encodeIndexBinary(idx)
 	if err != nil {
 		return "", err
 	}
@@ -161,11 +160,7 @@ func ParseIndexWithCipher(data []byte, cipher *furlcrypto.Cipher) (*Index, error
 	if err != nil {
 		return nil, err
 	}
-	var idx Index
-	if err := json.Unmarshal(plain, &idx); err != nil {
-		return nil, err
-	}
-	return &idx, nil
+	return decodeChunkIndexBinary(plain)
 }
 
 // Location is a resolved chunk position.
