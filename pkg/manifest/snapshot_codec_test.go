@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"os"
@@ -176,10 +177,17 @@ func TestSnapshotSignedRoundTripVerifies(t *testing.T) {
 	if vr := tamperedMsg.Verify(allowed); vr.Valid {
 		t.Fatalf("tampered snapshot verified: %+v", vr)
 	}
-	// Flipping signature bytes invalidates the signature.
+	// Flipping signature bytes invalidates the signature. Decode the base64
+	// SSH signature blob and flip a meaningful byte so the corruption cannot be
+	// a base64 no-op/padding-bit change.
 	badSig := decoded
 	sigCopy := *decoded.Signature
-	sigCopy.Signature = sigCopy.Signature[:len(sigCopy.Signature)-2] + "AA"
+	rawSig, err := base64.StdEncoding.DecodeString(sigCopy.Signature)
+	if err != nil || len(rawSig) == 0 {
+		t.Fatalf("decode signature base64: len=%d err=%v", len(rawSig), err)
+	}
+	rawSig[len(rawSig)-1] ^= 0x01
+	sigCopy.Signature = base64.StdEncoding.EncodeToString(rawSig)
 	badSig.Signature = &sigCopy
 	if vr := badSig.Verify(allowed); vr.Valid {
 		t.Fatalf("corrupt signature verified: %+v", vr)
