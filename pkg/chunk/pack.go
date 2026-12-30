@@ -21,6 +21,10 @@ const (
 	packTrailerMagic = "KCAPLRUF"
 	packHeaderLen    = 12
 	packTrailerLen   = 12
+	// chunkPackVersion is written into the pack body header. Readers resolve
+	// chunks via index/footer offsets and validate the footer magic/version
+	// (FURLCPFT v2), so the header version is informative for diagnostics; a
+	// v1 JSON-footer pack is still rejected loudly at the footer magic.
 	chunkPackVersion = uint16(2) // matches PackFooterVersion
 
 	// TargetPackBytes is the point a pack is flushed; MaxPackBytes is the

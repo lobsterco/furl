@@ -228,13 +228,8 @@ func (s *auditStore) GetRange(ctx context.Context, key string, offset, length in
 
 func (s *auditStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string, error) {
 	s.add(2, key)
-	ar := &auditReader{r: r, s: s}
-	etag, err := s.base.PutIfAbsent(ctx, key, ar)
-	if err != nil {
-		// Drain accounting for failed puts (bytes were attempted).
-		s.addBytes(2, ar.n)
-	}
-	return etag, err
+	// auditReader adds each consumed byte to PutBytes exactly once.
+	return s.base.PutIfAbsent(ctx, key, &auditReader{r: r, s: s})
 }
 
 func (s *auditStore) CompareAndSwap(ctx context.Context, key, expectedETag string, r io.Reader) (string, error) {

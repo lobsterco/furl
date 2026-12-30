@@ -506,6 +506,9 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 	s.ingestDocLocked(&doc, now, false)
 	// Newly flushed members (including revived keys that were tombstoned but
 	// still present in s.entries from an older pack) must point at the new pack.
+	// LastModified semantics match the previous modTimes map: fresh members use
+	// the flush time (ingestDocLocked assigned it), revived keys keep the
+	// pending object's creation time.
 	for _, e := range info.Entries {
 		loc := s.packOffsets[info.PackHash][e.Offset]
 		if loc == nil {
@@ -514,8 +517,6 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 		prev := s.entries[e.Key]
 		s.entries[e.Key] = loc
 		if prev != nil && prev != loc {
-			// Revived key: keep the pending object's creation time rather
-			// than the flush time used for fresh members.
 			if p, ok := s.pending[e.Key]; ok && !p.created.IsZero() {
 				loc.modTime = p.created
 			}

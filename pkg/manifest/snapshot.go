@@ -21,7 +21,7 @@ type Snapshot struct {
 	Version     int                   `json:"version"`
 	Parents     []string              `json:"parents"`
 	Manifest    string                `json:"manifest"`
-	CreatedAt   time.Time             `json:"created_at"`
+	CreatedAt   time.Time             `json:"created_at"` // binary records store Unix seconds+nanos and decode UTC
 	Author      string                `json:"author"`
 	AuthorName  string                `json:"author_name,omitempty"`
 	AuthorEmail string                `json:"author_email,omitempty"`
@@ -171,6 +171,10 @@ func ReadSnapshotSealed(ctx context.Context, st store.Store, hash string, cipher
 		}
 		return nil, err
 	}
+	// decodeSnapshotBinary returns zero-copy string views into plain. That is
+	// safe here because plain is either freshly decompressed/opened or a cached
+	// history member buffer that is immutable after insert; callers must not
+	// mutate it. Public DecodeSnapshot clones its input instead.
 	s, err := decodeSnapshotBinary(plain)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: decode snapshot %s: %w", hash, err)

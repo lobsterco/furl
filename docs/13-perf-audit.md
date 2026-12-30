@@ -399,3 +399,31 @@ runs; timing rows note this where relevant):
   all rows match or improve on the metadata v4 matrix.
 - Ocean fixture verification: `furl check --remote` and fresh `furl init` cold
   old-commit reads pass on the rebuilt fixture (numbers in §3.1/§3.2).
+
+---
+
+## 7. Independent review
+
+An independent `reviewer` subagent reviewed the complete branch diff against
+`e28c417` (four commits: history index v3, chunk index/footer v2, binary commit
+records/log chunks v2, audit harness/docs). Verdict: **ship**, no blocking
+findings. It independently ran `go build ./cmd/furl`, `go vet ./...`, `gofmt
+-l .`, and `go test -race` on the changed packages plus `pkg/repo` and
+`internal/gitbridge`, and confirmed: all four codecs validate magic/version/
+flags/reserved, bound counts before allocation, reject trailing bytes and
+non-canonical hash tags, and preserve nil/empty round-trips; SSHSIG, commit
+hashing, AADs, history-pack content verification, compaction/delta, and
+version-mismatch handling remain correct; commit-log readers never depend on
+stripped Ancestors/Meta; the store first-load changes preserve lock/lifetime
+safety; no existing test was weakened; and old JSON payloads fail loudly.
+
+Non-blocking findings addressed in the follow-up commit:
+
+1. Documented why `ReadSnapshotSealed` may return zero-copy string views into
+   an immutable cached member buffer (public `DecodeSnapshot` clones input).
+2. Documented that fresh history members keep the previous flush-time
+   `LastModified` semantics while revived keys retain `pending.created`.
+3. Documented UTC normalization of `Snapshot.CreatedAt` in binary records.
+4. Fixed a double-count of PUT bytes on the audit store's error path.
+5. Documented that the chunk pack body header version is informational (footer
+   `FURLCPFT` magic/version is what readers validate; v1 packs fail loudly).
