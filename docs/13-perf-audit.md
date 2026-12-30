@@ -221,7 +221,7 @@ CPU):
 (Commit-log page sizes on the real ocean fixture: `log` members stored
 490,712 → 283,797 B and raw 5,233,446 → 1,055,654 B, §3.2.)
 
-### 3.4 In-process audit matrix (`TestPerfAuditCoreMatrix`, 2,000 files, 32 MiB binary, 20 history commits)
+### 3.4 In-process audit matrix (`TestPerfAuditCoreMatrix`, 2,000 files, 32 MiB binary)
 
 Full row log: run with `FURL_PERF_AUDIT_JSON=...`; representative rows (wall ms,
 GET/range/PUT/LIST, bytes read via GET+range, alloc MB):
