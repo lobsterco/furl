@@ -536,3 +536,75 @@ Notes:
 - Local history index compaction is additive and push skips local `c-*`
   indexes; the destination compacts over the complete remote index set, so
   clones only parse the compacted index + superseded-aware fragments.
+
+### Perf audit follow-up: binary metadata formats (2026-12-29, Apple M4 Max 16 CPU, Go 1.27.3)
+
+Follow-up to the metadata v4 matrix above (full audit matrix, harnesses, and
+methodology in [`13-perf-audit.md`](13-perf-audit.md)). This PR fixes the cold
+old-commit read regression by replacing the history index with canonical binary
+`FURLHIDX` v3 and binarizes the remaining hot JSON formats: chunk indexes
+(`FURLCHIX` v2), chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS`
+v2), and commit-log chunks (`FURLLGCH` v2). All format changes are clean-start
+magic/version bumps (no shims); refs/tags/events stay JSON and commit JSON views
+use explicit `EncodeSnapshotJSON`.
+
+Old-commit cold reads (ocean fixture, fresh `furl init`, same logical commit;
+pre-PR = v4 `e28c417`; baseline = `c9018fc` from docs/12 §6.2.1):
+
+| Cold old-commit op | Baseline `c9018fc` | v4 `e28c417` | This PR |
+| --- | ---: | ---: | ---: |
+| `cat <file> --ref <old>` | 80–90 ms | 180–184 ms (RSS 179 MiB) | **44.6–46.1 ms** (RSS 128 MiB) |
+| `log -n 5 <old>` | 100 ms | 172–178 ms (RSS 151 MiB) | **38.2–39.5 ms** (RSS 85–88 MiB) |
+| `tree --ref <old> --depth 1` | 80 ms | 190–200 ms (RSS 152 MiB) | **58.1–60.0 ms** (RSS 113–117 MiB) |
+
+Parse/size deltas on the same ocean fixture:
+
+| Object/metric | Pre-PR | This PR | Change |
+| --- | ---: | ---: | ---: |
+| History index size / parse (137,852 entries) | 8,635,729 B / 104–107 ms | **6,253,416 B / 13.8–15.8 ms** | −27.6% size, ~7× faster parse |
+| Chunk index size / parse (227,026 chunks) | 10,958,381 B / 90–101 ms | **9,613,168 B / 8.4–9.4 ms** | −12.3% size, ~10× faster parse |
+| Remote total (270 objects) | 2,697,357,359 B | **2,687,138,907 B** | −10.2 MB |
+| `history/packs/` (3) | 474,235,380 B | **469,020,580 B** | −5.21 MB |
+| `chunks/packs/` (261) | 2,203,522,905 B | **2,202,246,779 B** | −1.28 MB |
+| Commit members stored / raw | 70,409,292 / 130,667,991 B | **65,302,215 / 84,021,360 B** | −7.3% / −35.7% |
+| Log members stored / raw | 490,712 / 5,233,446 B | **283,797 / 1,055,654 B** | −42.2% / −79.8% |
+| Commit record encode size (49 ancestors + meta) | 3,951 B JSON | **2,078 B binary** | −47.4% |
+| Commit record decode | 5.6 µs | **1.8 µs** | 3.1× faster |
+| Commit-log page (50 entries) raw size / decode | 198,775 B / 305 µs | **19,190 B / 11.2 µs** | −90.3% / 27× faster |
+
+`FURL_LOAD_TEST=1` budgets unchanged and passing: incremental push 5 PUTs /
+3 GETs / 0 ranges; sparse clone 7 GETs / 2 ranges; incremental pull 9 GETs /
+1 range; big fetch 2 GETs / 3 ranges; 20k-file scaling warm status 21 ms,
+one-file commit 82 ms, clone 1.112 s (host had background VM load); 40-commit
+fragmentation 4.75 s (history 119 objects / 1.2 MiB), clone 92 ms, log 11 ms;
+failure recovery pass. New `TestHistoryIndexColdFirstReadBudget`
+(`FURL_LOAD_TEST=1`): 21–23 ms for a 138k-entry index (budget 60 ms; JSON v2
+was ~120 ms).
+
+`internal/perf` public-claim checks on the same run (background VM load
+present, slicing/dedup unchanged): 512 MiB slicing **919.1 MiB/s** (hash-only
+1953 MiB/s), append dedup **1.13 MiB / 99.78%**, 100k files first snapshot
+3.33 s (30.0k files/s; 1 pack / 8.62 MiB; vs 2.69 s in docs/12 on a quieter
+host), 200k-entry diff **4 GETs / 1.9 ms** (895 leaves + 16 internal pages),
+512 MiB sparse fork **40 ms / 0.0 MiB**. `views` scenario: default 93 ms
+(full 116 ms), view-src 124 ms, view-data 64 ms, view-weights 81 ms; warm
+status 16 ms, cold 37 ms, commit 52 ms, push 133 ms, diff 17/18 ms.
+
+Fresh `scripts/bench-workloads -ops -ops-cold` matrix (same seven scenarios,
+host quiet for this run):
+
+| scenario | clone furl | clone git | status furl | status git | cold status furl | commit furl | commit git | dirty commit furl | dirty commit git | push furl | push git | diff furl | diff git | log furl | log git |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small-files | 0.215s | 0.363s | 18 ms | 99 ms | 84 ms | 61 ms | 27 ms | 50 ms | 60 ms | 128 ms | 44 ms | 20 ms | 7 ms | 15 ms | 5 ms |
+| wide-files | 0.217s | 0.325s | 24 ms | 102 ms | 94 ms | 65 ms | 28 ms | 56 ms | 64 ms | 127 ms | 55 ms | 25 ms | 9 ms | 16 ms | 5 ms |
+| deep-files | 0.581s | 0.700s | 143 ms | 302 ms | 109 ms | 103 ms | 151 ms | 91 ms | 246 ms | 127 ms | 73 ms | 48 ms | 16 ms | 15 ms | 5 ms |
+| skewed-files | 0.243s | 0.354s | 33 ms | 125 ms | 114 ms | 79 ms | 43 ms | 62 ms | 79 ms | 132 ms | 48 ms | 36 ms | 9 ms | 16 ms | 5 ms |
+| unicode-files | 0.111s | 0.162s | 18 ms | 49 ms | 44 ms | 61 ms | 23 ms | 51 ms | 59 ms | 129 ms | 41 ms | 22 ms | 6 ms | 16 ms | 5 ms |
+| ignored-heavy | 0.110s | 0.155s | 19 ms | 43 ms | 43 ms | 50 ms | 20 ms | 47 ms | 55 ms | 126 ms | 46 ms | 18 ms | 6 ms | 14 ms | 5 ms |
+| chunk-heavy | 0.074s | 0.300s | 15 ms | 112 ms | 90 ms | 47 ms | 17 ms | 43 ms | 52 ms | 131 ms | 42 ms | 17 ms | 4 ms | 15 ms | 5 ms |
+
+All rows match or improve on the metadata v4 matrix above (small-files clone
+0.226s → 0.215s, commit 67 → 61 ms, push 141 → 128 ms; diff/log equal). The new
+systematic audit matrix (`pkg/repo TestPerfAuditCoreMatrix` with request/byte
+counts, and `scripts/perf-audit` for CLI wall/RSS) is documented in
+[`13-perf-audit.md`](13-perf-audit.md).

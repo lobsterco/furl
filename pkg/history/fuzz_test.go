@@ -58,9 +58,53 @@ func FuzzParseIndex(f *testing.F) {
 	f.Add(deltaSeed)
 	f.Add([]byte("not-an-index"))
 	f.Add([]byte{})
+	// Raw binary seeds (the compressed seeds above rarely decompress after
+	// mutation, so include wire-shaped payloads that still exercise ParseIndex's
+	// decompress error path).
+	f.Add(append([]byte{0x28, 0xb5, 0x2f, 0xfd}, []byte(indexFormatMagic)...))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = ParseIndex(data, nil)
 		_, _ = ParseIndex(data, nil)
+	})
+}
+
+// FuzzDecodeIndexBinary fuzzes the canonical binary history index decoder and
+// semantic validation directly (no zstd framing in the way).
+func FuzzDecodeIndexBinary(f *testing.F) {
+	base := indexCodecBenchDoc(6)
+	plain, err := encodeIndexBinary(base)
+	if err == nil {
+		f.Add(plain)
+		for _, n := range []int{0, 8, indexHeaderSize, indexHeaderSize + 1, len(plain) / 2, len(plain) - 1} {
+			if n > 0 && n < len(plain) {
+				f.Add(plain[:n])
+			}
+		}
+		// Trailing bytes and count/magic perturbations.
+		f.Add(append(append([]byte(nil), plain...), 0))
+	}
+	f.Add([]byte(indexFormatMagic))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		doc, derr := decodeIndexBinary(data)
+		if derr != nil {
+			return
+		}
+		verr := validateIndexDoc(doc)
+		// Decoded docs must round-trip through the encoder without loss and
+		// produce the same semantic validation verdict.
+		again, eerr := encodeIndexBinary(*doc)
+		if eerr != nil {
+			t.Fatalf("decoded doc failed to re-encode: %v", eerr)
+		}
+		doc2, derr2 := decodeIndexBinary(again)
+		if derr2 != nil {
+			t.Fatalf("re-encoded doc failed to decode: %v", derr2)
+		}
+		verr2 := validateIndexDoc(doc2)
+		if (verr == nil) != (verr2 == nil) {
+			t.Fatalf("validation verdict changed across round-trip: %v vs %v", verr, verr2)
+		}
 	})
 }
 

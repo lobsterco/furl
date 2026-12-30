@@ -111,10 +111,14 @@ history/
 A commit is one logical record (`commits/<hash>.json`) plus new manifest and
 sidecar members, written together as one small history pack on an online
 commit or batched into large history packs during Git import. A member's bytes
-are exactly the existing on-object bytes (existing compression/sealing/AAD);
-the pack footer and index objects are zstd JSON (sealed with the repository
-cipher on encrypted repos) and carry the `(key, kind, hash, offset,
-stored_len, raw_len)` lookup table. Manifest v2 adds a `recipe` member kind for
+are exactly the existing on-object bytes (existing compression/sealing/AAD).
+As superseded by [`12-metadata-size-v4.md`](12-metadata-size-v4.md) and
+[`13-perf-audit.md`](13-perf-audit.md), history indexes are now canonical
+binary (`FURLHIDX` v3), commit records are canonical binary (`FURLSNPS` v2),
+commit-log chunks are canonical binary (`FURLLGCH` v2), and chunk indexes/pack
+footers are canonical binary (`FURLCHIX` v2 / `FURLCPFT` v2); the history pack
+footer remains zstd JSON (`FURLHIST` v2) and carries the `(key, kind, hash,
+offset, stored_len, raw_len)` lookup table. Manifest v2 adds a `recipe` member kind for
 chunk-list recipes stored as logical `manifests/<hash>.rcp` (uncompressed
 canonical `FURLRCPE`, sealed with AAD `recipe:<hash>` on encrypted repos);
 recipes stay in the same manifest metadata namespace, so history packing,
@@ -151,14 +155,16 @@ stay loose (`config.json`, `keys/`, `refs/` including `refs/tags.pack`,
 
 - **Magic/version:** `FURLHIST` header + u16 version/flags (12 bytes), zstd JSON
   footer with reversed-magic trailer (`TSIHLRUF`, same framing shape as chunk
-  packs).
+  packs; the chunk pack body/footer themselves are now binary v2, see
+  [`12-metadata-size-v4.md`](12-metadata-size-v4.md) §3 and
+  [`13-perf-audit.md`](13-perf-audit.md)).
 - **Pack key:** `history/packs/<blake3-of-entire-pack-bytes-hex>.pack` (content-addressed,
   immutable, `PutIfAbsent`). Builds that cover the exact same member set in
   canonical order produce the same key; otherwise key is still content-addressed
   and duplicates are benign.
 - **Member bytes (v4 `FURLHIST` v2):** members store **canonical uncompressed
-  plaintext** bytes (binary manifests/sidecars/recipes or canonical JSON
-  commits/logs) plus per-member codec/sealing metadata instead of already
+  plaintext** bytes (binary manifests/sidecars/recipes/commits/log chunks)
+  plus per-member codec/sealing metadata instead of already
   compressed/sealed wire frames. Entry fields: `codec` (`0` raw plaintext,
   `1` zstd(plaintext), `2` zstd with raw dictionary = earlier base member's
   plaintext, `3` opaque wire fallback), `flags` bit 0 = payload sealed with

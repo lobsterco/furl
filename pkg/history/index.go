@@ -3,7 +3,7 @@ package history
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 	"sort"
@@ -16,7 +16,10 @@ import (
 )
 
 const (
-	IndexVersion     = 2
+	// IndexVersion is the history metadata index format version: v3 is the
+	// canonical binary layout in index_codec.go (zstd(FURLHIDX), optionally
+	// sealed). v2 (zstd JSON) indexes are rejected; clean-start buckets only.
+	IndexVersion     = 3
 	compactThreshold = 8
 	compactOverlap   = 5 * time.Minute
 )
@@ -109,14 +112,6 @@ func selectIndexInfos(infos []store.ObjectInfo) (selected []store.ObjectInfo, un
 	return selected, uncompactedCount
 }
 
-func encodeIndexPayload(doc IndexDoc) ([]byte, error) {
-	plain, err := json.Marshal(doc)
-	if err != nil {
-		return nil, err
-	}
-	return zstdCompress(plain)
-}
-
 func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix string, cipher *furlcrypto.Cipher) (string, []byte, error) {
 	wire, err := encodeIndexPayload(doc)
 	if err != nil {
@@ -136,7 +131,10 @@ func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix 
 	return key, wire, nil
 }
 
-// ParseIndex decodes an optionally sealed metadata index object.
+// ParseIndex decodes an optionally sealed metadata index object. Index objects
+// are zstd-compressed canonical binary (FURLHIDX v3; see index_codec.go),
+// optionally AEAD-sealed with DomainMeta/"history-index". Legacy JSON indexes
+// are rejected.
 func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 	opened, err := cipher.Open(furlcrypto.DomainMeta, "history-index", data)
 	if err != nil {
@@ -146,64 +144,12 @@ func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode index: %v", ErrCorruptPack, err)
 	}
-	var doc IndexDoc
-	if err := json.Unmarshal(plain, &doc); err != nil {
-		return nil, fmt.Errorf("%w: parse index: %v", ErrCorruptPack, err)
+	doc, err := decodeIndexBinary(plain)
+	if err != nil {
+		return nil, err
 	}
-	if doc.Version != IndexVersion {
-		return nil, fmt.Errorf("%w: unsupported index version %d", ErrCorruptPack, doc.Version)
+	if err := validateIndexDoc(doc); err != nil {
+		return nil, err
 	}
-	for _, p := range doc.Packs {
-		if !isValidPackHash(p.PackHash) || p.PackSize < 0 {
-			return nil, fmt.Errorf("%w: invalid index pack %q", ErrCorruptPack, p.PackHash)
-		}
-		packLen := p.PackSize // 0 means unknown for compacted/index-merged docs
-		seen := make(map[string]struct{}, len(p.Entries))
-		byOffset := make(map[int64]Entry, len(p.Entries))
-		for _, e := range p.Entries {
-			if err := validateEntry(e, packLen); err != nil {
-				return nil, err
-			}
-			if _, dup := seen[e.Key]; dup {
-				return nil, fmt.Errorf("%w: duplicate entry %q in index", ErrCorruptPack, e.Key)
-			}
-			seen[e.Key] = struct{}{}
-			if _, dup := byOffset[e.Offset]; dup {
-				return nil, fmt.Errorf("%w: duplicate entry offset %d in index", ErrCorruptPack, e.Offset)
-			}
-			byOffset[e.Offset] = e
-		}
-		sorted := append([]Entry(nil), p.Entries...)
-		sort.Slice(sorted, func(i, j int) bool {
-			if sorted[i].Offset != sorted[j].Offset {
-				return sorted[i].Offset < sorted[j].Offset
-			}
-			return sorted[i].Key < sorted[j].Key
-		})
-		var prevEnd int64
-		for _, e := range sorted {
-			if prevEnd > e.Offset {
-				return nil, fmt.Errorf("%w: overlapping entry %q in index", ErrCorruptPack, e.Key)
-			}
-			prevEnd = e.Offset + e.StoredLen
-		}
-		// Validate bounded delta chains within this pack.
-		depthMemo := make(map[int64]int, len(p.Entries))
-		for _, e := range sorted {
-			if e.Codec != memberCodecDeltaZstd {
-				depthMemo[e.Offset] = 0
-				continue
-			}
-			base, ok := byOffset[e.BaseOffset]
-			if !ok {
-				return nil, fmt.Errorf("%w: entry %q delta base %d missing from index pack", ErrCorruptPack, e.Key, e.BaseOffset)
-			}
-			d := depthMemo[base.Offset] + 1
-			if base.Codec == memberCodecOpaque || base.RawLen > MaxDeltaBaseBytes || d > MaxDeltaChainDepth {
-				return nil, fmt.Errorf("%w: entry %q delta chain invalid in index", ErrCorruptPack, e.Key)
-			}
-			depthMemo[e.Offset] = d
-		}
-	}
-	return &doc, nil
+	return doc, nil
 }
