@@ -360,6 +360,12 @@ commit/push/diff load-budget counts and budgets are unchanged (see §6).
 4. **Tuning on real object-store latency.** `scripts/perf-audit` and the
    in-process audit accept sizes; run them against R2/S3/GCS endpoints to tune
    coalescing/compaction knobs once binary formats are deployed.
+5. **Full opportunity register.** See
+   [`14-core-optimization-opportunities.md`](14-core-optimization-opportunities.md)
+   for all parked core opportunities (state-cache chunk-location write,
+   structural-sharing trees, Hub async compaction, index bookkeeping/GC,
+   real-object-store tuning, pristine benchmark run, content-layer deltas) with
+   impact/risk estimates and reopen triggers.
 
 ---
 
