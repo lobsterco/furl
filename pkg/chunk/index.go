@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
-	"time"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
@@ -122,54 +120,22 @@ func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries 
 	return writeIndexObject(ctx, st, idx, "chunks/indexes/c-", cipher)
 }
 
-func isCompactedIndexKey(key string) bool {
-	return strings.HasPrefix(strings.TrimPrefix(key, "chunks/indexes/"), "c-")
-}
-
-func newerIndexInfo(a, b store.ObjectInfo) bool {
-	if !a.LastModified.Equal(b.LastModified) {
-		return a.LastModified.After(b.LastModified)
+// IndexCovers reports whether every chunk referenced by idx is present in the
+// supplied chunk-hash set. Callers use it to verify that an older chunk index
+// is fully subsumed by a newer compacted index before reclaiming it (divergent
+// concurrent compactions can otherwise drop chunks).
+func IndexCovers(idx *Index, covered map[string]struct{}) bool {
+	if idx == nil {
+		return false
 	}
-	if a.Size != b.Size {
-		return a.Size > b.Size
-	}
-	return a.Key < b.Key
-}
-
-// SupersededIndexKeys returns chunk index keys that can be reclaimed because a
-// newer compacted c-* index covers them (all older compacted indexes and
-// uncompacted fragments older than the compaction overlap window). It returns
-// nil when no compacted index exists.
-func SupersededIndexKeys(infos []store.ObjectInfo, overlap time.Duration) []string {
-	var newest *store.ObjectInfo
-	for i := range infos {
-		if !isCompactedIndexKey(infos[i].Key) {
-			continue
-		}
-		if newest == nil || newerIndexInfo(infos[i], *newest) {
-			cp := infos[i]
-			newest = &cp
+	for _, p := range idx.Packs {
+		for _, c := range p.Chunks {
+			if _, ok := covered[c.Hash]; !ok {
+				return false
+			}
 		}
 	}
-	if newest == nil {
-		return nil
-	}
-	cutoff := newest.LastModified.Add(-overlap)
-	var superseded []string
-	for _, info := range infos {
-		if info.Key == newest.Key {
-			continue
-		}
-		if isCompactedIndexKey(info.Key) {
-			superseded = append(superseded, info.Key)
-			continue
-		}
-		if !newest.LastModified.IsZero() && !info.LastModified.IsZero() && info.LastModified.Before(cutoff) {
-			superseded = append(superseded, info.Key)
-		}
-	}
-	sort.Strings(superseded)
-	return superseded
+	return true
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix string, cipher *furlcrypto.Cipher) (string, error) {

@@ -686,11 +686,6 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 		}
 	}
 	if newUncompacted < compactIndexThreshold {
-		// Reclaim old superseded index objects even when no new compaction batch
-		// is needed (for example after an older client left many c-* indexes).
-		for _, key := range chunk.SupersededIndexKeys(infos, compactOverlapWindow) {
-			_ = dst.Delete(ctx, key)
-		}
 		return
 	}
 
@@ -781,12 +776,12 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 	if werr != nil || newKey == "" {
 		return
 	}
-	cleanupInfos := append(append([]store.ObjectInfo(nil), infos...), store.ObjectInfo{
-		Key:          newKey,
-		LastModified: time.Now().UTC(),
-	})
-	for _, key := range chunk.SupersededIndexKeys(cleanupInfos, compactOverlapWindow) {
-		_ = dst.Delete(ctx, key)
+	// The previous compacted index was read in full and folded into the new
+	// cumulative index (deterministic superset), so it is safe to reclaim. Older
+	// compacted/folded objects are reclaimed by the Hub cleanup job after
+	// verifying coverage, avoiding unbounded extra reads on every push.
+	if hasCompacted && newestCompacted.Key != newKey {
+		_ = dst.Delete(ctx, newestCompacted.Key)
 	}
 }
 
