@@ -1,6 +1,7 @@
-# 15 — Sharded history index (design proposal, draft for review)
+# 15 — Sharded history index (design proposal, decisions recorded)
 
-Status: **proposal only / not implemented**. This is the cold-read follow-up to
+Status: **proposal only / not implemented**; review questions resolved in
+§6 (2026-12-31), ready for codec prototype. This is the cold-read follow-up to
 [`13-perf-audit.md`](13-perf-audit.md) and the Hub cold-only policy (no
 cross-request parsed-index cache). Goal: keep Hub servers small and lean by
 removing the need to download/decode the *entire* cumulative history index on
@@ -66,21 +67,32 @@ offset  size   field
 0       8      magic "FURLHIDX"
 8       4      u32 version = 4
 12      4      u32 flags (bit0 = sealed-whole for encrypted repos)
-16      4      u32 bucket_count = 256
+16      4      u32 bucket_count = 256 (fixed)
 20      4      u32 supersedes_count
 24      4      u32 supersedes_packs_count
-28      4      u32 reserved = 0
-32      4      u32 page_count? (or derivable)
-36      ...    header metadata / supersedes strings / supersedes packs
-???     256*16 directory: per-bucket (u64 page_offset, u32 stored_len,
-                 u32 raw_len); stored_len=0 means empty bucket
-payload       pages: zstd-compressed canonical shard records, one per
-                 non-empty bucket, each offset/length addressed by directory
+28      4      u32 page_count (non-empty buckets)
+32      8      u64 directory_offset (absolute in object)
+40      4      u32 directory_len
+44      4      u32 reserved = 0
+48      ...    supersedes strings, supersedes_packs strings (u32 len + UTF-8)
+...            directory at directory_offset: page_count records sorted by
+                 bucket ascending, 18 bytes each:
+                   u16 bucket (0..255)
+                   u64 page_offset (absolute in object)
+                   u32 stored_len (zstd frame length)
+                   u32 raw_len (decoded page length; 0 = invalid)
+...            pages: one independent zstd frame per bucket at page_offset
 ```
 
-  Exact field ordering/offsets to be frozen with the implementation (the
-  directory placement should let a reader fetch header+directory in one small
-  range read; expected < 8 KiB typical).
+  The **metadata prefix** is the contiguous byte range
+  `[0, directory_offset+directory_len)` (header + supersedes strings +
+  directory); supersedes strings live between the header and the directory so a
+  single small range GET yields everything needed to decide whether a doc is
+  superseded and where the bucket pages are. Typical prefix is ~1–5 KB
+  (directory is sparse — only non-empty buckets are recorded). The object is
+  not zstd-wrapped as a whole; only bucket pages are compressed so each page
+  decodes independently. Exact field ordering/offsets are frozen with the
+  implementation.
 - **Shard page payload:** canonical binary group of `IndexPack`s (pack hash,
   pack size, entries) restricted to that bucket, reusing the existing v3
   pack/entry encoding and validators (magic/version/count bounds/UTF-8/
@@ -90,43 +102,57 @@ payload       pages: zstd-compressed canonical shard records, one per
   multiple packs, the writer chooses one canonical entry per logical key
   (deterministic preference: newest pack/offset order matching current
   `ingestDocLocked` cumulative precedence), so a single page lookup resolves a
-  key directly.
-- **Fragments:** `history.Store.Flush` writes one v4 index object for the new
-  pack, with pages only for the buckets touched (empty buckets omitted; a
-  small pack with 100 keys touches ≤100 buckets, each page tiny, still **one**
-  object PUT). A cold lookup checks the active cumulative doc + active
-  fragments for that bucket; fragments are small and bounded by compaction
-  threshold.
+  key directly. Safe because logical keys are content-addressed (`kind` +
+  hash): duplicates across packs describe identical bytes, and `base_offset` is
+  pack-relative within the chosen entry.
+- **Fragments:** `history.Store.Flush` writes one v4 index object in the same
+  format for the new pack, with pages only for the buckets touched (empty
+  buckets omitted from the sparse directory; a small pack with 100 keys touches
+  ≤100 buckets, each page tiny, still **one** object PUT). A cold lookup checks
+  the active cumulative doc + active fragments for that bucket; fragments are
+  small and bounded by compaction threshold. One codec for both fragments and
+  cumulative docs.
 - **Compaction/cumulative index:** `maybeCompactLocked`/`Compact` write one v4
   cumulative index listing all active packs split across bucket pages, with the
   existing `Supersedes` / `SupersedesPacks` semantics (keys/packs metadata).
   Old indexes are reclaimed with the existing stale-listing retry behavior.
-- **Encryption:** encrypted repos keep end-to-end sealing. Simplest: flag
-  `sealed-whole` (no ranged reads; decrypt full object like today) — encrypted
-  Hub browsing is unsupported anyway; or seal each page/header separately with
-  deterministic AAD by index key + bucket. Decide in review; default proposal:
-  seal whole object for encrypted repos, ranged pages only for unencrypted.
+- **Encryption:** encrypted repos use the `sealed-whole` flag: the object is
+  sealed as a single payload (no ranged reads, full-object decrypt like today).
+  Per-page deterministic AAD was rejected as extra codec/fuzz surface for a
+  case Hub does not browse anyway.
 - **Decoders/fuzz:** new bounded page/header decoder + `FuzzDecodeShardedIndex`
-  (magic/version/flags/reserved, bucket count = 256, every offset/length within
-  object, page raw/stored bounds, duplicate checks, trailing bytes, UTF-8).
-  Directory is validated against object size before any range read.
+  (magic/version/flags/reserved, bucket count = 256, sparse directory sorted /
+  unique / in-range buckets, every page offset/length within object and
+  non-overlapping, page raw/stored bounds, duplicate checks, trailing bytes,
+  UTF-8). Directory is validated against object size before any range read, and
+  the metadata prefix range is bounded (reject absurd `directory_offset`/len).
 
 ## 4. Reader/writer changes
 
 - `history.Store`:
   - Replace `refreshLocked` full-map build with an index descriptor per active
-    doc: header + directory (small) and a per-request `map[bucket]page` cache.
+    doc: metadata prefix only (header + supersedes + directory; range-read, not
+    whole-object) and a **request-local** `map[bucket]page` cache on the
+    `Store` instance (never shared across requests). Superseded docs are
+    skipped from their prefix alone.
   - `Get`/`Resolve` derives bucket from `LogicalKey`, loads only needed pages
     from active docs (parallelizing across active docs/buckets), validates, and
     resolves entries. Missing page for a bucket is a normal miss.
   - `List` of virtual prefixes still needs all entries: it loads all bucket
-    pages (rare: backfill, `clean`, `check`, Hub object listing of logical
-    prefixes). This is explicit and bounded by request; no cross-request cache.
-  - `PrefetchObjects` groups requested keys by bucket and coalesces/parallelizes
-    page range reads.
+    pages (rare: backfill, `clean`, `check`, CLI short-hash resolution). This is
+    explicit and bounded by request; no cross-request cache. Page loads can be
+    parallelized.
+  - `PrefetchObjects` (currently calls `ensureLoadedLocked`, i.e. a full index
+    load) resolves only the requested keys' buckets, grouping keys by bucket and
+    issuing parallel page range GETs (coalesced across active docs). This is
+    what makes Hub's prefetch pairing cheap instead of full-load.
   - Writes (`Flush`) build one v4 doc with pages for touched buckets;
     `Compact`/`maybeCompactLocked` build the full sharded cumulative doc.
   - `rebuildFromPacksLocked` builds descriptors/pages from pack footers.
+  - Short-hash snapshot prefix resolution (`pkg/repo/branch.go`
+    `resolveSnapshotPrefix`, CLI-only) stays a kind-prefix scan; under v4 it
+    loads all pages, roughly the same order as today's full v3 decode. Local
+    CLI reads from disk; not a Hub path.
 - Push/replication: index objects remain under `history/indexes/`; no prefix
   allowlist/quota changes. Total compressed bytes should be within ~10–20% of
   v3 (hash bytes dominate; per-page zstd loses some cross-entry context).
@@ -148,29 +174,70 @@ payload       pages: zstd-compressed canonical shard records, one per
   write latency similar (one object PUT per flush/compaction; slightly larger).
 - Server memory stays small with no cross-request index caching.
 
-## 6. Open questions for review
+## 6. Resolved decisions (review 2026-12-31)
 
-1. **Bucket count:** 256 (≈640 entries/page at ocean scale) vs 64/128 (fewer
-   objects/pages, larger pages). 256 gives small pages; page count in a doc is
-   up to 256 but empty pages omitted; directory fixed 4 KiB.
-2. **Canonical key dedupe across packs:** confirm choosing a single canonical
-   entry per key (newest cumulative precedence) matches reader semantics and
-   delta-base requirements (pack offsets still address bases directly).
-3. **Fragments:** keep unsharded small fragments or shard every flushed index
-   object as v4 pages (proposal: v4 pages for all index docs, pages only for
-   touched buckets). Need confirm object overhead/PUT behavior for small pushes.
-4. **Encryption:** seal-whole fallback vs per-page sealing.
-5. **Migration/clean-start:** v4 rejects v3. Options:
-   a. clean-start buckets (re-import/rebuild ocean mirror), or
-   b. one-time offline/online rebuild from history pack footers (no logical
-      data rewrite; write v4 cumulative doc, delete old v3 docs) — needs a
-      migration command, but reader remains v4-only (no v3 read shim).
-   Need product call; clean-start is simplest and matches policy, rebuild is
-   nicer for existing public URLs/repos.
-6. **External consumer impact:** Hub `pkg/history` wrapper and CLI are the only
-   readers; `furl-hub` pins a releases version; coordinate versions.
-7. **Uncompacted listing semantics:** Confirm virtual `List`/`Walk` operations
-   (clean/backfill/check) may load all pages; acceptable for maintenance.
+1. **Bucket count: 256.** `bucket = first 2 hex chars of the logical key hash`;
+   ~640 entries/page at ocean scale (~30 KB compressed/page). A typical cold
+   request touches 3–5 keys → 3–5 *parallel* range GETs (one RTT wave), ~100–150
+   KB total vs 7.6 MB. 512 saves ~15 KB/page but doubles directory/metadata;
+   64/128 only enlarges pages without reducing RTTs (page reads are parallel).
+   Directory is **sparse** (only non-empty buckets, 18 B each), so fragments do
+   not pay a fixed 4 KiB.
+2. **Canonical key dedupe: yes.** Logical keys are content-addressed (`kind` +
+   hash), so duplicates across packs describe identical bytes; any copy
+   resolves the same object and `base_offset` is pack-relative within the
+   chosen entry. The writer picks deterministically using existing
+   `ingestDocLocked` precedence so cumulative indexes are byte-identical
+   regardless of walk order.
+3. **Fragments: same v4 format** as cumulative docs, pages only for touched
+   buckets, empty buckets omitted from the sparse directory. One PUT, one codec.
+4. **Encryption: `sealed-whole` flag** (full-object decrypt, no ranged reads).
+   Per-page deterministic AAD rejected as extra codec/fuzz surface for a case
+   Hub does not browse.
+5. **Migration: rebuild from history pack footers (not clean-start).** Ship a
+   write-only maintenance command that reads pack footers (format-stable, cheap
+   range reads) and writes one v4 cumulative index superseding the v3 docs,
+   deleting the old ones. The reader is v4-only (no v3 read shim, no shim into
+   the migration path either). Ocean migrates in place so URLs/mirror survive;
+   clean-start remains for test buckets / missing footers.
+6. **Consumer coordination:** only CLI and Hub read history indexes; Hub pins a
+   furl release. Sequence: furl release with v4 → run rebuild on ocean → bump
+   `furl-hub` pin → deploy. Old CLI binaries reject v4 metadata reads; document
+   as a clean-start/breaking index change in release notes.
+7. **Listing semantics:** `List`/`Walk`/clean/backfill/check may load all pages
+   (rare, bounded per request). A **request-local** page cache inside
+   `history.Store` avoids refetching the same page within one request; nothing
+   is shared across requests. `PrefetchObjects` resolves only the requested
+   keys' buckets instead of forcing a full load (it currently calls
+   `ensureLoadedLocked`).
+
+### 6.1 Key-access audit (no hot kind-wide scans)
+
+Audited all `history.Store` consumers before fixing the bucket function:
+
+- **Wrappers:** `pkg/repo/repo.go:259,269`, `pkg/repo/remote.go:147,242,424`,
+  Hub `internal/hub/history_store.go:34,50,91`,
+  `internal/hub/compaction.go:184`.
+- **Hot Hub browse/read paths are exact logical-key lookups only.** Prefetch
+  and read keys are `commits/<snap>.json`, `manifests/<hash>.zst`,
+  `dirs/<hash>.zst` (`manifest.DirIndexKey`), `locs/<hash>.zst`
+  (`FindEntryAcceleratedSealed`/`ReadLeafChunkLocs`), `logs/<hash>.zst`
+  (`CommitLogChunkKey`) — see `internal/hub/browse.go:618,967,1000,1220` and
+  `internal/hub/server.go:1601`. All hashes come from refs, snapshots, commits,
+  or parent manifests, i.e. known before the index lookup.
+- **No kind/prefix metadata `List` in Hub:** `internal/hub` listing calls are
+  `chunks/indexes/` (physical) or raw managed-store substores for cleanup/usage
+  (`repo_lifecycle.go:58`, `server.go:2261`, `quota.go:70`), none
+  history-wrapped.
+- **CLI kind/prefix scans are maintenance/convenience only:** backfill
+  (`pkg/repo/backfill.go:100,126,135,144`), push sanity check
+  (`pkg/repo/sync.go:507`), and short-hex snapshot prefix resolution
+  (`pkg/repo/branch.go:288 resolveSnapshotPrefix`, called only there at
+  `branch.go:248,257`; CLI-only). `gitbridge` lists refs/tags JSON, not
+  metadata index entries.
+- **Conclusion:** bucket function stays **hash-only** (no kind bits); the only
+  kind-wide path is the documented short-hash CLI resolver, which loads all
+  pages like today's full v3 decode.
 
 ## 7. Validation plan (before coding)
 
@@ -186,3 +253,13 @@ payload       pages: zstd-compressed canonical shard records, one per
 - CLI/Git perf matrix (`scripts/bench-workloads -ops -ops-cold`,
   `scripts/perf-audit`, `pkg/repo` suite) to confirm local paths unchanged;
   local CLI reads from disk, pages add slight overhead and should be measured.
+- Behavioral tests for the resolved decisions: `PrefetchObjects` fetches only
+  requested buckets (instrumented store asserts no unrelated page GETs);
+  request-local page cache does not refetch a page within one `Store`;
+  superseded docs are skipped from the metadata prefix alone; encrypted repos
+  use `sealed-whole` and still round-trip; rebuild-from-footers migration
+  produces a v4 cumulative index, supersedes/deletes v3 docs, and is idempotent;
+  `List`/short-hash resolution still returns all entries across all pages.
+- A guard test (or review checklist) that Hub browse handlers keep using exact
+  logical keys; if a kind-wide hot scan is ever added, revisit the bucket
+  function (kind-major buckets).
