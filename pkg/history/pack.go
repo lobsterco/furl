@@ -447,8 +447,9 @@ type packWriter struct {
 	delta  bool
 	emit   func(raw []byte, info PackInfo) error
 
-	buf     bytes.Buffer
-	entries []Entry
+	buf      bytes.Buffer
+	entries  []Entry
+	seenKeys map[string]struct{}
 
 	chainSet   bool
 	chainKind  string
@@ -475,12 +476,20 @@ func (w *packWriter) resetChain() {
 func (w *packWriter) resetPack() {
 	w.buf.Reset()
 	w.entries = w.entries[:0]
+	clear(w.seenKeys)
 	w.resetChain()
 }
 
 // add encodes one member into the current pack, flushing the pack first if the
 // target size would be exceeded.
 func (w *packWriter) add(m packMember) error {
+	if w.seenKeys == nil {
+		w.seenKeys = map[string]struct{}{}
+	}
+	if _, dup := w.seenKeys[m.key]; dup {
+		return fmt.Errorf("history: duplicate entry %q in pack", m.key)
+	}
+	w.seenKeys[m.key] = struct{}{}
 	if w.buf.Len() == 0 {
 		w.buf.WriteString(PackMagic)
 		_ = binary.Write(&w.buf, binary.LittleEndian, PackVersion)

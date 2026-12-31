@@ -450,6 +450,7 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	var (
 		memberCount int
 		inputBytes  int64
+		seenKeys    = map[string]struct{}{}
 	)
 	for _, ap := range ordered {
 		body, err := s.readPackBody(ctx, ap.hash, ap.size)
@@ -479,6 +480,14 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 			return a.Offset < b.Offset
 		})
 		for _, e := range tasks {
+			// Content-addressed metadata can appear in more than one input pack
+			// (re-imports/duplicate pushes). An output pack must not contain the
+			// same logical key twice (pack footers and index decoders reject
+			// duplicates), so keep the first deterministic copy and skip repeats.
+			if _, dup := seenKeys[e.Key]; dup {
+				continue
+			}
+			seenKeys[e.Key] = struct{}{}
 			var (
 				plain  []byte
 				wire   []byte

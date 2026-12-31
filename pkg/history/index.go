@@ -216,6 +216,22 @@ func ActiveIndexFragmentCount(ctx context.Context, st store.Store) (int, error) 
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix string, cipher *furlcrypto.Cipher) (string, []byte, error) {
+	// Refuse to publish an index whose pack records contain the same logical
+	// key twice; decoders reject such indexes and a written bad index breaks
+	// every subsequent reader.
+	for i := range doc.Packs {
+		p := &doc.Packs[i]
+		if len(p.Entries) < 2 {
+			continue
+		}
+		seen := make(map[string]struct{}, len(p.Entries))
+		for _, e := range p.Entries {
+			if _, dup := seen[e.Key]; dup {
+				return "", nil, fmt.Errorf("history: duplicate entry %q in index pack %s", e.Key, p.PackHash)
+			}
+			seen[e.Key] = struct{}{}
+		}
+	}
 	wire, err := encodeIndexPayload(doc)
 	if err != nil {
 		return "", nil, err

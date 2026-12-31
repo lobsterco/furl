@@ -523,3 +523,12 @@ of parsed index state until GC; on a 1 GiB Cloud Run instance concurrent cold
 page loads can stack. Re-evaluate Cloud Run memory (2 GiB) or a bounded
 push-invalidated per-repo index cache once production cold latency/RSS is
 observed.
+
+**Follow-up compaction hotfix (v0.8.2).** Repeated full mirror imports left
+different history packs containing the same content-addressed metadata keys;
+pack compaction merged them into one output pack without deduplicating, so the
+published index (and pack footer) contained duplicate logical keys and was
+rejected by decoders. Fix: `compactBatch` skips repeats by logical key, and
+`packWriter`/`writeIndexObject` refuse duplicate keys so a bad pack/index can
+never be published. Regression test:
+`TestCompactDeduplicatesLogicalKeysAcrossInputPacks`.
