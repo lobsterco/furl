@@ -3,9 +3,9 @@ package history
 import (
 	"bytes"
 	"context"
-
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -110,6 +110,112 @@ func selectIndexInfos(infos []store.ObjectInfo) (selected []store.ObjectInfo, un
 		return selected[i].Key < selected[j].Key
 	})
 	return selected, uncompactedCount
+}
+
+type parsedIndexDoc struct {
+	info store.ObjectInfo
+	doc  *IndexDoc
+}
+
+type indexDocReadFunc func(ctx context.Context, key string, size int64) ([]byte, error)
+
+// loadActiveIndexDocs reads the index listing newest-first and returns only the
+// documents that are not superseded by a newer one, plus the complete set of
+// superseded keys. Old cumulative compacted indexes are skipped without being
+// downloaded or parsed, keeping index loading bounded as remote compaction
+// history grows. A missing index object (deleted by a concurrent compaction) is
+// ignored because the document that superseded it already covers its entries.
+func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *furlcrypto.Cipher, read indexDocReadFunc) ([]parsedIndexDoc, map[string]struct{}, error) {
+	sorted := append([]store.ObjectInfo(nil), infos...)
+	sort.SliceStable(sorted, func(i, j int) bool { return newerInfo(sorted[i], sorted[j]) })
+	superseded := map[string]struct{}{}
+	var docs []parsedIndexDoc
+	for i := 0; i < len(sorted); {
+		batchTime := sorted[i].LastModified
+		j := i
+		for j < len(sorted) && sorted[j].LastModified.Equal(batchTime) {
+			j++
+		}
+		// Documents sharing one timestamp are all read (minus those already
+		// superseded earlier in the batch) so a supersedes edge between
+		// same-timestamp documents is still observed before older docs skip.
+		for k := i; k < j; k++ {
+			info := sorted[k]
+			if _, covered := superseded[info.Key]; covered {
+				continue
+			}
+			data, err := read(ctx, info.Key, info.Size)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					continue
+				}
+				return nil, nil, err
+			}
+			doc, perr := ParseIndex(data, cipher)
+			if perr != nil {
+				return nil, nil, fmt.Errorf("history: parse %s: %w", info.Key, perr)
+			}
+			for _, k := range doc.Supersedes {
+				superseded[k] = struct{}{}
+			}
+			docs = append(docs, parsedIndexDoc{info: info, doc: doc})
+		}
+		i = j
+	}
+	return docs, superseded, nil
+}
+
+func storeIndexDocReader(st store.Store) indexDocReadFunc {
+	return func(ctx context.Context, key string, size int64) ([]byte, error) {
+		rc, _, err := st.Get(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		if size <= 0 || size > 1<<30 {
+			return io.ReadAll(rc)
+		}
+		buf := make([]byte, 0, size)
+		for {
+			if len(buf) == cap(buf) {
+				buf = append(buf, 0)[:len(buf)]
+			}
+			n, rerr := rc.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if rerr == io.EOF {
+				return buf, nil
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+	}
+}
+
+// ActiveIndexFragmentCount counts active (non-superseded) uncompacted history
+// index fragments without downloading superseded documents. It expects an
+// unencrypted store (sealed indexes cannot be parsed without the repository
+// cipher).
+func ActiveIndexFragmentCount(ctx context.Context, st store.Store) (int, error) {
+	infos, err := st.List(ctx, IndexesPrefix)
+	if err != nil {
+		return 0, err
+	}
+	docs, superseded, err := loadActiveIndexDocs(ctx, infos, nil, storeIndexDocReader(st))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, d := range docs {
+		if _, covered := superseded[d.info.Key]; covered {
+			continue
+		}
+		if isCompactedIndexKey(d.info.Key) || len(d.doc.Supersedes) > 0 {
+			continue
+		}
+		n++
+	}
+	return n, nil
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix string, cipher *furlcrypto.Cipher) (string, []byte, error) {

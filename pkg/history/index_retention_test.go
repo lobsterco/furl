@@ -1,0 +1,164 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lobsterco/furl/pkg/store"
+)
+
+func TestRefreshSkipsSupersededAndMissingIndexes(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	p1 := compactTestPayload(11, 4096, 1)
+	p2 := compactTestPayload(12, 4096, 2)
+	k1 := putCommitPlain(t, ctx, hs, p1, nil)
+	k2 := putCommitPlain(t, ctx, hs, p2, nil)
+
+	infos, err := raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("setup fragments = %d, want 2", len(infos))
+	}
+	var packs []IndexPack
+	var supersedes []string
+	for _, info := range infos {
+		data, rerr := storeIndexDocReader(raw)(ctx, info.Key, info.Size)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		doc, perr := ParseIndex(data, nil)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		packs = append(packs, doc.Packs...)
+		supersedes = append(supersedes, info.Key)
+	}
+	// An older corrupt index object listed in the superseding doc's Supersedes
+	// must never be downloaded or parsed.
+	legacyKey := IndexesPrefix + "zzz-legacy-corrupt.idx"
+	if _, err := raw.PutIfAbsent(ctx, legacyKey, bytes.NewReader([]byte("not-a-valid-history-index"))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	supersedes = append(supersedes, legacyKey)
+	doc := IndexDoc{Version: IndexVersion, Supersedes: supersedes, Packs: packs}
+	if _, _, err := writeIndexObject(ctx, raw, doc, "c-", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Superseded fragments may also be deleted concurrently by another writer.
+	for _, info := range infos {
+		if err := raw.Delete(ctx, info.Key); err != nil && !strings.Contains(err.Error(), "not found") {
+			t.Fatal(err)
+		}
+	}
+
+	fresh := Wrap(raw)
+	for _, tc := range []struct {
+		key  string
+		want []byte
+	}{{k1, p1}, {k2, p2}} {
+		rc, _, gerr := fresh.Get(ctx, tc.key)
+		if gerr != nil {
+			t.Fatalf("fresh Get(%s): %v", tc.key, gerr)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("fresh Get(%s) payload mismatch", tc.key)
+		}
+	}
+	count, err := ActiveIndexFragmentCount(ctx, raw)
+	if err != nil {
+		t.Fatalf("ActiveIndexFragmentCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("active fragment count = %d, want 0 (only a cumulative index is active)", count)
+	}
+}
+
+func TestIndexCompactionDeletesSupersededIndexesAndStaysBounded(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	var keys []string
+	payloads := map[string][]byte{}
+	for i := 0; i < compactThreshold; i++ {
+		p := compactTestPayload(int64(100+i), 2048, byte(i))
+		k := putCommitPlain(t, ctx, hs, p, nil)
+		keys = append(keys, k)
+		payloads[k] = p
+	}
+	infos, err := raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || !isCompactedIndexKey(infos[0].Key) {
+		t.Fatalf("after threshold flush indexes = %v, want one compacted index", indexKeys(infos))
+	}
+
+	// One more flush adds a single active fragment; it must not re-compact.
+	p := compactTestPayload(199, 2048, 9)
+	k := putCommitPlain(t, ctx, hs, p, nil)
+	keys = append(keys, k)
+	payloads[k] = p
+	infos, err = raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("indexes after one extra flush = %v, want compacted + fragment", indexKeys(infos))
+	}
+	if n, err := ActiveIndexFragmentCount(ctx, raw); err != nil || n != 1 {
+		t.Fatalf("ActiveIndexFragmentCount = %d/%v, want 1", n, err)
+	}
+
+	// A second full threshold round must replace the previous cumulative index
+	// instead of accumulating one multi-megabyte index per compaction.
+	for i := 0; i < compactThreshold-1; i++ {
+		p := compactTestPayload(int64(200+i), 2048, byte(i))
+		k := putCommitPlain(t, ctx, hs, p, nil)
+		keys = append(keys, k)
+		payloads[k] = p
+	}
+	infos, err = raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || !isCompactedIndexKey(infos[0].Key) {
+		t.Fatalf("indexes after second compaction = %v, want one compacted index", indexKeys(infos))
+	}
+	fresh := Wrap(raw)
+	for _, k := range keys {
+		rc, _, gerr := fresh.Get(ctx, k)
+		if gerr != nil {
+			t.Fatalf("fresh Get(%s): %v", k, gerr)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, payloads[k]) {
+			t.Fatalf("fresh Get(%s) payload mismatch", k)
+		}
+	}
+}
+
+func indexKeys(infos []store.ObjectInfo) []string {
+	out := make([]string, len(infos))
+	for i, info := range infos {
+		out[i] = info.Key
+	}
+	return out
+}
