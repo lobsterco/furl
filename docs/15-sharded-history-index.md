@@ -1,7 +1,8 @@
-# 15 — Sharded history index (design proposal, decisions recorded)
+# 15 — Sharded history index (implemented, FURLHIDX v4)
 
-Status: **proposal only / not implemented**; review questions resolved in
-§6 (2026-12-31), ready for codec prototype. This is the cold-read follow-up to
+Status: **implemented** on `feat/sharded-history-index-v4` (codec, lazy store
+reader, pack-footer migration via `furl reindex`, fuzz/test coverage; review
+questions resolved in §6, as-built notes in §8). This is the cold-read follow-up to
 [`13-perf-audit.md`](13-perf-audit.md) and the Hub cold-only policy (no
 cross-request parsed-index cache). Goal: keep Hub servers small and lean by
 removing the need to download/decode the *entire* cumulative history index on
@@ -98,13 +99,16 @@ offset  size   field
   pack/entry encoding and validators (magic/version/count bounds/UTF-8/
   duplicate-key-within-pack/overlap/delta-chain rules). Entries are sorted by
   key within pack and packs sorted by hash for determinism.
-- **Canonicalization:** because a bucket can contain the same logical key from
-  multiple packs, the writer chooses one canonical entry per logical key
-  (deterministic preference: newest pack/offset order matching current
-  `ingestDocLocked` cumulative precedence), so a single page lookup resolves a
-  key directly. Safe because logical keys are content-addressed (`kind` +
-  hash): duplicates across packs describe identical bytes, and `base_offset` is
-  pack-relative within the chosen entry.
+- **Canonicalization:** duplicate keys within one pack remain rejected (same
+  as v3, enforced by `writeIndexObject` and page decoders). Cross-pack
+  duplicates are kept in their packs' records and resolved at read time with the
+  existing `ingestDocLocked` precedence (newest cumulative overrides, ordinary
+  fragments fill gaps), exactly as a v3 eager load did. Physically dropping a
+  duplicate copy from an older pack's record was rejected in implementation:
+  compaction rewrites each active pack's members from its index entries (and
+  delta bases are addressed by pack offset), so dropping an entry could lose a
+  member or delta base during a later compaction. Compaction already dedupes
+  logical keys across packs when it writes output packs.
 - **Fragments:** `history.Store.Flush` writes one v4 index object in the same
   format for the new pack, with pages only for the buckets touched (empty
   buckets omitted from the sparse directory; a small pack with 100 keys touches
@@ -183,23 +187,27 @@ offset  size   field
    64/128 only enlarges pages without reducing RTTs (page reads are parallel).
    Directory is **sparse** (only non-empty buckets, 18 B each), so fragments do
    not pay a fixed 4 KiB.
-2. **Canonical key dedupe: yes.** Logical keys are content-addressed (`kind` +
-   hash), so duplicates across packs describe identical bytes; any copy
-   resolves the same object and `base_offset` is pack-relative within the
-   chosen entry. The writer picks deterministically using existing
-   `ingestDocLocked` precedence so cumulative indexes are byte-identical
-   regardless of walk order.
+2. **Canonical key dedupe: resolved at read time, not by dropping entries.**
+   Logical keys are content-addressed (`kind` + hash), so duplicates across
+   packs describe identical bytes; any copy resolves the same object and
+   `base_offset` is pack-relative within the chosen entry. Pages keep each
+   pack's records (v3 behaviour), and lookups apply the existing
+   `ingestDocLocked` precedence across documents/pages. Compaction continues to
+   dedupe across packs when writing output packs. (Implementation refinement of
+   the original "writer picks one physical copy" idea; see §8.1.)
 3. **Fragments: same v4 format** as cumulative docs, pages only for touched
    buckets, empty buckets omitted from the sparse directory. One PUT, one codec.
 4. **Encryption: `sealed-whole` flag** (full-object decrypt, no ranged reads).
    Per-page deterministic AAD rejected as extra codec/fuzz surface for a case
    Hub does not browse.
-5. **Migration: rebuild from history pack footers (not clean-start).** Ship a
-   write-only maintenance command that reads pack footers (format-stable, cheap
-   range reads) and writes one v4 cumulative index superseding the v3 docs,
-   deleting the old ones. The reader is v4-only (no v3 read shim, no shim into
-   the migration path either). Ocean migrates in place so URLs/mirror survive;
-   clean-start remains for test buckets / missing footers.
+5. **Migration: rebuild from history pack footers (not clean-start).**
+   Implemented as `history.Store.RebuildIndex` and `furl reindex
+   [--remote|--dry-run|--keep-old|--json]`: reads pack footers (format-stable),
+   writes one v4 cumulative index superseding every existing index object, then
+   deletes the old indexes (resumable; re-running converges to one index). The
+   reader is v4-only (no v3 read shim, and the migration never reads old index
+   documents either). Ocean migrates in place so URLs/mirror survive; clean-start
+   remains for test buckets / missing footers.
 6. **Consumer coordination:** only CLI and Hub read history indexes; Hub pins a
    furl release. Sequence: furl release with v4 → run rebuild on ocean → bump
    `furl-hub` pin → deploy. Old CLI binaries reject v4 metadata reads; document
@@ -263,3 +271,46 @@ Audited all `history.Store` consumers before fixing the bucket function:
 - A guard test (or review checklist) that Hub browse handlers keep using exact
   logical keys; if a kind-wide hot scan is ever added, revisit the bucket
   function (kind-major buckets).
+
+## 8. Implementation notes (as built)
+
+- **Codec (`pkg/history/index_codec.go`):** `FURLHIDX` v4 object with a 48-byte
+  header, supersedes strings, sparse 18-byte directory records, and
+  independently zstd-framed bucket pages (`FURLIDXP` page magic/version/bucket).
+  `ParseIndex` decodes a whole object (unsealed or `sealed-whole` opened with the
+  cipher) and runs `validateIndexDoc` (delta chains etc.); page decode validates
+  entry fields/ranges, per-pack ordering/overlap, duplicate keys in a page, and
+  that every entry belongs to the page's bucket. Bucket mapping is the first two
+  hex nibbles of the hash (canonical digests) with a blake3-byte fallback for
+  synthetic non-hex test hashes.
+- **Lazy Store reader (`pkg/history/index_load.go`):** `refreshLocked` loads only
+  descriptor metadata (unencrypted: speculative 8 KiB range read covering
+  header + supersedes + directory in one RTT, extended once if longer; encrypted
+  repos stay whole-object `sealed-whole`). Lookups (`resolveMetaLocked`,
+  `PrefetchObjects`, `PrefetchGetURLs`, put/delete existence checks) resolve a
+  key's bucket through active descriptors, fetching missing pages in parallel
+  and ingesting them in canonical descriptor order so precedence matches a full
+  load. A request-local `loadedBuckets`/entries cache avoids refetching a page
+  within one `Store`; nothing is shared across requests.
+- **Adaptive fallback:** if a lookup wave needs >8 bucket pages for a descriptor
+  or a descriptor has already served >16 pages, the store reads that whole
+  index object once (`Get`) instead of issuing up to 256 page range GETs. Wide
+  walks (manifest tree walks, maintenance) and `List`/backfill stay at one index
+  object read; `List`/short-hash resolution fully materialize all active pages.
+- **Stale-index handling:** a missing index object on a bucket-page read
+  (`ErrNotFound`, e.g. another client's compaction deleted it) triggers
+  refresh-and-retry; when a refresh discovers a new cumulative index while
+  entries are already populated, that cumulative doc is materialized eagerly
+  (whole-object, `prefer=true`) so stale pack locations are overwritten, matching
+  v3 refresh semantics. Initial cold loads stay lazy.
+- **Implementation refinement (§8.1):** cross-pack duplicate keys are kept (see
+  §3 canonicalization) rather than physically dropped by the writer; lookups
+  resolve the canonical latest location via existing ingest precedence.
+- **Tests/fuzz:** `pkg/history/index_sharded_test.go` covers lazy page reads and
+  request-local caching, bucket-only prefetch, adaptive whole-index fallback,
+  `sealed-whole` whole-object reads, stale-page refresh/retry, stale-entry
+  override by a new cumulative index, pack-footer rebuild/dry-run/idempotence,
+  page-decoder corruption, and multi-bucket round-trip/determinism. New fuzz
+  targets: `FuzzDecodeShardedIndex` (prefix + full decoder) and
+  `FuzzDecodeShardedIndexPage` (page decoder); `FuzzDecodeIndexBinary` and
+  `FuzzParseIndex` now seed v4 objects.
