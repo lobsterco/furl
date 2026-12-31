@@ -158,6 +158,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		if end > len(snapHashes) {
 			end = len(snapHashes)
 		}
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "backfill",
+			Label:      "snapshots",
+			DoneItems:  int64(start),
+			TotalItems: int64(len(snapHashes)),
+		})
 		hashes := snapHashes[start:end]
 		if pf := store.AsGetPrefetcher(target); pf != nil && len(hashes) > 1 {
 			keys := make([]string, len(hashes))
@@ -182,6 +188,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 		if werr := g.Wait(); werr != nil {
 			addErr("read snapshots: %v", werr)
+			reportProgress(ctx, ProgressEvent{
+				Phase:      "backfill",
+				Label:      "snapshots",
+				DoneItems:  int64(end),
+				TotalItems: int64(len(snapHashes)),
+			})
 			continue
 		}
 		for i := range hashes {
@@ -193,6 +205,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 				manifestSet[s.Manifest] = struct{}{}
 			}
 		}
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "backfill",
+			Label:      "snapshots",
+			DoneItems:  int64(end),
+			TotalItems: int64(len(snapHashes)),
+		})
 	}
 
 	// 4. Build chunk-location lookup only when leaf accelerators need it.
@@ -226,10 +244,16 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 	}
 	sort.Strings(manifestHashes)
 	rep.Manifests = len(manifestHashes)
-	for _, mh := range manifestHashes {
+	for mi, mh := range manifestHashes {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "backfill",
+			Label:      "manifests",
+			DoneItems:  int64(mi),
+			TotalItems: int64(len(manifestHashes)),
+		})
 		root, rerr := manifest.LoadSealed(ctx, target, mh, r.Cipher)
 		if rerr != nil {
 			addErr("read manifest %s: %v", mh, rerr)
@@ -501,6 +525,24 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 
+	if len(snapHashes) > 0 {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "backfill",
+			Label:      "snapshots",
+			DoneItems:  int64(len(snapHashes)),
+			TotalItems: int64(len(snapHashes)),
+			Done:       true,
+		})
+	}
+	if len(manifestHashes) > 0 {
+		reportProgress(ctx, ProgressEvent{
+			Phase:      "backfill",
+			Label:      "manifests",
+			DoneItems:  int64(len(manifestHashes)),
+			TotalItems: int64(len(manifestHashes)),
+			Done:       true,
+		})
+	}
 	if !opts.DryRun {
 		if ferr := history.FlushStore(ctx, target); ferr != nil {
 			return nil, ferr

@@ -48,8 +48,10 @@ func cmdBackfill(args []string) error {
 		return err
 	}
 	defer r.Close()
+	ctx, doneProgress := withTTYProgress(commandContext())
+	defer doneProgress()
 
-	rep, err := r.Backfill(commandContext(), opts)
+	rep, err := r.Backfill(ctx, opts)
 	if err != nil {
 		return err
 	}
