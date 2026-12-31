@@ -306,6 +306,26 @@ Audited all `history.Store` consumers before fixing the bucket function:
 - **Implementation refinement (§8.1):** cross-pack duplicate keys are kept (see
   §3 canonicalization) rather than physically dropped by the writer; lookups
   resolve the canonical latest location via existing ingest precedence.
+- **Cold-read benchmarks (`pkg/history`, darwin/arm64, ocean-shaped 138k-entry
+  index, `-benchmem`):**
+  - `BenchmarkColdIndexLoad/ActiveOnly`: v3 eager full load ~3.30 ms / 12.0 MB
+    allocated → v4 lazy lookup ~0.18 ms / 1.7 MB (~18× faster, ~7× less alloc).
+  - `BenchmarkColdIndexLoad/With32Superseded`: v3 ~3.4 ms → v4 ~0.29 ms.
+  - `BenchmarkIndexStoreFirstRead` (fresh process first metadata lookup, 138k
+    entries): v3 ~22 ms / 81 MB → v4 ~0.25 ms / 1.9 MB (~90× faster, ~43× less
+    alloc).
+  - `BenchmarkParseIndex` (full whole-object decode): v3 ~11.5 ms / 33 MB → v4
+    ~26 ms / 48 MB. Full decode now decodes per-bucket zstd frames and merges
+    sorted runs; it is only used by maintenance paths (compaction, cleanup,
+    `List`/short-hash resolution materialization) and sealed-whole encrypted
+    repositories, never by unencrypted cold point lookups.
+- **Workload matrix (`scripts/bench-workloads -ops -ops-cold`, full run,
+  `EXIT:0`):** all scenarios ok with no regressions vs the previous full run /
+  docs/09 within host noise — small-files 0.228 s vs git 0.343 s, big-single
+  0.231 vs 4.927, mixed 0.105 vs 0.408, views 0.096 vs 0.510, fragmented 0.093
+  vs 0.093, large-fetch 0.095 vs 1.134, million-files 7.520 vs 12.223,
+  view-huge 2.003 vs 3.548, chunk-heavy 0.087 vs 0.303; ops rows (status,
+  status-cold, commit, push, diff, log) completed for every workload.
 - **Tests/fuzz:** `pkg/history/index_sharded_test.go` covers lazy page reads and
   request-local caching, bucket-only prefetch, adaptive whole-index fallback,
   `sealed-whole` whole-object reads, stale-page refresh/retry, stale-entry
