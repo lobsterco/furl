@@ -323,7 +323,8 @@ func TestPushCompactionIsIncrementalAndParallelUnderLatency(t *testing.T) {
 
 	// Local-first fast path: when r.Local already holds the 8 fresh uncompacted
 	// indexes (the common developer push case), only the 1 newest compacted index
-	// needs to be fetched from the remote.
+	// needs to be fetched from the remote. The first compaction reclaimed the old
+	// compacted indexes, so the fresh listing carries only the new compacted key.
 	for _, info := range infos[len(infos)-compactIndexThreshold:] {
 		rc, _, gerr := base.Get(ctx, info.Key)
 		if gerr != nil {
@@ -335,8 +336,16 @@ func TestPushCompactionIsIncrementalAndParallelUnderLatency(t *testing.T) {
 			t.Fatal(perr)
 		}
 	}
+	var infos2 []store.ObjectInfo
+	for _, info := range infos {
+		if strings.HasPrefix(strings.TrimPrefix(info.Key, "chunks/indexes/"), "c-") {
+			continue
+		}
+		infos2 = append(infos2, info)
+	}
+	infos2 = append(infos2, store.ObjectInfo{Key: newKey, Size: 8192, LastModified: time.Now().Add(-2 * time.Minute)})
 	remote2 := &latencyCountingStore{Store: base, rtt: 0}
-	r.maybeCompactRemoteIndexes(ctx, remote2, infos)
+	r.maybeCompactRemoteIndexes(ctx, remote2, infos2)
 	if got := remote2.getCnt.Load(); got != 1 {
 		t.Fatalf("local-first remote GETs = %d, want 1 (only newest compacted index)", got)
 	}
@@ -391,15 +400,10 @@ func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	compacted, uncompacted := splitIndexInfos(infos)
-	if len(compacted) != 2 {
-		t.Fatalf("compacted indexes = %d, want 2 (second compaction must trigger for backdated offline commits)", len(compacted))
+	if len(compacted) != 1 {
+		t.Fatalf("compacted indexes = %d, want 1 (new compaction reclaims the old compacted index)", len(compacted))
 	}
 	newest := compacted[0]
-	for _, c := range compacted[1:] {
-		if c.LastModified.After(newest.LastModified) || (c.LastModified.Equal(newest.LastModified) && c.Size > newest.Size) {
-			newest = c
-		}
-	}
 	wantAll := readStoredIndexMap(t, ctx, remoteStore, r.Cipher, uncompacted)
 	gotNewest := readStoredIndexMap(t, ctx, remoteStore, r.Cipher, []store.ObjectInfo{newest})
 	if !reflect.DeepEqual(gotNewest, wantAll) {
@@ -476,6 +480,58 @@ func (s *syntheticIndexListStore) Get(ctx context.Context, key string) (io.ReadC
 	s.getKeys = append(s.getKeys, key)
 	s.mu.Unlock()
 	return s.Store.Get(ctx, key)
+}
+
+type vanishOnceIndexStore struct {
+	store.Store
+	key    string
+	failed bool
+	gets   int
+}
+
+func (s *vanishOnceIndexStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if key == s.key {
+		s.gets++
+		if !s.failed {
+			s.failed = true
+			return nil, "", store.ErrNotFound
+		}
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func TestSyncIndexesRetriesWhenListedIndexVanishes(t *testing.T) {
+	ctx := context.Background()
+	base, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := chunk.WriteCompactedIndexWithCipher(ctx, base, []chunk.IndexEntry{{
+		ChunkHash:   strings.Repeat("a", 64),
+		PackHash:    strings.Repeat("b", 64),
+		StoredLen:   10,
+		RawLen:      20,
+		Compression: chunk.CompressionZstd,
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := workspace.OpenState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	wrapped := &vanishOnceIndexStore{Store: base, key: key}
+	r := &Repo{DB: db}
+	if err := r.syncIndexesFrom(ctx, wrapped, "origin"); err != nil {
+		t.Fatalf("syncIndexesFrom after vanished listing: %v", err)
+	}
+	if wrapped.gets < 2 {
+		t.Fatalf("index GETs = %d, want retry after vanished index", wrapped.gets)
+	}
+	if _, _, ok, err := db.ChunkLocationWithSource(strings.Repeat("a", 64)); err != nil || !ok {
+		t.Fatalf("chunk location missing after retry: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestSyncIndexesSkipsSupersededCompactedIndexes(t *testing.T) {

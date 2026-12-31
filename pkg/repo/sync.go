@@ -649,8 +649,10 @@ const (
 //
 // Reads check r.Local before dst and run concurrently via errgroup inside a
 // bounded timeout so compaction stays O(compactIndexThreshold) and ~1-2 RTTs
-// regardless of repository history depth. Compaction is strictly best-effort
-// and additive (never deleting existing .idx files).
+// regardless of repository history depth. Compaction is best-effort; once a
+// new cumulative compacted index is durable, superseded compacted indexes and
+// folded uncompacted fragments are reclaimed best-effort (readers retry a
+// vanished listing entry).
 func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, infos []store.ObjectInfo) {
 	if dst == nil || len(infos) == 0 {
 		return
@@ -684,6 +686,11 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 		}
 	}
 	if newUncompacted < compactIndexThreshold {
+		// Reclaim old superseded index objects even when no new compaction batch
+		// is needed (for example after an older client left many c-* indexes).
+		for _, key := range chunk.SupersededIndexKeys(infos, compactOverlapWindow) {
+			_ = dst.Delete(ctx, key)
+		}
 		return
 	}
 
@@ -770,7 +777,17 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 	for _, s := range perFile {
 		entries = append(entries, s...)
 	}
-	_, _ = chunk.WriteCompactedIndexWithCipher(compactCtx, dst, entries, r.Cipher)
+	newKey, werr := chunk.WriteCompactedIndexWithCipher(compactCtx, dst, entries, r.Cipher)
+	if werr != nil || newKey == "" {
+		return
+	}
+	cleanupInfos := append(append([]store.ObjectInfo(nil), infos...), store.ObjectInfo{
+		Key:          newKey,
+		LastModified: time.Now().UTC(),
+	})
+	for _, key := range chunk.SupersededIndexKeys(cleanupInfos, compactOverlapWindow) {
+		_ = dst.Delete(ctx, key)
+	}
 }
 
 // copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until

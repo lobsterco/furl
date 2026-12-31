@@ -900,7 +900,9 @@ func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string
 		rootHashes:      rootHashes,
 		existingRefTips: existingRefTips,
 	}
-	ix.fetchSnapshots(rootHashes)
+	if err := ix.fetchSnapshots(rootHashes); err != nil {
+		return nil, err
+	}
 
 	seedSet := map[string]struct{}{}
 	for _, h := range rootHashes {
@@ -943,9 +945,11 @@ func (ix *existingGitIndex) recordSnapshot(hash string, snap *manifest.Snapshot)
 }
 
 // fetchSnapshots loads missing snapshots concurrently with batch GET presign
-// (when the store supports it). Read errors are ignored just like dangling
-// snapshot walks historically were.
-func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
+// (when the store supports it). Missing snapshots (dangling ancestors) are
+// tolerated, but other read/parse errors (e.g. a corrupt history index) are
+// surfaced: silently treating them as absent makes an incremental mirror fall
+// back to a full import and upload the entire repository history again.
+func (ix *existingGitIndex) fetchSnapshots(hashes []string) error {
 	var missing []string
 	seen := map[string]bool{}
 	for _, hash := range hashes {
@@ -958,7 +962,7 @@ func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
 		}
 	}
 	if len(missing) == 0 {
-		return
+		return nil
 	}
 	if pf := store.AsGetPrefetcher(ix.content); pf != nil {
 		keys := make([]string, len(missing))
@@ -968,6 +972,7 @@ func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
 		_ = pf.PrefetchGetURLs(ix.ctx, keys)
 	}
 	loaded := make([]*manifest.Snapshot, len(missing))
+	errs := make([]error, len(missing))
 	g, gctx := errgroup.WithContext(ix.ctx)
 	g.SetLimit(existingSnapshotFetchConcurrency)
 	for i, hash := range missing {
@@ -976,16 +981,24 @@ func (ix *existingGitIndex) fetchSnapshots(hashes []string) {
 			snap, err := manifest.ReadSnapshotSealed(gctx, ix.content, hash, ix.cipher)
 			if err == nil {
 				loaded[i] = snap
+				return nil
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				errs[i] = fmt.Errorf("gitbridge: read existing snapshot %s: %w", hash, err)
 			}
 			return nil
 		})
 	}
 	_ = g.Wait()
 	for i, hash := range missing {
+		if errs[i] != nil {
+			return errs[i]
+		}
 		if loaded[i] != nil {
 			ix.recordSnapshot(hash, loaded[i])
 		}
 	}
+	return nil
 }
 
 // resolveGitSHA maps an older Git commit SHA to an existing furl snapshot,
@@ -1004,7 +1017,10 @@ func (ix *existingGitIndex) resolveGitSHA(sha string) (string, bool, error) {
 	if len(roots) == 0 {
 		return "", false, nil
 	}
-	found := ix.walkForGitSHA(sha, roots)
+	found, werr := ix.walkForGitSHA(sha, roots)
+	if werr != nil {
+		return "", false, werr
+	}
 	if err := ix.ctx.Err(); err != nil {
 		return "", false, err
 	}
@@ -1080,7 +1096,7 @@ func (ix *existingGitIndex) candidateRootHashes(target string) []string {
 // walkForGitSHA breadth-first searches snapshot ancestry from roots. It
 // prefetches bounded batches and enqueues snapshot Ancestors hints so modern
 // snapshots advance ~49 first-parent commits per object-storage round trip.
-func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) string {
+func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) (string, error) {
 	queue := make([]string, 0, len(roots))
 	queued := map[string]bool{}
 	add := func(hash string) {
@@ -1092,13 +1108,13 @@ func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) string 
 	}
 	for _, hash := range roots {
 		if snap := ix.snapshots[hash]; snap != nil && snap.Meta["git_sha"] == target {
-			return hash
+			return hash, nil
 		}
 		add(hash)
 	}
 	for len(queue) > 0 {
 		if ix.ctx.Err() != nil {
-			return ""
+			return "", ix.ctx.Err()
 		}
 		n := existingSnapshotWalkBatch
 		if len(queue) < n {
@@ -1106,11 +1122,13 @@ func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) string 
 		}
 		batch := append([]string(nil), queue[:n]...)
 		queue = queue[n:]
-		ix.fetchSnapshots(batch)
+		if err := ix.fetchSnapshots(batch); err != nil {
+			return "", err
+		}
 		for _, hash := range batch {
 			snap := ix.snapshots[hash]
 			if snap != nil && snap.Meta["git_sha"] == target {
-				return hash
+				return hash, nil
 			}
 		}
 		for _, hash := range batch {
@@ -1126,7 +1144,7 @@ func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) string 
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // filterExistingGitCommits keeps only SHAs present as commit objects in gitDir

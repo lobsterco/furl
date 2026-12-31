@@ -95,7 +95,9 @@ func loadStoreChunkIndex(ctx context.Context, st store.Store, cipher *furlcrypto
 		g.Go(func() error {
 			rc, _, err := st.Get(gctx, info.Key)
 			if err != nil {
-				parseErrs[i] = fmt.Sprintf("read %s: %v", info.Key, err)
+				if !errors.Is(err, store.ErrNotFound) {
+					parseErrs[i] = fmt.Sprintf("read %s: %v", info.Key, err)
+				}
 				return nil
 			}
 			data, readErr := io.ReadAll(rc)
