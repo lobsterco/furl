@@ -598,7 +598,7 @@ func (h *Hub) Get(ctx context.Context, key string) (io.ReadCloser, string, error
 			_ = resp.Body.Close()
 			return nil, "", err
 		}
-		return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+		return resp.Body, normalizeHubETag(resp.Header.Get("ETag")), nil
 	}
 
 	pr, cached, err := h.getSignedURL(ctx, key)
@@ -632,8 +632,20 @@ func (h *Hub) Get(ctx context.Context, key string) (io.ReadCloser, string, error
 			_ = resp.Body.Close()
 			return nil, "", err
 		}
-		return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+		return resp.Body, normalizeHubETag(resp.Header.Get("ETag")), nil
 	}
+}
+
+// normalizeHubETag strips HTTP weak-validator prefixes and quotes from an ETag
+// header. Proxies in front of Hub (Cloudflare in front of Cloud Run) rewrite
+// strong ETags to W/"..." on compressed responses; echoing that value back in
+// If-Match never matches the backend object and breaks conditional ref CAS.
+func normalizeHubETag(raw string) string {
+	tag := strings.TrimSpace(raw)
+	if len(tag) >= 2 && (tag[:2] == "W/" || tag[:2] == "w/") {
+		tag = strings.TrimSpace(tag[2:])
+	}
+	return strings.Trim(tag, `"`)
 }
 
 func newPresignedGetRequest(ctx context.Context, pr PresignedRequest) (*http.Request, error) {
@@ -762,7 +774,7 @@ func (h *Hub) PutIfAbsent(ctx context.Context, key string, r io.Reader) (string,
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		return "", decodeHubError(resp)
 	}
-	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return normalizeHubETag(resp.Header.Get("ETag")), nil
 }
 
 func (h *Hub) CompareAndSwap(ctx context.Context, key string, expectedETag string, r io.Reader) (string, error) {
@@ -810,7 +822,7 @@ func (h *Hub) CompareAndSwap(ctx context.Context, key string, expectedETag strin
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return "", decodeHubError(resp)
 	}
-	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return normalizeHubETag(resp.Header.Get("ETag")), nil
 }
 
 type hubListResponse struct {
@@ -888,7 +900,7 @@ func (h *Hub) listObjects(ctx context.Context, prefix, startAfter string) ([]Obj
 		out[i] = ObjectInfo{
 			Key:          o.Key,
 			Size:         o.Size,
-			ETag:         o.ETag,
+			ETag:         normalizeHubETag(o.ETag),
 			LastModified: o.LastModified,
 		}
 	}

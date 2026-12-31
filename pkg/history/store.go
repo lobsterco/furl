@@ -275,67 +275,84 @@ func (s *Store) ingestDocLocked(doc *IndexDoc, modified time.Time, prefer bool) 
 }
 
 func (s *Store) refreshLocked(ctx context.Context) error {
-	infos, err := s.base.List(ctx, IndexesPrefix)
-	if err != nil {
-		return err
-	}
 	if err := s.refreshTombstonesLocked(ctx); err != nil {
 		return err
 	}
-	if len(infos) == 0 {
-		if !s.loaded {
-			// Index loss recovery: rebuild the in-memory lookup from pack footers.
-			if perr := s.rebuildFromPacksLocked(ctx); perr != nil {
-				return perr
-			}
-		}
-		s.loaded = true
-		s.lastRefresh = time.Now()
-		return nil
-	}
 	var (
-		newDocs []struct {
-			info store.ObjectInfo
-			doc  *IndexDoc
-		}
-		uncompactedCount int
+		infos      []store.ObjectInfo
+		unseen     []store.ObjectInfo
+		docs       []parsedIndexDoc
+		superseded map[string]struct{}
 	)
-	for _, info := range infos {
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			if !isCompactedIndexKey(info.Key) {
-				if _, covered := s.supersededIndexKey[info.Key]; !covered {
-					uncompactedCount++
+	for attempt := 0; ; attempt++ {
+		all, err := s.base.List(ctx, IndexesPrefix)
+		if err != nil {
+			return err
+		}
+		if len(all) == 0 {
+			if !s.loaded {
+				// Index loss recovery: rebuild the in-memory lookup from pack footers.
+				if perr := s.rebuildFromPacksLocked(ctx); perr != nil {
+					return perr
 				}
 			}
-			continue
+			s.loaded = true
+			s.lastRefresh = time.Now()
+			return nil
 		}
-		data, rerr := s.readRawSizedLocked(ctx, info.Key, info.Size)
-		if rerr != nil {
-			return rerr
+		infos = all
+		unseen = unseen[:0]
+		for _, info := range infos {
+			if _, seen := s.loadedIndexKeys[info.Key]; seen {
+				continue
+			}
+			if _, covered := s.supersededIndexKey[info.Key]; covered {
+				continue
+			}
+			unseen = append(unseen, info)
 		}
-		doc, perr := ParseIndex(data, s.cipher)
-		if perr != nil {
-			return fmt.Errorf("history: parse %s: %w", info.Key, perr)
+		// Load only active documents: superseded cumulative indexes are skipped
+		// without being downloaded or parsed, so index loading cost tracks the
+		// active index set rather than the full compaction history. A missing
+		// object means a concurrent compaction removed an index after our List;
+		// re-list to pick up the superseding index it published first.
+		var missing int
+		docs, superseded, missing, err = loadActiveIndexDocs(ctx, unseen, s.cipher, func(ctx context.Context, key string, size int64) ([]byte, error) {
+			return s.readRawSizedLocked(ctx, key, size)
+		})
+		if err != nil {
+			return err
 		}
-		for _, k := range doc.Supersedes {
-			s.supersededIndexKey[k] = struct{}{}
+		if missing == 0 {
+			break
 		}
-		newDocs = append(newDocs, struct {
-			info store.ObjectInfo
-			doc  *IndexDoc
-		}{info: info, doc: doc})
+		if attempt >= 2 {
+			return fmt.Errorf("history: index listing kept referencing removed objects")
+		}
+	}
+	for k := range superseded {
+		s.supersededIndexKey[k] = struct{}{}
+	}
+	for _, info := range unseen {
+		if _, covered := s.supersededIndexKey[info.Key]; covered {
+			s.loadedIndexKeys[info.Key] = struct{}{}
+		}
 	}
 	// Authoritative/cumulative docs (c-* compacted indexes, or any fragment
 	// carrying Supersedes, such as a compacted pack-index rewrite) are ingested
 	// newest-first and override stale locations from older packs. Ordinary
 	// fragments only fill keys not already covered.
-	type parsedDoc = struct {
-		info store.ObjectInfo
-		doc  *IndexDoc
-	}
-	var cumulative, ordinary []parsedDoc
-	totalEntries := 0
-	for _, pd := range newDocs {
+	var (
+		cumulative       []parsedIndexDoc
+		ordinary         []parsedIndexDoc
+		totalEntries     int
+		uncompactedCount int
+	)
+	for _, pd := range docs {
+		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
+			s.loadedIndexKeys[pd.info.Key] = struct{}{}
+			continue
+		}
 		if isCompactedIndexKey(pd.info.Key) || len(pd.doc.Supersedes) > 0 {
 			cumulative = append(cumulative, pd)
 		} else {
@@ -351,11 +368,10 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 		s.entries = make(map[string]*location, totalEntries)
 	}
 	sort.SliceStable(cumulative, func(i, j int) bool {
-		a, b := cumulative[i].info, cumulative[j].info
-		if !a.LastModified.Equal(b.LastModified) {
-			return a.LastModified.After(b.LastModified)
-		}
-		return a.Key < b.Key
+		return newerInfo(cumulative[i].info, cumulative[j].info)
+	})
+	sort.SliceStable(ordinary, func(i, j int) bool {
+		return newerInfo(ordinary[i].info, ordinary[j].info)
 	})
 	for _, pd := range cumulative {
 		s.loadedIndexKeys[pd.info.Key] = struct{}{}
@@ -530,7 +546,11 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 	s.pendingBytes = 0
 	if s.fragmentCount >= compactThreshold {
 		// Best-effort: index compaction must never make a successful flush fail.
-		_ = s.maybeCompactLocked(ctx)
+		// Local flushes keep superseded fragments (push uploads non-c-* fragments
+		// and skips local c-* indexes, so deleting fragments here would leave the
+		// remote without an index covering the flushed packs); remote compaction
+		// (MaybeCompact) reclaims them instead.
+		_ = s.maybeCompactLocked(ctx, false)
 	}
 	return nil
 }
@@ -555,34 +575,59 @@ func (s *Store) MaybeCompact(ctx context.Context) error {
 			return err
 		}
 	}
-	return s.maybeCompactLocked(ctx)
+	return s.maybeCompactLocked(ctx, true)
 }
 
-func (s *Store) maybeCompactLocked(ctx context.Context) error {
-	infos, err := s.base.List(ctx, IndexesPrefix)
-	if err != nil {
-		return err
+func (s *Store) maybeCompactLocked(ctx context.Context, deleteSuperseded bool) error {
+	var (
+		infos      []store.ObjectInfo
+		docs       []parsedIndexDoc
+		superseded map[string]struct{}
+	)
+	for attempt := 0; ; attempt++ {
+		all, err := s.base.List(ctx, IndexesPrefix)
+		if err != nil {
+			return err
+		}
+		infos = all
+		var missing int
+		docs, superseded, missing, err = loadActiveIndexDocs(ctx, infos, s.cipher, func(ctx context.Context, key string, size int64) ([]byte, error) {
+			return s.readRawSizedLocked(ctx, key, size)
+		})
+		if err != nil {
+			return err
+		}
+		if missing == 0 {
+			break
+		}
+		if attempt >= 2 {
+			return fmt.Errorf("history: index listing kept referencing removed objects")
+		}
 	}
-	selected, uncompactedCount := selectIndexInfos(infos)
-	if uncompactedCount < compactThreshold {
-		return nil
+	if deleteSuperseded {
+		// Reclaim documents already superseded by active indexes (bounded remote
+		// index listing), even when no new compaction batch is needed.
+		for k := range superseded {
+			if strings.HasPrefix(k, IndexesPrefix) {
+				_ = s.base.Delete(ctx, k)
+			}
+		}
 	}
+	uncompactedCount := 0
 	packsByHash := map[string]IndexPack{}
-	supersedes := make([]string, 0, len(selected))
-	for _, info := range selected {
-		data, err := s.readRawLocked(ctx, info.Key)
-		if err != nil {
-			return err
+	supersedesSet := map[string]struct{}{}
+	for k := range superseded {
+		supersedesSet[k] = struct{}{}
+	}
+	for _, pd := range docs {
+		if _, covered := superseded[pd.info.Key]; covered {
+			continue
 		}
-		doc, err := ParseIndex(data, s.cipher)
-		if err != nil {
-			return err
+		supersedesSet[pd.info.Key] = struct{}{}
+		if !isCompactedIndexKey(pd.info.Key) && len(pd.doc.Supersedes) == 0 {
+			uncompactedCount++
 		}
-		supersedes = append(supersedes, info.Key)
-		for _, k := range doc.Supersedes {
-			supersedes = append(supersedes, k)
-		}
-		for _, p := range doc.Packs {
+		for _, p := range pd.doc.Packs {
 			existing, ok := packsByHash[p.PackHash]
 			if !ok {
 				existing = IndexPack{PackHash: p.PackHash, PackSize: p.PackSize}
@@ -607,7 +652,7 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 			packsByHash[p.PackHash] = existing
 		}
 	}
-	if len(packsByHash) == 0 {
+	if uncompactedCount < compactThreshold || len(packsByHash) == 0 {
 		return nil
 	}
 	packHashes := make([]string, 0, len(packsByHash))
@@ -615,14 +660,12 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 		packHashes = append(packHashes, h)
 	}
 	sort.Strings(packHashes)
-	sort.Strings(supersedes)
-	dedupSup := supersedes[:0]
-	for i, k := range supersedes {
-		if i == 0 || k != supersedes[i-1] {
-			dedupSup = append(dedupSup, k)
-		}
+	supersedes := make([]string, 0, len(supersedesSet))
+	for k := range supersedesSet {
+		supersedes = append(supersedes, k)
 	}
-	doc := IndexDoc{Version: IndexVersion, Supersedes: dedupSup}
+	sort.Strings(supersedes)
+	doc := IndexDoc{Version: IndexVersion, Supersedes: supersedes}
 	for _, h := range packHashes {
 		ip := packsByHash[h]
 		sort.Slice(ip.Entries, func(i, j int) bool { return ip.Entries[i].Key < ip.Entries[j].Key })
@@ -633,8 +676,28 @@ func (s *Store) maybeCompactLocked(ctx context.Context) error {
 		return err
 	}
 	s.loadedIndexKeys[key] = struct{}{}
+	for _, k := range supersedes {
+		s.supersededIndexKey[k] = struct{}{}
+		// Skip re-fetching documents this new cumulative index supersedes.
+		if _, loaded := s.loadedIndexKeys[k]; !loaded {
+			s.loadedIndexKeys[k] = struct{}{}
+		}
+	}
 	s.ingestDocLocked(&doc, time.Now().UTC(), true)
 	s.fragmentCount = 0
+	if deleteSuperseded {
+		// Best-effort deletion of superseded index objects once the new
+		// cumulative index is durable. Readers re-list when a listed index
+		// disappears, so deleting old cumulative indexes keeps remote index
+		// listings bounded instead of accumulating one multi-megabyte index per
+		// compaction.
+		for _, k := range supersedes {
+			if k == key || !strings.HasPrefix(k, IndexesPrefix) {
+				continue
+			}
+			_ = s.base.Delete(ctx, k)
+		}
+	}
 	return nil
 }
 
@@ -892,24 +955,18 @@ func (s *Store) readMetaPlain(ctx context.Context, key string) (res metaResoluti
 			return metaResolution{}, nil, false, lerr
 		}
 		// A pack range read may fail because a newer index points elsewhere
-		// (remote recompact/mirror). Refresh and retry once if the location
-		// changed.
-		kind, _, _ := ParseLogicalKey(key)
-		canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
+		// (remote recompact/mirror/compaction deleted the old pack). Always
+		// refresh once and retry if the location changed, even for non-canonical
+		// sidecars whose miss-refresh was previously suppressed.
 		s.mu.Lock()
-		refreshAllowed := canonical || !s.missSuppressed
-		if refreshAllowed {
-			if !canonical {
-				s.missSuppressed = true
-			}
-			_ = s.refreshLocked(ctx)
-			loc2, ok2 := s.entries[key]
-			if ok2 && (loc2.PackHash != res.loc.PackHash || loc2.Offset != res.loc.Offset || loc2.StoredLen != res.loc.StoredLen) {
-				res.loc = loc2
-				res.etag = loc2.Hash
-				s.mu.Unlock()
-				continue
-			}
+		s.missSuppressed = false
+		_ = s.refreshLocked(ctx)
+		loc2, ok2 := s.entries[key]
+		if ok2 && (loc2.PackHash != res.loc.PackHash || loc2.Offset != res.loc.Offset || loc2.StoredLen != res.loc.StoredLen) {
+			res.loc = loc2
+			res.etag = loc2.Hash
+			s.mu.Unlock()
+			continue
 		}
 		s.mu.Unlock()
 		return metaResolution{}, nil, false, lerr

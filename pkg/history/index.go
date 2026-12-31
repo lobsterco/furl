@@ -3,12 +3,11 @@ package history
 import (
 	"bytes"
 	"context"
-
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
-	"time"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
@@ -21,7 +20,6 @@ const (
 	// sealed). v2 (zstd JSON) indexes are rejected; clean-start buckets only.
 	IndexVersion     = 3
 	compactThreshold = 8
-	compactOverlap   = 5 * time.Minute
 )
 
 // IndexDoc is one immutable metadata index fragment or compacted index.
@@ -59,57 +57,162 @@ func newerInfo(a, b store.ObjectInfo) bool {
 	return a.Key < b.Key
 }
 
-// selectIndexInfos picks the newest compacted index plus uncompacted indexes
-// that may not be folded into it, mirroring chunk index sync semantics.
-func selectIndexInfos(infos []store.ObjectInfo) (selected []store.ObjectInfo, uncompactedCount int) {
-	var newestCompacted *store.ObjectInfo
-	for i := range infos {
-		if !isCompactedIndexKey(infos[i].Key) {
-			uncompactedCount++
+type parsedIndexDoc struct {
+	info store.ObjectInfo
+	doc  *IndexDoc
+}
+
+type indexDocReadFunc func(ctx context.Context, key string, size int64) ([]byte, error)
+
+// loadActiveIndexDocs reads the index listing newest-first and returns only the
+// documents that are not superseded by a newer one, plus the complete set of
+// superseded keys. Old cumulative compacted indexes are skipped without being
+// downloaded or parsed, keeping index loading bounded as remote compaction
+// history grows. missing reports index objects that disappeared between List
+// and Get (deleted by a concurrent compaction); callers must re-list and retry
+// so they pick up the durable superseding index that replaced them.
+//
+// Skipping without reading a superseded document relies on the writer
+// invariant that every superseding index lists all older documents it covers
+// transitively (pkg/history's maybeCompactLocked and Compact both flatten
+// Supersedes this way).
+func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *furlcrypto.Cipher, read indexDocReadFunc) (docs []parsedIndexDoc, superseded map[string]struct{}, missing int, err error) {
+	sorted := append([]store.ObjectInfo(nil), infos...)
+	sort.SliceStable(sorted, func(i, j int) bool { return newerInfo(sorted[i], sorted[j]) })
+	superseded = map[string]struct{}{}
+	for i := 0; i < len(sorted); {
+		batchTime := sorted[i].LastModified
+		j := i
+		for j < len(sorted) && sorted[j].LastModified.Equal(batchTime) {
+			j++
+		}
+		// Documents sharing one timestamp are all read (minus those already
+		// superseded earlier in the batch) so a supersedes edge between
+		// same-timestamp documents is still observed before older docs skip.
+		for k := i; k < j; k++ {
+			info := sorted[k]
+			if _, covered := superseded[info.Key]; covered {
+				continue
+			}
+			data, rerr := read(ctx, info.Key, info.Size)
+			if rerr != nil {
+				if errors.Is(rerr, store.ErrNotFound) {
+					return nil, nil, 1, nil
+				}
+				return nil, nil, 0, rerr
+			}
+			doc, perr := ParseIndex(data, cipher)
+			if perr != nil {
+				return nil, nil, 0, fmt.Errorf("history: parse %s: %w", info.Key, perr)
+			}
+			for _, k := range doc.Supersedes {
+				superseded[k] = struct{}{}
+			}
+			docs = append(docs, parsedIndexDoc{info: info, doc: doc})
+		}
+		i = j
+	}
+	return docs, superseded, 0, nil
+}
+
+// CleanupSupersededIndexes deletes history index objects that active
+// (non-superseded) documents already supersede. It is a lightweight
+// space-reclamation pass for callers that cannot rewrite packs or do not need
+// pack compaction. It expects an unencrypted store and returns the number of
+// index objects deleted.
+func CleanupSupersededIndexes(ctx context.Context, st store.Store) (int, error) {
+	reader := storeIndexDocReader(st)
+	var superseded map[string]struct{}
+	for attempt := 0; ; attempt++ {
+		infos, err := st.List(ctx, IndexesPrefix)
+		if err != nil {
+			return 0, err
+		}
+		var missing int
+		_, superseded, missing, err = loadActiveIndexDocs(ctx, infos, nil, reader)
+		if err != nil {
+			return 0, err
+		}
+		if missing == 0 {
+			break
+		}
+		if attempt >= 2 {
+			return 0, fmt.Errorf("history: index listing kept referencing removed objects")
+		}
+	}
+	deleted := 0
+	for k := range superseded {
+		if !strings.HasPrefix(k, IndexesPrefix) {
 			continue
 		}
-		if newestCompacted == nil || newerInfo(infos[i], *newestCompacted) {
-			cp := infos[i]
-			newestCompacted = &cp
+		err := st.Delete(ctx, k)
+		if err == nil {
+			deleted++
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return deleted, err
 		}
 	}
-	var uncompacted []store.ObjectInfo
-	for _, info := range infos {
-		if !isCompactedIndexKey(info.Key) {
-			uncompacted = append(uncompacted, info)
+	return deleted, nil
+}
+
+func storeIndexDocReader(st store.Store) indexDocReadFunc {
+	return func(ctx context.Context, key string, size int64) ([]byte, error) {
+		rc, _, err := st.Get(ctx, key)
+		if err != nil {
+			return nil, err
 		}
-	}
-	// Compaction can run independently on multiple clients/wrappers, so each
-	// compacted index is cumulative over what its writer could see, not
-	// necessarily a superset of every other client's compacted index. Load all
-	// compacted indexes plus uncompacted fragments near the newest compaction;
-	// compaction always merges that complete set.
-	var compacted []store.ObjectInfo
-	for _, info := range infos {
-		if isCompactedIndexKey(info.Key) {
-			compacted = append(compacted, info)
+		defer rc.Close()
+		if size <= 0 || size > 1<<30 {
+			return io.ReadAll(rc)
 		}
-	}
-	if newestCompacted != nil {
-		selected = append(selected, compacted...)
-		cutoff := newestCompacted.LastModified.Add(-compactOverlap)
-		for _, info := range uncompacted {
-			if newestCompacted.LastModified.IsZero() || info.LastModified.IsZero() || !info.LastModified.Before(cutoff) {
-				selected = append(selected, info)
+		buf := make([]byte, 0, size)
+		for {
+			if len(buf) == cap(buf) {
+				buf = append(buf, 0)[:len(buf)]
+			}
+			n, rerr := rc.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if rerr == io.EOF {
+				return buf, nil
+			}
+			if rerr != nil {
+				return nil, rerr
 			}
 		}
-	} else {
-		selected = append(selected, uncompacted...)
 	}
-	sort.SliceStable(selected, func(i, j int) bool {
-		ci := isCompactedIndexKey(selected[i].Key)
-		cj := isCompactedIndexKey(selected[j].Key)
-		if ci != cj {
-			return ci
+}
+
+// ActiveIndexFragmentCount counts active (non-superseded) uncompacted history
+// index fragments without downloading superseded documents. It expects an
+// unencrypted store (sealed indexes cannot be parsed without the repository
+// cipher).
+func ActiveIndexFragmentCount(ctx context.Context, st store.Store) (int, error) {
+	reader := storeIndexDocReader(st)
+	for attempt := 0; attempt < 3; attempt++ {
+		infos, err := st.List(ctx, IndexesPrefix)
+		if err != nil {
+			return 0, err
 		}
-		return selected[i].Key < selected[j].Key
-	})
-	return selected, uncompactedCount
+		docs, superseded, missing, derr := loadActiveIndexDocs(ctx, infos, nil, reader)
+		if derr != nil {
+			return 0, derr
+		}
+		if missing > 0 {
+			continue
+		}
+		n := 0
+		for _, d := range docs {
+			if _, covered := superseded[d.info.Key]; covered {
+				continue
+			}
+			if isCompactedIndexKey(d.info.Key) || len(d.doc.Supersedes) > 0 {
+				continue
+			}
+			n++
+		}
+		return n, nil
+	}
+	return 0, fmt.Errorf("history: index listing kept referencing removed objects")
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix string, cipher *furlcrypto.Cipher) (string, []byte, error) {

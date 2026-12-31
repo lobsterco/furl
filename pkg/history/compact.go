@@ -109,22 +109,14 @@ type activeIndexState struct {
 	supersededPacks []string
 }
 
-// readActiveIndexState lists and parses all history indexes, returning active
-// (non-superseded) packs and the set of index keys a new compacted index would
-// supersede.
+// readActiveIndexState lists and parses active history indexes (skipping
+// documents superseded by a newer one without downloading them), returning
+// active (non-superseded) packs and the set of index keys a new compacted index
+// would supersede.
 func (s *Store) readActiveIndexState(ctx context.Context) (*activeIndexState, error) {
-	infos, err := s.base.List(ctx, IndexesPrefix)
-	if err != nil {
-		return nil, err
-	}
-	type docEntry struct {
-		info store.ObjectInfo
-		doc  *IndexDoc
-	}
-	var docs []docEntry
 	cipher := s.getCipher()
-	for _, info := range infos {
-		rc, _, gerr := s.base.Get(ctx, info.Key)
+	read := func(ctx context.Context, key string, _ int64) ([]byte, error) {
+		rc, _, gerr := s.base.Get(ctx, key)
 		if gerr != nil {
 			return nil, gerr
 		}
@@ -133,28 +125,39 @@ func (s *Store) readActiveIndexState(ctx context.Context) (*activeIndexState, er
 		if rerr != nil {
 			return nil, rerr
 		}
-		doc, perr := ParseIndex(data, cipher)
-		if perr != nil {
-			return nil, fmt.Errorf("history: parse %s: %w", info.Key, perr)
-		}
-		docs = append(docs, docEntry{info: info, doc: doc})
+		return data, nil
 	}
-	superseded := map[string]struct{}{}
+	var (
+		docs       []parsedIndexDoc
+		superseded map[string]struct{}
+	)
+	for attempt := 0; ; attempt++ {
+		infos, err := s.base.List(ctx, IndexesPrefix)
+		if err != nil {
+			return nil, err
+		}
+		var missing int
+		docs, superseded, missing, err = loadActiveIndexDocs(ctx, infos, cipher, read)
+		if err != nil {
+			return nil, err
+		}
+		if missing == 0 {
+			break
+		}
+		if attempt >= 2 {
+			return nil, fmt.Errorf("history: index listing kept referencing removed objects")
+		}
+	}
 	supersededPacks := map[string]struct{}{}
-	for _, d := range docs {
-		for _, k := range d.doc.Supersedes {
-			superseded[k] = struct{}{}
-		}
-		for _, h := range d.doc.SupersedesPacks {
-			supersededPacks[h] = struct{}{}
-		}
-	}
 	state := &activeIndexState{packs: map[string]*activePack{}}
 	for _, d := range docs {
 		if _, skip := superseded[d.info.Key]; skip {
 			continue
 		}
 		state.activeIndexKey = append(state.activeIndexKey, d.info.Key)
+		for _, h := range d.doc.SupersedesPacks {
+			supersededPacks[h] = struct{}{}
+		}
 		for _, p := range d.doc.Packs {
 			ap := state.packs[p.PackHash]
 			if ap == nil {
