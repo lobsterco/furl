@@ -165,6 +165,46 @@ func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *
 	return docs, superseded, 0, nil
 }
 
+// CleanupSupersededIndexes deletes history index objects that active
+// (non-superseded) documents already supersede. It is a lightweight
+// space-reclamation pass for callers that cannot rewrite packs or do not need
+// pack compaction. It expects an unencrypted store and returns the number of
+// index objects deleted.
+func CleanupSupersededIndexes(ctx context.Context, st store.Store) (int, error) {
+	reader := storeIndexDocReader(st)
+	var superseded map[string]struct{}
+	for attempt := 0; ; attempt++ {
+		infos, err := st.List(ctx, IndexesPrefix)
+		if err != nil {
+			return 0, err
+		}
+		var missing int
+		_, superseded, missing, err = loadActiveIndexDocs(ctx, infos, nil, reader)
+		if err != nil {
+			return 0, err
+		}
+		if missing == 0 {
+			break
+		}
+		if attempt >= 2 {
+			return 0, fmt.Errorf("history: index listing kept referencing removed objects")
+		}
+	}
+	deleted := 0
+	for k := range superseded {
+		if !strings.HasPrefix(k, IndexesPrefix) {
+			continue
+		}
+		err := st.Delete(ctx, k)
+		if err == nil {
+			deleted++
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return deleted, err
+		}
+	}
+	return deleted, nil
+}
+
 func storeIndexDocReader(st store.Store) indexDocReadFunc {
 	return func(ctx context.Context, key string, size int64) ([]byte, error) {
 		rc, _, err := st.Get(ctx, key)

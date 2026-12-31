@@ -176,6 +176,42 @@ func TestIndexCompactionDeletesSupersededIndexesAndStaysBounded(t *testing.T) {
 	}
 }
 
+func TestCleanupSupersededIndexesDeletesOnlySuperseded(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	keys := make([]string, 0, compactThreshold)
+	for i := 0; i < compactThreshold; i++ {
+		keys = append(keys, putCommitPlain(t, ctx, hs, compactTestPayload(int64(300+i), 1024, byte(i)), nil))
+	}
+	deleted, err := CleanupSupersededIndexes(ctx, raw)
+	if err != nil {
+		t.Fatalf("CleanupSupersededIndexes: %v", err)
+	}
+	if deleted != compactThreshold {
+		t.Fatalf("deleted indexes = %d, want %d", deleted, compactThreshold)
+	}
+	infos, err := raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || !isCompactedIndexKey(infos[0].Key) {
+		t.Fatalf("indexes after cleanup = %v, want one compacted index", indexKeys(infos))
+	}
+	fresh := Wrap(raw)
+	for _, k := range keys {
+		rc, _, gerr := fresh.Get(ctx, k)
+		if gerr != nil {
+			t.Fatalf("fresh Get(%s): %v", k, gerr)
+		}
+		_, _ = io.Copy(io.Discard, rc)
+		_ = rc.Close()
+	}
+}
+
 func indexKeys(infos []store.ObjectInfo) []string {
 	out := make([]string, len(infos))
 	for i, info := range infos {
