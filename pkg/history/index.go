@@ -59,59 +59,6 @@ func newerInfo(a, b store.ObjectInfo) bool {
 	return a.Key < b.Key
 }
 
-// selectIndexInfos picks the newest compacted index plus uncompacted indexes
-// that may not be folded into it, mirroring chunk index sync semantics.
-func selectIndexInfos(infos []store.ObjectInfo) (selected []store.ObjectInfo, uncompactedCount int) {
-	var newestCompacted *store.ObjectInfo
-	for i := range infos {
-		if !isCompactedIndexKey(infos[i].Key) {
-			uncompactedCount++
-			continue
-		}
-		if newestCompacted == nil || newerInfo(infos[i], *newestCompacted) {
-			cp := infos[i]
-			newestCompacted = &cp
-		}
-	}
-	var uncompacted []store.ObjectInfo
-	for _, info := range infos {
-		if !isCompactedIndexKey(info.Key) {
-			uncompacted = append(uncompacted, info)
-		}
-	}
-	// Compaction can run independently on multiple clients/wrappers, so each
-	// compacted index is cumulative over what its writer could see, not
-	// necessarily a superset of every other client's compacted index. Load all
-	// compacted indexes plus uncompacted fragments near the newest compaction;
-	// compaction always merges that complete set.
-	var compacted []store.ObjectInfo
-	for _, info := range infos {
-		if isCompactedIndexKey(info.Key) {
-			compacted = append(compacted, info)
-		}
-	}
-	if newestCompacted != nil {
-		selected = append(selected, compacted...)
-		cutoff := newestCompacted.LastModified.Add(-compactOverlap)
-		for _, info := range uncompacted {
-			if newestCompacted.LastModified.IsZero() || info.LastModified.IsZero() || !info.LastModified.Before(cutoff) {
-				selected = append(selected, info)
-			}
-		}
-	} else {
-		selected = append(selected, uncompacted...)
-	}
-	sort.SliceStable(selected, func(i, j int) bool {
-		ci := isCompactedIndexKey(selected[i].Key)
-		cj := isCompactedIndexKey(selected[j].Key)
-		if ci != cj {
-			return ci
-		}
-		return selected[i].Key < selected[j].Key
-	})
-	return selected, uncompactedCount
-}
-
 type parsedIndexDoc struct {
 	info store.ObjectInfo
 	doc  *IndexDoc
@@ -126,6 +73,11 @@ type indexDocReadFunc func(ctx context.Context, key string, size int64) ([]byte,
 // history grows. missing reports index objects that disappeared between List
 // and Get (deleted by a concurrent compaction); callers must re-list and retry
 // so they pick up the durable superseding index that replaced them.
+//
+// Skipping without reading a superseded document relies on the writer
+// invariant that every superseding index lists all older documents it covers
+// transitively (pkg/history's maybeCompactLocked and Compact both flatten
+// Supersedes this way).
 func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *furlcrypto.Cipher, read indexDocReadFunc) (docs []parsedIndexDoc, superseded map[string]struct{}, missing int, err error) {
 	sorted := append([]store.ObjectInfo(nil), infos...)
 	sort.SliceStable(sorted, func(i, j int) bool { return newerInfo(sorted[i], sorted[j]) })

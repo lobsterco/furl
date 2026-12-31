@@ -452,9 +452,10 @@ ocean mirror workflow intermittently failed with ref CAS `412` responses /
    `history.MaybeCompactStore` against the destination. The index-only
    compaction wrote a new cumulative `c-*` index but never deleted the indexes
    it superseded (and the Hub post-push trigger counted physical non-`c-*`
-   files, so it kept skipping or over-triggering). Ocean accumulated 289
+   files, so it kept skipping or over-triggering). Ocean accumulated 298
    history index objects totalling ~729.7 MB, including 94 ~8 MB cumulative
-   `c-*` indexes, virtually all superseded.
+   `c-*` indexes, virtually all superseded (a cleanup dry run found 305
+   superseded delete candidates and 0 active fragments).
 2. **Fresh wrapper parsed every index.** `history.Store.refreshLocked` listed
    all `history/indexes/` objects and downloaded/parsed every one before
    applying `Supersedes`; the Hub builds a fresh wrapper per request, so any
@@ -476,17 +477,46 @@ ocean mirror workflow intermittently failed with ref CAS `412` responses /
   active uncompacted fragments for compaction triggers.
 - `store/hub`: normalize weak ETag validators (`W/"..."` → strong) before
   using them in `If-Match` and returning them to callers.
-- Hub: reuse one wrapped read store per repository (`repoReadStoreFor`, bounded
-  4-repo/15-minute LRU) for read-only handlers, lower per-history-store
-  member/range cache budgets (8 MiB / 4 MiB), and reclaim superseded history
-  indexes from the post-push background job when the physical index listing is
-  large but active fragments are below the compaction threshold.
+- Hub: lower per-history-store member/range cache budgets (8 MiB / 4 MiB;
+  also applied to backfill stores) and reclaim superseded history indexes from
+  the post-push background job when the physical index listing is large but
+  active fragments are below the compaction threshold. Hub intentionally keeps
+  using one fresh `history.Wrap` per request (cold requests only) so memory
+  stays bounded per request; cross-request index reuse is deferred until cold
+  latency/egress is measured in production.
 
 **Verification.** Against the live ocean repository (before any cleanup of
 existing superseded objects): `furl fetch --ref main --depth 1 --metadata-only`
 dropped from **311.54 s / 4,615,880,704 B max RSS** to **3.62 s /
-139,870,208 B max RSS**. New tests: `TestHubETagNormalizesWeakValidators`,
+139,870,208 B max RSS**.
+
+**Cold-request profile (no cross-request Hub index cache).**
+
+- Live ocean via Hub API (301 history indexes / 761.9 MB at measurement, 111
+  `c-*`, mostly superseded): cold root metadata (ref + snapshot + dirs) took
+  **3.6 s**, with exactly **1 List(history/indexes/)**, **1 Get** of the
+  **8.0 MB** active index, and **2 history pack range reads**; total alloc
+  **135.7 MB**, retained heap **112.0 MB**, and **0 superseded index objects
+  read**. Timings: ref 405 ms (Hub API), snapshot + index load 2.77 s
+  (network-dominated R2 download + 3.5 ms parse), dirs 447 ms.
+- Hub cold page benchmark (`BenchmarkHubColdRepoRequests`, 4,200-file / 30
+  commit fixture, all read caches reset per request): Root **2.6 ms / 5.7 MB
+  alloc**, TreeSubdir **2.7 ms / 6.6 MB**, Commits **3.1 ms / 4.6 MB**,
+  RawFile **1.6 ms / 5.1 MB**.
+- `pkg/history` cold index benchmark (`BenchmarkColdIndexLoad`, 20k entries):
+  **3.5 ms / 12.0 MB alloc** active-only; with 32 corrupt superseded indexes
+  **3.6 ms / 12.0 MB** (superseded documents are never parsed).
+
+New tests/benchmarks: `TestHubETagNormalizesWeakValidators`,
 `TestRefreshSkipsSupersededAndMissingIndexes`,
 `TestIndexCompactionDeletesSupersededIndexesAndStaysBounded`,
 `TestCleanupSupersededIndexesDeletesOnlySuperseded`,
-`TestHubReadStoreCacheReusesLoadedHistoryIndex`. Required furl/Hub gates pass.
+`TestColdIndexLoadWithManySupersededIndexes`, `BenchmarkColdIndexLoad`,
+`TestNormalizeIfMatchETag`, `BenchmarkHubColdRepoRequests`. Required furl/Hub
+gates pass.
+
+**Note for Hub capacity:** a single cold ocean metadata load retains ~112 MB
+of parsed index state until GC; on a 1 GiB Cloud Run instance concurrent cold
+page loads can stack. Re-evaluate Cloud Run memory (2 GiB) or a bounded
+push-invalidated per-repo index cache once production cold latency/RSS is
+observed.
