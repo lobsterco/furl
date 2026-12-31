@@ -388,6 +388,9 @@ runs; timing rows note this where relevant):
   1.2 MiB), clone 92 ms, log 11 ms; failure recovery pass.
 - `FURL_LOAD_TEST=1 go test -run TestHistoryIndexColdFirstReadBudget ./pkg/history`:
   **21–23 ms** (budget 60 ms; JSON v2 measured ~120 ms).
+- Ocean index-retention hotfix (§8): `furl fetch --ref main --depth 1
+  --metadata-only` went from **311.5 s / 4.6 GiB peak RSS** to **3.62 s /
+  139.9 MiB peak RSS** with the same remote data still present.
 - Fuzz smoke (5 s each, 11 targets): `FuzzDecodeManifestBinary` (~468k execs),
   `FuzzDecodeDirIndexBinary` (~436k), `FuzzDecodeLeafAcceleratorBinary`
   (~379k), `FuzzDecodeRecipeBinary` (~84k), `FuzzDecodeSnapshotBinary` (~319k),
@@ -433,3 +436,57 @@ Non-blocking findings addressed in the follow-up commit:
 4. Fixed a double-count of PUT bytes on the audit store's error path.
 5. Documented that the chunk pack body header version is informational (footer
    `FURLCPFT` magic/version is what readers validate; v1 packs fail loudly).
+
+---
+
+## 8. Index-retention and weak-ETag hotfix (Dec 30, 2026)
+
+**Symptoms.** The Hub ocean repository page returned 500 after ~30 s while
+Cloud Run logs showed `Memory limit of 1024 MiB exceeded` terminations. The
+ocean mirror workflow intermittently failed with ref CAS `412` responses /
+`remote branch "main" kept changing; retry`.
+
+**Root causes.**
+
+1. **Remote history-index accumulation.** `push` runs
+   `history.MaybeCompactStore` against the destination. The index-only
+   compaction wrote a new cumulative `c-*` index but never deleted the indexes
+   it superseded (and the Hub post-push trigger counted physical non-`c-*`
+   files, so it kept skipping or over-triggering). Ocean accumulated 289
+   history index objects totalling ~729.7 MB, including 94 ~8 MB cumulative
+   `c-*` indexes, virtually all superseded.
+2. **Fresh wrapper parsed every index.** `history.Store.refreshLocked` listed
+   all `history/indexes/` objects and downloaded/parsed every one before
+   applying `Supersedes`; the Hub builds a fresh wrapper per request, so any
+   page load on ocean pulled hundreds of megabytes and blew the 1 GiB Cloud Run
+   limit.
+3. **Weak ETags from the CDN.** Cloudflare compresses Hub API responses and
+   rewrites strong ETags to `W/"..."`. The Hub client trimmed quotes but kept
+   the `W/` prefix, echoing an invalid `If-Match` value to R2, which returned
+   `412` on every ref update regardless of the actual ETag.
+
+**Fix.**
+
+- `history`: load index documents newest-first and skip superseded documents
+  without downloading/parsing them; re-list and retry when a listed index
+  disappears (concurrent compaction deleted it); always refresh once on a
+  metadata pack read failure; keep superseded fragments on local flush (push
+  uploads fragments and skips local `c-*`), while remote `MaybeCompact` and
+  `CleanupSupersededIndexes` reclaim superseded index objects; count only
+  active uncompacted fragments for compaction triggers.
+- `store/hub`: normalize weak ETag validators (`W/"..."` → strong) before
+  using them in `If-Match` and returning them to callers.
+- Hub: reuse one wrapped read store per repository (`repoReadStoreFor`, bounded
+  4-repo/15-minute LRU) for read-only handlers, lower per-history-store
+  member/range cache budgets (8 MiB / 4 MiB), and reclaim superseded history
+  indexes from the post-push background job when the physical index listing is
+  large but active fragments are below the compaction threshold.
+
+**Verification.** Against the live ocean repository (before any cleanup of
+existing superseded objects): `furl fetch --ref main --depth 1 --metadata-only`
+dropped from **311.54 s / 4,615,880,704 B max RSS** to **3.62 s /
+139,870,208 B max RSS**. New tests: `TestHubETagNormalizesWeakValidators`,
+`TestRefreshSkipsSupersededAndMissingIndexes`,
+`TestIndexCompactionDeletesSupersededIndexesAndStaysBounded`,
+`TestCleanupSupersededIndexesDeletesOnlySuperseded`,
+`TestHubReadStoreCacheReusesLoadedHistoryIndex`. Required furl/Hub gates pass.
