@@ -99,6 +99,7 @@ package history
 // ParseIndex clones no input views: keys live in a per-decode arena.
 
 import (
+	"container/heap"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -891,6 +892,15 @@ func encodeIndexPayload(doc IndexDoc) ([]byte, error) {
 // (bases can live in another bucket); full decodes run validateIndexDoc after
 // merging all pages.
 func decodeIndexPage(frame []byte, meta indexPageMeta) ([]IndexPack, error) {
+	return decodeIndexPageWithArena(frame, meta, nil, false)
+}
+
+// decodeIndexPageWithArena decodes one page. skipEntryChecks is set by the
+// full-object decoder, which runs validateIndexDoc over the merged per-pack
+// entries afterwards (entry bounds/codec/delta/duplicate checks apply there);
+// hot lazy page reads leave it false so a single page is fully validated in
+// isolation.
+func decodeIndexPageWithArena(frame []byte, meta indexPageMeta, shared *indexStringArena, skipEntryChecks bool) ([]IndexPack, error) {
 	plain, err := zstdDecompress(frame)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode index page: %v", ErrCorruptPack, err)
@@ -926,7 +936,10 @@ func decodeIndexPage(frame []byte, meta indexPageMeta) ([]IndexPack, error) {
 		return nil, fmt.Errorf("%w: index page pack count exceeds payload", ErrCorruptPack)
 	}
 	packs := make([]IndexPack, packCount)
-	arena := &indexStringArena{}
+	arena := shared
+	if arena == nil {
+		arena = &indexStringArena{}
+	}
 	for pi := range packs {
 		p := &packs[pi]
 		packHash, ok := r.hashString()
@@ -962,8 +975,10 @@ func decodeIndexPage(frame []byte, meta indexPageMeta) ([]IndexPack, error) {
 			if err := decodeIndexEntry(r, arena, e); err != nil {
 				return nil, err
 			}
-			if err := validateEntry(*e, p.PackSize); err != nil {
-				return nil, err
+			if !skipEntryChecks {
+				if err := validateEntry(*e, p.PackSize); err != nil {
+					return nil, err
+				}
 			}
 			if logicalBucket(e.Hash) != meta.bucket {
 				return nil, fmt.Errorf("%w: index entry %q not in bucket %d", ErrCorruptPack, e.Key, meta.bucket)
@@ -977,7 +992,7 @@ func decodeIndexPage(frame []byte, meta indexPageMeta) ([]IndexPack, error) {
 			prevOffset = e.Offset
 			prevEnd = e.Offset + e.StoredLen
 		}
-		if len(p.Entries) > 1 {
+		if !skipEntryChecks && len(p.Entries) > 1 {
 			seen := make(map[string]struct{}, len(p.Entries))
 			for i := range p.Entries {
 				if _, dup := seen[p.Entries[i].Key]; dup {
@@ -1109,46 +1124,108 @@ func decodeIndexBinary(data []byte) (*IndexDoc, error) {
 	if len(prefix.pages) == 0 {
 		return doc, nil
 	}
-	byHash := map[string]*IndexPack{}
-	var packOrder []string
+	arena := &indexStringArena{}
+	runsByHash := map[string][][]Entry{}
+	sizes := map[string]int64{}
 	for _, meta := range prefix.pages {
-		packs, perr := decodeIndexPage(data[meta.offset:meta.offset+int64(meta.storedLen)], meta)
+		packs, perr := decodeIndexPageWithArena(data[meta.offset:meta.offset+int64(meta.storedLen)], meta, arena, true)
 		if perr != nil {
 			return nil, perr
 		}
 		for i := range packs {
 			p := &packs[i]
-			cur := byHash[p.PackHash]
-			if cur == nil {
-				cur = &IndexPack{PackHash: p.PackHash, PackSize: p.PackSize}
-				byHash[p.PackHash] = cur
-				packOrder = append(packOrder, p.PackHash)
+			if len(p.Entries) > 0 {
+				runsByHash[p.PackHash] = append(runsByHash[p.PackHash], p.Entries)
 			}
-			if p.PackSize > cur.PackSize {
-				cur.PackSize = p.PackSize
+			if p.PackSize > sizes[p.PackHash] {
+				sizes[p.PackHash] = p.PackSize
 			}
-			cur.Entries = append(cur.Entries, p.Entries...)
 		}
+	}
+	packOrder := make([]string, 0, len(runsByHash))
+	for h := range runsByHash {
+		packOrder = append(packOrder, h)
 	}
 	sort.Strings(packOrder)
 	doc.Packs = make([]IndexPack, 0, len(packOrder))
 	for _, h := range packOrder {
-		p := byHash[h]
-		entries := p.Entries
-		sort.SliceStable(entries, func(i, j int) bool {
-			if entries[i].Offset != entries[j].Offset {
-				return entries[i].Offset < entries[j].Offset
-			}
-			return entries[i].Key < entries[j].Key
-		})
-		for i := 1; i < len(entries); i++ {
-			if entries[i].Offset == entries[i-1].Offset {
-				return nil, fmt.Errorf("%w: duplicate index entry offset %d", ErrCorruptPack, entries[i].Offset)
-			}
+		runs := runsByHash[h]
+		total := 0
+		for _, run := range runs {
+			total += len(run)
 		}
-		doc.Packs = append(doc.Packs, IndexPack{PackHash: p.PackHash, PackSize: p.PackSize, Entries: entries})
+		entries, merr := mergeSortedEntryRuns(runs, total)
+		if merr != nil {
+			return nil, merr
+		}
+		doc.Packs = append(doc.Packs, IndexPack{PackHash: h, PackSize: sizes[h], Entries: entries})
 	}
 	return doc, nil
+}
+
+// entryRunHeap merges pre-sorted entry runs (one per bucket page/pack) in
+// O(n log k) comparisons and one output copy, avoiding an O(n log n) sort that
+// swaps large Entry structs. Adjacent equal offsets (corrupt duplicate records)
+// are rejected by the caller.
+type entryRunHeap []entryRun
+
+type entryRun struct {
+	entries []Entry
+	pos     int
+}
+
+func (h entryRunHeap) Len() int { return len(h) }
+func (h entryRunHeap) Less(i, j int) bool {
+	a, b := h[i].entries[h[i].pos], h[j].entries[h[j].pos]
+	if a.Offset != b.Offset {
+		return a.Offset < b.Offset
+	}
+	return a.Key < b.Key
+}
+func (h entryRunHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *entryRunHeap) Push(x any)   { *h = append(*h, x.(entryRun)) }
+func (h *entryRunHeap) Pop() any {
+	old := *h
+	n := len(old)
+	x := old[n-1]
+	*h = old[:n-1]
+	return x
+}
+
+func mergeSortedEntryRuns(runs [][]Entry, total int) ([]Entry, error) {
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	if len(runs) == 1 {
+		out := make([]Entry, len(runs[0]))
+		copy(out, runs[0])
+		return out, nil
+	}
+	h := make(entryRunHeap, 0, len(runs))
+	for _, run := range runs {
+		if len(run) > 0 {
+			h = append(h, entryRun{entries: run})
+		}
+	}
+	heap.Init(&h)
+	out := make([]Entry, 0, total)
+	prevOffset := int64(-1)
+	for h.Len() > 0 {
+		top := &h[0]
+		e := top.entries[top.pos]
+		if len(out) > 0 && e.Offset == prevOffset {
+			return nil, fmt.Errorf("%w: duplicate index entry offset %d", ErrCorruptPack, e.Offset)
+		}
+		prevOffset = e.Offset
+		out = append(out, e)
+		top.pos++
+		if top.pos >= len(top.entries) {
+			heap.Pop(&h)
+		} else {
+			heap.Fix(&h, 0)
+		}
+	}
+	return out, nil
 }
 
 // decodeShardedIndex decodes a complete unsealed v4 index object. It is the
