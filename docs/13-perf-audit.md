@@ -454,8 +454,11 @@ ocean mirror workflow intermittently failed with ref CAS `412` responses /
    it superseded (and the Hub post-push trigger counted physical non-`c-*`
    files, so it kept skipping or over-triggering). Ocean accumulated 298
    history index objects totalling ~729.7 MB, including 94 ~8 MB cumulative
-   `c-*` indexes, virtually all superseded (a cleanup dry run found 305
-   superseded delete candidates and 0 active fragments).
+   `c-*` indexes, virtually all superseded at first measurement (the live repo
+   kept growing during investigation to 301 objects / 761.9 MB / 111 `c-*`).
+   A cleanup dry run listed 305 superseded delete candidates: `Supersedes`
+   sets retain keys of indexes already deleted in earlier rounds, so the
+   candidate count can exceed the live object count.
 2. **Fresh wrapper parsed every index.** `history.Store.refreshLocked` listed
    all `history/indexes/` objects and downloaded/parsed every one before
    applying `Supersedes`; the Hub builds a fresh wrapper per request, so any

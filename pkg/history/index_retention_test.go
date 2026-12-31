@@ -176,6 +176,67 @@ func TestIndexCompactionDeletesSupersededIndexesAndStaysBounded(t *testing.T) {
 	}
 }
 
+// staleIndexListStore injects a ghost index object into the first
+// history/indexes listing, then reports it missing on Get and omits it from
+// subsequent listings, simulating an index deleted between List and Get by a
+// concurrent compaction.
+type staleIndexListStore struct {
+	store.Store
+	ghostKey   string
+	injected   bool
+	indexLists int
+}
+
+func (s *staleIndexListStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	infos, err := s.Store.List(ctx, prefix)
+	if prefix != IndexesPrefix {
+		return infos, err
+	}
+	s.indexLists++
+	if !s.injected {
+		s.injected = true
+		infos = append(infos, store.ObjectInfo{
+			Key:          s.ghostKey,
+			Size:         16,
+			LastModified: time.Now().Add(time.Hour),
+		})
+	}
+	return infos, err
+}
+
+func (s *staleIndexListStore) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if key == s.ghostKey {
+		return nil, "", store.ErrNotFound
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func TestRefreshRetriesWhenListedIndexDisappears(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	payload := compactTestPayload(404, 2048, 7)
+	key := putCommitPlain(t, ctx, hs, payload, nil)
+
+	stale := &staleIndexListStore{Store: raw, ghostKey: IndexesPrefix + "ghost.idx"}
+	fresh := Wrap(stale)
+	rc, _, gerr := fresh.Get(ctx, key)
+	if gerr != nil {
+		t.Fatalf("fresh Get after stale listing: %v", gerr)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("fresh Get payload mismatch")
+	}
+	if !stale.injected || stale.indexLists < 2 {
+		t.Fatalf("expected a retry List after listed index vanished; injected=%v indexLists=%d", stale.injected, stale.indexLists)
+	}
+}
+
 func TestCleanupSupersededIndexesDeletesOnlySuperseded(t *testing.T) {
 	ctx := context.Background()
 	raw, err := store.NewLocalFS(t.TempDir())

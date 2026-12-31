@@ -21,7 +21,6 @@ const (
 	// sealed). v2 (zstd JSON) indexes are rejected; clean-start buckets only.
 	IndexVersion     = 3
 	compactThreshold = 8
-	compactOverlap   = 5 * time.Minute
 )
 
 // IndexDoc is one immutable metadata index fragment or compacted index.
