@@ -371,6 +371,15 @@ var commandHelp = map[string]cmdHelpSpec{
 			"furl compact r2 --json",
 		},
 	},
+	"reindex": {
+		Synopsis: "furl reindex [remote] [flags]",
+		Summary:  "Rebuild the packed-history metadata index from physical pack footers in the current sharded index format. Used to migrate a bucket after a clean-start index format bump: it never reads old index documents and never rewrites packs or logical metadata. Publishes one cumulative index superseding every existing index object, then deletes the old indexes (resumable; --keep-old keeps them). Local storage by default; pass --remote or a named remote for a bucket.",
+		Examples: []string{
+			"furl reindex --dry-run",
+			"furl reindex --remote",
+			"furl reindex r2 --json",
+		},
+	},
 	"backfill": {
 		Synopsis: "furl backfill [remote] [flags]",
 		Summary:  "Batch-add or upgrade derived immutable accelerator sidecars (dir indexes, binary leaf accelerators, compact commit-log window chunks) for a local repo or remote bucket. Never rewrites canonical VCS objects; safe, idempotent, and resumable.",

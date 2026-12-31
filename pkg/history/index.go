@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	// IndexVersion is the history metadata index format version: v3 is the
-	// canonical binary layout in index_codec.go (zstd(FURLHIDX), optionally
-	// sealed). v2 (zstd JSON) indexes are rejected; clean-start buckets only.
-	IndexVersion     = 3
+	// IndexVersion is the history metadata index format version: v4 is the
+	// sharded binary layout in index_codec.go (FURLHIDX with bucket pages,
+	// optionally sealed whole). v3 and older indexes are rejected; clean-start
+	// buckets only (use RebuildIndex to migrate a bucket from pack footers).
+	IndexVersion     = 4
 	compactThreshold = 8
 )
 
@@ -232,7 +233,7 @@ func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix 
 			seen[e.Key] = struct{}{}
 		}
 	}
-	wire, err := encodeIndexPayload(doc)
+	wire, err := encodeShardedIndex(doc, cipher != nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -251,19 +252,15 @@ func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix 
 }
 
 // ParseIndex decodes an optionally sealed metadata index object. Index objects
-// are zstd-compressed canonical binary (FURLHIDX v3; see index_codec.go),
-// optionally AEAD-sealed with DomainMeta/"history-index". Legacy JSON indexes
-// are rejected.
+// are canonical sharded binary (FURLHIDX v4; see index_codec.go), optionally
+// AEAD-sealed whole with DomainMeta/"history-index". Legacy v3/JSON indexes
+// are rejected; use RebuildIndex to migrate a bucket from pack footers.
 func ParseIndex(data []byte, cipher *furlcrypto.Cipher) (*IndexDoc, error) {
 	opened, err := cipher.Open(furlcrypto.DomainMeta, "history-index", data)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := zstdDecompress(opened)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decode index: %v", ErrCorruptPack, err)
-	}
-	doc, err := decodeIndexBinary(plain)
+	doc, err := decodeIndexBinary(opened)
 	if err != nil {
 		return nil, err
 	}

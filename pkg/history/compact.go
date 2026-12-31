@@ -589,20 +589,16 @@ func (s *Store) compactBatch(ctx context.Context, state *activeIndexState, opts 
 	// index docs/packs. Keeping it non-c- means incremental push ships it (push
 	// skips local c-* indexes that remote index compaction will regenerate), so
 	// remotes always receive an index covering every compacted pack.
-	key, _, err := writeIndexObject(ctx, s.base, doc, "", cipher)
+	key, wire, err := writeIndexObject(ctx, s.base, doc, "", cipher)
 	if err != nil {
 		return false, err
 	}
 	// Index is durable: install the new active view in memory, then delete
 	// replaced packs and superseded index objects (best effort/resumable).
 	s.mu.Lock()
-	s.entries = map[string]*location{}
-	s.packOffsets = map[string]map[int64]*location{}
-	s.packSizes = map[string]int64{}
 	now := time.Now().UTC()
-	s.ingestDocLocked(&doc, now, true)
+	s.resetIndexDocsLocked(key, int64(len(wire)), &doc, now, true)
 	s.loadedIndexKeys[key] = struct{}{}
-	s.loaded = true
 	s.mu.Unlock()
 
 	report.Batches++

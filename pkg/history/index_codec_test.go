@@ -3,6 +3,7 @@ package history
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,15 +113,11 @@ func TestBinaryIndexSealedRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := codecTestDoc()
-	plain, err := encodeIndexBinary(doc)
+	plain, err := encodeShardedIndex(doc, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	compressed, err := zstdCompress(plain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sealed, err := cipher.Seal(furlcrypto.DomainMeta, "history-index", compressed)
+	sealed, err := cipher.Seal(furlcrypto.DomainMeta, "history-index", plain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,9 +187,11 @@ func TestDecodeIndexBinaryRejectsCorrupt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Single-pack document without supersedes so record offsets are predictable:
-	// entry record starts after header (32) + pack hash tag+digest (33) +
-	// pack_size (8) + entry_count (4).
+	dirOff := int(binary.LittleEndian.Uint64(valid[32:40]))
+	if dirOff <= indexHeaderSize || dirOff+indexDirRecord > len(valid) {
+		t.Fatalf("unexpected directory offset %d (len %d)", dirOff, len(valid))
+	}
+	// Single-pack document without supersedes so prefix offsets are predictable.
 	h := strings.Repeat("d", 64)
 	simple, err := encodeIndexBinary(IndexDoc{Version: IndexVersion, Packs: []IndexPack{{
 		PackHash: strings.Repeat("c", 64), PackSize: 1000,
@@ -204,7 +203,7 @@ func TestDecodeIndexBinaryRejectsCorrupt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entryStart := indexHeaderSize + 1 + 32 + 8 + 4
+	simpleDirOff := int(binary.LittleEndian.Uint64(simple[32:40]))
 	withHeader := func(src []byte, mutate func(b []byte) []byte) []byte {
 		b := append([]byte(nil), src...)
 		return mutate(b)
@@ -217,39 +216,58 @@ func TestDecodeIndexBinaryRejectsCorrupt(t *testing.T) {
 		{"short header", valid[:indexHeaderSize-1]},
 		{"bad magic", withHeader(valid, func(b []byte) []byte { b[0] = 'X'; return b })},
 		{"old JSON version", withHeader(valid, func(b []byte) []byte { b[8] = 2; return b })},
-		{"future version", withHeader(valid, func(b []byte) []byte { b[8] = 4; return b })},
-		{"flags set", withHeader(valid, func(b []byte) []byte { b[12] = 1; return b })},
-		{"reserved set", withHeader(valid, func(b []byte) []byte { b[28] = 1; return b })},
+		{"old v3 version", withHeader(valid, func(b []byte) []byte { b[8] = 3; return b })},
+		{"future version", withHeader(valid, func(b []byte) []byte { b[8] = 5; return b })},
+		{"unsupported flags", withHeader(valid, func(b []byte) []byte { b[12] = 2; return b })},
+		{"wrong bucket count", withHeader(valid, func(b []byte) []byte { b[16] = 255; return b })},
+		{"reserved set", withHeader(valid, func(b []byte) []byte { b[44] = 1; return b })},
 		{"trailing bytes", append(append([]byte(nil), valid...), 0)},
 		{"truncated body", valid[:len(valid)-3]},
-		{"truncated pack", valid[:indexHeaderSize+2]},
+		{"truncated page", withHeader(valid, func(b []byte) []byte {
+			// Shrink the last page's stored length by one byte (zstd/magic fail).
+			last := dirOff + (indexDirRecord * (int(binary.LittleEndian.Uint32(b[28:32])) - 1))
+			b[last+10]--
+			return b
+		})},
 		{"huge supersedes count", withHeader(valid, func(b []byte) []byte {
-			b[16], b[17], b[18], b[19] = 0xff, 0xff, 0xff, 0xff
+			b[20], b[21], b[22], b[23] = 0xff, 0xff, 0xff, 0xff
 			return b
 		})},
-		{"huge pack count", withHeader(valid, func(b []byte) []byte {
-			b[24], b[25], b[26], b[27] = 0xff, 0xff, 0xff, 0xff
+		{"huge page count", withHeader(valid, func(b []byte) []byte {
+			b[28], b[29], b[30], b[31] = 0xff, 0xff, 0xff, 0xff
 			return b
 		})},
-		{"huge entry count", withHeader(simple, func(b []byte) []byte {
-			cnt := indexHeaderSize + 1 + 32 + 8
-			b[cnt], b[cnt+1], b[cnt+2], b[cnt+3] = 0xff, 0xff, 0xff, 0xff
+		{"directory offset mismatch", withHeader(valid, func(b []byte) []byte {
+			b[32]++
 			return b
 		})},
-		{"bad entry kind", withHeader(simple, func(b []byte) []byte {
-			b[entryStart] = 9
+		{"directory length mismatch", withHeader(valid, func(b []byte) []byte {
+			b[40] = 0
 			return b
 		})},
-		{"entry reserved set", withHeader(simple, func(b []byte) []byte {
-			b[entryStart+3] = 1
+		{"bad directory bucket", withHeader(valid, func(b []byte) []byte {
+			b[dirOff], b[dirOff+1] = 0xff, 0xff
 			return b
 		})},
-		{"bad hash tag", withHeader(simple, func(b []byte) []byte {
-			b[entryStart+4] = 7
+		{"unsorted directory buckets", withHeader(simple, func(b []byte) []byte {
+			// Make the second bucket <= the first.
+			b[simpleDirOff] = 0x10
+			b[simpleDirOff+1] = 0x00
+			b[simpleDirOff+indexDirRecord] = 0x10
+			b[simpleDirOff+indexDirRecord+1] = 0x00
 			return b
 		})},
-		{"non-canonical digest tag", withHeader(simple, func(b []byte) []byte {
-			b[entryStart+4] = indexHashTagString
+		{"non-contiguous pages", withHeader(simple, func(b []byte) []byte {
+			b[simpleDirOff+indexDirRecord+2]++ // second page offset u64 low byte
+			return b
+		})},
+		{"zero page stored length", withHeader(valid, func(b []byte) []byte {
+			b[dirOff+10], b[dirOff+11], b[dirOff+12], b[dirOff+13] = 0, 0, 0, 0
+			return b
+		})},
+		{"bad page frame", withHeader(valid, func(b []byte) []byte {
+			pageOff := int(binary.LittleEndian.Uint64(valid[dirOff+2 : dirOff+10]))
+			b[pageOff+2] ^= 0xff
 			return b
 		})},
 	}

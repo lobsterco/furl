@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -177,9 +178,14 @@ func TestPrefetchObjectsCoalescesDeltaBasesAndWarmsCache(t *testing.T) {
 	if err := fresh.PrefetchObjects(ctx, []string{target}); err != nil {
 		t.Fatalf("PrefetchObjects: %v", err)
 	}
-	// Delta chain (base + member) was coalesced into one range read.
-	if got := slow.ranges.Load(); got != 1 {
-		t.Fatalf("prefetch of delta member issued %d range reads, want 1 (keys=%v)", got, slow.keys)
+	// The sharded index loads only the target's bucket page, and the delta
+	// chain (base + member) was coalesced into one pack range read.
+	packRanges, indexRanges := countRangesByPrefix(slow.keys)
+	if packRanges != 1 {
+		t.Fatalf("prefetch of delta member issued %d pack range reads, want 1 (keys=%v)", packRanges, slow.keys)
+	}
+	if indexRanges != 1 {
+		t.Fatalf("prefetch of delta member issued %d index range reads, want 1 bucket page (keys=%v)", indexRanges, slow.keys)
 	}
 	slow.reset()
 	plain, ok, err := fresh.GetPlain(ctx, target, nil)
@@ -190,8 +196,20 @@ func TestPrefetchObjectsCoalescesDeltaBasesAndWarmsCache(t *testing.T) {
 		t.Fatalf("unexpected plaintext length %d", len(plain))
 	}
 	if slow.ranges.Load() != 0 {
-		t.Fatalf("GetPlain after prefetch issued %d extra range reads", slow.ranges.Load())
+		t.Fatalf("GetPlain after prefetch issued %d extra range reads (%v)", slow.ranges.Load(), slow.keys)
 	}
+}
+
+func countRangesByPrefix(keys []string) (packRanges, indexRanges int) {
+	for _, k := range keys {
+		switch {
+		case strings.HasPrefix(k, PacksPrefix):
+			packRanges++
+		case strings.HasPrefix(k, IndexesPrefix):
+			indexRanges++
+		}
+	}
+	return packRanges, indexRanges
 }
 
 func TestCacheBoundsForMembersRangesAndDisk(t *testing.T) {

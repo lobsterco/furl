@@ -215,6 +215,8 @@ func dispatch(args []string) error {
 		return handleHelpErr(cmdBackfill(normalizeSubcommandHelp(rest)))
 	case "compact":
 		return handleHelpErr(cmdCompact(normalizeSubcommandHelp(rest)))
+	case "reindex":
+		return handleHelpErr(cmdReindex(normalizeSubcommandHelp(rest)))
 	case "key":
 		return handleHelpErr(cmdKey(rest))
 	case "verify":
