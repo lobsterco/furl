@@ -43,6 +43,7 @@ import (
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrUnsupportedCommitLogChunkVersion indicates a chunk written by a newer format version.
@@ -303,6 +304,104 @@ func EncodeCommitLogChunk(chunk *CommitLogChunk) ([]byte, error) {
 // standalone copy of data (returned strings do not alias the caller's buffer).
 func DecodeCommitLogChunk(data []byte) (*CommitLogChunk, error) {
 	return decodeCommitLogChunkBinary(bytes.Clone(data))
+}
+
+// BuildCommitLogChunk builds a first-parent commit-log page of up to
+// CommitLogPageSize snapshots starting at anchor (newest first), using snapshot
+// Ancestors hints with parallel prefetching and a sequential legacy fallback.
+func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string, cipher *furlcrypto.Cipher) (*CommitLogChunk, error) {
+	anchorSnap, err := ReadSnapshotSealed(ctx, readSt, anchor, cipher)
+	if err != nil {
+		return nil, err
+	}
+	pageSize := CommitLogPageSize
+	entries := make([]CommitLogEntry, 0, pageSize)
+	entries = append(entries, CommitLogEntry{Hash: anchor, Snapshot: *anchorSnap})
+	seen := map[string]struct{}{anchor: {}}
+	curSnap := anchorSnap
+	next := ""
+	if len(anchorSnap.Parents) > 0 {
+		next = anchorSnap.Parents[0]
+	}
+	for next != "" && len(entries) < pageSize {
+		if _, dup := seen[next]; dup {
+			break
+		}
+		chain := curSnap.Ancestors
+		if len(chain) > 0 {
+			need := pageSize - len(entries)
+			n := len(chain)
+			if n > need {
+				n = need
+			}
+			hashes := make([]string, n)
+			copy(hashes, chain[:n])
+			if pf := store.AsGetPrefetcher(readSt); pf != nil && n > 1 {
+				keys := make([]string, n)
+				for i, h := range hashes {
+					keys[i] = "commits/" + h + ".json"
+				}
+				_ = pf.PrefetchGetURLs(ctx, keys)
+			}
+			snaps := make([]*Snapshot, n)
+			g, gctx := errgroup.WithContext(ctx)
+			g.SetLimit(16)
+			for i := range hashes {
+				i := i
+				g.Go(func() error {
+					s, serr := ReadSnapshotSealed(gctx, readSt, hashes[i], cipher)
+					if serr == nil {
+						snaps[i] = s
+					}
+					return nil
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
+			progressed := false
+			for i := 0; i < n; i++ {
+				h := hashes[i]
+				if _, dup := seen[h]; dup {
+					break
+				}
+				if snaps[i] == nil || h != next {
+					break
+				}
+				seen[h] = struct{}{}
+				entries = append(entries, CommitLogEntry{Hash: h, Snapshot: *snaps[i]})
+				curSnap = snaps[i]
+				progressed = true
+				if len(snaps[i].Parents) == 0 {
+					next = ""
+					break
+				}
+				next = snaps[i].Parents[0]
+				if len(entries) >= pageSize {
+					break
+				}
+			}
+			if progressed {
+				continue
+			}
+		}
+		if _, dup := seen[next]; dup {
+			break
+		}
+		snap, serr := ReadSnapshotSealed(ctx, readSt, next, cipher)
+		if serr != nil {
+			return nil, serr
+		}
+		seen[next] = struct{}{}
+		entries = append(entries, CommitLogEntry{Hash: next, Snapshot: *snap})
+		curSnap = snap
+		if len(snap.Parents) == 0 {
+			next = ""
+			break
+		}
+		next = snap.Parents[0]
+	}
+	return &CommitLogChunk{Anchor: anchor, Next: next, Entries: entries}, nil
 }
 
 // WriteCommitLogChunkSealed persists an optionally encrypted commit-log chunk
