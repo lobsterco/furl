@@ -2,10 +2,10 @@ package repo
 
 import "context"
 
-// ProgressEvent describes incremental transfer progress during push, clone,
-// pull, or fetch operations.
+// ProgressEvent describes incremental progress during push, clone, pull,
+// fetch, or backfill operations.
 type ProgressEvent struct {
-	Phase      string // "push", "clone", "pull", "fetch"
+	Phase      string // "push", "clone", "pull", "fetch", "backfill"
 	Label      string // e.g. "packs", "files", "chunks"
 	DoneItems  int64
 	TotalItems int64

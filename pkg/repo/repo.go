@@ -670,6 +670,17 @@ func newerIndexInfo(a, b store.ObjectInfo) bool {
 }
 
 func (r *Repo) syncIndexesFrom(ctx context.Context, st store.Store, source string) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		err = r.syncIndexesFromOnce(ctx, st, source)
+		if err == nil || !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+	}
+	return err
+}
+
+func (r *Repo) syncIndexesFromOnce(ctx context.Context, st store.Store, source string) error {
 	infos, err := st.List(ctx, "chunks/indexes/")
 	if err != nil {
 		return err

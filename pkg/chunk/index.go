@@ -120,6 +120,24 @@ func WriteCompactedIndexWithCipher(ctx context.Context, st store.Store, entries 
 	return writeIndexObject(ctx, st, idx, "chunks/indexes/c-", cipher)
 }
 
+// IndexCovers reports whether every chunk referenced by idx is present in the
+// supplied chunk-hash set. Callers use it to verify that an older chunk index
+// is fully subsumed by a newer compacted index before reclaiming it (divergent
+// concurrent compactions can otherwise drop chunks).
+func IndexCovers(idx *Index, covered map[string]struct{}) bool {
+	if idx == nil {
+		return false
+	}
+	for _, p := range idx.Packs {
+		for _, c := range p.Chunks {
+			if _, ok := covered[c.Hash]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func writeIndexObject(ctx context.Context, st store.Store, idx Index, keyPrefix string, cipher *furlcrypto.Cipher) (string, error) {
 	plain, err := encodeIndexBinary(idx)
 	if err != nil {
