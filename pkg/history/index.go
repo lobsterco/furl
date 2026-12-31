@@ -8,7 +8,6 @@ import (
 	"io"
 	"sort"
 	"strings"
-	"time"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
