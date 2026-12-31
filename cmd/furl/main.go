@@ -215,6 +215,8 @@ func dispatch(args []string) error {
 		return handleHelpErr(cmdBackfill(normalizeSubcommandHelp(rest)))
 	case "compact":
 		return handleHelpErr(cmdCompact(normalizeSubcommandHelp(rest)))
+	case "reindex":
+		return handleHelpErr(cmdReindex(normalizeSubcommandHelp(rest)))
 	case "key":
 		return handleHelpErr(cmdKey(rest))
 	case "verify":
@@ -315,6 +317,7 @@ Identity, Security & Maintenance:
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
   backfill [remote] [--all-snapshots] upgrade accelerator sidecars (dirs, locs, commit logs)
   compact [remote] [--all] [--remote] delta-pack cold history metadata packs (local by default)
+  reindex [remote] [--dry-run]       rebuild the history index from pack footers (format migration)
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
   update [--check] [--version TAG] [--force] [--json]  self-update the furl binary from GitHub Releases
 

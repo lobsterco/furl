@@ -61,6 +61,7 @@ type Store struct {
 	loaded             bool
 	loadedIndexKeys    map[string]struct{}
 	supersededIndexKey map[string]struct{}
+	indexDocs          []*indexDescriptor
 	entries            map[string]*location
 	packOffsets        map[string]map[int64]*location
 	packSizes          map[string]int64
@@ -281,7 +282,7 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 	var (
 		infos      []store.ObjectInfo
 		unseen     []store.ObjectInfo
-		docs       []parsedIndexDoc
+		newDescs   []*indexDescriptor
 		superseded map[string]struct{}
 	)
 	for attempt := 0; ; attempt++ {
@@ -311,17 +312,42 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 			}
 			unseen = append(unseen, info)
 		}
+		if len(unseen) == 0 {
+			newDescs, superseded = nil, nil
+			break
+		}
 		// Load only active documents: superseded cumulative indexes are skipped
-		// without being downloaded or parsed, so index loading cost tracks the
-		// active index set rather than the full compaction history. A missing
-		// object means a concurrent compaction removed an index after our List;
-		// re-list to pick up the superseding index it published first.
+		// without being downloaded (unencrypted v4 indexes range-read only their
+		// metadata prefix; encrypted sealed-whole indexes are read whole), so
+		// index loading cost tracks the active index set rather than the full
+		// compaction history. A missing object means a concurrent compaction
+		// removed an index after our List; re-list to pick up the superseding
+		// index it published first.
 		var missing int
-		docs, superseded, missing, err = loadActiveIndexDocs(ctx, unseen, s.cipher, func(ctx context.Context, key string, size int64) ([]byte, error) {
-			return s.readRawSizedLocked(ctx, key, size)
-		})
+		newDescs, superseded, missing, err = s.loadIndexDescriptorsLocked(ctx, unseen)
 		if err != nil {
 			return err
+		}
+		if missing == 0 && s.cipher == nil && len(s.entries) > 0 {
+			// Once entries are populated, a newly published cumulative index must
+			// override them eagerly (matching the old full-load refresh): its
+			// prefer=true ingest replaces stale locations for keys whose old packs
+			// another writer's compaction replaced. Initial cold loads stay lazy.
+			for _, d := range newDescs {
+				if !d.cumulative || len(d.prefix.supersedes) == 0 {
+					continue
+				}
+				if merr := s.materializeDescriptorLocked(ctx, d); merr != nil {
+					if errors.Is(merr, store.ErrNotFound) {
+						missing = 1
+						break
+					}
+					return merr
+				}
+			}
+			if missing != 0 {
+				newDescs, superseded = nil, nil
+			}
 		}
 		if missing == 0 {
 			break
@@ -338,69 +364,27 @@ func (s *Store) refreshLocked(ctx context.Context) error {
 			s.loadedIndexKeys[info.Key] = struct{}{}
 		}
 	}
-	// Authoritative/cumulative docs (c-* compacted indexes, or any fragment
-	// carrying Supersedes, such as a compacted pack-index rewrite) are ingested
-	// newest-first and override stale locations from older packs. Ordinary
-	// fragments only fill keys not already covered.
-	var (
-		cumulative       []parsedIndexDoc
-		ordinary         []parsedIndexDoc
-		totalEntries     int
-		uncompactedCount int
-	)
-	for _, pd := range docs {
-		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
-			s.loadedIndexKeys[pd.info.Key] = struct{}{}
+	kept := make([]*indexDescriptor, 0, len(s.indexDocs)+len(newDescs))
+	for _, d := range s.indexDocs {
+		if _, covered := s.supersededIndexKey[d.key]; covered {
 			continue
 		}
-		if isCompactedIndexKey(pd.info.Key) || len(pd.doc.Supersedes) > 0 {
-			cumulative = append(cumulative, pd)
-		} else {
-			ordinary = append(ordinary, pd)
-		}
-		for _, p := range pd.doc.Packs {
-			totalEntries += len(p.Entries)
-		}
+		kept = append(kept, d)
 	}
-	if len(s.entries) == 0 && totalEntries > 0 {
-		// Size the lookup map once up front so a large cumulative index does
-		// not rehash repeatedly while ingesting.
-		s.entries = make(map[string]*location, totalEntries)
+	for _, d := range newDescs {
+		s.loadedIndexKeys[d.key] = struct{}{}
+		kept = append(kept, d)
 	}
-	sort.SliceStable(cumulative, func(i, j int) bool {
-		return newerInfo(cumulative[i].info, cumulative[j].info)
-	})
-	sort.SliceStable(ordinary, func(i, j int) bool {
-		return newerInfo(ordinary[i].info, ordinary[j].info)
-	})
-	for _, pd := range cumulative {
-		s.loadedIndexKeys[pd.info.Key] = struct{}{}
-		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
-			continue
-		}
-		s.ingestDocLocked(pd.doc, pd.info.LastModified, true)
-	}
-	for _, pd := range ordinary {
-		s.loadedIndexKeys[pd.info.Key] = struct{}{}
-		if _, covered := s.supersededIndexKey[pd.info.Key]; covered {
-			continue
-		}
-		uncompactedCount++
-		s.ingestDocLocked(pd.doc, pd.info.LastModified, false)
-	}
-	for _, info := range infos {
-		if isCompactedIndexKey(info.Key) {
-			continue
-		}
-		if _, seen := s.loadedIndexKeys[info.Key]; seen {
-			continue
-		}
-		if _, covered := s.supersededIndexKey[info.Key]; covered {
-			s.loadedIndexKeys[info.Key] = struct{}{}
-		}
-	}
+	sortIndexDescriptors(kept)
+	s.indexDocs = kept
 	if !s.loaded {
-		s.fragmentCount = uncompactedCount
+		count := 0
+		for _, d := range kept {
+			if !d.cumulative {
+				count++
+			}
+		}
+		s.fragmentCount = count
 	}
 	s.loaded = true
 	s.lastRefresh = time.Now()
@@ -507,7 +491,7 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 		return fmt.Errorf("history: write pack %s: %w", info.PackHash, err)
 	}
 	doc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: info.Entries}}}
-	idxKey, _, err := writeIndexObject(ctx, s.base, doc, "", s.cipher)
+	idxKey, idxWire, err := writeIndexObject(ctx, s.base, doc, "", s.cipher)
 	if err != nil {
 		return fmt.Errorf("history: write index for %s: %w", info.PackHash, err)
 	}
@@ -541,6 +525,9 @@ func (s *Store) flushPendingLocked(ctx context.Context) error {
 		}
 	}
 	s.loadedIndexKeys[idxKey] = struct{}{}
+	s.indexDocs = append(s.indexDocs, newLoadedIndexDescriptor(
+		store.ObjectInfo{Key: idxKey, Size: int64(len(idxWire)), LastModified: now}, &doc, false))
+	sortIndexDescriptors(s.indexDocs)
 	s.fragmentCount++
 	s.pending = map[string]pendingObject{}
 	s.pendingBytes = 0
@@ -671,7 +658,7 @@ func (s *Store) maybeCompactLocked(ctx context.Context, deleteSuperseded bool) e
 		sort.Slice(ip.Entries, func(i, j int) bool { return ip.Entries[i].Key < ip.Entries[j].Key })
 		doc.Packs = append(doc.Packs, ip)
 	}
-	key, _, err := writeIndexObject(ctx, s.base, doc, "c-", s.cipher)
+	key, wire, err := writeIndexObject(ctx, s.base, doc, "c-", s.cipher)
 	if err != nil {
 		return err
 	}
@@ -683,7 +670,10 @@ func (s *Store) maybeCompactLocked(ctx context.Context, deleteSuperseded bool) e
 			s.loadedIndexKeys[k] = struct{}{}
 		}
 	}
-	s.ingestDocLocked(&doc, time.Now().UTC(), true)
+	now := time.Now().UTC()
+	s.ingestDocLocked(&doc, now, true)
+	s.indexDocs = []*indexDescriptor{newLoadedIndexDescriptor(
+		store.ObjectInfo{Key: key, Size: int64(len(wire)), LastModified: now}, &doc, true)}
 	s.fragmentCount = 0
 	if deleteSuperseded {
 		// Best-effort deletion of superseded index objects once the new
@@ -749,7 +739,11 @@ func (s *Store) checkPutLocked(key string) error {
 		return store.ErrAlreadyExists
 	}
 	if _, tomb := s.tombstones[key]; !tomb {
-		if _, exists := s.entries[key]; exists {
+		_, exists, lerr := s.lookupLocationLocked(context.Background(), key)
+		if lerr != nil {
+			return lerr
+		}
+		if exists {
 			return store.ErrAlreadyExists
 		}
 	}
@@ -789,7 +783,11 @@ func (s *Store) PutPlainObject(ctx context.Context, obj store.PlainObject) (stri
 		return "", store.ErrAlreadyExists
 	}
 	if _, tomb := s.tombstones[obj.Key]; !tomb {
-		if _, exists := s.entries[obj.Key]; exists {
+		_, exists, lerr := s.lookupLocationLocked(ctx, obj.Key)
+		if lerr != nil {
+			return "", lerr
+		}
+		if exists {
 			return "", store.ErrAlreadyExists
 		}
 	}
@@ -832,7 +830,11 @@ func (s *Store) PutIfAbsent(ctx context.Context, key string, r io.Reader) (strin
 		return "", store.ErrAlreadyExists
 	}
 	if _, tomb := s.tombstones[key]; !tomb {
-		if _, exists := s.entries[key]; exists {
+		_, exists, lerr := s.lookupLocationLocked(ctx, key)
+		if lerr != nil {
+			return "", lerr
+		}
+		if exists {
 			return "", store.ErrAlreadyExists
 		}
 	}
@@ -900,7 +902,10 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 	}
 	kind, _, _ := ParseLogicalKey(key)
 	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
-	loc, ok := s.entries[key]
+	loc, ok, lerr := s.lookupLocationLocked(ctx, key)
+	if lerr != nil {
+		return metaResolution{}, lerr
+	}
 	if !ok {
 		if allowRefresh && (!s.missSuppressed || canonical) {
 			// A remote index may have advanced since this wrapper loaded it (a
@@ -916,7 +921,10 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 			if p, pok := s.pending[key]; pok {
 				return metaResolution{pending: true, pendingObj: p, etag: p.etag}, nil
 			}
-			loc, ok = s.entries[key]
+			loc, ok, lerr = s.lookupLocationLocked(ctx, key)
+			if lerr != nil {
+				return metaResolution{}, lerr
+			}
 			if !ok {
 				return metaResolution{}, store.ErrNotFound
 			}
@@ -961,7 +969,11 @@ func (s *Store) readMetaPlain(ctx context.Context, key string) (res metaResoluti
 		s.mu.Lock()
 		s.missSuppressed = false
 		_ = s.refreshLocked(ctx)
-		loc2, ok2 := s.entries[key]
+		loc2, ok2, lerr2 := s.lookupLocationLocked(ctx, key)
+		if lerr2 != nil {
+			s.mu.Unlock()
+			return metaResolution{}, nil, false, lerr2
+		}
 		if ok2 && (loc2.PackHash != res.loc.PackHash || loc2.Offset != res.loc.Offset || loc2.StoredLen != res.loc.StoredLen) {
 			res.loc = loc2
 			res.etag = loc2.Hash
@@ -1125,10 +1137,27 @@ func (s *Store) listMetaLocked(ctx context.Context, prefix string) ([]store.Obje
 	if err := s.ensureLoadedLocked(ctx); err != nil {
 		return nil, err
 	}
+	// Listing a virtual metadata prefix enumerates every entry, so this path
+	// materializes all active index pages (maintenance/backfill/CLI, never a
+	// hot point lookup).
+	if err := s.ensureAllPagesLocked(ctx); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if rerr := s.refreshLocked(ctx); rerr != nil {
+			return nil, rerr
+		}
+		if err := s.ensureAllPagesLocked(ctx); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+	}
 	out := s.collectMetaLocked(prefix)
 	if len(out) == 0 && !s.missSuppressed {
 		s.missSuppressed = true
 		if err := s.refreshLocked(ctx); err != nil {
+			return nil, err
+		}
+		if err := s.ensureAllPagesLocked(ctx); err != nil {
 			return nil, err
 		}
 		out = s.collectMetaLocked(prefix)
@@ -1221,7 +1250,11 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		}
 		return nil
 	}
-	if _, ok := s.entries[key]; ok {
+	_, exists, lerr := s.lookupLocationLocked(ctx, key)
+	if lerr != nil {
+		return lerr
+	}
+	if exists {
 		s.tombstones[key] = struct{}{}
 		if _, err := s.base.PutIfAbsent(ctx, TombstonesPrefix+key, strings.NewReader("1")); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 			return err
@@ -1244,7 +1277,10 @@ func (s *Store) Has(key string) bool {
 		if _, tomb := s.tombstones[key]; tomb {
 			return false
 		}
-		_, ok := s.entries[key]
+		_, ok, err := s.lookupLocationLocked(context.Background(), key)
+		if err != nil {
+			return false
+		}
 		return ok
 	}
 	if h, ok := s.base.(interface{ Has(string) bool }); ok {
@@ -1305,6 +1341,17 @@ func (s *Store) PrefetchGetURLs(ctx context.Context, keys []string) error {
 	defer s.mu.Unlock()
 	if err := s.ensureLoadedLocked(ctx); err != nil {
 		return nil
+	}
+	var logicalKeys []string
+	for _, key := range keys {
+		if _, _, ok := ParseLogicalKey(key); ok {
+			logicalKeys = append(logicalKeys, key)
+		}
+	}
+	if len(logicalKeys) > 0 {
+		if err := s.ensureKeyPagesLocked(ctx, logicalKeys); err != nil {
+			return nil
+		}
 	}
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(keys))
@@ -1566,6 +1613,27 @@ func (s *Store) PrefetchObjects(ctx context.Context, keys []string) error {
 	if err := s.ensureLoadedLocked(ctx); err != nil {
 		s.mu.Unlock()
 		return nil
+	}
+	// Resolve only the requested keys' bucket pages (parallel range reads)
+	// instead of forcing a full index load; prefetch stays advisory.
+	var logicalKeys []string
+	for _, key := range keys {
+		if _, _, ok := ParseLogicalKey(key); !ok {
+			continue
+		}
+		if _, pending := s.pending[key]; pending {
+			continue
+		}
+		if _, tomb := s.tombstones[key]; tomb {
+			continue
+		}
+		logicalKeys = append(logicalKeys, key)
+	}
+	if len(logicalKeys) > 0 {
+		if err := s.ensureKeyPagesLocked(ctx, logicalKeys); err != nil {
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	seen := map[string]bool{}
 	var reqs []req
