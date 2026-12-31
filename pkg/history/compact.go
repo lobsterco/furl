@@ -114,12 +114,8 @@ type activeIndexState struct {
 // active (non-superseded) packs and the set of index keys a new compacted index
 // would supersede.
 func (s *Store) readActiveIndexState(ctx context.Context) (*activeIndexState, error) {
-	infos, err := s.base.List(ctx, IndexesPrefix)
-	if err != nil {
-		return nil, err
-	}
 	cipher := s.getCipher()
-	docs, superseded, derr := loadActiveIndexDocs(ctx, infos, cipher, func(ctx context.Context, key string, size int64) ([]byte, error) {
+	read := func(ctx context.Context, key string, _ int64) ([]byte, error) {
 		rc, _, gerr := s.base.Get(ctx, key)
 		if gerr != nil {
 			return nil, gerr
@@ -130,9 +126,27 @@ func (s *Store) readActiveIndexState(ctx context.Context) (*activeIndexState, er
 			return nil, rerr
 		}
 		return data, nil
-	})
-	if derr != nil {
-		return nil, derr
+	}
+	var (
+		docs       []parsedIndexDoc
+		superseded map[string]struct{}
+	)
+	for attempt := 0; ; attempt++ {
+		infos, err := s.base.List(ctx, IndexesPrefix)
+		if err != nil {
+			return nil, err
+		}
+		var missing int
+		docs, superseded, missing, err = loadActiveIndexDocs(ctx, infos, cipher, read)
+		if err != nil {
+			return nil, err
+		}
+		if missing == 0 {
+			break
+		}
+		if attempt >= 2 {
+			return nil, fmt.Errorf("history: index listing kept referencing removed objects")
+		}
 	}
 	supersededPacks := map[string]struct{}{}
 	state := &activeIndexState{packs: map[string]*activePack{}}

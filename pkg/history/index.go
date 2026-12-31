@@ -123,13 +123,13 @@ type indexDocReadFunc func(ctx context.Context, key string, size int64) ([]byte,
 // documents that are not superseded by a newer one, plus the complete set of
 // superseded keys. Old cumulative compacted indexes are skipped without being
 // downloaded or parsed, keeping index loading bounded as remote compaction
-// history grows. A missing index object (deleted by a concurrent compaction) is
-// ignored because the document that superseded it already covers its entries.
-func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *furlcrypto.Cipher, read indexDocReadFunc) ([]parsedIndexDoc, map[string]struct{}, error) {
+// history grows. missing reports index objects that disappeared between List
+// and Get (deleted by a concurrent compaction); callers must re-list and retry
+// so they pick up the durable superseding index that replaced them.
+func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *furlcrypto.Cipher, read indexDocReadFunc) (docs []parsedIndexDoc, superseded map[string]struct{}, missing int, err error) {
 	sorted := append([]store.ObjectInfo(nil), infos...)
 	sort.SliceStable(sorted, func(i, j int) bool { return newerInfo(sorted[i], sorted[j]) })
-	superseded := map[string]struct{}{}
-	var docs []parsedIndexDoc
+	superseded = map[string]struct{}{}
 	for i := 0; i < len(sorted); {
 		batchTime := sorted[i].LastModified
 		j := i
@@ -144,16 +144,16 @@ func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *
 			if _, covered := superseded[info.Key]; covered {
 				continue
 			}
-			data, err := read(ctx, info.Key, info.Size)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					continue
+			data, rerr := read(ctx, info.Key, info.Size)
+			if rerr != nil {
+				if errors.Is(rerr, store.ErrNotFound) {
+					return nil, nil, 1, nil
 				}
-				return nil, nil, err
+				return nil, nil, 0, rerr
 			}
 			doc, perr := ParseIndex(data, cipher)
 			if perr != nil {
-				return nil, nil, fmt.Errorf("history: parse %s: %w", info.Key, perr)
+				return nil, nil, 0, fmt.Errorf("history: parse %s: %w", info.Key, perr)
 			}
 			for _, k := range doc.Supersedes {
 				superseded[k] = struct{}{}
@@ -162,7 +162,7 @@ func loadActiveIndexDocs(ctx context.Context, infos []store.ObjectInfo, cipher *
 		}
 		i = j
 	}
-	return docs, superseded, nil
+	return docs, superseded, 0, nil
 }
 
 func storeIndexDocReader(st store.Store) indexDocReadFunc {
@@ -197,25 +197,32 @@ func storeIndexDocReader(st store.Store) indexDocReadFunc {
 // unencrypted store (sealed indexes cannot be parsed without the repository
 // cipher).
 func ActiveIndexFragmentCount(ctx context.Context, st store.Store) (int, error) {
-	infos, err := st.List(ctx, IndexesPrefix)
-	if err != nil {
-		return 0, err
-	}
-	docs, superseded, err := loadActiveIndexDocs(ctx, infos, nil, storeIndexDocReader(st))
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, d := range docs {
-		if _, covered := superseded[d.info.Key]; covered {
+	reader := storeIndexDocReader(st)
+	for attempt := 0; attempt < 3; attempt++ {
+		infos, err := st.List(ctx, IndexesPrefix)
+		if err != nil {
+			return 0, err
+		}
+		docs, superseded, missing, derr := loadActiveIndexDocs(ctx, infos, nil, reader)
+		if derr != nil {
+			return 0, derr
+		}
+		if missing > 0 {
 			continue
 		}
-		if isCompactedIndexKey(d.info.Key) || len(d.doc.Supersedes) > 0 {
-			continue
+		n := 0
+		for _, d := range docs {
+			if _, covered := superseded[d.info.Key]; covered {
+				continue
+			}
+			if isCompactedIndexKey(d.info.Key) || len(d.doc.Supersedes) > 0 {
+				continue
+			}
+			n++
 		}
-		n++
+		return n, nil
 	}
-	return n, nil
+	return 0, fmt.Errorf("history: index listing kept referencing removed objects")
 }
 
 func writeIndexObject(ctx context.Context, st store.Store, doc IndexDoc, prefix string, cipher *furlcrypto.Cipher) (string, []byte, error) {

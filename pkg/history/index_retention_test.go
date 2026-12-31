@@ -102,12 +102,30 @@ func TestIndexCompactionDeletesSupersededIndexesAndStaysBounded(t *testing.T) {
 		keys = append(keys, k)
 		payloads[k] = p
 	}
+	// Local flushes keep the fragments they compacted (push uploads non-c-*
+	// fragments and skips local c-* indexes), while the new cumulative index
+	// supersedes them.
 	infos, err := raw.List(ctx, IndexesPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(infos) != compactThreshold+1 {
+		t.Fatalf("after threshold flush indexes = %d (%v), want %d", len(infos), indexKeys(infos), compactThreshold+1)
+	}
+	if n, err := ActiveIndexFragmentCount(ctx, raw); err != nil || n != 0 {
+		t.Fatalf("ActiveIndexFragmentCount = %d/%v, want 0 (fragments superseded by cumulative index)", n, err)
+	}
+	// Remote-side compaction (MaybeCompact) reclaims the superseded fragments
+	// even when no new batch is needed.
+	if err := hs.MaybeCompact(ctx); err != nil {
+		t.Fatalf("MaybeCompact cleanup: %v", err)
+	}
+	infos, err = raw.List(ctx, IndexesPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(infos) != 1 || !isCompactedIndexKey(infos[0].Key) {
-		t.Fatalf("after threshold flush indexes = %v, want one compacted index", indexKeys(infos))
+		t.Fatalf("after remote cleanup indexes = %v, want one compacted index", indexKeys(infos))
 	}
 
 	// One more flush adds a single active fragment; it must not re-compact.
@@ -133,6 +151,9 @@ func TestIndexCompactionDeletesSupersededIndexesAndStaysBounded(t *testing.T) {
 		k := putCommitPlain(t, ctx, hs, p, nil)
 		keys = append(keys, k)
 		payloads[k] = p
+	}
+	if err := hs.MaybeCompact(ctx); err != nil {
+		t.Fatalf("MaybeCompact second cleanup: %v", err)
 	}
 	infos, err = raw.List(ctx, IndexesPrefix)
 	if err != nil {
