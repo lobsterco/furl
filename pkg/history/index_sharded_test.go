@@ -685,3 +685,81 @@ func TestShardedIndexMultiBucketRoundTripAndDeterminism(t *testing.T) {
 		t.Fatalf("unsealed flags = %d, want 0", binaryFlag)
 	}
 }
+
+// rebuildListHookStore triggers a concurrent-index write once, right after the
+// first List(PacksPrefix) snapshot is taken (returned) so the pack listing and
+// the later index listing disagree.
+type rebuildListHookStore struct {
+	store.Store
+	once sync.Once
+	hook func()
+}
+
+func (s *rebuildListHookStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	infos, err := s.Store.List(ctx, prefix)
+	if err == nil && prefix == PacksPrefix {
+		s.once.Do(s.hook)
+	}
+	return infos, err
+}
+
+func TestShardedIndexRebuildRetriesWhenConcurrentFlushSkewedListings(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPayload := []byte("initial rebuild race member")
+	oldHash := hashHex(oldPayload)
+	oldKey := LogicalKey(KindCommit, oldHash)
+	pack1, info1, err := encodePack([]packMember{{key: oldKey, kind: KindCommit, hash: oldHash, plain: oldPayload}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.PutIfAbsent(ctx, PacksPrefix+info1.PackHash+".pack", bytes.NewReader(pack1)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatal(err)
+	}
+	doc1 := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info1.PackHash, PackSize: info1.PackSize, Entries: info1.Entries}}}
+	if _, _, err := writeIndexObject(ctx, raw, doc1, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	newPayload := []byte("member flushed concurrently with reindex")
+	newHash := hashHex(newPayload)
+	newKey := LogicalKey(KindCommit, newHash)
+	hook := &rebuildListHookStore{Store: raw}
+	hook.hook = func() {
+		// Simulate another writer flushing a new pack + fragment index in the
+		// window after the pack listing snapshot and before the index listing.
+		pack2, info2, perr := encodePack([]packMember{{key: newKey, kind: KindCommit, hash: newHash, plain: newPayload}}, nil)
+		if perr != nil {
+			t.Fatalf("hook encodePack: %v", perr)
+		}
+		if _, perr := raw.PutIfAbsent(ctx, PacksPrefix+info2.PackHash+".pack", bytes.NewReader(pack2)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+			t.Fatalf("hook put pack: %v", perr)
+		}
+		doc2 := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info2.PackHash, PackSize: info2.PackSize, Entries: info2.Entries}}}
+		if _, _, perr := writeIndexObject(ctx, raw, doc2, "", nil); perr != nil {
+			t.Fatalf("hook write index: %v", perr)
+		}
+	}
+
+	hs := Wrap(hook)
+	rep, err := hs.RebuildIndex(ctx, RebuildIndexOptions{DeleteOld: true})
+	if err != nil {
+		t.Fatalf("RebuildIndex with concurrent flush: %v", err)
+	}
+	if rep.Packs != 2 {
+		t.Fatalf("rebuilt packs = %d, want 2 (old + concurrently flushed)", rep.Packs)
+	}
+	fresh := Wrap(raw)
+	for key, want := range map[string][]byte{oldKey: oldPayload, newKey: newPayload} {
+		got, ok, gerr := fresh.GetPlain(ctx, key, nil)
+		if gerr != nil || !ok {
+			t.Fatalf("fresh GetPlain(%s) after concurrent rebuild: ok=%v err=%v", key, ok, gerr)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("fresh GetPlain(%s) payload mismatch", key)
+		}
+	}
+}

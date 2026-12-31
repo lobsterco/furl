@@ -206,8 +206,13 @@ offset  size   field
    writes one v4 cumulative index superseding every existing index object, then
    deletes the old indexes (resumable; re-running converges to one index). The
    reader is v4-only (no v3 read shim, and the migration never reads old index
-   documents either). Ocean migrates in place so URLs/mirror survive; clean-start
-   remains for test buckets / missing footers.
+   documents either). Pack and index snapshots are verified stable across the
+   footer reads and the rebuild retries when a concurrent push/compaction changes
+   either listing (otherwise an index for a pack written after the pack listing
+   could be superseded and deleted while its members were missing from the
+   rebuilt index). For full safety against concurrent pack deletion, run
+   `furl reindex` with writers quiescent. Ocean migrates in place so URLs/mirror
+   survive; clean-start remains for test buckets / missing footers.
 6. **Consumer coordination:** only CLI and Hub read history indexes; Hub pins a
    furl release. Sequence: furl release with v4 → run rebuild on ocean → bump
    `furl-hub` pin → deploy. Old CLI binaries reject v4 metadata reads; document
@@ -329,8 +334,9 @@ Audited all `history.Store` consumers before fixing the bucket function:
 - **Tests/fuzz:** `pkg/history/index_sharded_test.go` covers lazy page reads and
   request-local caching, bucket-only prefetch, adaptive whole-index fallback,
   `sealed-whole` whole-object reads, stale-page refresh/retry, stale-entry
-  override by a new cumulative index, pack-footer rebuild/dry-run/idempotence,
-  page-decoder corruption, and multi-bucket round-trip/determinism. New fuzz
+  override by a new cumulative index, pack-footer rebuild/dry-run/idempotence
+  and concurrent-flush stability retry, page-decoder corruption, and
+  multi-bucket round-trip/determinism. New fuzz
   targets: `FuzzDecodeShardedIndex` (prefix + full decoder) and
   `FuzzDecodeShardedIndexPage` (page decoder); `FuzzDecodeIndexBinary` and
   `FuzzParseIndex` now seed v4 objects.
