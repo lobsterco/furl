@@ -51,6 +51,8 @@ gofmt -l .                                  # must print nothing
 
 ## Traps discovered while building this
 
+- **Object-store calls are RTTs, not local reads.** Treat every `Get`/`GetRange`/`List`/`ListAfter` as ~50–100 ms on R2/S3/GCS when designing or reviewing cold paths; count dependent round-trip **waves**, not just bytes/allocations. Parallelize independent storage calls (e.g. `history.Store` index-prefix discovery and tombstone/index listings) and avoid per-document/per-key serial discovery. Local `LocalFS`/in-memory benchmarks and tests hide serialization: cover new cold storage calls with latency/barrier tests (see `pkg/history` barrier tests and Hub `storageLatencyStore`).
+
 - **S3 answers `If-Match` on a missing key with 404, not 412.** RustFS and AWS both do. The S3 backend normalizes that to `ErrPreconditionFailed` so it matches the local backend; without it, two backends disagree about the same operation. `ErrNoBucket` is split out from `ErrNotFound` for the same reason — a 404 alone cannot tell you which one happened.
 - **GCS cannot be reached through its S3-interop API.** That endpoint does not honour `If-Match`/`If-None-Match` on `PUT`; GCS uses `ifGenerationMatch`. Forcing GCS through the S3 backend would silently break ref updates, so `gs://` is a native backend that maps create-once to `DoesNotExist`, CAS to `GenerationMatch`, and uses the object **generation** as the ETag. Never "simplify" it onto the S3 client.
 - **Put cleanup on test teardown, not inline.** `storetest.Cleanup` registers a `t.Cleanup`; calling it inline at the start of a test deletes nothing and leaks objects into a real bucket.
