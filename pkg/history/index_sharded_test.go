@@ -981,3 +981,111 @@ func TestShardedIndexSupersededCorruptIndexIgnoredInSecondWave(t *testing.T) {
 		}
 	}
 }
+
+// buildShortCircuitStore builds one pack with a target member plus five
+// same-bucket ("collision") members, a cumulative index, and five active
+// ordinary fragment indexes whose keys all collide on the target's bucket.
+// targetInCumulative and targetInFragment choose where the target entry is
+// indexed (fragment -1 = only cumulative).
+func buildShortCircuitStore(tb testing.TB, targetInCumulative bool, targetInFragment int) (store.Store, *indexIOStore, string, []byte) {
+	tb.Helper()
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(tb.TempDir())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	payload := []byte("short circuit target payload")
+	targetHash := hashHex(payload)
+	bucketPrefix := targetHash[:2]
+	targetKey := LogicalKey(KindCommit, targetHash)
+	members := []packMember{{key: targetKey, kind: KindCommit, hash: targetHash, plain: payload}}
+	collisionKeys := make([]string, 5)
+	for i := 0; i < 5; i++ {
+		h := fmt.Sprintf("%s%062x", bucketPrefix, i+1)
+		if h == targetHash {
+			h = fmt.Sprintf("%s%062x", bucketPrefix, i+100)
+		}
+		key := LogicalKey(KindCommit, h)
+		collisionKeys[i] = key
+		members = append(members, packMember{key: key, kind: KindCommit, hash: h, plain: []byte(fmt.Sprintf("collision member %d", i))})
+	}
+	rawPack, info, err := encodePack(members, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := raw.PutIfAbsent(ctx, PacksPrefix+info.PackHash+".pack", bytes.NewReader(rawPack)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		tb.Fatal(err)
+	}
+	entryByKey := map[string]Entry{}
+	for _, e := range info.Entries {
+		entryByKey[e.Key] = e
+	}
+	for i := 0; i < 5; i++ {
+		entries := []Entry{entryByKey[collisionKeys[i]]}
+		if i == targetInFragment {
+			entries = append(entries, entryByKey[targetKey])
+		}
+		doc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: entries}}}
+		if _, _, err := writeIndexObject(ctx, raw, doc, "", nil); err != nil {
+			tb.Fatal(err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cumEntries := []Entry{entryByKey[collisionKeys[0]]}
+	if targetInCumulative {
+		cumEntries = append(cumEntries, entryByKey[targetKey])
+	}
+	cumDoc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: cumEntries}}}
+	if _, _, err := writeIndexObject(ctx, raw, cumDoc, "c-", nil); err != nil {
+		tb.Fatal(err)
+	}
+	ioStore := newIndexIOStore(raw)
+	return raw, ioStore, targetKey, payload
+}
+
+func TestShardedIndexShortCircuitSkipsFragmentsWhenResolvedInWaveOne(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		inCum      bool
+		inFragment int
+	}{
+		{"resolved_in_cumulative", true, -1},
+		{"resolved_in_newest_fragment", false, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ioStore, targetKey, payload := buildShortCircuitStore(t, tc.inCum, tc.inFragment)
+			ioStore.reset()
+			hs := Wrap(ioStore)
+			got, ok, err := hs.GetPlain(ctx, targetKey, nil)
+			if err != nil || !ok {
+				t.Fatalf("GetPlain: ok=%v err=%v", ok, err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("payload mismatch")
+			}
+			if got := ioStore.pageRangeCalls(); got != 2 {
+				t.Fatalf("index page reads = %d, want 2 (cumulative + newest fragment only; older fragments must be short-circuited): %v", got, ioStore.ranges)
+			}
+		})
+	}
+}
+
+func TestShardedIndexShortCircuitLoadsOlderFragmentsWhenNeeded(t *testing.T) {
+	ctx := context.Background()
+	_, ioStore, targetKey, payload := buildShortCircuitStore(t, false, 0)
+	ioStore.reset()
+	hs := Wrap(ioStore)
+	got, ok, err := hs.GetPlain(ctx, targetKey, nil)
+	if err != nil || !ok {
+		t.Fatalf("GetPlain: ok=%v err=%v", ok, err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch")
+	}
+	// Wave one reads cumulative + newest fragment (2 pages); the target only
+	// exists in the oldest fragment, so wave two reads the remaining 4 pages.
+	if got := ioStore.pageRangeCalls(); got != 6 {
+		t.Fatalf("index page reads = %d, want 6 (wave one + remaining fragments): %v", got, ioStore.ranges)
+	}
+}

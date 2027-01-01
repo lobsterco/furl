@@ -310,6 +310,15 @@ Audited all `history.Store` consumers before fixing the bucket function:
   result is ignored and a corrupt/legacy superseded object never fails the
   load (errors only surface for documents that end up active), preserving the
   skip-without-failing invariant.
+- **Short-circuit bucket-page loading (v0.9.2):** `ensureKeyPagesLocked` loads
+  cumulative descriptor pages plus the newest ordinary timestamp batch together
+  in wave 1; only keys still unresolved trigger wave 2 over older ordinary
+  fragments (and only for their buckets). Older fragment pages are never read
+  for keys already resolved by the cumulative index or newest fragment, cutting
+  the `store.range.history.indexes` page-read multiplication that appeared once
+  ocean had 1 cumulative + several mirror fragments. Precedence is preserved
+  (cumulative overrides; ordinary newest wins) because ingestion stays in
+  canonical descriptor order.
 - **Adaptive fallback:** if a lookup wave needs >8 bucket pages for a descriptor
   or a descriptor has already served >16 pages, the store reads that whole
   index object once (`Get`) instead of issuing up to 256 page range GETs. Wide
@@ -349,7 +358,10 @@ Audited all `history.Store` consumers before fixing the bucket function:
   `sealed-whole` whole-object reads, stale-page refresh/retry, stale-entry
   override by a new cumulative index, pack-footer rebuild/dry-run/idempotence
   and concurrent-flush stability retry, page-decoder corruption, and
-  multi-bucket round-trip/determinism. Concurrency tests use barrier stores to
+  multi-bucket round-trip/determinism. Short-circuit tests use same-bucket
+  collision fragments to assert cumulative/newest-fragment keys read only wave-1
+  pages (2 page reads, not all fragments) while a key in the oldest fragment
+  still resolves via wave 2. Concurrency tests use barrier stores to
   prove tombstone/index listing overlap and parallel remaining-prefix reads, and
   that a newest cumulative index skips superseded prefix reads. New fuzz
   targets: `FuzzDecodeShardedIndex` (prefix + full decoder) and

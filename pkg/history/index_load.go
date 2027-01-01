@@ -278,13 +278,9 @@ func (s *Store) loadEncryptedIndexDescriptorsLocked(ctx context.Context, infos [
 	return descs, superseded, 0, nil
 }
 
-// ensureKeyPagesLocked loads missing bucket pages covering keys from all active
-// descriptors. Pages are fetched concurrently and ingested in descriptor order
-// so key precedence matches a full eager load.
-func (s *Store) ensureKeyPagesLocked(ctx context.Context, keys []string) error {
-	if len(s.indexDocs) == 0 || len(keys) == 0 {
-		return nil
-	}
+// missingKeyBucketsLocked returns the sorted buckets of logical keys that are
+// not yet resolved in s.entries.
+func (s *Store) missingKeyBucketsLocked(keys []string) []uint16 {
 	bucketSet := map[uint16]struct{}{}
 	for _, key := range keys {
 		if _, ok := s.entries[key]; ok {
@@ -304,6 +300,16 @@ func (s *Store) ensureKeyPagesLocked(ctx context.Context, keys []string) error {
 		buckets = append(buckets, b)
 	}
 	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+	return buckets
+}
+
+// loadDescriptorGroupPagesLocked loads the requested buckets' pages (or the
+// whole descriptor when the adaptive fallback triggers) for one precedence
+// group, fetching concurrently and ingesting in descriptor order.
+func (s *Store) loadDescriptorGroupPagesLocked(ctx context.Context, descs []*indexDescriptor, buckets []uint16) error {
+	if len(descs) == 0 || len(buckets) == 0 {
+		return nil
+	}
 	type pageTask struct {
 		meta indexPageMeta
 	}
@@ -313,7 +319,7 @@ func (s *Store) ensureKeyPagesLocked(ctx context.Context, keys []string) error {
 		pageMetas []pageTask
 	}
 	var docTasks []docTask
-	for _, desc := range s.indexDocs {
+	for _, desc := range descs {
 		if desc.fullyLoaded {
 			continue
 		}
@@ -406,6 +412,50 @@ func (s *Store) ensureKeyPagesLocked(ctx context.Context, keys []string) error {
 		}
 	}
 	return nil
+}
+
+// ensureKeyPagesLocked loads missing bucket pages covering keys from active
+// descriptors, short-circuiting in precedence order:
+//
+//  1. cumulative descriptors (they override ordinary fragments) plus the newest
+//     ordinary timestamp batch (newest fragments win over older ones) are loaded
+//     together in one parallel wave;
+//  2. only keys still unresolved after that trigger a second wave over the
+//     remaining older ordinary descriptors, and only for their buckets.
+//
+// Older fragment pages are therefore never fetched for keys already resolved by
+// the cumulative index or the newest fragment. Pages are ingested in canonical
+// descriptor order so key precedence matches a full eager load.
+func (s *Store) ensureKeyPagesLocked(ctx context.Context, keys []string) error {
+	if len(s.indexDocs) == 0 || len(keys) == 0 {
+		return nil
+	}
+	firstOrd := 0
+	for firstOrd < len(s.indexDocs) && s.indexDocs[firstOrd].cumulative {
+		firstOrd++
+	}
+	groupEnd := len(s.indexDocs)
+	if firstOrd < len(s.indexDocs) {
+		newestTime := s.indexDocs[firstOrd].info.LastModified
+		groupEnd = firstOrd + 1
+		for groupEnd < len(s.indexDocs) && !s.indexDocs[groupEnd].cumulative && s.indexDocs[groupEnd].info.LastModified.Equal(newestTime) {
+			groupEnd++
+		}
+	}
+	if buckets := s.missingKeyBucketsLocked(keys); len(buckets) > 0 {
+		if err := s.loadDescriptorGroupPagesLocked(ctx, s.indexDocs[:groupEnd], buckets); err != nil {
+			return err
+		}
+	}
+	if groupEnd >= len(s.indexDocs) {
+		return nil
+	}
+	// Second wave: older ordinary fragments only for keys still unresolved.
+	buckets := s.missingKeyBucketsLocked(keys)
+	if len(buckets) == 0 {
+		return nil
+	}
+	return s.loadDescriptorGroupPagesLocked(ctx, s.indexDocs[groupEnd:], buckets)
 }
 
 // materializeDescriptorLocked reads one descriptor's whole object, decodes and
