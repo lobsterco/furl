@@ -922,3 +922,62 @@ func TestShardedIndexNewestCumulativeSkipsSupersededPrefixReads(t *testing.T) {
 		t.Fatalf("cold read made %d bucket page reads, want 1", got)
 	}
 }
+
+func TestShardedIndexSupersededCorruptIndexIgnoredInSecondWave(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := []byte("second wave member one")
+	p2 := []byte("second wave member two")
+	h1, h2 := hashHex(p1), hashHex(p2)
+	k1, k2 := LogicalKey(KindCommit, h1), LogicalKey(KindCommit, h2)
+	members := []packMember{
+		{key: k1, kind: KindCommit, hash: h1, plain: p1},
+		{key: k2, kind: KindCommit, hash: h2, plain: p2},
+	}
+	rawPack, info, err := encodePack(members, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.PutIfAbsent(ctx, PacksPrefix+info.PackHash+".pack", bytes.NewReader(rawPack)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatal(err)
+	}
+	oldDoc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: []Entry{info.Entries[0]}}}}
+	oldKey, _, err := writeIndexObject(ctx, raw, oldDoc, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	legacyKey := IndexesPrefix + "legacy-corrupt-second-wave.idx"
+	if _, err := raw.PutIfAbsent(ctx, legacyKey, bytes.NewReader([]byte("corrupt superseded index"))); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	cumDoc := IndexDoc{
+		Version:    IndexVersion,
+		Supersedes: []string{oldKey, legacyKey},
+		Packs:      []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: info.Entries}},
+	}
+	if _, _, err := writeIndexObject(ctx, raw, cumDoc, "c-", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	// A newer ordinary fragment after the cumulative puts the cumulative (and
+	// the corrupt superseded object it covers) into the second parallel wave.
+	newerDoc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{PackHash: info.PackHash, PackSize: info.PackSize, Entries: []Entry{info.Entries[1]}}}}
+	if _, _, err := writeIndexObject(ctx, raw, newerDoc, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	hs := Wrap(raw)
+	for key, want := range map[string][]byte{k1: p1, k2: p2} {
+		got, ok, gerr := hs.GetPlain(ctx, key, nil)
+		if gerr != nil || !ok {
+			t.Fatalf("GetPlain(%s) with corrupt superseded index in second wave: ok=%v err=%v", key, ok, gerr)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("GetPlain(%s) payload mismatch", key)
+		}
+	}
+}

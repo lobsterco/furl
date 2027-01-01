@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/pkg/store"
@@ -114,57 +113,32 @@ func (s *Store) readIndexPrefixLocked(ctx context.Context, info store.ObjectInfo
 }
 
 // fetchIndexPrefixesLocked reads metadata prefixes for infos concurrently
-// (bounded), preserving result order. A missing object reports missing=1 so the
-// caller re-lists active indexes; other errors are returned directly.
-func (s *Store) fetchIndexPrefixesLocked(ctx context.Context, infos []store.ObjectInfo) (prefixes []*indexPrefix, missing int, err error) {
+// (bounded), returning per-index results/errors. It never fails the whole wave
+// on one bad object: callers apply supersedes newest-first and only surface an
+// error for a document that ends up active (a corrupt document superseded by a
+// newer one must be skipped without failing the load, matching the serial
+// skip-without-reading behavior).
+func (s *Store) fetchIndexPrefixesLocked(ctx context.Context, infos []store.ObjectInfo) (prefixes []*indexPrefix, errs []error) {
 	prefixes = make([]*indexPrefix, len(infos))
+	errs = make([]error, len(infos))
 	if len(infos) == 0 {
-		return prefixes, 0, nil
+		return prefixes, errs
 	}
 	if len(infos) == 1 {
-		p, perr := s.readIndexPrefixLocked(ctx, infos[0])
-		if perr != nil {
-			if errors.Is(perr, store.ErrNotFound) {
-				return nil, 1, nil
-			}
-			return nil, 0, perr
-		}
-		prefixes[0] = p
-		return prefixes, 0, nil
+		prefixes[0], errs[0] = s.readIndexPrefixLocked(ctx, infos[0])
+		return prefixes, errs
 	}
-	var (
-		mu       sync.Mutex
-		missingN int
-		firstErr error
-	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(indexPageFetchParallel)
 	for i := range infos {
 		i := i
 		g.Go(func() error {
-			p, perr := s.readIndexPrefixLocked(gctx, infos[i])
-			if perr != nil {
-				mu.Lock()
-				if errors.Is(perr, store.ErrNotFound) {
-					missingN++
-				} else if firstErr == nil {
-					firstErr = perr
-				}
-				mu.Unlock()
-				return nil
-			}
-			prefixes[i] = p
+			prefixes[i], errs[i] = s.readIndexPrefixLocked(gctx, infos[i])
 			return nil
 		})
 	}
 	_ = g.Wait()
-	if missingN > 0 {
-		return nil, 1, nil
-	}
-	if firstErr != nil {
-		return nil, 0, firstErr
-	}
-	return prefixes, 0, nil
+	return prefixes, errs
 }
 
 // loadIndexDescriptorsLocked reads the metadata of active index documents in
@@ -201,26 +175,39 @@ func (s *Store) loadIndexDescriptorsLocked(ctx context.Context, infos []store.Ob
 		})
 	}
 	if len(sorted) > 0 {
+		apply := func(info store.ObjectInfo, prefix *indexPrefix, perr error) (int, error) {
+			if _, covered := superseded[info.Key]; covered {
+				// A newer document supersedes this one; ignore its prefix/error
+				// exactly as the serial skip-without-reading path did.
+				return 0, nil
+			}
+			if perr != nil {
+				if errors.Is(perr, store.ErrNotFound) {
+					return 1, nil
+				}
+				return 0, perr
+			}
+			addActive(info, prefix)
+			return 0, nil
+		}
 		firstEnd := 1
 		for firstEnd < len(sorted) && sorted[firstEnd].LastModified.Equal(sorted[0].LastModified) {
 			firstEnd++
 		}
-		firstPrefixes, firstMissing, ferr := s.fetchIndexPrefixesLocked(ctx, sorted[:firstEnd])
-		if ferr != nil {
-			return nil, nil, 0, ferr
-		}
-		if firstMissing > 0 {
-			return nil, nil, 1, nil
-		}
+		firstPrefixes, firstErrs := s.fetchIndexPrefixesLocked(ctx, sorted[:firstEnd])
 		for k := 0; k < firstEnd; k++ {
-			info := sorted[k]
-			if _, covered := superseded[info.Key]; covered {
-				continue
+			missing, perr := apply(sorted[k], firstPrefixes[k], firstErrs[k])
+			if perr != nil {
+				return nil, nil, 0, perr
 			}
-			addActive(info, firstPrefixes[k])
+			if missing > 0 {
+				return nil, nil, 1, nil
+			}
 		}
 		// Fetch remaining non-superseded candidates concurrently, then apply
-		// newer-first supersedes precedence in the same order as before.
+		// newer-first supersedes precedence in the same order as before. Some
+		// fetched prefixes may turn out superseded by a mid-wave cumulative;
+		// their results/errors are ignored.
 		var rest []store.ObjectInfo
 		for i := firstEnd; i < len(sorted); i++ {
 			if _, covered := superseded[sorted[i].Key]; covered {
@@ -229,18 +216,15 @@ func (s *Store) loadIndexDescriptorsLocked(ctx context.Context, infos []store.Ob
 			rest = append(rest, sorted[i])
 		}
 		if len(rest) > 0 {
-			restPrefixes, restMissing, rerr := s.fetchIndexPrefixesLocked(ctx, rest)
-			if rerr != nil {
-				return nil, nil, 0, rerr
-			}
-			if restMissing > 0 {
-				return nil, nil, 1, nil
-			}
+			restPrefixes, restErrs := s.fetchIndexPrefixesLocked(ctx, rest)
 			for i, info := range rest {
-				if _, covered := superseded[info.Key]; covered {
-					continue
+				missing, perr := apply(info, restPrefixes[i], restErrs[i])
+				if perr != nil {
+					return nil, nil, 0, perr
 				}
-				addActive(info, restPrefixes[i])
+				if missing > 0 {
+					return nil, nil, 1, nil
+				}
 			}
 		}
 	}

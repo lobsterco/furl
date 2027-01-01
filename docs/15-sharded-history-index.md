@@ -305,7 +305,11 @@ Audited all `history.Store` consumers before fixing the bucket function:
   tombstone `List` runs concurrently with the index listing/prefix reads. This
   targets R2 round-trip latency observed in Hub `store.range.history.indexes`
   traces with multiple active fragments; single-document cold loads are
-  unchanged.
+  unchanged. Fetching the remaining candidates eagerly can read small (≤8 KiB)
+  prefixes for a document that a mid-wave cumulative later supersedes; its
+  result is ignored and a corrupt/legacy superseded object never fails the
+  load (errors only surface for documents that end up active), preserving the
+  skip-without-failing invariant.
 - **Adaptive fallback:** if a lookup wave needs >8 bucket pages for a descriptor
   or a descriptor has already served >16 pages, the store reads that whole
   index object once (`Get`) instead of issuing up to 256 page range GETs. Wide
