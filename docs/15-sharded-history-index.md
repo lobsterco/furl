@@ -297,6 +297,15 @@ Audited all `history.Store` consumers before fixing the bucket function:
   and ingesting them in canonical descriptor order so precedence matches a full
   load. A request-local `loadedBuckets`/entries cache avoids refetching a page
   within one `Store`; nothing is shared across requests.
+- **Parallel index discovery (v0.9.1):** unencrypted cold refresh reads the
+  newest timestamp batch's prefixes first (so a fresh cumulative index's
+  `Supersedes` can skip older documents without fetching their prefixes), then
+  fetches all remaining active candidates' prefixes concurrently (bounded 8),
+  instead of one serial R2 round-trip per active fragment. The independent
+  tombstone `List` runs concurrently with the index listing/prefix reads. This
+  targets R2 round-trip latency observed in Hub `store.range.history.indexes`
+  traces with multiple active fragments; single-document cold loads are
+  unchanged.
 - **Adaptive fallback:** if a lookup wave needs >8 bucket pages for a descriptor
   or a descriptor has already served >16 pages, the store reads that whole
   index object once (`Get`) instead of issuing up to 256 page range GETs. Wide
@@ -336,7 +345,9 @@ Audited all `history.Store` consumers before fixing the bucket function:
   `sealed-whole` whole-object reads, stale-page refresh/retry, stale-entry
   override by a new cumulative index, pack-footer rebuild/dry-run/idempotence
   and concurrent-flush stability retry, page-decoder corruption, and
-  multi-bucket round-trip/determinism. New fuzz
+  multi-bucket round-trip/determinism. Concurrency tests use barrier stores to
+  prove tombstone/index listing overlap and parallel remaining-prefix reads, and
+  that a newest cumulative index skips superseded prefix reads. New fuzz
   targets: `FuzzDecodeShardedIndex` (prefix + full decoder) and
   `FuzzDecodeShardedIndexPage` (page decoder); `FuzzDecodeIndexBinary` and
   `FuzzParseIndex` now seed v4 objects.

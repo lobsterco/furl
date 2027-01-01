@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/lobsterco/furl/pkg/store"
@@ -112,11 +113,71 @@ func (s *Store) readIndexPrefixLocked(ctx context.Context, info store.ObjectInfo
 	return parseIndexPrefix(buf)
 }
 
+// fetchIndexPrefixesLocked reads metadata prefixes for infos concurrently
+// (bounded), preserving result order. A missing object reports missing=1 so the
+// caller re-lists active indexes; other errors are returned directly.
+func (s *Store) fetchIndexPrefixesLocked(ctx context.Context, infos []store.ObjectInfo) (prefixes []*indexPrefix, missing int, err error) {
+	prefixes = make([]*indexPrefix, len(infos))
+	if len(infos) == 0 {
+		return prefixes, 0, nil
+	}
+	if len(infos) == 1 {
+		p, perr := s.readIndexPrefixLocked(ctx, infos[0])
+		if perr != nil {
+			if errors.Is(perr, store.ErrNotFound) {
+				return nil, 1, nil
+			}
+			return nil, 0, perr
+		}
+		prefixes[0] = p
+		return prefixes, 0, nil
+	}
+	var (
+		mu       sync.Mutex
+		missingN int
+		firstErr error
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(indexPageFetchParallel)
+	for i := range infos {
+		i := i
+		g.Go(func() error {
+			p, perr := s.readIndexPrefixLocked(gctx, infos[i])
+			if perr != nil {
+				mu.Lock()
+				if errors.Is(perr, store.ErrNotFound) {
+					missingN++
+				} else if firstErr == nil {
+					firstErr = perr
+				}
+				mu.Unlock()
+				return nil
+			}
+			prefixes[i] = p
+			return nil
+		})
+	}
+	_ = g.Wait()
+	if missingN > 0 {
+		return nil, 1, nil
+	}
+	if firstErr != nil {
+		return nil, 0, firstErr
+	}
+	return prefixes, 0, nil
+}
+
 // loadIndexDescriptorsLocked reads the metadata of active index documents in
 // info order (sorted newest-first in equal-timestamp batches so same-time
 // supersedes edges are observed). Unencrypted repositories read only prefixes;
 // encrypted repositories must read and decrypt whole documents (sealed-whole)
 // and fully ingest their entries.
+//
+// Prefix reads are parallel: the newest timestamp batch is read first so a
+// fresh cumulative index can supersede older documents without fetching their
+// prefixes at all, then all remaining active candidates are fetched in one
+// bounded concurrent wave. This turns the common multi-fragment cold load from
+// one R2 round-trip per active fragment into a single wave.
 func (s *Store) loadIndexDescriptorsLocked(ctx context.Context, infos []store.ObjectInfo) (descs []*indexDescriptor, superseded map[string]struct{}, missing int, err error) {
 	if s.cipher != nil {
 		return s.loadEncryptedIndexDescriptorsLocked(ctx, infos)
@@ -125,38 +186,63 @@ func (s *Store) loadIndexDescriptorsLocked(ctx context.Context, infos []store.Ob
 	sort.SliceStable(sorted, func(i, j int) bool { return newerInfo(sorted[i], sorted[j]) })
 	superseded = map[string]struct{}{}
 	active := make([]*indexDescriptor, 0, len(sorted))
-	for i := 0; i < len(sorted); {
-		batchTime := sorted[i].LastModified
-		j := i
-		for j < len(sorted) && sorted[j].LastModified.Equal(batchTime) {
-			j++
+	addActive := func(info store.ObjectInfo, prefix *indexPrefix) {
+		for _, key := range prefix.supersedes {
+			superseded[key] = struct{}{}
 		}
-		for k := i; k < j; k++ {
+		cumulative := isCompactedIndexKey(info.Key) || len(prefix.supersedes) > 0
+		active = append(active, &indexDescriptor{
+			info:          info,
+			key:           info.Key,
+			size:          info.Size,
+			prefix:        prefix,
+			cumulative:    cumulative,
+			loadedBuckets: map[uint16]struct{}{},
+		})
+	}
+	if len(sorted) > 0 {
+		firstEnd := 1
+		for firstEnd < len(sorted) && sorted[firstEnd].LastModified.Equal(sorted[0].LastModified) {
+			firstEnd++
+		}
+		firstPrefixes, firstMissing, ferr := s.fetchIndexPrefixesLocked(ctx, sorted[:firstEnd])
+		if ferr != nil {
+			return nil, nil, 0, ferr
+		}
+		if firstMissing > 0 {
+			return nil, nil, 1, nil
+		}
+		for k := 0; k < firstEnd; k++ {
 			info := sorted[k]
 			if _, covered := superseded[info.Key]; covered {
 				continue
 			}
-			prefix, perr := s.readIndexPrefixLocked(ctx, info)
-			if perr != nil {
-				if errors.Is(perr, store.ErrNotFound) {
-					return nil, nil, 1, nil
-				}
-				return nil, nil, 0, perr
-			}
-			for _, key := range prefix.supersedes {
-				superseded[key] = struct{}{}
-			}
-			cumulative := isCompactedIndexKey(info.Key) || len(prefix.supersedes) > 0
-			active = append(active, &indexDescriptor{
-				info:          info,
-				key:           info.Key,
-				size:          info.Size,
-				prefix:        prefix,
-				cumulative:    cumulative,
-				loadedBuckets: map[uint16]struct{}{},
-			})
+			addActive(info, firstPrefixes[k])
 		}
-		i = j
+		// Fetch remaining non-superseded candidates concurrently, then apply
+		// newer-first supersedes precedence in the same order as before.
+		var rest []store.ObjectInfo
+		for i := firstEnd; i < len(sorted); i++ {
+			if _, covered := superseded[sorted[i].Key]; covered {
+				continue
+			}
+			rest = append(rest, sorted[i])
+		}
+		if len(rest) > 0 {
+			restPrefixes, restMissing, rerr := s.fetchIndexPrefixesLocked(ctx, rest)
+			if rerr != nil {
+				return nil, nil, 0, rerr
+			}
+			if restMissing > 0 {
+				return nil, nil, 1, nil
+			}
+			for i, info := range rest {
+				if _, covered := superseded[info.Key]; covered {
+					continue
+				}
+				addActive(info, restPrefixes[i])
+			}
+		}
 	}
 	// Descriptors in canonical ingestion order: cumulative newest-first, then
 	// ordinary newest-first.

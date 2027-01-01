@@ -275,10 +275,48 @@ func (s *Store) ingestDocLocked(doc *IndexDoc, modified time.Time, prefer bool) 
 	}
 }
 
+// refreshTombstonesParallelLocked starts the tombstone listing so it overlaps
+// the index listing/prefix reads (both are independent R2 round-trips). The
+// returned channel carries the discovered tombstone keys; callers must receive
+// from it and apply the keys after the index refresh finishes.
+func (s *Store) listTombstoneKeysLocked(ctx context.Context, out chan<- tombstoneListResult) {
+	infos, err := s.base.List(ctx, TombstonesPrefix)
+	if err != nil {
+		out <- tombstoneListResult{err: err}
+		return
+	}
+	keys := make([]string, 0, len(infos))
+	for _, info := range infos {
+		if key := strings.TrimPrefix(info.Key, TombstonesPrefix); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	out <- tombstoneListResult{keys: keys}
+}
+
+type tombstoneListResult struct {
+	keys []string
+	err  error
+}
+
 func (s *Store) refreshLocked(ctx context.Context) error {
-	if err := s.refreshTombstonesLocked(ctx); err != nil {
+	tombCh := make(chan tombstoneListResult, 1)
+	go s.listTombstoneKeysLocked(ctx, tombCh)
+	err := s.refreshIndexStateLocked(ctx)
+	tomb := <-tombCh
+	if err != nil {
 		return err
 	}
+	if tomb.err != nil {
+		return tomb.err
+	}
+	for _, key := range tomb.keys {
+		s.tombstones[key] = struct{}{}
+	}
+	return nil
+}
+
+func (s *Store) refreshIndexStateLocked(ctx context.Context) error {
 	var (
 		infos      []store.ObjectInfo
 		unseen     []store.ObjectInfo

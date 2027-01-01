@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
@@ -761,5 +762,163 @@ func TestShardedIndexRebuildRetriesWhenConcurrentFlushSkewedListings(t *testing.
 		if !bytes.Equal(got, want) {
 			t.Fatalf("fresh GetPlain(%s) payload mismatch", key)
 		}
+	}
+}
+
+// tombstoneListBarrierStore blocks TombstonesPrefix listings until an
+// IndexesPrefix listing has started, proving the two independent List calls
+// overlap. A serial implementation times out and fails the test.
+type tombstoneListBarrierStore struct {
+	store.Store
+	indexStarted chan struct{}
+	once         sync.Once
+}
+
+func (s *tombstoneListBarrierStore) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	if prefix == TombstonesPrefix {
+		select {
+		case <-s.indexStarted:
+		case <-time.After(2 * time.Second):
+			return nil, fmt.Errorf("tombstone list did not overlap index list")
+		}
+	}
+	if prefix == IndexesPrefix {
+		s.once.Do(func() { close(s.indexStarted) })
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestShardedIndexRefreshOverlapsTombstoneAndIndexLists(t *testing.T) {
+	ctx := context.Background()
+	raw, _, _, keys := buildShardedIndexStore(t, 8)
+	barrier := &tombstoneListBarrierStore{Store: raw, indexStarted: make(chan struct{})}
+	hs := Wrap(barrier)
+	got, ok, err := hs.GetPlain(ctx, keys[0], nil)
+	if err != nil || !ok {
+		t.Fatalf("GetPlain with parallel tombstone/index lists: ok=%v err=%v", ok, err)
+	}
+	if len(got) == 0 {
+		t.Fatal("empty payload")
+	}
+}
+
+// prefixRangeBarrierStore blocks the first prefix GetRange for waitKey until
+// the first prefix GetRange for triggerKey starts, proving concurrent prefix
+// reads for the remaining active index candidates.
+type prefixRangeBarrierStore struct {
+	store.Store
+	waitKey    string
+	triggerKey string
+	triggered  chan struct{}
+	waitOnce   sync.Once
+	trigOnce   sync.Once
+	waitErr    error
+}
+
+func (s *prefixRangeBarrierStore) GetRange(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
+	if off == 0 && key == s.waitKey {
+		s.waitOnce.Do(func() {
+			select {
+			case <-s.triggered:
+			case <-time.After(2 * time.Second):
+				s.waitErr = fmt.Errorf("prefix range reads did not run concurrently")
+			}
+		})
+		if s.waitErr != nil {
+			return nil, s.waitErr
+		}
+	}
+	if off == 0 && key == s.triggerKey {
+		s.trigOnce.Do(func() { close(s.triggered) })
+	}
+	return s.Store.GetRange(ctx, key, off, length)
+}
+
+func TestShardedIndexPrefixReadsRunConcurrently(t *testing.T) {
+	ctx := context.Background()
+	raw, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := [][]byte{
+		[]byte("parallel prefix member one"),
+		[]byte("parallel prefix member two"),
+		[]byte("parallel prefix member three"),
+	}
+	members := make([]packMember, len(payloads))
+	keys := make([]string, len(payloads))
+	hashes := make([]string, len(payloads))
+	for i, p := range payloads {
+		hashes[i] = hashHex(p)
+		keys[i] = LogicalKey(KindCommit, hashes[i])
+		members[i] = packMember{key: keys[i], kind: KindCommit, hash: hashes[i], plain: p}
+	}
+	rawPack, info, err := encodePack(members, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.PutIfAbsent(ctx, PacksPrefix+info.PackHash+".pack", bytes.NewReader(rawPack)); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatal(err)
+	}
+	var idxKeys []string
+	for i := range members {
+		doc := IndexDoc{Version: IndexVersion, Packs: []IndexPack{{
+			PackHash: info.PackHash, PackSize: info.PackSize,
+			Entries: []Entry{info.Entries[i]},
+		}}}
+		k, _, werr := writeIndexObject(ctx, raw, doc, "", nil)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		idxKeys = append(idxKeys, k)
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Oldest doc is idxKeys[0]; rest are fetched concurrently after the newest
+	// timestamp batch (idxKeys[2]). Make the middle doc wait for the oldest.
+	barrier := &prefixRangeBarrierStore{
+		Store:      raw,
+		waitKey:    idxKeys[1],
+		triggerKey: idxKeys[0],
+		triggered:  make(chan struct{}),
+	}
+	hs := Wrap(barrier)
+	if _, ok, gerr := hs.GetPlain(ctx, keys[1], nil); gerr != nil || !ok {
+		t.Fatalf("GetPlain with concurrent prefix reads: ok=%v err=%v", ok, gerr)
+	}
+}
+
+func TestShardedIndexNewestCumulativeSkipsSupersededPrefixReads(t *testing.T) {
+	ctx := context.Background()
+	raw, ioStore, _, keys := buildShardedIndexStore(t, 8)
+	// Publish a newer cumulative index superseding the original one; cold refresh
+	// should read only the newest prefix (one range) plus the target bucket page.
+	infos, err := raw.List(ctx, PacksPrefix)
+	if err != nil || len(infos) != 1 {
+		t.Fatalf("packs = %v err=%v", infos, err)
+	}
+	hash := strings.TrimSuffix(strings.TrimPrefix(infos[0].Key, PacksPrefix), ".pack")
+	entries, err := ReadPackFooter(ctx, raw, hash, infos[0].Size, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIdx, err := raw.List(ctx, IndexesPrefix)
+	if err != nil || len(oldIdx) != 1 {
+		t.Fatalf("setup indexes = %v err=%v", oldIdx, err)
+	}
+	doc := IndexDoc{Version: IndexVersion, Supersedes: []string{oldIdx[0].Key}, Packs: []IndexPack{{PackHash: hash, PackSize: infos[0].Size, Entries: entries}}}
+	if _, _, err := writeIndexObject(ctx, raw, doc, "c-", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	ioStore.reset()
+	hs := Wrap(ioStore)
+	if _, ok, gerr := hs.GetPlain(ctx, keys[0], nil); gerr != nil || !ok {
+		t.Fatalf("GetPlain after cumulative supersedes: ok=%v err=%v", ok, gerr)
+	}
+	if got := ioStore.indexRangeCalls(); got != 2 {
+		t.Fatalf("cold read made %d index range calls, want 2 (newest prefix + bucket page; superseded prefix skipped): %v", got, ioStore.ranges)
+	}
+	if got := ioStore.pageRangeCalls(); got != 1 {
+		t.Fatalf("cold read made %d bucket page reads, want 1", got)
 	}
 }
