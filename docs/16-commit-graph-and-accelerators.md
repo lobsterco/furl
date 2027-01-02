@@ -123,13 +123,76 @@ the history index. Two page trees share one page layout/root descriptor:
   bounds/hashes/ordering; corrupt/missing page ⇒ log a warning and fall back to
   core walking (or rebuild).
 
+## 3.4 Directory listing accelerator (replaces flat `dirs/` sidecar)
+
+The flat path-sorted manifest stays the core (merge-join diff, prefix pruning).
+Browsing a folder should not download the whole directory summary: replace the
+single flat `dirs/<manifestHash>.zst` v3 map with an ordered page tree keyed so
+one folder's immediate children are a contiguous range.
+
+- **Records:** child key `dirPath + sep + childName` (root `dirPath = ""`,
+  separator byte not present in paths; e.g. `\x00` for children and `\x01` for
+  directory metadata), value `{name, kind (file/dir/symlink), size, files}`.
+  Directory metadata record `dirPath + dirSep` carries totals/child counts.
+  No manifest/commit hash inside keys — the per-manifest root descriptor scopes
+  the tree; identical records/pages hash identically and are shared across
+  commits/manifests.
+- **Pages:** Prolly-style content-defined ordered page tree (same generic
+  ordered-page machinery as the commit graph): leaf target ~16–24 KB of sorted
+  records; internal `{first_key, last_key, child_hash}`; adaptive 2–3 levels;
+  no sibling pointers; binary search inside pages. Pages content-addressed,
+  zstd/canonical binary, stored as history-pack metadata members under a new
+  logical kind/version (cannot overwrite existing v3 `dirs/<manifestHash>.zst`
+  objects in place).
+- **Root descriptor:** small binary object keyed by manifest hash:
+  `{magic/version, manifest_hash, root_page_hash, total_files, total_bytes,
+  views[], readme_path, readme_leaf_hash, readme_entry?}`. It is the only
+  manifest-scoped object; tree pages are shared across manifests.
+- **Lookup:** manifest hash → root descriptor → internal page(s) → leaf
+  page(s) overlapping `dirPath + sep`; return immediate children only. Root
+  directory `""` is an ordinary prefix. Typical cold query is descriptor +
+  1–2 pages; optional small-root inline in descriptor (size-capped) can keep it
+  to two reads.
+- **Sharing / updates:** unchanged records produce identical leaf bytes →
+  identical page hashes reused in history packs; a changed directory rewrites
+  only its leaf page(s) + the internal path + new root descriptor; existing
+  commits keep their descriptor/root and remain accurate. Sharing is per page
+  (Prolly content-defined boundaries keep unchanged regions stable), not delta
+  compression.
+- **Fallback/backfill:** missing/corrupt descriptor/page → flat-manifest
+  prefix walk (`WalkPrefix`/full walk) and background backfill; build from
+  manifest entries on commit/import (entries already in memory) or via
+  `furl backfill --only dirs` (new capability); binary-only codecs with fuzz
+  targets and bounded validation.
+
+## 3.5 `logs/` retirement (depth tree carries summaries)
+
+Decision: **drop `logs/` as a separate accelerator** and include display
+summaries in depth-tree leaf records (`{commit_hash, depth, parent_hashes,
+manifest, author/time/message, optional signature}`); core commits remain
+minimal and full records are fetched by hash for detail views. Legacy
+`logs/<anchor>` objects are ignored/retired by a clean-start version; log
+chunk builder/lazy-log backfill paths move to the graph builder/lazy graph
+backfill. `FURLLGCH` page-size coupling to `MaxSnapshotAncestors+1` disappears.
+
+Depth-range/page semantics for browse: the depth tree is a range index, not a
+`(depth, hash)` cursor. Query depth band `[lo, hi]` returns every commit at
+those depths (hashes only order records inside a leaf); pagination cursor is
+`before_depth` (plus an explicit intra-depth continuation only if a single huge
+depth is capped). Branch commits are selected by following parent hashes from
+the branch tip within returned records; depth gaps after merges simply yield
+fewer branch commits in a band but each band is complete for its depths.
+Refs may carry a derived tip-depth table in the graph root descriptor (plus
+reader-local cache keyed by snapshot hash) so tip → first depth band skips the
+hash→depth lookup; arbitrary hashes use the hash→depth tree.
+
 ## 4. Accelerator inventory & consistency review
 
 | Accelerator | Keyed by | Derived from | Fallback | Notes |
 | --- | --- | --- | --- | --- |
 | `dirs/` `FURLDIRM` v3 | manifest hash | manifest tree walk | walk manifest | directory listing/README pointers |
 | `locs/` `FURLLOCA` v3 | leaf manifest hash | chunk indexes + leaf entries | chunk index lookup | chunk locations for file reads |
-| `logs/` `FURLLGCH` v2 | anchor snapshot hash | first-parent commit walk | snapshot parents / legacy hints | 50-commit summaries + `next`; candidate to be unified with / replaced by depth-tree leaves |
+| `logs/` `FURLLGCH` v2 | anchor snapshot hash | first-parent commit walk | snapshot parents / legacy hints | **retired by depth-tree leaves carrying summaries** (legacy objects ignored) |
 | `graph/` (new) | page hashes; root descriptors | core commits | parents BFS / legacy `Ancestors` | depth tree + hash→depth tree; replaces embedded ancestors |
 | recipes `FURLRCPE` v1 | recipe hash | manifest entry chunk lists (>16) | none (referenced by manifest) | **core object, not optional accelerator** |
 | chunk indexes `FURLCHIX` v2 | content | chunk pack footers | footer scan (slow) | durable derived index, rebuildable; not optional per-request sidecar |
@@ -143,15 +206,10 @@ Review questions to settle together:
   accelerators share page conventions (magic/version/hash-string/page codec),
   metadata kind namespace, backfill capability names, compaction/GC, and
   verification/fallback rules.
-- Should `logs/` remain or be subsumed by depth-tree leaves? Depth-tree leaves
-  can carry summaries + parent edges and cover arbitrary depths; `logs/` is
-  anchor-keyed append-only chain pages with `next` (cheap tip pagination, no
-  hash lookup) and already deployed/backfilled. Options: keep both (depth tree
-  graph + logs display cache), or make depth leaves include summaries and
-  retire `logs/` after migration. Decide with RTT/bytes measurements.
-- Whether `dirs/`/`locs/` should move from per-hash single-object sidecars to
-  page-tree/indexed structures (they are point-lookup per manifest/leaf, so
-  single objects remain simple; only worth changing if page counts/RTTs demand).
+- **Resolved:** `logs/` is retired; depth-tree leaves carry summaries (see
+  §3.5).
+- **Resolved for `dirs/`:** replace the flat whole-tree sidecar with an ordered
+  directory page tree (see §3.4); `locs/` review still open (next).
 - Accelerator discovery/versioning: keep independent magic versions; all
   derived from core; `furl backfill --only dirs,locs,logs,graph`; readers
   tolerate missing/corrupt; local/Hub caches remain bounded LRUs only.
