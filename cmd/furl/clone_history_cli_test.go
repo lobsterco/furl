@@ -53,8 +53,8 @@ func TestCLICloneHistoryFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapOld := srcRepo.Info.Head
-	if _, err := srcRepo.CreateTag(context.Background(), "v1", snapOld, false); err != nil {
+	commitOld := srcRepo.Info.Head
+	if _, err := srcRepo.CreateTag(context.Background(), "v1", commitOld, false); err != nil {
 		t.Fatalf("CreateTag v1: %v", err)
 	}
 	_ = srcRepo.Close()
@@ -86,26 +86,26 @@ func TestCLICloneHistoryFlags(t *testing.T) {
 	if !ok {
 		t.Fatalf("clone JSON missing history report: %s", out)
 	}
-	if snapshots, _ := history["snapshots"].(float64); snapshots < 2 {
-		t.Fatalf("clone history snapshots = %v, want >= 2 (%s)", history["snapshots"], out)
+	if commits, _ := history["snapshots"].(float64); commits < 2 {
+		t.Fatalf("clone history commits = %v, want >= 2 (%s)", history["snapshots"], out)
 	}
 	if chunks, _ := history["chunks"].(float64); chunks == 0 {
 		t.Fatalf("clone history chunks = %v, want > 0 (%s)", history["chunks"], out)
 	}
 
-	// The old snapshot must now be stored locally for the clone.
+	// The old commit must now be stored locally for the clone.
 	cloned, err := repo.Open(filepath.Join(base, "hist"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, _, getErr := cloned.Local.Get(context.Background(), "commits/"+snapOld+".json")
+	rc, _, getErr := cloned.Local.Get(context.Background(), "commits/"+commitOld+".json")
 	if getErr != nil {
-		t.Fatalf("old snapshot not cached locally: %v", getErr)
+		t.Fatalf("old commit not cached locally: %v", getErr)
 	}
 	_ = rc.Close()
 	var got bytes.Buffer
-	if err := cloned.Cat(context.Background(), snapOld, "a.txt", &got); err != nil {
-		t.Fatalf("cat old snapshot: %v", err)
+	if err := cloned.Cat(context.Background(), commitOld, "a.txt", &got); err != nil {
+		t.Fatalf("cat old commit: %v", err)
 	}
 	if got.String() != "old\n" {
 		t.Fatalf("old content = %q", got.String())

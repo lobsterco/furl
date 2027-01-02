@@ -161,21 +161,21 @@ func (c *prClient) do(method, path string, body any) ([]byte, error) {
 }
 
 type prRecord struct {
-	ID             string     `json:"id"`
-	Number         int        `json:"number"`
-	Title          string     `json:"title"`
-	Body           string     `json:"body"`
-	Author         string     `json:"author"`
-	HeadBranch     string     `json:"head_branch"`
-	BaseBranch     string     `json:"base_branch"`
-	HeadSnapshot   string     `json:"head_snapshot"`
-	BaseSnapshot   string     `json:"base_snapshot"`
-	State          string     `json:"state"`
-	MergedSnapshot string     `json:"merged_snapshot,omitempty"`
-	MergedBy       string     `json:"merged_by,omitempty"`
-	MergedAt       *time.Time `json:"merged_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID           string     `json:"id"`
+	Number       int        `json:"number"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	Author       string     `json:"author"`
+	HeadBranch   string     `json:"head_branch"`
+	BaseBranch   string     `json:"base_branch"`
+	HeadCommit   string     `json:"head_snapshot"`
+	BaseCommit   string     `json:"base_snapshot"`
+	State        string     `json:"state"`
+	MergedCommit string     `json:"merged_snapshot,omitempty"`
+	MergedBy     string     `json:"merged_by,omitempty"`
+	MergedAt     *time.Time `json:"merged_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type prCommentRecord struct {
@@ -193,24 +193,24 @@ type prCommentRecord struct {
 }
 
 type prViewRecord struct {
-	ID             string            `json:"id"`
-	Number         int               `json:"number"`
-	Title          string            `json:"title"`
-	Body           string            `json:"body"`
-	Author         string            `json:"author"`
-	HeadBranch     string            `json:"head_branch"`
-	BaseBranch     string            `json:"base_branch"`
-	HeadSnapshot   string            `json:"head_snapshot"`
-	BaseSnapshot   string            `json:"base_snapshot"`
-	State          string            `json:"state"`
-	MergedSnapshot string            `json:"merged_snapshot,omitempty"`
-	MergedBy       string            `json:"merged_by,omitempty"`
-	MergedAt       *time.Time        `json:"merged_at,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
-	UpdatedAt      time.Time         `json:"updated_at"`
-	Comments       []prCommentRecord `json:"comments"`
-	MergeStatus    string            `json:"merge_status,omitempty"`
-	URL            string            `json:"url"`
+	ID           string            `json:"id"`
+	Number       int               `json:"number"`
+	Title        string            `json:"title"`
+	Body         string            `json:"body"`
+	Author       string            `json:"author"`
+	HeadBranch   string            `json:"head_branch"`
+	BaseBranch   string            `json:"base_branch"`
+	HeadCommit   string            `json:"head_snapshot"`
+	BaseCommit   string            `json:"base_snapshot"`
+	State        string            `json:"state"`
+	MergedCommit string            `json:"merged_snapshot,omitempty"`
+	MergedBy     string            `json:"merged_by,omitempty"`
+	MergedAt     *time.Time        `json:"merged_at,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	Comments     []prCommentRecord `json:"comments"`
+	MergeStatus  string            `json:"merge_status,omitempty"`
+	URL          string            `json:"url"`
 }
 
 func printJSONData(data []byte) error {
@@ -654,12 +654,12 @@ func cmdPrReview(args []string) error {
 }
 
 type prReviewRecord struct {
-	ID           string    `json:"id"`
-	Reviewer     string    `json:"reviewer"`
-	State        string    `json:"state"`
-	Body         string    `json:"body"`
-	SnapshotHash string    `json:"snapshot_hash,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID         string    `json:"id"`
+	Reviewer   string    `json:"reviewer"`
+	State      string    `json:"state"`
+	Body       string    `json:"body"`
+	CommitHash string    `json:"snapshot_hash,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 func cmdPrReviews(args []string) error {

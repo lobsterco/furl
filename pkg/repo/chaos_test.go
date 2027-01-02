@@ -168,7 +168,7 @@ func TestChaosRetryStoreRecoversFromTransientFaults(t *testing.T) {
 	writeFile(t, aliceDir, "src/train.py", []byte("lr = 1e-4\n"))
 	bigBytes := deterministicNoise(77, 1<<20) // 1 MiB multi-chunk
 	writeFile(t, aliceDir, "weights/w.bin", bigBytes)
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 
 	// Inject transient 503/ECONNRESET on every 3rd store call, wrapped in RetryStore.
 	fault := newFaultStore(alice.Remote)
@@ -248,7 +248,7 @@ func TestChaosResumablePushSkipsAlreadyUploadedPacks(t *testing.T) {
 	// Create 3 distinct commits so local-store has at least 3 distinct .pack files.
 	for i := 1; i <= 3; i++ {
 		writeFile(t, aliceDir, fmt.Sprintf("blobs/part-%d.bin", i), deterministicNoise(int64(100+i), 512<<10))
-		mustSnap(t, alice, fmt.Sprintf("part %d", i))
+		mustCommit(t, alice, fmt.Sprintf("part %d", i))
 	}
 	localPacks, err := alice.Local.List(ctx, "chunks/packs/")
 	if err != nil || len(localPacks) < 3 {
@@ -309,7 +309,7 @@ func TestChaosInterruptedFetchLeavesNoPartialFiles(t *testing.T) {
 	writeFile(t, aliceDir, "src/app.py", []byte("ok = True\n"))
 	wantBytes := deterministicNoise(999, 2<<20)
 	writeFile(t, aliceDir, "weights/ckpt.bin", wantBytes)
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestChaosStateDBAndCacheDisasterRecovery(t *testing.T) {
 	writeFile(t, aliceDir, "src/app.py", []byte("v = 1\n"))
 	dataBytes := deterministicNoise(555, 512<<10)
 	writeFile(t, aliceDir, "data/shard.bin", dataBytes)
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestChaosStateDBAndCacheDisasterRecovery(t *testing.T) {
 	}
 
 	// Commit, push, fetch the previously remote file, and deep-check.
-	mustSnap(t, bob2, "recovered commit")
+	mustCommit(t, bob2, "recovered commit")
 	if err := bob2.Push(ctx); err != nil {
 		t.Fatalf("Push after rebuild: %v", err)
 	}
@@ -443,7 +443,7 @@ func TestChaosStateDBAndCacheDisasterRecovery(t *testing.T) {
 // TestChaosConcurrentRemoteCleanVsActivePush proves that running `furl clean
 // --remote` with a safety grace window concurrently against active pushes
 // deletes truly expired garbage while NEVER deleting in-flight or live packs,
-// manifests, or snapshots.
+// manifests, or commits.
 func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 	ctx := context.Background()
 	remoteDir := filepath.Join(t.TempDir(), "remote")
@@ -457,7 +457,7 @@ func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "base.txt", []byte("seed\n"))
-	mustSnap(t, alice, "seed")
+	mustCommit(t, alice, "seed")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 	errs := make(chan error, 16)
 	var totalDeleted atomic.Int64
 
-	// Goroutine 1: Alice commits & pushes 5 snapshots continuously.
+	// Goroutine 1: Alice commits & pushes 5 commits continuously.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -529,7 +529,7 @@ func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Expired orphan must be gone; every pushed snapshot & pack must be 100% intact.
+	// Expired orphan must be gone; every pushed commit & pack must be 100% intact.
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("expected expired orphan pack to be cleaned, stat err=%v", err)
 	}
@@ -538,7 +538,7 @@ func TestChaosConcurrentRemoteCleanVsActivePush(t *testing.T) {
 	}
 
 	checkRep, err := alice.Check(ctx, CheckOptions{Remote: true, Deep: true})
-	if err != nil || !checkRep.OK || checkRep.Snapshots < 6 {
+	if err != nil || !checkRep.OK || checkRep.Commits < 6 {
 		t.Fatalf("remote deep check after concurrent clean vs push failed: rep=%+v err=%v", checkRep, err)
 	}
 }
@@ -589,7 +589,7 @@ func TestChaosCorruptCacheSelfHeals(t *testing.T) {
 
 			wantBytes := deterministicNoise(31415, 512<<10)
 			writeFile(t, aliceDir, "data/tensor.bin", wantBytes)
-			mustSnap(t, alice, "v1")
+			mustCommit(t, alice, "v1")
 			if err := alice.Push(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -664,7 +664,7 @@ func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 	writeFile(t, aliceDir, "src/app.py", []byte("v = 1\n"))
 	v1Weights := deterministicNoise(11, 256<<10)
 	writeFile(t, aliceDir, "weights/w.bin", v1Weights)
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -679,13 +679,13 @@ func TestChaosStateDBRebuildPreservesPendingSparseMerge(t *testing.T) {
 	// Bob commits locally on src/bob.py and a conflicting src/app.py edit.
 	writeFile(t, bobDir, "src/bob.py", []byte("bob = 1\n"))
 	writeFile(t, bobDir, "src/app.py", []byte("v = bob\n"))
-	mustSnap(t, bob, "bob local")
+	mustCommit(t, bob, "bob local")
 
 	// Alice updates unmaterialized weights/w.bin and conflicting src/app.py, then pushes v2.
 	v2Weights := deterministicNoise(22, 300<<10)
 	writeFile(t, aliceDir, "weights/w.bin", v2Weights)
 	writeFile(t, aliceDir, "src/app.py", []byte("v = alice\n"))
-	mustSnap(t, alice, "alice v2 weights")
+	mustCommit(t, alice, "alice v2 weights")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +756,7 @@ func TestCaseOnlyRenameAndSwitch(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "README.md", []byte("UPPERCASE\n"))
-	sUpper := mustSnap(t, r, "upper")
+	sUpper := mustCommit(t, r, "upper")
 
 	// Rename README.md -> readme.md via two-step rename (safe on case-insensitive FS).
 	tmpName := filepath.Join(dir, "readme.tmp")
@@ -767,9 +767,9 @@ func TestCaseOnlyRenameAndSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, dir, "readme.md", []byte("lowercase\n"))
-	sLower := mustSnap(t, r, "lower")
+	sLower := mustCommit(t, r, "lower")
 
-	// Switch back to uppercase snapshot, then forward to lowercase snapshot.
+	// Switch back to uppercase commit, then forward to lowercase commit.
 	if err := r.Switch(ctx, sUpper, view.FullSpec()); err != nil {
 		t.Fatalf("switch to sUpper: %v", err)
 	}

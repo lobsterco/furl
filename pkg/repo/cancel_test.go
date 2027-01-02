@@ -19,7 +19,7 @@ func TestWriteBlobCanceledCleansUpFreshAndTempTargets(t *testing.T) {
 
 	payload := []byte("payload for cancellation cleanup\n")
 	writeFile(t, dir, "a.txt", payload)
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	entries, err := r.Tree(ctx, "HEAD", "a.txt")
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("Tree: %+v err=%v", entries, err)

@@ -75,7 +75,7 @@ func TestPushBestEffortCompactsRemoteIndexes(t *testing.T) {
 
 	for i := 0; i < compactIndexThreshold; i++ {
 		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("revision-%d\n", i)))
-		mustSnap(t, r, fmt.Sprintf("rev %d", i))
+		mustCommit(t, r, fmt.Sprintf("rev %d", i))
 		if err := r.Push(ctx); err != nil {
 			t.Fatalf("Push rev %d: %v", i, err)
 		}
@@ -109,7 +109,7 @@ func TestPushBestEffortCompactsRemoteIndexes(t *testing.T) {
 	// compacted object, and push must stay green.
 	time.Sleep(10 * time.Millisecond)
 	writeFile(t, dir, "data.txt", []byte("revision-next\n"))
-	mustSnap(t, r, "rev next")
+	mustCommit(t, r, "rev next")
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("Push rev next: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestPushCompactionFailureIsBestEffortAndNeverFailsPush(t *testing.T) {
 
 	for i := 0; i < compactIndexThreshold; i++ {
 		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("failing-revision-%d\n", i)))
-		mustSnap(t, r, fmt.Sprintf("rev %d", i))
+		mustCommit(t, r, fmt.Sprintf("rev %d", i))
 		if err := r.Push(ctx); err != nil {
 			t.Fatalf("Push rev %d should ignore compaction failure, got: %v", i, err)
 		}
@@ -364,7 +364,7 @@ func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
 	// First wave: reach threshold and create initial compacted index on remote.
 	for i := 0; i < compactIndexThreshold; i++ {
 		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("wave1-%d\n", i)))
-		mustSnap(t, r, fmt.Sprintf("wave1 %d", i))
+		mustCommit(t, r, fmt.Sprintf("wave1 %d", i))
 		if err := r.Push(ctx); err != nil {
 			t.Fatalf("Push wave1 %d: %v", i, err)
 		}
@@ -374,7 +374,7 @@ func TestPushCompactionIncludesBackdatedOfflineLocalIndexes(t *testing.T) {
 	// local .idx mtimes to 2 hours in the past (before remote's newest c-*.idx!).
 	for i := 0; i < compactIndexThreshold; i++ {
 		writeFile(t, dir, "data.txt", []byte(fmt.Sprintf("wave2-offline-%d\n", i)))
-		mustSnap(t, r, fmt.Sprintf("wave2 %d", i))
+		mustCommit(t, r, fmt.Sprintf("wave2 %d", i))
 	}
 	localIdxDir := filepath.Join(dir, ".furl", "local-store", "chunks", "indexes")
 	entries, err := os.ReadDir(localIdxDir)
@@ -553,7 +553,7 @@ func TestSyncIndexesSkipsSupersededCompactedIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only newest compacted + uncompacted inside the overlap window are read:
-	// never old compacted snapshots or uncompacted indexes folded into them.
+	// never old compacted commits or uncompacted indexes folded into them.
 	if len(synthetic.getKeys) != 3 {
 		t.Fatalf("index GETs = %d (%v), want 3 (newest compacted + 2 fresh uncompacted)", len(synthetic.getKeys), synthetic.getKeys)
 	}

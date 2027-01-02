@@ -67,11 +67,11 @@ func TestRepoReindexRebuildsHistoryIndexFromPackFooters(t *testing.T) {
 		t.Fatalf("reopen after reindex: %v", err)
 	}
 	defer r2.Close()
-	snap, err := r2.HeadSnapshot(ctx)
+	commit, err := r2.HeadCommit(ctx)
 	if err != nil {
-		t.Fatalf("HeadSnapshot after reindex: %v", err)
+		t.Fatalf("HeadCommit after reindex: %v", err)
 	}
-	if _, err := manifest.LoadSealed(ctx, r2.Content, snap.Manifest, nil); err != nil {
+	if _, err := manifest.LoadSealed(ctx, r2.Content, commit.Manifest, nil); err != nil {
 		t.Fatalf("LoadSealed after reindex: %v", err)
 	}
 	st, err := r2.Status(ctx)

@@ -348,7 +348,7 @@ func runMatrixGauntlet(t *testing.T, prof matrixProfile, origin, mirror *storete
 	if _, ok := sparse2.getVerifiedCachedChunk(corruptHash); !ok {
 		t.Fatalf("expected cache entry %s to be healed after Restore", corruptHash)
 	}
-	// Push the already-committed merge snapshot (weights v2 carried in manifest
+	// Push the already-committed merge commit (weights v2 carried in manifest
 	// without ever materializing it locally).
 	if err := sparse2.Push(ctx); err != nil {
 		t.Fatalf("sparse push after wipe: %v", err)

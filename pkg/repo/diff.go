@@ -137,11 +137,11 @@ func (r *Repo) loadDiffConfig() diff.Config {
 func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error) {
 	toWorking := opts.To == "" || opts.To == "WORKTREE"
 
-	fromSnap, err := r.resolveSnapshot(ctx, opts.From)
+	fromCommit, err := r.resolveCommit(ctx, opts.From)
 	if err != nil {
 		return nil, err
 	}
-	fromManifest, fromHash, err := r.manifestAndHash(ctx, fromSnap)
+	fromManifest, fromHash, err := r.manifestAndHash(ctx, fromCommit)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 		// against those exact parent entries, so capture each FileChange during
 		// the scan instead of re-decoding the whole left manifest afterward.
 		// Other left refs (e.g. remote/main) need a separate entry comparison.
-		capture := fromSnap == r.Info.Head
+		capture := fromCommit == r.Info.Head
 		res, err := r.scan(ctx, nil, nil, true, false, capture)
 		if err != nil {
 			return nil, err
@@ -174,11 +174,11 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (*diff.Report, error)
 			}
 		}
 	} else {
-		toSnap, err := r.resolveSnapshot(ctx, opts.To)
+		toCommit, err := r.resolveCommit(ctx, opts.To)
 		if err != nil {
 			return nil, err
 		}
-		toManifest, toHash, err := r.manifestAndHash(ctx, toSnap)
+		toManifest, toHash, err := r.manifestAndHash(ctx, toCommit)
 		if err != nil {
 			return nil, err
 		}

@@ -55,17 +55,17 @@ func TestRepoCompactHistoryPacksAndRemainReadable(t *testing.T) {
 		t.Fatalf("compact did not reduce pack count: %d -> %d", len(packsBefore), len(packsAfter))
 	}
 	// The compacted repo remains fully readable: open a fresh repo handle and
-	// walk head entries, status, and a commit's snapshot.
+	// walk head entries, status, and a commit's commit.
 	r2, err := Open(dir)
 	if err != nil {
 		t.Fatalf("reopen after compact: %v", err)
 	}
 	defer r2.Close()
-	snap, err := r2.HeadSnapshot(ctx)
+	commit, err := r2.HeadCommit(ctx)
 	if err != nil {
-		t.Fatalf("HeadSnapshot after compact: %v", err)
+		t.Fatalf("HeadCommit after compact: %v", err)
 	}
-	m, err := manifest.LoadSealed(ctx, r2.Content, snap.Manifest, nil)
+	m, err := manifest.LoadSealed(ctx, r2.Content, commit.Manifest, nil)
 	if err != nil {
 		t.Fatalf("LoadSealed after compact: %v", err)
 	}

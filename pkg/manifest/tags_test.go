@@ -22,8 +22,8 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refZero := Ref{Snapshot: "snap-zero", Manifest: "man-zero"}
-	refEpoch := Ref{Snapshot: "snap-epoch", Manifest: "man-epoch", UpdatedAt: time.Unix(0, 0).UTC(), UpdatedBy: "epoch"}
+	refZero := Ref{Commit: "commit-zero", Manifest: "man-zero"}
+	refEpoch := Ref{Commit: "commit-epoch", Manifest: "man-epoch", UpdatedAt: time.Unix(0, 0).UTC(), UpdatedBy: "epoch"}
 	etag, err := WriteTag(ctx, lf, "zero", refZero, "")
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 	if err := PutTag(ctx, lf, "epoch", refEpoch, false); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := ReadTag(ctx, lf, "zero"); err != nil || got.Snapshot != "snap-zero" || !got.UpdatedAt.IsZero() {
+	if got, _, err := ReadTag(ctx, lf, "zero"); err != nil || got.Commit != "commit-zero" || !got.UpdatedAt.IsZero() {
 		t.Fatalf("ReadTag zero = %+v err=%v", got, err)
 	}
 	if got, _, err := ReadTag(ctx, lf, "epoch"); err != nil || !got.UpdatedAt.Equal(refEpoch.UpdatedAt) || got.UpdatedBy != "epoch" {
@@ -40,7 +40,7 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 	if _, _, err := ReadTag(ctx, lf, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("ReadTag missing err = %v, want ErrNotFound", err)
 	}
-	if err := PutTag(ctx, lf, "zero", Ref{Snapshot: "dup"}, false); !errors.Is(err, store.ErrAlreadyExists) {
+	if err := PutTag(ctx, lf, "zero", Ref{Commit: "dup"}, false); !errors.Is(err, store.ErrAlreadyExists) {
 		t.Fatalf("duplicate PutTag err = %v, want ErrAlreadyExists", err)
 	}
 	if err := DeleteTag(ctx, lf, "missing"); !errors.Is(err, store.ErrNotFound) {
@@ -64,10 +64,10 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 	if currentETag == "" || currentETag == etag {
 		t.Fatalf("pack etag after second write = %q, want non-empty and changed from %q", currentETag, etag)
 	}
-	if _, err := WriteTag(ctx, lf, "zero", Ref{Snapshot: "stale"}, "stale-etag"); !errors.Is(err, store.ErrPreconditionFailed) {
+	if _, err := WriteTag(ctx, lf, "zero", Ref{Commit: "stale"}, "stale-etag"); !errors.Is(err, store.ErrPreconditionFailed) {
 		t.Fatalf("stale WriteTag err = %v, want ErrPreconditionFailed", err)
 	}
-	newETag, err := WriteTag(ctx, lf, "zero", Ref{Snapshot: "snap-updated"}, currentETag)
+	newETag, err := WriteTag(ctx, lf, "zero", Ref{Commit: "commit-updated"}, currentETag)
 	if err != nil || newETag == "" || newETag == currentETag {
 		t.Fatalf("CAS WriteTag etag=%q err=%v", newETag, err)
 	}
@@ -75,7 +75,7 @@ func TestTagPackRoundTripAndCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tags["zero"].Snapshot != "snap-updated" || tags["epoch"].Snapshot != "snap-epoch" {
+	if tags["zero"].Commit != "commit-updated" || tags["epoch"].Commit != "commit-epoch" {
 		t.Fatalf("tags after update = %+v", tags)
 	}
 }
@@ -86,7 +86,7 @@ func TestTagPackIgnoresLooseRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loose := Ref{Snapshot: "loose-snap", Manifest: "loose-man", UpdatedAt: time.Unix(42, 0).UTC(), UpdatedBy: "old"}
+	loose := Ref{Commit: "loose-commit", Manifest: "loose-man", UpdatedAt: time.Unix(42, 0).UTC(), UpdatedBy: "old"}
 	raw, err := json.Marshal(loose)
 	if err != nil {
 		t.Fatal(err)
@@ -101,12 +101,12 @@ func TestTagPackIgnoresLooseRefs(t *testing.T) {
 	if err != nil || len(tags) != 0 {
 		t.Fatalf("ListTags with loose-only tag = %+v err=%v", tags, err)
 	}
-	newRef := Ref{Snapshot: "new-snap", UpdatedAt: time.Unix(43, 0).UTC()}
+	newRef := Ref{Commit: "new-commit", UpdatedAt: time.Unix(43, 0).UTC()}
 	if err := PutTag(ctx, lf, "new", newRef, false); err != nil {
 		t.Fatal(err)
 	}
 	tags, err = ListTags(ctx, lf)
-	if err != nil || len(tags) != 1 || tags["new"].Snapshot != newRef.Snapshot {
+	if err != nil || len(tags) != 1 || tags["new"].Commit != newRef.Commit {
 		t.Fatalf("ListTags after write = %+v err=%v", tags, err)
 	}
 	if _, _, err := lf.Get(ctx, "refs/tags/new"); !errors.Is(err, store.ErrNotFound) {
@@ -153,7 +153,7 @@ func TestTagPackConcurrentCASWriters(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			name := fmt.Sprintf("t-%03d", i)
-			ref := Ref{Snapshot: fmt.Sprintf("snap-%03d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}
+			ref := Ref{Commit: fmt.Sprintf("commit-%03d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}
 			if err := PutTag(ctx, lf, name, ref, false); err != nil {
 				errCh <- fmt.Errorf("PutTag(%s): %w", name, err)
 			}
@@ -173,7 +173,7 @@ func TestTagPackConcurrentCASWriters(t *testing.T) {
 	}
 	for i := 0; i < writers; i++ {
 		name := fmt.Sprintf("t-%03d", i)
-		if tags[name].Snapshot != fmt.Sprintf("snap-%03d", i) {
+		if tags[name].Commit != fmt.Sprintf("commit-%03d", i) {
 			t.Fatalf("tag %s = %+v", name, tags[name])
 		}
 	}
@@ -189,7 +189,7 @@ func TestTagPackConcurrentCASWriters(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			err := PutTag(ctx, lf, "same", Ref{Snapshot: fmt.Sprintf("winner-%d", i)}, false)
+			err := PutTag(ctx, lf, "same", Ref{Commit: fmt.Sprintf("winner-%d", i)}, false)
 			switch {
 			case err == nil:
 				wins.Add(1)
@@ -218,14 +218,14 @@ func TestCopyMissingTagsPreservesDestinationAndPacks(t *testing.T) {
 		name string
 		ref  Ref
 	}{
-		{"v1", Ref{Snapshot: "src-v1"}},
-		{"v2", Ref{Snapshot: "src-v2"}},
+		{"v1", Ref{Commit: "src-v1"}},
+		{"v2", Ref{Commit: "src-v2"}},
 	} {
 		if err := PutTag(ctx, src, tc.name, tc.ref, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := PutTag(ctx, dst, "v1", Ref{Snapshot: "dst-v1"}, false); err != nil {
+	if err := PutTag(ctx, dst, "v1", Ref{Commit: "dst-v1"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := CopyMissingTags(ctx, src, dst); err != nil {
@@ -235,7 +235,7 @@ func TestCopyMissingTagsPreservesDestinationAndPacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tags) != 2 || tags["v1"].Snapshot != "dst-v1" || tags["v2"].Snapshot != "src-v2" {
+	if len(tags) != 2 || tags["v1"].Commit != "dst-v1" || tags["v2"].Commit != "src-v2" {
 		t.Fatalf("destination tags after copy = %+v", tags)
 	}
 	infos, err := dst.List(ctx, "refs/tags/")

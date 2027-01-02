@@ -317,7 +317,7 @@ src/**/*.tmp
 	}
 
 	// Regression: .furl must never be pruned during directory walks or
-	// .furl/views/*.view and .furl/diff.toml are silently dropped from snapshots.
+	// .furl/views/*.view and .furl/diff.toml are silently dropped from commits.
 	noNeg, err := ParseIgnore("*.log\n")
 	if err != nil {
 		t.Fatal(err)

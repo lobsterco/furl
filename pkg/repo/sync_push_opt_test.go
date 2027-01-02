@@ -80,7 +80,7 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 		t.Fatalf("expected dst.List(\"chunks/packs/\"), got %v", dst.listPrefixes)
 	}
 
-	// Moderate snapshots/ batch (950 objects) uploads directly without listing dst
+	// Moderate commits/ batch (950 objects) uploads directly without listing dst
 	// and splits PrefetchPutURLs into rolling windows of <= 400 keys (400, 400, 150).
 	dst.listPrefixes = nil
 	dst.prefetchBatches = nil
@@ -90,15 +90,15 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	copiedSnaps, _, err := copyPrefixConcurrentListing(ctx, src, dst, "commits/", 64, "push")
+	copiedCommits, _, err := copyPrefixConcurrentListing(ctx, src, dst, "commits/", 64, "push")
 	if err != nil {
-		t.Fatalf("copy 950 snapshots: %v", err)
+		t.Fatalf("copy 950 commits: %v", err)
 	}
-	if copiedSnaps != 950 {
-		t.Fatalf("copiedSnaps=%d, want 950", copiedSnaps)
+	if copiedCommits != 950 {
+		t.Fatalf("copiedCommits=%d, want 950", copiedCommits)
 	}
 	if len(dst.listPrefixes) != 0 {
-		t.Fatalf("expected direct upload with no dst.List for moderate snapshots batch, got %v", dst.listPrefixes)
+		t.Fatalf("expected direct upload with no dst.List for moderate commits batch, got %v", dst.listPrefixes)
 	}
 	if len(dst.prefetchBatches) != 3 || dst.prefetchBatches[0] != 400 || dst.prefetchBatches[1] != 400 || dst.prefetchBatches[2] != 150 {
 		t.Fatalf("prefetchBatches = %v, want [400 400 150]", dst.prefetchBatches)

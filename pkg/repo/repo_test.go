@@ -25,13 +25,13 @@ func writeFile(t *testing.T, root, rel string, data []byte) {
 	}
 }
 
-func mustSnap(t *testing.T, r *Repo, msg string) string {
+func mustCommit(t *testing.T, r *Repo, msg string) string {
 	t.Helper()
-	snap, err := r.Commit(context.Background(), msg, nil, false)
+	commit, err := r.Commit(context.Background(), msg, nil, false)
 	if err != nil {
-		t.Fatalf("snap %q: %v", msg, err)
+		t.Fatalf("commit %q: %v", msg, err)
 	}
-	return snap
+	return commit
 }
 
 func TestLocalRoundTrip(t *testing.T) {
@@ -54,7 +54,7 @@ func TestLocalRoundTrip(t *testing.T) {
 		t.Fatalf("want 2 added files, got %+v", res.Changes)
 	}
 
-	mustSnap(t, r, "first")
+	mustCommit(t, r, "first")
 
 	res, err = r.Status(ctx)
 	if err != nil {
@@ -72,13 +72,13 @@ func TestLocalRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected log: %+v", log)
 	}
 
-	// Modify, delete, and add in one snapshot.
+	// Modify, delete, and add in one commit.
 	writeFile(t, dir, "src/main.go", []byte("package main\n\nfunc main() { println(1) }\n"))
 	if err := os.Remove(filepath.Join(dir, "README.md")); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, dir, "docs/guide.md", []byte("guide\n"))
-	mustSnap(t, r, "second")
+	mustCommit(t, r, "second")
 
 	entries, err := r.Tree(ctx, "", "")
 	if err != nil {
@@ -93,7 +93,7 @@ func TestLocalRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSparseSnapshotCarryForward(t *testing.T) {
+func TestSparseCommitCarryForward(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	r, err := Init(dir, "", "", false)
@@ -105,7 +105,7 @@ func TestSparseSnapshotCarryForward(t *testing.T) {
 	big := bytes.Repeat([]byte("BIGDATA!"), 256*1024) // 2 MiB
 	writeFile(t, dir, "src/a.py", []byte("print('one')\n"))
 	writeFile(t, dir, "data/big.bin", big)
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
@@ -126,7 +126,7 @@ func TestSparseSnapshotCarryForward(t *testing.T) {
 	defer sparse.Close()
 
 	writeFile(t, forkDir, "src/a.py", []byte("print('two')\n"))
-	mustSnap(t, sparse, "edit only src")
+	mustCommit(t, sparse, "edit only src")
 	_ = sparse.Close()
 
 	// Close the fork folder (keeping the branch ref) before switching home onto it.
@@ -134,17 +134,17 @@ func TestSparseSnapshotCarryForward(t *testing.T) {
 		t.Fatalf("close sparse fork: %v", err)
 	}
 
-	// Move the full checkout to the new snapshot and verify the untouched big
-	// file survived the sparse snapshot.
+	// Move the full checkout to the new commit and verify the untouched big
+	// file survived the sparse commit.
 	if err := r.Switch(ctx, "sparse", view.FullSpec()); err != nil {
 		t.Fatal(err)
 	}
 	gotBig, err := os.ReadFile(filepath.Join(dir, "data/big.bin"))
 	if err != nil {
-		t.Fatalf("big file missing after sparse snapshot: %v", err)
+		t.Fatalf("big file missing after sparse commit: %v", err)
 	}
 	if !bytes.Equal(gotBig, big) {
-		t.Fatal("big file content changed across a sparse snapshot")
+		t.Fatal("big file content changed across a sparse commit")
 	}
 	gotA, err := os.ReadFile(filepath.Join(dir, "src/a.py"))
 	if err != nil {
@@ -166,7 +166,7 @@ func TestSparseDeletedMaterializedIsDeleted(t *testing.T) {
 
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "data/big.bin", bytes.Repeat([]byte("x"), 4096))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
@@ -180,7 +180,7 @@ func TestSparseDeletedMaterializedIsDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sparse.Close()
-	mustSnap(t, sparse, "delete src")
+	mustCommit(t, sparse, "delete src")
 
 	entries, err := sparse.Tree(ctx, "", "")
 	if err != nil {
@@ -209,7 +209,7 @@ func TestSparseCollisionGuard(t *testing.T) {
 
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "data/big.bin", []byte("original"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
@@ -259,7 +259,7 @@ func TestUnfurlAndShed(t *testing.T) {
 
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "data/x.bin", []byte("payload"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
@@ -303,7 +303,7 @@ func TestUnfurlAndShed(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatal("shed file must remain in the snapshot")
+		t.Fatal("shed file must remain in the commit")
 	}
 }
 
@@ -318,7 +318,7 @@ func TestForkReflinkIsolation(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("0123456789"), 100000)
 	writeFile(t, dir, "data.bin", payload)
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -349,7 +349,7 @@ func TestClonePushPull(t *testing.T) {
 
 	writeFile(t, srcDir, "src/app.go", []byte("package app\n"))
 	writeFile(t, srcDir, "data/notes.txt", []byte("hello\n"))
-	mustSnap(t, src, "first")
+	mustCommit(t, src, "first")
 	if err := src.Push(ctx); err != nil {
 		t.Fatalf("push: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestClonePushPull(t *testing.T) {
 
 	// Second client commits and pushes; first client fast-forwards.
 	writeFile(t, dstDir, "src/app.go", []byte("package app\n\nfunc Run() {}\n"))
-	mustSnap(t, dst, "run")
+	mustCommit(t, dst, "run")
 	if err := dst.Push(ctx); err != nil {
 		t.Fatalf("second push: %v", err)
 	}
@@ -382,9 +382,9 @@ func TestClonePushPull(t *testing.T) {
 
 	// Divergence is rejected rather than silently clobbering.
 	writeFile(t, srcDir, "data/notes.txt", []byte("local change\n"))
-	mustSnap(t, src, "local")
+	mustCommit(t, src, "local")
 	writeFile(t, dstDir, "data/notes.txt", []byte("remote change\n"))
-	mustSnap(t, dst, "remote")
+	mustCommit(t, dst, "remote")
 	if err := dst.Push(ctx); err != nil {
 		t.Fatalf("remote push: %v", err)
 	}
@@ -404,7 +404,7 @@ func TestDiffWorkingTreeAndStat(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "src/a.py", []byte("line one\nline two\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	writeFile(t, dir, "src/a.py", []byte("line one\nline two changed\n"))
 
@@ -441,7 +441,7 @@ func TestDiffWorkingTreeAddedDeletedAndMode(t *testing.T) {
 	writeFile(t, dir, "delete.txt", []byte("gone\n"))
 	writeFile(t, dir, "mod.txt", []byte("before\n"))
 	writeFile(t, dir, "mode.txt", []byte("same\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	clean, err := r.Diff(ctx, DiffOptions{Stat: true})
 	if err != nil {
 		t.Fatal(err)
@@ -495,7 +495,7 @@ func TestScanCapturedFileChangesMatchDirectDiff(t *testing.T) {
 	if err := os.Symlink("link-target.txt", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	head, headHash, err := r.manifestAndHash(ctx, r.Info.Head)
 	if err != nil {
 		t.Fatal(err)
@@ -550,9 +550,9 @@ func TestDiffUnknownRef(t *testing.T) {
 }
 
 // Regression: `status` populates the stat cache without staging chunk bytes.
-// A following `snap` must not trust that cache blindly and produce a snapshot
+// A following `commit` must not trust that cache blindly and produce a commit
 // whose chunks do not exist.
-func TestStatusThenSnapStagesChunks(t *testing.T) {
+func TestStatusThenCommitStagesChunks(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	r, err := Init(dir, "", "", false)
@@ -567,7 +567,7 @@ func TestStatusThenSnapStagesChunks(t *testing.T) {
 	if _, err := r.Status(ctx); err != nil {
 		t.Fatal(err)
 	}
-	mustSnap(t, r, "after status")
+	mustCommit(t, r, "after status")
 
 	forkDir, err := r.NewWorktree(ctx, "full", "", view.FullSpec())
 	if err != nil {
@@ -575,7 +575,7 @@ func TestStatusThenSnapStagesChunks(t *testing.T) {
 	}
 	got, err := os.ReadFile(filepath.Join(forkDir, "data/blob.bin"))
 	if err != nil {
-		t.Fatalf("materializing a post-status snapshot failed: %v", err)
+		t.Fatalf("materializing a post-status commit failed: %v", err)
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("materialized bytes differ")
@@ -592,7 +592,7 @@ func TestFetchRefusesExistingLocalFileUnlessForced(t *testing.T) {
 	defer r.Close()
 	writeFile(t, dir, "src/a.txt", []byte("a\n"))
 	writeFile(t, dir, "weights/model.bin", []byte("remote-bytes"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	forkDir, err := r.NewWorktree(ctx, "sparse-fetch", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +629,7 @@ func TestEvictAndRemoveValidateBeforeMutating(t *testing.T) {
 	defer r.Close()
 	writeFile(t, dir, "d/a.txt", []byte("a\n"))
 	writeFile(t, dir, "d/b.txt", []byte("b\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	writeFile(t, dir, "d/b.txt", []byte("modified-b\n"))
 	if _, err := r.Remove(ctx, "d", false); err == nil || !strings.Contains(err.Error(), "d/b.txt") {

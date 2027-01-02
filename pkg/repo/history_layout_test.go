@@ -26,9 +26,9 @@ func TestHistoryLayoutPacksMetadataAndReplicatesPacks(t *testing.T) {
 
 	writeFile(t, dir, "README.md", []byte("# packed history\n"))
 	writeFile(t, dir, "src/a.txt", []byte("alpha\n"))
-	snap := mustSnap(t, r, "first")
+	commit := mustCommit(t, r, "first")
 	writeFile(t, dir, "src/a.txt", []byte("alpha v2\n"))
-	snap2 := mustSnap(t, r, "second")
+	commit2 := mustCommit(t, r, "second")
 
 	local := filepath.Join(dir, ".furl", "local-store")
 	for _, loose := range []string{"commits", "manifests", "dirs", "locs", "logs"} {
@@ -62,20 +62,20 @@ func TestHistoryLayoutPacksMetadataAndReplicatesPacks(t *testing.T) {
 	}
 	// Logical commit/manifest/sidecar reads resolve through the remote packs.
 	remoteView := logicalView(t, remoteFS, nil)
-	snapObj, err := manifest.ReadSnapshotSealed(ctx, remoteView, snap2, nil)
+	commitObj, err := manifest.ReadCommitSealed(ctx, remoteView, commit2, nil)
 	if err != nil {
-		t.Fatalf("remote ReadSnapshot: %v", err)
+		t.Fatalf("remote ReadCommit: %v", err)
 	}
-	if snapObj.Message != "second" {
-		t.Fatalf("remote snapshot message = %q", snapObj.Message)
+	if commitObj.Message != "second" {
+		t.Fatalf("remote commit message = %q", commitObj.Message)
 	}
-	if _, err := manifest.ReadDirIndexSealed(ctx, remoteView, snapObj.Manifest, nil); err != nil {
+	if _, err := manifest.ReadDirIndexSealed(ctx, remoteView, commitObj.Manifest, nil); err != nil {
 		t.Fatalf("remote ReadDirIndex: %v", err)
 	}
 	if _, _, err := remoteView.Get(ctx, "commits/"+strings.Repeat("f", 64)+".json"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing commit Get = %v, want ErrNotFound", err)
 	}
-	_ = snap
+	_ = commit
 	// Fresh clone reads packed history cleanly.
 	cloneDir := t.TempDir()
 	cloned, err := Clone(ctx, remoteURI, cloneDir, "main", view.FullSpec(), "", false, false)

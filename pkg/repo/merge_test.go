@@ -24,7 +24,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	writeFile(t, dir, "shared.py", []byte("v1\n"))
 	writeFile(t, dir, "ours.py", []byte("ours-v1\n"))
 	writeFile(t, dir, "theirs.py", []byte("theirs-v1\n"))
-	baseSnap := mustSnap(t, r, "base")
+	baseCommit := mustCommit(t, r, "base")
 
 	// Fork exp-1 and make one non-overlapping edit + one conflicting edit.
 	expDir, err := r.NewWorktree(ctx, "exp-1", "", view.FullSpec())
@@ -39,22 +39,22 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	writeFile(t, expDir, "shared.py", []byte("v2-from-exp\n"))
 	writeFile(t, expDir, "theirs.py", []byte("theirs-v2\n"))
 	writeFile(t, expDir, "added.py", []byte("new-from-exp\n"))
-	expSnap := mustSnap(t, exp, "exp changes")
+	expCommit := mustCommit(t, exp, "exp changes")
 
 	// Advance main with an independent edit + a conflicting edit on shared.py.
 	writeFile(t, dir, "shared.py", []byte("v2-from-main\n"))
 	writeFile(t, dir, "ours.py", []byte("ours-v2\n"))
-	mainSnap := mustSnap(t, r, "main changes")
+	mainCommit := mustCommit(t, r, "main changes")
 
 	// Dry-run inspects without mutating disk, persisting state, or committing.
 	dry, err := r.Merge(ctx, MergeOptions{Ref: "exp-1", DryRun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dry.Base != baseSnap || dry.Ours != mainSnap || dry.Theirs != expSnap {
+	if dry.Base != baseCommit || dry.Ours != mainCommit || dry.Theirs != expCommit {
 		t.Fatalf("unexpected dry-run hashes: %+v", dry)
 	}
-	if dry.Pending || dry.Committed || r.Info.PendingMerge != nil || r.Info.Head != mainSnap {
+	if dry.Pending || dry.Committed || r.Info.PendingMerge != nil || r.Info.Head != mainCommit {
 		t.Fatalf("dry-run must not persist/commit: report=%+v pending=%+v", dry, r.Info.PendingMerge)
 	}
 	if dry.OursOnly != 1 || len(dry.Incoming) != 2 || len(dry.Conflicts) != 1 || dry.Conflicts[0].Path != "shared.py" {
@@ -76,7 +76,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	if _, err := r.Merge(ctx, MergeOptions{Ref: "exp-1"}); err == nil || !strings.Contains(err.Error(), "clean working tree") {
 		t.Fatalf("expected clean-tree refusal, got %v", err)
 	}
-	if r.Info.PendingMerge != nil || r.Info.Head != mainSnap {
+	if r.Info.PendingMerge != nil || r.Info.Head != mainCommit {
 		t.Fatal("dirty-tree refusal must not persist state or move HEAD")
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "added.py")); !os.IsNotExist(statErr) {
@@ -96,7 +96,7 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	if r.Info.PendingMerge == nil || r.Info.PendingMerge.Ref != "exp-1" || len(r.Info.PendingMerge.Conflicts) != 1 {
 		t.Fatalf("unexpected pending merge state: %+v", r.Info.PendingMerge)
 	}
-	if len(r.Info.Merging) != 0 || r.Info.Head != mainSnap {
+	if len(r.Info.Merging) != 0 || r.Info.Head != mainCommit {
 		t.Fatalf("pending merge must not link legacy parents or move HEAD: merging=%+v head=%s", r.Info.Merging, r.Info.Head)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "added.py")); err != nil || string(got) != "new-from-exp\n" {
@@ -202,9 +202,9 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	if !resRep.Committed || resRep.Commit == "" || len(resRep.Remaining) != 0 || len(resRep.Resolved) != 1 {
 		t.Fatalf("unexpected resolve report: %+v", resRep)
 	}
-	combinedSnap := r.Info.Head
-	if combinedSnap != resRep.Commit {
-		t.Fatalf("HEAD = %s, want commit %s", combinedSnap, resRep.Commit)
+	combinedCommit := r.Info.Head
+	if combinedCommit != resRep.Commit {
+		t.Fatalf("HEAD = %s, want commit %s", combinedCommit, resRep.Commit)
 	}
 	if r.Info.PendingMerge != nil || len(r.Info.Merging) != 0 {
 		t.Fatalf("finalized merge must clear pending state: merge=%+v merging=%+v", r.Info.PendingMerge, r.Info.Merging)
@@ -212,15 +212,15 @@ func TestMergeConflictLifecycle(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dir, ".furl", "merge")); !os.IsNotExist(statErr) {
 		t.Fatal("finalized merge must remove .furl/merge")
 	}
-	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, combinedSnap)
+	commitObj, err := manifest.ReadCommit(ctx, r.Content, combinedCommit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expSnap {
-		t.Fatalf("merge parents = %v, want [%s %s]", snapObj.Parents, mainSnap, expSnap)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != mainCommit || commitObj.Parents[1] != expCommit {
+		t.Fatalf("merge parents = %v, want [%s %s]", commitObj.Parents, mainCommit, expCommit)
 	}
-	if snapObj.Message != "Merge exp-1" {
-		t.Fatalf("merge message = %q", snapObj.Message)
+	if commitObj.Message != "Merge exp-1" {
+		t.Fatalf("merge message = %q", commitObj.Message)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "shared.py")); err != nil || string(got) != "synthesized-v3\n" {
 		t.Fatalf("resolved shared.py = %q err=%v", got, err)
@@ -233,21 +233,21 @@ func TestMergeConflictLifecycle(t *testing.T) {
 		t.Fatalf("status after merge commit should be clean: %+v", st)
 	}
 
-	// Future merge of the merged snapshot sees it is already incorporated
+	// Future merge of the merged commit sees it is already incorporated
 	// (base == theirs). exp-1 itself advanced with an unrelated commit above,
 	// so it still has one incoming commit to merge.
-	again, err := r.Merge(ctx, MergeOptions{Ref: expSnap, DryRun: true})
+	again, err := r.Merge(ctx, MergeOptions{Ref: expCommit, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Base != expSnap || len(again.Incoming) != 0 || len(again.Conflicts) != 0 || again.Pending || again.Committed {
+	if again.Base != expCommit || len(again.Incoming) != 0 || len(again.Conflicts) != 0 || again.Pending || again.Committed {
 		t.Fatalf("already-incorporated merge should be empty: %+v", again)
 	}
-	noop, err := r.Merge(ctx, MergeOptions{Ref: expSnap})
+	noop, err := r.Merge(ctx, MergeOptions{Ref: expCommit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if noop.Committed || r.Info.Head != combinedSnap {
+	if noop.Committed || r.Info.Head != combinedCommit {
 		t.Fatalf("already-incorporated merge must not commit: %+v", noop)
 	}
 }
@@ -265,7 +265,7 @@ func TestMergeAbortKeepOursAndRetry(t *testing.T) {
 	writeFile(t, dir, "del.txt", []byte("delete-me\n"))
 	writeFile(t, dir, "mod.txt", []byte("mod-base\n"))
 	writeFile(t, dir, "keep.txt", []byte("keep\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -280,10 +280,10 @@ func TestMergeAbortKeepOursAndRetry(t *testing.T) {
 	_ = os.Remove(filepath.Join(expDir, "del.txt"))
 	writeFile(t, expDir, "mod.txt", []byte("mod-theirs\n"))
 	writeFile(t, expDir, "new.txt", []byte("new-from-exp\n"))
-	expSnap := mustSnap(t, exp, "exp changes")
+	expCommit := mustCommit(t, exp, "exp changes")
 
 	writeFile(t, dir, "a.txt", []byte("ours\n"))
-	mainSnap := mustSnap(t, r, "main changes")
+	mainCommit := mustCommit(t, r, "main changes")
 
 	// Abort with no pending merge is an error.
 	if _, err := r.AbortMerge(ctx); err == nil || !strings.Contains(err.Error(), "no merge in progress") {
@@ -332,8 +332,8 @@ func TestMergeAbortKeepOursAndRetry(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "unrelated.txt")); string(got) != "user scratch\n" {
 		t.Fatal("abort must leave unrelated files alone")
 	}
-	if r.Info.PendingMerge != nil || r.Info.Head != mainSnap {
-		t.Fatalf("abort must clear pending state and keep HEAD (%s vs %s)", r.Info.Head, mainSnap)
+	if r.Info.PendingMerge != nil || r.Info.Head != mainCommit {
+		t.Fatalf("abort must clear pending state and keep HEAD (%s vs %s)", r.Info.Head, mainCommit)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, ".furl", "merge")); !os.IsNotExist(statErr) {
 		t.Fatal("abort must remove .furl/merge")
@@ -368,15 +368,15 @@ func TestMergeAbortKeepOursAndRetry(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "mod.txt")); string(got) != "mod-theirs\n" {
 		t.Fatalf("incoming mod.txt after resolve = %q", got)
 	}
-	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, r.Info.Head)
+	commitObj, err := manifest.ReadCommit(ctx, r.Content, r.Info.Head)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expSnap {
-		t.Fatalf("merge parents = %v", snapObj.Parents)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != mainCommit || commitObj.Parents[1] != expCommit {
+		t.Fatalf("merge parents = %v", commitObj.Parents)
 	}
-	if snapObj.Message != "land exp" {
-		t.Fatalf("merge message = %q", snapObj.Message)
+	if commitObj.Message != "land exp" {
+		t.Fatalf("merge message = %q", commitObj.Message)
 	}
 }
 
@@ -391,7 +391,7 @@ func TestMergeFileDirectoryTransitions(t *testing.T) {
 
 	writeFile(t, dir, "a/b.txt", []byte("base-dir\n"))
 	writeFile(t, dir, "c", []byte("base-file\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -412,7 +412,7 @@ func TestMergeFileDirectoryTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, expDir, "c/d.txt", []byte("nested-from-exp\n"))
-	mustSnap(t, exp, "exp type transitions")
+	mustCommit(t, exp, "exp type transitions")
 
 	rep, err := r.Merge(ctx, MergeOptions{Ref: "exp"})
 	if err != nil {
@@ -470,7 +470,7 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -482,10 +482,10 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	}
 	defer exp.Close()
 	writeFile(t, expDir, "a.txt", []byte("v2-identical\n"))
-	expSnap := mustSnap(t, exp, "exp identical change")
+	expCommit := mustCommit(t, exp, "exp identical change")
 
 	writeFile(t, dir, "a.txt", []byte("v2-identical\n"))
-	mainSnap := mustSnap(t, r, "main identical change")
+	mainCommit := mustCommit(t, r, "main identical change")
 
 	// Both sides made the identical change: no incoming/conflicts, but the
 	// merge still records a two-parent commit.
@@ -496,12 +496,12 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	if !rep.Committed || rep.Pending || len(rep.Incoming) != 0 || len(rep.Conflicts) != 0 {
 		t.Fatalf("unexpected identical-change merge report: %+v", rep)
 	}
-	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, rep.Commit)
+	commitObj, err := manifest.ReadCommit(ctx, r.Content, rep.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expSnap {
-		t.Fatalf("identical-change merge parents = %v", snapObj.Parents)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != mainCommit || commitObj.Parents[1] != expCommit {
+		t.Fatalf("identical-change merge parents = %v", commitObj.Parents)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(got) != "v2-identical\n" {
 		t.Fatalf("a.txt = %q", got)
@@ -519,7 +519,7 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	}
 	defer ff.Close()
 	writeFile(t, ffDir, "ff.txt", []byte("fast-forward\n"))
-	ffSnap := mustSnap(t, ff, "ff")
+	ffCommit := mustCommit(t, ff, "ff")
 	before := r.Info.Head
 	ffRep, err := r.Merge(ctx, MergeOptions{Ref: "ff"})
 	if err != nil {
@@ -531,12 +531,12 @@ func TestMergeIdenticalChangesAndAncestorFastForwardCommit(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "ff.txt")); string(got) != "fast-forward\n" {
 		t.Fatalf("ff.txt = %q", got)
 	}
-	snapObj, err = manifest.ReadSnapshot(ctx, r.Content, ffRep.Commit)
+	commitObj, err = manifest.ReadCommit(ctx, r.Content, ffRep.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != before || snapObj.Parents[1] != ffSnap {
-		t.Fatalf("ancestor merge parents = %v", snapObj.Parents)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != before || commitObj.Parents[1] != ffCommit {
+		t.Fatalf("ancestor merge parents = %v", commitObj.Parents)
 	}
 }
 
@@ -551,7 +551,7 @@ func TestMergeSparseOutsideViewConflictResolutionMaterializes(t *testing.T) {
 
 	writeFile(t, dir, "src/app.py", []byte("v1\n"))
 	writeFile(t, dir, "weights/w.bin", []byte("weights-v1\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -563,12 +563,12 @@ func TestMergeSparseOutsideViewConflictResolutionMaterializes(t *testing.T) {
 	}
 	defer exp.Close()
 	writeFile(t, expDir, "weights/w.bin", []byte("weights-exp\n"))
-	mustSnap(t, exp, "exp weights")
+	mustCommit(t, exp, "exp weights")
 
 	// Main changes weights too, then evicts it so the conflict path is outside
 	// the active sparse view before the merge starts.
 	writeFile(t, dir, "weights/w.bin", []byte("weights-main\n"))
-	mustSnap(t, r, "main weights")
+	mustCommit(t, r, "main weights")
 	if _, err := r.Evict(ctx, "weights/**", false); err != nil {
 		t.Fatalf("evict weights: %v", err)
 	}
@@ -632,7 +632,7 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 	}
 	defer src.Close()
 	writeFile(t, srcDir, "a.py", []byte("base\n"))
-	mustSnap(t, src, "base")
+	mustCommit(t, src, "base")
 	if err := src.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -646,13 +646,13 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 
 	// Diverge both clients on main.
 	writeFile(t, dstDir, "a.py", []byte("from-dst\n"))
-	mustSnap(t, dst, "dst commit")
+	mustCommit(t, dst, "dst commit")
 	if err := dst.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	writeFile(t, srcDir, "b.py", []byte("from-src\n"))
-	srcSnap := mustSnap(t, src, "src commit")
+	srcCommit := mustCommit(t, src, "src commit")
 	if err := src.Push(ctx); err == nil {
 		t.Fatal("push must reject divergence")
 	}
@@ -678,12 +678,12 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(srcDir, "b.py")); string(got) != "from-src\n" {
 		t.Fatalf("ours b.py = %q", got)
 	}
-	snapObj, err := manifest.ReadSnapshot(ctx, src.Content, rep.Commit)
+	commitObj, err := manifest.ReadCommit(ctx, src.Content, rep.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != srcSnap || snapObj.Parents[1] != rep.Theirs {
-		t.Fatalf("merge parents = %v, want [%s %s]", snapObj.Parents, srcSnap, rep.Theirs)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != srcCommit || commitObj.Parents[1] != rep.Theirs {
+		t.Fatalf("merge parents = %v, want [%s %s]", commitObj.Parents, srcCommit, rep.Theirs)
 	}
 	if err := src.Push(ctx); err != nil {
 		t.Fatalf("push after merge should fast-forward cleanly: %v", err)
@@ -700,7 +700,7 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 	}
 	defer tryRepo.Close()
 	writeFile(t, tryDir, "a.py", []byte("winning-experiment\n"))
-	trySnap := mustSnap(t, tryRepo, "try-1 win")
+	tryCommit := mustCommit(t, tryRepo, "try-1 win")
 
 	beforeHead := src.Info.Head
 	rep, err = src.Merge(ctx, MergeOptions{Ref: "try-1"})
@@ -714,12 +714,12 @@ func TestMergeCleanAutoCommitAndRemoteReconcile(t *testing.T) {
 	if err != nil || string(got) != "winning-experiment\n" {
 		t.Fatalf("merged a.py = %q err=%v", got, err)
 	}
-	snapObj, err = manifest.ReadSnapshot(ctx, src.Content, rep.Commit)
+	commitObj, err = manifest.ReadCommit(ctx, src.Content, rep.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != beforeHead || snapObj.Parents[1] != trySnap {
-		t.Fatalf("try-1 merge parents = %v", snapObj.Parents)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != beforeHead || commitObj.Parents[1] != tryCommit {
+		t.Fatalf("try-1 merge parents = %v", commitObj.Parents)
 	}
 }
 
@@ -733,7 +733,7 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -744,7 +744,7 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 	}
 	defer exp.Close()
 	writeFile(t, expDir, "b.txt", []byte("from-exp\n"))
-	expSnap := mustSnap(t, exp, "exp")
+	expCommit := mustCommit(t, exp, "exp")
 	exp2Dir, err := r.NewWorktree(ctx, "exp2", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -755,11 +755,11 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 	}
 	defer exp2.Close()
 	writeFile(t, exp2Dir, "c.txt", []byte("from-exp2\n"))
-	exp2Snap := mustSnap(t, exp2, "exp2")
+	exp2Commit := mustCommit(t, exp2, "exp2")
 
 	r.Info.Merging = []workspace.MergeRef{
-		{Ref: "exp", Snapshot: expSnap},
-		{Ref: "exp2", Snapshot: exp2Snap},
+		{Ref: "exp", Commit: expCommit},
+		{Ref: "exp2", Commit: exp2Commit},
 	}
 	if _, err := r.Merge(ctx, MergeOptions{Ref: "exp"}); err == nil || !strings.Contains(err.Error(), "legacy pending merge") {
 		t.Fatalf("new merge must refuse while legacy links exist, got %v", err)
@@ -770,23 +770,23 @@ func TestMergeLegacyPendingLinksFinalizeAndAbort(t *testing.T) {
 	// Legacy links still finalize through a normal commit with all parents attached.
 	writeFile(t, dir, "legacy.txt", []byte("legacy commit\n"))
 	before := r.Info.Head
-	legacySnap, err := r.Commit(ctx, "legacy merge commit", nil, false)
+	legacyCommit, err := r.Commit(ctx, "legacy merge commit", nil, false)
 	if err != nil {
 		t.Fatalf("legacy commit: %v", err)
 	}
 	if len(r.Info.Merging) != 0 || r.Info.PendingMerge != nil {
 		t.Fatalf("commit should clear legacy links: %+v", r.Info.Merging)
 	}
-	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, legacySnap)
+	commitObj, err := manifest.ReadCommit(ctx, r.Content, legacyCommit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 3 || snapObj.Parents[0] != before || snapObj.Parents[1] != expSnap || snapObj.Parents[2] != exp2Snap {
-		t.Fatalf("legacy commit parents = %v, want [%s %s %s]", snapObj.Parents, before, expSnap, exp2Snap)
+	if len(commitObj.Parents) != 3 || commitObj.Parents[0] != before || commitObj.Parents[1] != expCommit || commitObj.Parents[2] != exp2Commit {
+		t.Fatalf("legacy commit parents = %v, want [%s %s %s]", commitObj.Parents, before, expCommit, exp2Commit)
 	}
 
 	// AbortMerge discards legacy links and scratch copies.
-	r.Info.Merging = []workspace.MergeRef{{Ref: "exp", Snapshot: expSnap}}
+	r.Info.Merging = []workspace.MergeRef{{Ref: "exp", Commit: expCommit}}
 	if err := os.MkdirAll(filepath.Join(workspace.MergeDir(dir), "exp"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -812,7 +812,7 @@ func TestMergeLocksSameBranchInOtherCheckout(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -824,10 +824,10 @@ func TestMergeLocksSameBranchInOtherCheckout(t *testing.T) {
 	}
 	defer exp.Close()
 	writeFile(t, expDir, "a.txt", []byte("theirs\n"))
-	mustSnap(t, exp, "exp changes")
+	mustCommit(t, exp, "exp changes")
 
 	writeFile(t, dir, "a.txt", []byte("ours\n"))
-	mustSnap(t, r, "main changes")
+	mustCommit(t, r, "main changes")
 
 	// Create a second checkout whose checkout.json claims branch "main" to
 	// exercise the cross-checkout branch lock.
@@ -887,7 +887,7 @@ func TestDefaultViewAndEnsureCheckout(t *testing.T) {
 	writeFile(t, srcDir, ".furl/views/default.view", []byte("src/**\n"))
 	writeFile(t, srcDir, "src/app.py", []byte("print('hi')\n"))
 	writeFile(t, srcDir, "weights/huge.bin", []byte("0123456789"))
-	mustSnap(t, src, "with default view")
+	mustCommit(t, src, "with default view")
 	if err := src.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -903,7 +903,7 @@ func TestDefaultViewAndEnsureCheckout(t *testing.T) {
 	}
 	defer feat.Close()
 	writeFile(t, featDir, "src/feat.py", []byte("feat\n"))
-	mustSnap(t, feat, "feat commit")
+	mustCommit(t, feat, "feat commit")
 	if err := feat.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -967,9 +967,9 @@ func TestOneBranchOneDirDetachedHeadAndDropWithoutFolder(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
-	s1 := mustSnap(t, r, "v1")
+	s1 := mustCommit(t, r, "v1")
 	writeFile(t, dir, "a.txt", []byte("v2\n"))
-	mustSnap(t, r, "v2")
+	mustCommit(t, r, "v2")
 
 	// Open exp-1 in a fork folder -> switching home onto exp-1 must be refused!
 	if _, err := r.NewWorktree(ctx, "exp-1", "", view.FullSpec()); err != nil {
@@ -987,9 +987,9 @@ func TestOneBranchOneDirDetachedHeadAndDropWithoutFolder(t *testing.T) {
 		t.Fatalf("drop -D without folder should delete branch ref: %v", err)
 	}
 
-	// Switch to raw snapshot hash -> detached status + Push refused!
+	// Switch to raw commit hash -> detached status + Push refused!
 	if err := r.Switch(ctx, s1, view.FullSpec()); err != nil {
-		t.Fatalf("switch to snapshot hash: %v", err)
+		t.Fatalf("switch to commit hash: %v", err)
 	}
 	st, err := r.Status(ctx)
 	if err != nil {
@@ -1017,7 +1017,7 @@ func TestRemoteOnlyRMAndListFiles(t *testing.T) {
 	writeFile(t, srcDir, "src/app.py", []byte("print(1)\n"))
 	writeFile(t, srcDir, "weights/old.bin", []byte("8GB-pretend-weights"))
 	writeFile(t, srcDir, "weights/new.bin", []byte("keep-these-weights"))
-	mustSnap(t, src, "seed")
+	mustCommit(t, src, "seed")
 	if err := src.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1056,7 +1056,7 @@ func TestRemoteOnlyRMAndListFiles(t *testing.T) {
 	if len(st.Changes) != 1 || st.Changes[0].Path != "weights/old.bin" || st.Changes[0].Status != StatusDeleted {
 		t.Fatalf("expected weights/old.bin deleted in status, got %+v", st.Changes)
 	}
-	mustSnap(t, cloned, "drop old weights")
+	mustCommit(t, cloned, "drop old weights")
 
 	// Verify old.bin is gone from the manifest while new.bin survived untouched.
 	afterFiles, err := cloned.ListFiles(ctx, "", "")

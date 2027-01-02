@@ -107,7 +107,7 @@ func TestDiffTomlTrackedPluginsRejectedByDefault(t *testing.T) {
 	}
 	writeFile(t, dir, ".furl/diff.toml", []byte("[adapters]\n\"*.txt\" = \"./evil.sh\"\n"))
 	writeFile(t, dir, "notes.txt", []byte("one\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	for _, allow := range []string{"0", "1"} {
 		t.Setenv("FURL_ALLOW_DIFF_PLUGINS", allow)
@@ -160,7 +160,7 @@ func TestUserLocalDiffConfigDoesNotTrustTrackedPlugins(t *testing.T) {
 
 	writeFile(t, dir, ".furl/diff.toml", []byte("[adapters]\n\"*.txt\" = \"sh\"\n"))
 	writeFile(t, dir, "notes.txt", []byte("one\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	writeFile(t, dir, "notes.txt", []byte("two\n"))
 
 	cases := []struct {
@@ -226,7 +226,7 @@ func TestDiffWorkingTreeDoesNotPersistManifests(t *testing.T) {
 	for i := 0; i < 2060; i++ {
 		writeFile(t, dir, fmt.Sprintf("files/f%04d.txt", i), []byte("v1\n"))
 	}
-	mustSnap(t, r, "many files")
+	mustCommit(t, r, "many files")
 	before := listManifestFiles(t, r.RepoRoot)
 	if len(before) == 0 {
 		t.Fatal("expected committed manifests in local-store")

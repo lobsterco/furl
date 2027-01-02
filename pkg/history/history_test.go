@@ -56,7 +56,7 @@ func TestStorePacksMetadataAndReadsByRange(t *testing.T) {
 	}
 	// Physical layout: only history packs/indexes, never loose logical keys.
 	if infos, err := raw.List(ctx, "commits/"); err != nil || len(infos) != 0 {
-		t.Fatalf("loose snapshots/ objects = %d err=%v", len(infos), err)
+		t.Fatalf("loose commits/ objects = %d err=%v", len(infos), err)
 	}
 	packs, err := raw.List(ctx, PacksPrefix)
 	if err != nil || len(packs) != 1 {

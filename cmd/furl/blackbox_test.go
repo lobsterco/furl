@@ -1739,10 +1739,10 @@ func TestBlackBoxScriptabilityPorcelainAndJSON(t *testing.T) {
 
 	tagOut := mustFurl(t, bin, dir, nil, "tag", "create", "v1", "--json")
 	var tagRes struct {
-		Tag      string `json:"tag"`
-		Snapshot string `json:"snapshot"`
+		Tag    string `json:"tag"`
+		Commit string `json:"snapshot"`
 	}
-	if err := json.Unmarshal([]byte(tagOut), &tagRes); err != nil || tagRes.Tag != "v1" || tagRes.Snapshot == "" {
+	if err := json.Unmarshal([]byte(tagOut), &tagRes); err != nil || tagRes.Tag != "v1" || tagRes.Commit == "" {
 		t.Fatalf("tag create --json = %s err=%v", tagOut, err)
 	}
 	if out := mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "-y", "--json"); !strings.Contains(out, `"deleted": true`) {

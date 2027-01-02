@@ -16,8 +16,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Snapshot is an immutable commit record.
-type Snapshot struct {
+// Commit is an immutable commit record.
+type Commit struct {
 	Version     int                   `json:"version"`
 	Parents     []string              `json:"parents"`
 	Manifest    string                `json:"manifest"`
@@ -31,9 +31,9 @@ type Snapshot struct {
 	Ancestors   []string              `json:"ancestors,omitempty"`
 }
 
-// DisplayAuthor formats the snapshot's author as "Name <email>", falling back
+// DisplayAuthor formats the commit's author as "Name <email>", falling back
 // to whichever fields are populated (including legacy single-string Author).
-func (s Snapshot) DisplayAuthor() string {
+func (s Commit) DisplayAuthor() string {
 	switch {
 	case s.AuthorName != "" && s.AuthorEmail != "":
 		return fmt.Sprintf("%s <%s>", s.AuthorName, s.AuthorEmail)
@@ -47,14 +47,14 @@ func (s Snapshot) DisplayAuthor() string {
 }
 
 // SigningPayload returns the canonical binary commit record bytes of the
-// snapshot excluding its Signature field so the signature covers every semantic
-// field. The stored record is encoded the same way (EncodeSnapshot).
-func (s Snapshot) SigningPayload() ([]byte, error) {
-	return encodeSnapshotRecord(s, false)
+// commit excluding its Signature field so the signature covers every semantic
+// field. The stored record is encoded the same way (EncodeCommit).
+func (s Commit) SigningPayload() ([]byte, error) {
+	return encodeCommitRecord(s, false)
 }
 
-// Sign attaches an OpenSSH SSHSIG signature to the snapshot.
-func (s *Snapshot) Sign(signingKeySpec string) error {
+// Sign attaches an OpenSSH SSHSIG signature to the commit.
+func (s *Commit) Sign(signingKeySpec string) error {
 	payload, err := s.SigningPayload()
 	if err != nil {
 		return err
@@ -67,10 +67,10 @@ func (s *Snapshot) Sign(signingKeySpec string) error {
 	return nil
 }
 
-// Verify checks the snapshot's embedded SSHSIG signature against allowed signers.
-func (s Snapshot) Verify(allowed []furlcrypto.AllowedSigner) furlcrypto.VerifyResult {
+// Verify checks the commit's embedded SSHSIG signature against allowed signers.
+func (s Commit) Verify(allowed []furlcrypto.AllowedSigner) furlcrypto.VerifyResult {
 	if s.Signature == nil {
-		return furlcrypto.VerifyResult{Signed: false, Reason: "unsigned snapshot"}
+		return furlcrypto.VerifyResult{Signed: false, Reason: "unsigned commit"}
 	}
 	payload, err := s.SigningPayload()
 	if err != nil {
@@ -85,31 +85,31 @@ func (s Snapshot) Verify(allowed []furlcrypto.AllowedSigner) furlcrypto.VerifyRe
 
 // Ref is the mutable pointer stored under refs/.
 type Ref struct {
-	Snapshot  string    `json:"snapshot"`
+	Commit    string    `json:"snapshot"`
 	Manifest  string    `json:"manifest,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
 }
 
-// RefForSnapshot builds a Ref that caches the snapshot's manifest hash.
-func RefForSnapshot(snapHash string, snap *Snapshot, updatedAt time.Time, updatedBy string) Ref {
-	ref := Ref{Snapshot: snapHash, UpdatedAt: updatedAt, UpdatedBy: updatedBy}
-	if snap != nil {
-		ref.Manifest = snap.Manifest
+// RefForCommit builds a Ref that caches the commit's manifest hash.
+func RefForCommit(commitHash string, commit *Commit, updatedAt time.Time, updatedBy string) Ref {
+	ref := Ref{Commit: commitHash, UpdatedAt: updatedAt, UpdatedBy: updatedBy}
+	if commit != nil {
+		ref.Manifest = commit.Manifest
 	}
 	return ref
 }
 
-// MaxSnapshotAncestors caps the first-parent ancestor hint stored on snapshots.
-const MaxSnapshotAncestors = 49
+// MaxCommitAncestors caps the first-parent ancestor hint stored on commits.
+const MaxCommitAncestors = 49
 
-// BuildAncestors returns the first-parent ancestor hint for a snapshot whose
-// first parent is parentHash with snapshot parent.
-func BuildAncestors(parentHash string, parent *Snapshot) []string {
+// BuildAncestors returns the first-parent ancestor hint for a commit whose
+// first parent is parentHash with commit parent.
+func BuildAncestors(parentHash string, parent *Commit) []string {
 	if parentHash == "" {
 		return nil
 	}
-	out := make([]string, 0, MaxSnapshotAncestors)
+	out := make([]string, 0, MaxCommitAncestors)
 	seen := map[string]struct{}{parentHash: {}}
 	out = append(out, parentHash)
 	if parent != nil {
@@ -122,30 +122,30 @@ func BuildAncestors(parentHash string, parent *Snapshot) []string {
 			}
 			seen[a] = struct{}{}
 			out = append(out, a)
-			if len(out) >= MaxSnapshotAncestors {
+			if len(out) >= MaxCommitAncestors {
 				break
 			}
 		}
 	}
-	if len(out) > MaxSnapshotAncestors {
-		out = out[:MaxSnapshotAncestors]
+	if len(out) > MaxCommitAncestors {
+		out = out[:MaxCommitAncestors]
 	}
 	return out
 }
 
-// EncodeSnapshot renders the canonical binary commit record (magic FURLSNPS;
+// EncodeCommit renders the canonical binary commit record (magic FURLSNPS;
 // see snapshot_codec.go). Its BLAKE3 hash (keyed when the repo has a cipher) is
 // the commit hash.
-func EncodeSnapshot(s Snapshot) ([]byte, error) { return encodeSnapshotRecord(s, true) }
+func EncodeCommit(s Commit) ([]byte, error) { return encodeCommitRecord(s, true) }
 
-// WriteSnapshot stores an unencrypted snapshot and returns its hash.
-func WriteSnapshot(ctx context.Context, st store.Store, s Snapshot) (string, error) {
-	return WriteSnapshotSealed(ctx, st, s, nil)
+// WriteCommit stores an unencrypted commit and returns its hash.
+func WriteCommit(ctx context.Context, st store.Store, s Commit) (string, error) {
+	return WriteCommitSealed(ctx, st, s, nil)
 }
 
-// WriteSnapshotSealed stores and optionally encrypts a snapshot.
-func WriteSnapshotSealed(ctx context.Context, st store.Store, s Snapshot, cipher *furlcrypto.Cipher) (string, error) {
-	plain, err := EncodeSnapshot(s)
+// WriteCommitSealed stores and optionally encrypts a commit.
+func WriteCommitSealed(ctx context.Context, st store.Store, s Commit, cipher *furlcrypto.Cipher) (string, error) {
+	plain, err := EncodeCommit(s)
 	if err != nil {
 		return "", err
 	}
@@ -157,27 +157,27 @@ func WriteSnapshotSealed(ctx context.Context, st store.Store, s Snapshot, cipher
 	return hash, nil
 }
 
-// ReadSnapshot loads an unencrypted snapshot by hash.
-func ReadSnapshot(ctx context.Context, st store.Store, hash string) (*Snapshot, error) {
-	return ReadSnapshotSealed(ctx, st, hash, nil)
+// ReadCommit loads an unencrypted commit by hash.
+func ReadCommit(ctx context.Context, st store.Store, hash string) (*Commit, error) {
+	return ReadCommitSealed(ctx, st, hash, nil)
 }
 
-// ReadSnapshotSealed loads and optionally decrypts a snapshot by hash.
-func ReadSnapshotSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Snapshot, error) {
+// ReadCommitSealed loads and optionally decrypts a commit by hash.
+func ReadCommitSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Commit, error) {
 	plain, err := readLogicalPlain(ctx, st, "commits/"+hash+".json", store.CodecRaw, canonicalAAD(cipher, "snapshot:", hash), cipher)
 	if err != nil {
 		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
-			return nil, fmt.Errorf("manifest: decrypt snapshot %s: %w", hash, err)
+			return nil, fmt.Errorf("manifest: decrypt commit %s: %w", hash, err)
 		}
 		return nil, err
 	}
-	// decodeSnapshotBinary returns zero-copy string views into plain. That is
+	// decodeCommitBinary returns zero-copy string views into plain. That is
 	// safe here because plain is either freshly decompressed/opened or a cached
 	// history member buffer that is immutable after insert; callers must not
-	// mutate it. Public DecodeSnapshot clones its input instead.
-	s, err := decodeSnapshotBinary(plain)
+	// mutate it. Public DecodeCommit clones its input instead.
+	s, err := decodeCommitBinary(plain)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: decode snapshot %s: %w", hash, err)
+		return nil, fmt.Errorf("manifest: decode commit %s: %w", hash, err)
 	}
 	return s, nil
 }
@@ -277,7 +277,7 @@ func IsAncestor(ctx context.Context, st store.Store, ancestor, descendant string
 	return IsAncestorSealed(ctx, st, ancestor, descendant, nil)
 }
 
-// IsAncestorSealed walks snapshot parents, decrypting with cipher when non-nil.
+// IsAncestorSealed walks commit parents, decrypting with cipher when non-nil.
 func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant string, cipher *furlcrypto.Cipher) (bool, error) {
 	if ancestor == descendant {
 		return true, nil
@@ -291,16 +291,16 @@ func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant 
 			continue
 		}
 		seen[cur] = struct{}{}
-		snap, err := ReadSnapshotSealed(ctx, st, cur, cipher)
+		commit, err := ReadCommitSealed(ctx, st, cur, cipher)
 		if err != nil {
 			return false, err
 		}
-		for _, a := range snap.Ancestors {
+		for _, a := range commit.Ancestors {
 			if a == ancestor {
 				return true, nil
 			}
 		}
-		for _, p := range snap.Parents {
+		for _, p := range commit.Parents {
 			if p == ancestor {
 				return true, nil
 			}
@@ -310,15 +310,15 @@ func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant 
 	return false, nil
 }
 
-// FindLCA returns the lowest common ancestor of snapshots a and b.
+// FindLCA returns the lowest common ancestor of commits a and b.
 func FindLCA(ctx context.Context, st store.Store, a, b string) (string, error) {
 	return FindLCASealed(ctx, st, a, b, nil)
 }
 
-// FindLCASealed finds the LCA, decrypting snapshots with cipher when non-nil.
+// FindLCASealed finds the LCA, decrypting commits with cipher when non-nil.
 //
 // On criss-cross merges there can be multiple maximal common ancestors with the
-// same distance score; we deterministically break ties by snapshot hash so
+// same distance score; we deterministically break ties by commit hash so
 // FindLCA(a, b) == FindLCA(b, a) is always symmetric regardless of parent
 // ordering.
 func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *furlcrypto.Cipher) (string, error) {
@@ -334,11 +334,11 @@ func FindLCASealed(ctx context.Context, st store.Store, a, b string, cipher *fur
 		if ps, ok := parents[hash]; ok {
 			return ps, nil
 		}
-		snap, err := ReadSnapshotSealed(ctx, st, hash, cipher)
+		commit, err := ReadCommitSealed(ctx, st, hash, cipher)
 		if err != nil {
 			return nil, err
 		}
-		ps := append([]string(nil), snap.Parents...)
+		ps := append([]string(nil), commit.Parents...)
 		parents[hash] = ps
 		return ps, nil
 	}

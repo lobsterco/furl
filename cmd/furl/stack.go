@@ -224,8 +224,8 @@ type stackSubmitResult struct {
 func stackBranchPRTitle(ctx context.Context, r *repo.Repo, branch string) string {
 	ref, _, err := manifest.ReadRef(ctx, r.Local, branch)
 	if err == nil {
-		if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, ref.Snapshot, r.Cipher); serr == nil {
-			msg := strings.TrimSpace(snap.Message)
+		if commit, serr := manifest.ReadCommitSealed(ctx, r.Content, ref.Commit, r.Cipher); serr == nil {
+			msg := strings.TrimSpace(commit.Message)
 			if line, _, ok := strings.Cut(msg, "\n"); ok {
 				msg = line
 			}

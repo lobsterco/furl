@@ -16,7 +16,7 @@ import (
 )
 
 type mergeOracleCommit struct {
-	snap    string
+	commit  string
 	files   map[string]oracleFile
 	parents []*mergeOracleCommit
 }
@@ -62,11 +62,11 @@ func runMergeOracle(t *testing.T, seed int64, steps int) {
 	for p, f := range initial {
 		writeMergeOracleFile(t, dir, p, f)
 	}
-	baseSnap, err := mainRepo.Commit(ctx, "base", nil, false)
+	baseCommit, err := mainRepo.Commit(ctx, "base", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseNode := &mergeOracleCommit{snap: baseSnap, files: cloneFiles(initial)}
+	baseNode := &mergeOracleCommit{commit: baseCommit, files: cloneFiles(initial)}
 	main := &mergeOracleBranch{name: "main", dir: dir, repo: mainRepo, files: cloneFiles(initial), head: baseNode}
 
 	expDir, err := mainRepo.NewWorktree(ctx, "exp", "", view.FullSpec())
@@ -88,11 +88,11 @@ func runMergeOracle(t *testing.T, seed int64, steps int) {
 				ob = exp
 			}
 			mutateMergeOracle(t, ob, rng, step)
-			snap, err := ob.repo.Commit(ctx, fmt.Sprintf("step-%d-%s", step, ob.name), nil, false)
+			commit, err := ob.repo.Commit(ctx, fmt.Sprintf("step-%d-%s", step, ob.name), nil, false)
 			if err != nil {
 				t.Fatalf("step %d: commit %s: %v", step, ob.name, err)
 			}
-			ob.head = &mergeOracleCommit{snap: snap, files: cloneFiles(ob.files), parents: []*mergeOracleCommit{ob.head}}
+			ob.head = &mergeOracleCommit{commit: commit, files: cloneFiles(ob.files), parents: []*mergeOracleCommit{ob.head}}
 			assertMergeOracleState(t, ctx, ob, fmt.Sprintf("step %d commit %s", step, ob.name))
 			continue
 		}
@@ -113,8 +113,8 @@ func runMergeOracle(t *testing.T, seed int64, steps int) {
 				t.Fatalf("step %d: expected clean auto-commit merge, got %+v", step, rep)
 			}
 			main.files = merged
-			main.head = &mergeOracleCommit{snap: rep.Commit, files: cloneFiles(main.files), parents: []*mergeOracleCommit{oldMain, oldExp}}
-			assertMergeOracleParents(t, ctx, main.repo, rep.Commit, oldMain.snap, oldExp.snap)
+			main.head = &mergeOracleCommit{commit: rep.Commit, files: cloneFiles(main.files), parents: []*mergeOracleCommit{oldMain, oldExp}}
+			assertMergeOracleParents(t, ctx, main.repo, rep.Commit, oldMain.commit, oldExp.commit)
 			assertMergeOracleState(t, ctx, main, fmt.Sprintf("step %d clean merge", step))
 			cleanMerges++
 			continue
@@ -161,8 +161,8 @@ func runMergeOracle(t *testing.T, seed int64, steps int) {
 			t.Fatalf("step %d: expected resolved merge commit, got %+v", step, resRep)
 		}
 		main.files = final
-		main.head = &mergeOracleCommit{snap: resRep.Commit, files: cloneFiles(final), parents: []*mergeOracleCommit{oldMain, oldExp}}
-		assertMergeOracleParents(t, ctx, main.repo, resRep.Commit, oldMain.snap, oldExp.snap)
+		main.head = &mergeOracleCommit{commit: resRep.Commit, files: cloneFiles(final), parents: []*mergeOracleCommit{oldMain, oldExp}}
+		assertMergeOracleParents(t, ctx, main.repo, resRep.Commit, oldMain.commit, oldExp.commit)
 		assertMergeOracleState(t, ctx, main, fmt.Sprintf("step %d conflicted merge", step))
 		conflictMerges++
 	}
@@ -318,11 +318,11 @@ func removeMergeOraclePath(t *testing.T, root, rel string) {
 	}
 }
 
-func assertMergeOracleParents(t *testing.T, ctx context.Context, r *Repo, snap, ours, theirs string) {
+func assertMergeOracleParents(t *testing.T, ctx context.Context, r *Repo, commit, ours, theirs string) {
 	t.Helper()
-	s, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	s, err := manifest.ReadCommitSealed(ctx, r.Content, commit, r.Cipher)
 	if err != nil {
-		t.Fatalf("read merge snapshot: %v", err)
+		t.Fatalf("read merge commit: %v", err)
 	}
 	if len(s.Parents) != 2 || s.Parents[0] != ours || s.Parents[1] != theirs {
 		t.Fatalf("merge parents = %v, want [%s %s]", s.Parents, ours, theirs)

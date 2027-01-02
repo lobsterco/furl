@@ -40,7 +40,7 @@ func TestRemoteLifecycle(t *testing.T) {
 	writeFile(t, srcDir, "src/app.py", []byte("print('v1')\n"))
 	writeFile(t, srcDir, "data/blob.bin", big)
 	writeFile(t, srcDir, "data/notes.csv", []byte("id,v\n1,0.5\n"))
-	mustSnap(t, src, "first")
+	mustCommit(t, src, "first")
 
 	if err := src.Push(ctx); err != nil {
 		t.Fatalf("push: %v", err)
@@ -73,7 +73,7 @@ func TestRemoteLifecycle(t *testing.T) {
 	}
 
 	writeFile(t, dstDir, "src/app.py", []byte("print('v2')\n"))
-	mustSnap(t, dst, "second")
+	mustCommit(t, dst, "second")
 	if err := dst.Push(ctx); err != nil {
 		t.Fatalf("second push: %v", err)
 	}
@@ -87,9 +87,9 @@ func TestRemoteLifecycle(t *testing.T) {
 
 	// Divergence is refused, not silently forced.
 	writeFile(t, srcDir, "data/notes.csv", []byte("id,v\n1,0.6\n"))
-	mustSnap(t, src, "local")
+	mustCommit(t, src, "local")
 	writeFile(t, dstDir, "data/notes.csv", []byte("id,v\n1,0.7\n"))
-	mustSnap(t, dst, "remote")
+	mustCommit(t, dst, "remote")
 	if err := dst.Push(ctx); err != nil {
 		t.Fatalf("remote push: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestRemoteSparseCloneAndUnfurl(t *testing.T) {
 
 	writeFile(t, srcDir, "src/a.py", []byte("a\n"))
 	writeFile(t, srcDir, "data/big.bin", bytes.Repeat([]byte("z"), 200000))
-	mustSnap(t, src, "base")
+	mustCommit(t, src, "base")
 	if err := src.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestRemoteMultiClientSparseAndFullConvergence(t *testing.T) {
 	writeFile(t, seedDir, ".furl/views/default.view", []byte("src/**\n.furl/views/**\n"))
 	writeFile(t, seedDir, "src/train.py", []byte("epochs = 5\n"))
 	writeFile(t, seedDir, "weights/model.bin", weightsV1)
-	mustSnap(t, seed, "seed")
+	mustCommit(t, seed, "seed")
 	if err := seed.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -232,14 +232,14 @@ func TestRemoteMultiClientSparseAndFullConvergence(t *testing.T) {
 	weightsV2 := append(append([]byte(nil), weightsV1...), bytes.Repeat([]byte("V2"), 20000)...)
 	writeFile(t, fullDir, "weights/model.bin", weightsV2)
 	writeFile(t, fullDir, "src/eval.py", []byte("eval = True\n"))
-	mustSnap(t, clientB, "client B weights v2 + eval")
+	mustCommit(t, clientB, "client B weights v2 + eval")
 	if err := clientB.Push(ctx); err != nil {
 		t.Fatalf("client B push: %v", err)
 	}
 
-	// Client A independently edits src/train.py and snaps -> push is rejected.
+	// Client A independently edits src/train.py and commits -> push is rejected.
 	writeFile(t, sparseDir, "src/train.py", []byte("epochs = 10\n"))
-	mustSnap(t, clientA, "client A train tweak")
+	mustCommit(t, clientA, "client A train tweak")
 	if err := clientA.Push(ctx); err == nil {
 		t.Fatal("expected non-fast-forward rejection for client A")
 	}

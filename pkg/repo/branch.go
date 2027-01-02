@@ -21,11 +21,11 @@ import (
 
 // BranchInfo describes one branch and where it is checked out locally.
 type BranchInfo struct {
-	Name     string   `json:"name"`
-	Snapshot string   `json:"snapshot"`
-	Dirs     []string `json:"dirs,omitempty"`
-	Dirty    bool     `json:"dirty,omitempty"`
-	Current  bool     `json:"current,omitempty"`
+	Name    string   `json:"name"`
+	Commit  string   `json:"snapshot"`
+	Dirs    []string `json:"dirs,omitempty"`
+	Dirty   bool     `json:"dirty,omitempty"`
+	Current bool     `json:"current,omitempty"`
 }
 
 // BranchListOptions configures branch listing. SkipDirty avoids scanning every
@@ -123,7 +123,7 @@ func (r *Repo) BranchesWithOptions(ctx context.Context, opts BranchListOptions) 
 
 	var out []BranchInfo
 	for name, ref := range refs {
-		info := BranchInfo{Name: name, Snapshot: ref.Snapshot}
+		info := BranchInfo{Name: name, Commit: ref.Commit}
 		for _, idx := range byBranch[name] {
 			row := rows[idx]
 			info.Dirs = append(info.Dirs, row.DirPath)
@@ -141,10 +141,10 @@ func (r *Repo) BranchesWithOptions(ctx context.Context, opts BranchListOptions) 
 	return out, nil
 }
 
-// resolveSnapshot turns a branch name, `remote/<branch>`, `<remote>/<branch>`,
-// full or abbreviated snapshot hash (4–64 hex chars), HEAD, or relative parent
-// syntax (`HEAD~1`, `HEAD^`, `main~2`, `<short-hash>~1`) into a full snapshot hash.
-func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) {
+// resolveCommit turns a branch name, `remote/<branch>`, `<remote>/<branch>`,
+// full or abbreviated commit hash (4–64 hex chars), HEAD, or relative parent
+// syntax (`HEAD~1`, `HEAD^`, `main~2`, `<short-hash>~1`) into a full commit hash.
+func (r *Repo) resolveCommit(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
 	switch trimmed {
 	case "", "HEAD":
@@ -156,32 +156,32 @@ func (r *Repo) resolveSnapshot(ctx context.Context, ref string) (string, error) 
 		// the reserved `remote/<branch>` namespace.
 		if !strings.HasPrefix(trimmed, "remote/") {
 			if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
-				return obj.Snapshot, nil
+				return obj.Commit, nil
 			}
 		}
-		cur, err := r.resolveDirectSnapshot(ctx, base)
+		cur, err := r.resolveDirectCommit(ctx, base)
 		if err != nil {
 			return "", err
 		}
 		if cur == "" {
-			return "", fmt.Errorf("repo: ref %q has no snapshots yet", base)
+			return "", fmt.Errorf("repo: ref %q has no commits yet", base)
 		}
 		for i := 0; i < steps; i++ {
-			snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+			commit, err := manifest.ReadCommitSealed(ctx, r.Content, cur, r.Cipher)
 			if err != nil {
-				return "", fmt.Errorf("repo: resolve parent of %s: %w", shortSnap(cur), err)
+				return "", fmt.Errorf("repo: resolve parent of %s: %w", shortCommit(cur), err)
 			}
-			if len(snap.Parents) == 0 {
-				return "", fmt.Errorf("repo: ref %q has no parent at step %d (reached root snapshot %s)", ref, i+1, shortSnap(cur))
+			if len(commit.Parents) == 0 {
+				return "", fmt.Errorf("repo: ref %q has no parent at step %d (reached root commit %s)", ref, i+1, shortCommit(cur))
 			}
-			cur = snap.Parents[0]
+			cur = commit.Parents[0]
 		}
 		return cur, nil
 	}
-	return r.resolveDirectSnapshot(ctx, trimmed)
+	return r.resolveDirectCommit(ctx, trimmed)
 }
 
-func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (string, error) {
+func (r *Repo) resolveDirectCommit(ctx context.Context, trimmed string) (string, error) {
 	switch trimmed {
 	case "", "HEAD":
 		return r.Info.Head, nil
@@ -192,36 +192,36 @@ func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (strin
 		st, canonical, err := r.openRemoteByName(ctx, "")
 		if err != nil {
 			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, r.defaultRemoteName(), branch); cerr == nil {
-				return cached.Snapshot, nil
+				return cached.Commit, nil
 			}
 			return "", err
 		}
 		obj, _, err := manifest.ReadRef(ctx, st, branch)
 		if err != nil {
 			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, canonical, branch); cerr == nil {
-				return cached.Snapshot, nil
+				return cached.Commit, nil
 			}
 			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
 		}
-		return obj.Snapshot, nil
+		return obj.Commit, nil
 	}
 	// Check exact local branch before `<remote>/<branch>` so slash-delimited
 	// local branches (e.g. `feature/login`) are never shadowed by a remote name.
 	if obj, _, err := manifest.ReadRef(ctx, r.Local, trimmed); err == nil {
-		return obj.Snapshot, nil
+		return obj.Commit, nil
 	}
 	if remoteName, branch, ok := r.splitRemoteRef(trimmed); ok {
 		st, canonical, err := r.openRemoteByName(ctx, remoteName)
 		if err != nil {
 			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, remoteName, branch); cerr == nil {
-				return cached.Snapshot, nil
+				return cached.Commit, nil
 			}
 			return "", err
 		}
 		obj, _, err := manifest.ReadRef(ctx, st, branch)
 		if err != nil {
 			if cached, cerr := readCachedRemoteBranchRef(ctx, r.Local, canonical, branch); cerr == nil {
-				return cached.Snapshot, nil
+				return cached.Commit, nil
 			}
 			return "", fmt.Errorf("repo: read remote %s branch %q: %w", canonical, branch, err)
 		}
@@ -229,38 +229,38 @@ func (r *Repo) resolveDirectSnapshot(ctx context.Context, trimmed string) (strin
 			if err := r.syncIndexesFromRemote(ctx, st, canonical); err != nil {
 				return "", err
 			}
-			if err := r.cacheRemoteMetadata(ctx, st, obj.Snapshot); err != nil {
+			if err := r.cacheRemoteMetadata(ctx, st, obj.Commit); err != nil {
 				return "", err
 			}
 		}
-		return obj.Snapshot, nil
+		return obj.Commit, nil
 	}
 	lower := strings.ToLower(trimmed)
 	if len(lower) == 64 && isHexString(lower) {
-		if _, err := manifest.ReadSnapshotSealed(ctx, r.Content, lower, r.Cipher); err == nil {
+		if _, err := manifest.ReadCommitSealed(ctx, r.Content, lower, r.Cipher); err == nil {
 			return lower, nil
 		}
 	}
-	// Resolve short hex snapshot prefixes (4..63 chars, e.g. 12-char `furl log`
+	// Resolve short hex commit prefixes (4..63 chars, e.g. 12-char `furl log`
 	// hashes) locally first to stay offline and fast.
 	isShortHex := len(lower) >= 4 && len(lower) < 64 && isHexString(lower)
 	if isShortHex {
-		if full, matched, err := resolveSnapshotPrefix(ctx, r.Local, lower, trimmed); matched {
+		if full, matched, err := resolveCommitPrefix(ctx, r.Local, lower, trimmed); matched {
 			return full, err
 		}
 	}
 	if r.Remote != nil {
 		if obj, _, err := manifest.ReadRef(ctx, r.Remote, trimmed); err == nil {
-			return obj.Snapshot, nil
+			return obj.Commit, nil
 		}
 		if isShortHex {
-			if full, matched, err := resolveSnapshotPrefix(ctx, r.Remote, lower, trimmed); matched {
+			if full, matched, err := resolveCommitPrefix(ctx, r.Remote, lower, trimmed); matched {
 				return full, err
 			}
 		}
 	}
 	if cached, err := readCachedRemoteBranchRef(ctx, r.Local, r.defaultRemoteName(), trimmed); err == nil {
-		return cached.Snapshot, nil
+		return cached.Commit, nil
 	}
 	return "", fmt.Errorf("repo: unknown ref %q", trimmed)
 }
@@ -278,14 +278,14 @@ func isHexString(s string) bool {
 	return true
 }
 
-func shortSnap(h string) string {
+func shortCommit(h string) string {
 	if len(h) > 12 {
 		return h[:12]
 	}
 	return h
 }
 
-func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
+func resolveCommitPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
 	objs, err := st.List(ctx, "commits/"+prefix)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -322,13 +322,13 @@ func resolveSnapshotPrefix(ctx context.Context, st store.Store, prefix, rawRef s
 		}
 		shown := make([]string, limit)
 		for i := 0; i < limit; i++ {
-			shown[i] = shortSnap(matches[i])
+			shown[i] = shortCommit(matches[i])
 		}
 		suffix := ""
 		if len(matches) > limit {
 			suffix = ", ..."
 		}
-		return "", true, fmt.Errorf("repo: ambiguous ref %q matches %d snapshots (%s%s)", rawRef, len(matches), strings.Join(shown, ", "), suffix)
+		return "", true, fmt.Errorf("repo: ambiguous ref %q matches %d commits (%s%s)", rawRef, len(matches), strings.Join(shown, ", "), suffix)
 	}
 }
 
@@ -420,15 +420,15 @@ func (r *Repo) ensureNewBranchName(ctx context.Context, name string) error {
 
 // createLocalRef creates a brand-new local branch ref using create-once
 // semantics so concurrent branch creation cannot overwrite an existing ref.
-func (r *Repo) createLocalRef(ctx context.Context, branch, snap string) error {
+func (r *Repo) createLocalRef(ctx context.Context, branch, commit string) error {
 	if err := r.FlushHistory(ctx); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
-	if s, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); err == nil {
-		ref = manifest.RefForSnapshot(snap, s, now, by)
+	ref := manifest.Ref{Commit: commit, UpdatedAt: now, UpdatedBy: by}
+	if s, err := manifest.ReadCommitSealed(ctx, r.Content, commit, r.Cipher); err == nil {
+		ref = manifest.RefForCommit(commit, s, now, by)
 	}
 	_, err := manifest.WriteRef(ctx, r.Local, branch, ref, "")
 	if errors.Is(err, store.ErrAlreadyExists) {
@@ -529,7 +529,7 @@ func (r *Repo) prepareNewBranch(ctx context.Context, name, from, op string) (tar
 	if parentBranch == name {
 		parentBranch = ""
 	}
-	target, err = r.resolveSnapshot(ctx, from)
+	target, err = r.resolveCommit(ctx, from)
 	if err != nil {
 		return "", "", err
 	}
@@ -662,12 +662,12 @@ type SwitchOptions struct {
 	Force bool
 }
 
-// Switch moves the primary (root) checkout onto another branch or snapshot.
+// Switch moves the primary (root) checkout onto another branch or commit.
 //
 // Worktrees under .furl/work/ are permanently bound to their branch; only the
 // primary checkout can switch. A branch already open in a worktree is refused
 // unless opts.Drop is set (which drops that worktree, keeping the branch ref).
-// Switching to a raw snapshot hash puts the primary checkout in detached state.
+// Switching to a raw commit hash puts the primary checkout in detached state.
 func (r *Repo) Switch(ctx context.Context, target string, spec view.ViewSpec) error {
 	return r.SwitchWithOptions(ctx, target, spec, SwitchOptions{})
 }
@@ -704,7 +704,7 @@ func (r *Repo) SwitchWithOptions(ctx context.Context, target string, spec view.V
 			if err := r.SyncIndexes(ctx); err != nil {
 				return err
 			}
-			if err := r.setLocalRef(ctx, target, ref.Snapshot); err != nil {
+			if err := r.setLocalRef(ctx, target, ref.Commit); err != nil {
 				return err
 			}
 			isBranch = true
@@ -712,9 +712,9 @@ func (r *Repo) SwitchWithOptions(ctx context.Context, target string, spec view.V
 	}
 
 	if opts.Drop && !isBranch {
-		return fmt.Errorf("repo: --drop requires an existing branch target (got snapshot or unknown ref %q)", target)
+		return fmt.Errorf("repo: --drop requires an existing branch target (got commit or unknown ref %q)", target)
 	}
-	snap, err := r.resolveSnapshot(ctx, target)
+	commit, err := r.resolveCommit(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -756,7 +756,7 @@ func (r *Repo) SwitchWithOptions(ctx context.Context, target string, spec view.V
 	if spec.IsUnspecified() {
 		spec = r.Info.View
 	}
-	if err := r.applySnapshot(ctx, snap, spec, r.Dir); err != nil {
+	if err := r.applyCommit(ctx, commit, spec, r.Dir); err != nil {
 		return err
 	}
 	if isBranch {
@@ -793,14 +793,14 @@ func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force b
 	}
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
 	if trimmed == "" {
-		return nil, fmt.Errorf("repo: reset requires a target ref (e.g. `furl reset remote/%s` or a snapshot hash)", r.Info.Branch)
+		return nil, fmt.Errorf("repo: reset requires a target ref (e.g. `furl reset remote/%s` or a commit hash)", r.Info.Branch)
 	}
-	targetSnap, err := r.resolveSnapshot(ctx, trimmed)
+	targetCommit, err := r.resolveCommit(ctx, trimmed)
 	if err != nil {
 		return nil, err
 	}
-	if targetSnap == "" {
-		return nil, fmt.Errorf("repo: ref %q has no snapshots yet", trimmed)
+	if targetCommit == "" {
+		return nil, fmt.Errorf("repo: ref %q has no commits yet", trimmed)
 	}
 	dirty, err := r.isDirty(ctx)
 	if err != nil {
@@ -810,13 +810,13 @@ func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force b
 		return nil, fmt.Errorf("repo: working tree has uncommitted changes; commit them, pass --soft to keep edits on disk, or pass -f/--force to discard")
 	}
 	msg := ""
-	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, targetSnap, r.Cipher); serr == nil {
-		msg = snap.Message
+	if commit, serr := manifest.ReadCommitSealed(ctx, r.Content, targetCommit, r.Cipher); serr == nil {
+		msg = commit.Message
 	}
 	return &ResetResult{
 		Branch:    r.Info.Branch,
 		From:      r.Info.Head,
-		To:        targetSnap,
+		To:        targetCommit,
 		ToMessage: msg,
 		Soft:      soft,
 		WasDirty:  dirty,
@@ -824,7 +824,7 @@ func (r *Repo) ResolveResetTarget(ctx context.Context, ref string, soft, force b
 }
 
 // Reset moves the current local branch ref to targetRef (supporting
-// `remote/<branch>`, `<remote>/<branch>`, branch names, or snapshot hashes).
+// `remote/<branch>`, `<remote>/<branch>`, branch names, or commit hashes).
 //
 // With soft=false (default), updates the working tree to match targetRef
 // (requiring a clean tree unless force=true, in which case tracked dirty edits
@@ -862,7 +862,7 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 	prevOverrides := r.Info.PendingOverrides
 	r.Info.Merging = nil
 	r.Info.PendingOverrides = nil
-	if err := r.applySnapshot(ctx, res.To, r.Info.View, r.Dir); err != nil {
+	if err := r.applyCommit(ctx, res.To, r.Info.View, r.Dir); err != nil {
 		r.Info.Merging = prevMerging
 		r.Info.PendingOverrides = prevOverrides
 		return nil, err
@@ -873,7 +873,7 @@ func (r *Repo) Reset(ctx context.Context, targetRef string, soft, force bool) (*
 
 	// When --force is passed on a dirty checkout, also restore any tracked
 	// files that were modified/deleted on disk despite being unchanged between
-	// old HEAD and target snapshot (applySnapshot only rewrites manifest diffs),
+	// old HEAD and target commit (applyCommit only rewrites manifest diffs),
 	// and remove untracked files so the discard prompt is truthful.
 	if force && res.WasDirty {
 		st, serr := r.Status(ctx)
@@ -962,9 +962,9 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 	}
 
 	// Not checked out locally yet: resolve local ref first, then remote.
-	var snapHash string
+	var commitHash string
 	if ref, _, err := manifest.ReadRef(ctx, r.Local, branch); err == nil {
-		snapHash = ref.Snapshot
+		commitHash = ref.Commit
 	} else if r.Remote != nil {
 		ref, _, rerr := manifest.ReadRef(ctx, r.Remote, branch)
 		if rerr != nil {
@@ -976,15 +976,15 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		if err := r.SyncIndexes(ctx); err != nil {
 			return "", err
 		}
-		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+		if err := r.setLocalRef(ctx, branch, ref.Commit); err != nil {
 			return "", err
 		}
-		snapHash = ref.Snapshot
+		commitHash = ref.Commit
 	} else {
 		return "", fmt.Errorf("repo: branch %q not found (use `furl branch new %s` to create it)", branch, branch)
 	}
 
-	m, _, err := r.manifestAndHash(ctx, snapHash)
+	m, _, err := r.manifestAndHash(ctx, commitHash)
 	if err != nil {
 		return "", err
 	}
@@ -999,7 +999,7 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		CheckoutID: workspace.NewID("chk"),
 		RepoRoot:   r.RepoRoot,
 		Branch:     branch,
-		Head:       snapHash,
+		Head:       commitHash,
 		View:       spec,
 	}
 	err = r.createCheckoutAt(abs, func(tmp string) error {
@@ -1028,7 +1028,7 @@ func (r *Repo) EnsureCheckout(ctx context.Context, branch string, spec view.View
 		CheckoutID: info.CheckoutID,
 		DirPath:    abs,
 		Branch:     branch,
-		Head:       snapHash,
+		Head:       commitHash,
 		ViewJSON:   vj,
 	}); err != nil {
 		_ = os.RemoveAll(abs)

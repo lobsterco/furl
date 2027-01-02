@@ -1093,20 +1093,20 @@ func (r *Repo) writeBlobWithMem(ctx context.Context, abs string, e manifest.Entr
 	return nil
 }
 
-// applySnapshot moves the current checkout to target, writing only the files
+// applyCommit moves the current checkout to target, writing only the files
 // that actually differ and pruning paths that left the scope.
-func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.ViewSpec, srcDir string) error {
+func (r *Repo) applyCommit(ctx context.Context, targetCommit string, spec view.ViewSpec, srcDir string) error {
 	oldManifest, oldHash, err := r.manifestAndHash(ctx, r.Info.Head)
 	if err != nil {
 		return err
 	}
-	newManifest, newHash, err := r.manifestAndHash(ctx, targetSnap)
+	newManifest, newHash, err := r.manifestAndHash(ctx, targetCommit)
 	if err != nil {
 		return err
 	}
 
-	// Compile the old matcher against the checkout's current (old snapshot)
-	// view definitions before syncing the target snapshot's view files.
+	// Compile the old matcher against the checkout's current (old commit)
+	// view definitions before syncing the target commit's view files.
 	oldMatcher, err := matcherFor(r.viewRoot(), r.Info.View)
 	if err != nil {
 		return err
@@ -1137,14 +1137,14 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 		return err
 	}
 
-	// Compute the set of materialized paths in the target snapshot & view so
+	// Compute the set of materialized paths in the target commit & view so
 	// ALL deletions and scope prunings run BEFORE any writes. Running removals
 	// before writes prevents BOTH file<->directory collisions AND case-only
 	// rename clobbering (e.g. readme.md -> README.md) on case-insensitive
 	// filesystems like macOS APFS.
 	//
 	// The effective scope can change not only when ViewSpec changes but also
-	// when tracked .furl/views definitions differ between snapshots.
+	// when tracked .furl/views definitions differ between commits.
 	viewDefsChanged := !reflect.DeepEqual(oldViewHashes, viewDefHashes(newViewDefs))
 	scopeChanged := !reflect.DeepEqual(r.Info.View, spec) || viewDefsChanged
 	if oldMatcher.IsFull() && newMatcher.IsFull() {
@@ -1236,7 +1236,7 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 		}
 	}
 
-	r.Info.Head = targetSnap
+	r.Info.Head = targetCommit
 	r.Info.View = spec
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 		return err
@@ -1244,8 +1244,8 @@ func (r *Repo) applySnapshot(ctx context.Context, targetSnap string, spec view.V
 	return r.register()
 }
 
-func (r *Repo) manifestAndHash(ctx context.Context, snapHash string) (*manifest.Manifest, string, error) {
-	if snapHash == "" {
+func (r *Repo) manifestAndHash(ctx context.Context, commitHash string) (*manifest.Manifest, string, error) {
+	if commitHash == "" {
 		m, err := manifest.BuildWithCipher(nil, r.Cipher)
 		if err != nil {
 			return nil, "", err
@@ -1253,15 +1253,15 @@ func (r *Repo) manifestAndHash(ctx context.Context, snapHash string) (*manifest.
 		hash, err := manifest.PersistAllSealed(ctx, r.Content, m, r.Cipher)
 		return &m.Root, hash, err
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, r.Content, commitHash, r.Cipher)
 	if err != nil {
 		return nil, "", err
 	}
-	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	m, err := manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 	if err != nil {
 		return nil, "", err
 	}
-	return m, snap.Manifest, nil
+	return m, commit.Manifest, nil
 }
 
 // isDirty reports whether the working tree differs from head.
@@ -1273,16 +1273,16 @@ func (r *Repo) isDirty(ctx context.Context) (bool, error) {
 	return len(res.Changes) > 0, nil
 }
 
-// setLocalRef writes the local branch ref to snap, creating it if needed.
-func (r *Repo) setLocalRef(ctx context.Context, branch, snap string) error {
+// setLocalRef writes the local branch ref to commit, creating it if needed.
+func (r *Repo) setLocalRef(ctx context.Context, branch, commit string) error {
 	if err := r.FlushHistory(ctx); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
-	if s, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); err == nil {
-		ref = manifest.RefForSnapshot(snap, s, now, by)
+	ref := manifest.Ref{Commit: commit, UpdatedAt: now, UpdatedBy: by}
+	if s, err := manifest.ReadCommitSealed(ctx, r.Content, commit, r.Cipher); err == nil {
+		ref = manifest.RefForCommit(commit, s, now, by)
 	}
 	if _, etag, err := manifest.ReadRef(ctx, r.Local, branch); err == nil {
 		_, err = manifest.WriteRef(ctx, r.Local, branch, ref, etag)

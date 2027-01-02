@@ -1,5 +1,5 @@
 // Package store defines the minimal object-storage contract that every
-// higher layer of furl (chunks, manifests, snapshots, refs) talks to.
+// higher layer of furl (chunks, manifests, commits, refs) talks to.
 //
 // Two backends implement it: LocalFS (a plain directory) and S3.
 package store

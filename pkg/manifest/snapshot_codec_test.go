@@ -20,7 +20,7 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-func snapTestHash(tag string) string {
+func commitTestHash(tag string) string {
 	var d [32]byte
 	for i := range d {
 		d[i] = byte(i) + byte(len(tag))
@@ -29,84 +29,84 @@ func snapTestHash(tag string) string {
 	return hex.EncodeToString(d[:])
 }
 
-func snapCodecTestSnapshot() Snapshot {
-	return Snapshot{
+func commitCodecTestCommit() Commit {
+	return Commit{
 		Version:     1,
-		Parents:     []string{snapTestHash("p1"), snapTestHash("p2")},
-		Manifest:    snapTestHash("manifest"),
+		Parents:     []string{commitTestHash("p1"), commitTestHash("p2")},
+		Manifest:    commitTestHash("manifest"),
 		CreatedAt:   time.Date(2026, 12, 29, 12, 34, 56, 123456789, time.UTC),
 		Author:      "Taylor Sather <t@example.com>",
 		AuthorName:  "Taylor Sather",
 		AuthorEmail: "t@example.com",
 		Message:     "commit message\n\nbody with unicode: ✓\n",
 		Meta:        map[string]string{"lr": "3e-4", "author": "someone"},
-		Ancestors:   []string{snapTestHash("p1"), snapTestHash("a2"), snapTestHash("a3")},
+		Ancestors:   []string{commitTestHash("p1"), commitTestHash("a2"), commitTestHash("a3")},
 	}
 }
 
-func TestSnapshotBinaryRoundTrip(t *testing.T) {
-	snap := snapCodecTestSnapshot()
-	snap.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "ssh-ed25519 AAAA", Signature: "U0lHTg=="}
-	plain, err := EncodeSnapshot(snap)
+func TestCommitBinaryRoundTrip(t *testing.T) {
+	commit := commitCodecTestCommit()
+	commit.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "ssh-ed25519 AAAA", Signature: "U0lHTg=="}
+	plain, err := EncodeCommit(commit)
 	if err != nil {
-		t.Fatalf("EncodeSnapshot: %v", err)
+		t.Fatalf("EncodeCommit: %v", err)
 	}
-	if !bytes.HasPrefix(plain, []byte(snapshotMagic)) {
-		t.Fatalf("snapshot record missing magic: %q", plain[:8])
+	if !bytes.HasPrefix(plain, []byte(commitMagic)) {
+		t.Fatalf("commit record missing magic: %q", plain[:8])
 	}
-	got, err := DecodeSnapshot(plain)
+	got, err := DecodeCommit(plain)
 	if err != nil {
-		t.Fatalf("DecodeSnapshot: %v", err)
+		t.Fatalf("DecodeCommit: %v", err)
 	}
-	if !reflect.DeepEqual(got, snap) {
-		t.Fatalf("round-trip mismatch:\n got=%+v\nwant=%+v", got, snap)
+	if !reflect.DeepEqual(got, commit) {
+		t.Fatalf("round-trip mismatch:\n got=%+v\nwant=%+v", got, commit)
 	}
-	// DecodeSnapshot must not alias its input buffer.
+	// DecodeCommit must not alias its input buffer.
 	for i := range plain {
 		plain[i] = 0
 	}
-	if got.Message != snap.Message || got.Meta["lr"] != "3e-4" {
-		t.Fatalf("decoded snapshot aliased caller buffer: %+v", got)
+	if got.Message != commit.Message || got.Meta["lr"] != "3e-4" {
+		t.Fatalf("decoded commit aliased caller buffer: %+v", got)
 	}
 }
 
-func TestSnapshotBinaryNilSlicesAndEmptyMeta(t *testing.T) {
-	snap := Snapshot{Version: 1, Manifest: snapTestHash("m"), CreatedAt: time.Unix(1, 0).UTC(), Message: "legacy"}
-	plain, err := EncodeSnapshot(snap)
+func TestCommitBinaryNilSlicesAndEmptyMeta(t *testing.T) {
+	commit := Commit{Version: 1, Manifest: commitTestHash("m"), CreatedAt: time.Unix(1, 0).UTC(), Message: "legacy"}
+	plain, err := EncodeCommit(commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := DecodeSnapshot(plain)
+	got, err := DecodeCommit(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Parents != nil || got.Ancestors != nil || got.Meta != nil || got.Signature != nil {
 		t.Fatalf("absent optional fields decoded non-nil: %+v", got)
 	}
-	if !got.CreatedAt.Equal(snap.CreatedAt) {
-		t.Fatalf("created_at = %v, want %v", got.CreatedAt, snap.CreatedAt)
+	if !got.CreatedAt.Equal(commit.CreatedAt) {
+		t.Fatalf("created_at = %v, want %v", got.CreatedAt, commit.CreatedAt)
 	}
 }
 
-func TestSnapshotBinaryDeterministicMetaOrder(t *testing.T) {
-	a := snapCodecTestSnapshot()
-	b := snapCodecTestSnapshot()
+func TestCommitBinaryDeterministicMetaOrder(t *testing.T) {
+	a := commitCodecTestCommit()
+	b := commitCodecTestCommit()
 	b.Meta = map[string]string{"author": "someone", "lr": "3e-4"}
-	pa, err := EncodeSnapshot(a)
+	pa, err := EncodeCommit(a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pb, err := EncodeSnapshot(b)
+	pb, err := EncodeCommit(b)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(pa, pb) {
-		t.Fatal("snapshot encoding depends on meta map iteration order")
+		t.Fatal("commit encoding depends on meta map iteration order")
 	}
 }
 
-func TestSnapshotBinarySigningPayloadExcludesSignature(t *testing.T) {
-	unsigned := snapCodecTestSnapshot()
+func TestCommitBinarySigningPayloadExcludesSignature(t *testing.T) {
+	unsigned := commitCodecTestCommit()
 	payload, err := unsigned.SigningPayload()
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestSnapshotBinarySigningPayloadExcludesSignature(t *testing.T) {
 	if !bytes.Equal(payload, signedPayload) {
 		t.Fatal("signing payload changed when signature is attached")
 	}
-	encoded, err := EncodeSnapshot(signed)
+	encoded, err := EncodeCommit(signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,9 +129,9 @@ func TestSnapshotBinarySigningPayloadExcludesSignature(t *testing.T) {
 	}
 }
 
-// TestSnapshotSignedRoundTripVerifies exercises SSHSIG signing/verification
+// TestCommitSignedRoundTripVerifies exercises SSHSIG signing/verification
 // over canonical binary bytes end to end.
-func TestSnapshotSignedRoundTripVerifies(t *testing.T) {
+func TestCommitSignedRoundTripVerifies(t *testing.T) {
 	dir := t.TempDir()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -150,15 +150,15 @@ func TestSnapshotSignedRoundTripVerifies(t *testing.T) {
 	if err := os.WriteFile(keyFile, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snap := snapCodecTestSnapshot()
-	if err := snap.Sign(keyFile); err != nil {
+	commit := commitCodecTestCommit()
+	if err := commit.Sign(keyFile); err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	plain, err := EncodeSnapshot(snap)
+	plain, err := EncodeCommit(commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, err := DecodeSnapshot(plain)
+	decoded, err := DecodeCommit(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,11 +171,11 @@ func TestSnapshotSignedRoundTripVerifies(t *testing.T) {
 		t.Fatalf("Verify = %+v, want signed+valid", vr)
 	}
 	// Flipping a byte in the signed message invalidates the signature.
-	tamperedMsg := snap
+	tamperedMsg := commit
 	tamperedMsg.Signature = decoded.Signature
-	tamperedMsg.Message = snap.Message + " tampered"
+	tamperedMsg.Message = commit.Message + " tampered"
 	if vr := tamperedMsg.Verify(allowed); vr.Valid {
-		t.Fatalf("tampered snapshot verified: %+v", vr)
+		t.Fatalf("tampered commit verified: %+v", vr)
 	}
 	// Flipping signature bytes invalidates the signature. Decode the base64
 	// SSH signature blob and flip a meaningful byte so the corruption cannot be
@@ -194,10 +194,10 @@ func TestSnapshotSignedRoundTripVerifies(t *testing.T) {
 	}
 }
 
-func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
-	snap := snapCodecTestSnapshot()
-	snap.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
-	valid, err := EncodeSnapshot(snap)
+func TestDecodeCommitBinaryRejectsCorrupt(t *testing.T) {
+	commit := commitCodecTestCommit()
+	commit.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
+	valid, err := EncodeCommit(commit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
 		data []byte
 	}{
 		{"empty", nil},
-		{"short header", valid[:snapshotHeaderSize-1]},
+		{"short header", valid[:commitHeaderSize-1]},
 		{"bad magic", mut(func(b []byte) []byte { b[0] = 'X'; return b })},
 		{"old version", mut(func(b []byte) []byte { b[8] = 1; return b })},
 		{"future version", mut(func(b []byte) []byte { b[8] = 3; return b })},
@@ -218,10 +218,10 @@ func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
 		{"reserved set", mut(func(b []byte) []byte { b[20] = 1; return b })},
 		{"trailing bytes", append(append([]byte(nil), valid...), 0)},
 		{"truncated body", valid[:len(valid)-3]},
-		{"truncated header fields", valid[:snapshotHeaderSize+2]},
+		{"truncated header fields", valid[:commitHeaderSize+2]},
 	}
 	for _, tc := range cases {
-		if _, err := decodeSnapshotBinary(tc.data); err == nil {
+		if _, err := decodeCommitBinary(tc.data); err == nil {
 			t.Fatalf("decode accepted %s", tc.name)
 		}
 	}
@@ -232,12 +232,12 @@ func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
 	}
 	badUTF := append([]byte(nil), valid...)
 	badUTF[idx] = 0xff
-	if _, err := decodeSnapshotBinary(badUTF); err == nil {
+	if _, err := decodeCommitBinary(badUTF); err == nil {
 		t.Fatal("decode accepted invalid UTF-8")
 	}
 	// Non-canonical hash string encoding (tag 2 with a canonical digest).
 	// Manifest hash starts at offset 24 with tag byte; rewrite as tag 2 by
-	// constructing a snapshot whose canonical hash is stored via tag 2 is not
+	// constructing a commit whose canonical hash is stored via tag 2 is not
 	// reachable through the encoder, so verify the reader helper directly.
 	h := strings.Repeat("ab", 32)
 	raw := append([]byte{hashTagString, byte(len(h)), 0, 0, 0}, []byte(h)...)
@@ -246,7 +246,7 @@ func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
 		t.Fatal("hashString accepted canonical digest encoded as tag 2")
 	}
 
-	// Decode failures via ReadSnapshotSealed surface as errors.
+	// Decode failures via ReadCommitSealed surface as errors.
 	st, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -254,24 +254,24 @@ func TestDecodeSnapshotBinaryRejectsCorrupt(t *testing.T) {
 	if _, err := st.PutIfAbsent(t.Context(), "commits/"+strings.Repeat("a", 64)+".json", bytes.NewReader([]byte("{}"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSnapshot(t.Context(), st, strings.Repeat("a", 64)); err == nil {
-		t.Fatal("ReadSnapshot accepted legacy JSON snapshot")
+	if _, err := ReadCommit(t.Context(), st, strings.Repeat("a", 64)); err == nil {
+		t.Fatal("ReadCommit accepted legacy JSON commit")
 	}
 }
 
 func TestCommitLogChunkBinaryRoundTripStripsRedundantFields(t *testing.T) {
-	anchor := snapTestHash("anchor")
-	next := snapTestHash("next")
-	s1 := snapCodecTestSnapshot()
+	anchor := commitTestHash("anchor")
+	next := commitTestHash("next")
+	s1 := commitCodecTestCommit()
 	s1.Parents = nil
-	s2 := snapCodecTestSnapshot()
+	s2 := commitCodecTestCommit()
 	s2.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
 	chunk := &CommitLogChunk{
 		Anchor: anchor,
 		Next:   next,
 		Entries: []CommitLogEntry{
-			{Hash: anchor, Snapshot: s1},
-			{Hash: snapTestHash("older"), Snapshot: s2},
+			{Hash: anchor, Commit: s1},
+			{Hash: commitTestHash("older"), Commit: s2},
 		},
 	}
 	payload, err := EncodeCommitLogChunk(chunk)
@@ -288,31 +288,31 @@ func TestCommitLogChunkBinaryRoundTripStripsRedundantFields(t *testing.T) {
 	if got.Anchor != anchor || got.Next != next || len(got.Entries) != 2 {
 		t.Fatalf("decoded chunk = %+v", got)
 	}
-	if got.Entries[0].Hash != anchor || got.Entries[0].Snapshot.Message != s1.Message {
+	if got.Entries[0].Hash != anchor || got.Entries[0].Commit.Message != s1.Message {
 		t.Fatalf("entry 0 = %+v", got.Entries[0])
 	}
 	// Summary pages omit Ancestors and Meta.
 	for i, e := range got.Entries {
-		if e.Snapshot.Ancestors != nil || e.Snapshot.Meta != nil {
-			t.Fatalf("entry %d retained redundant summary fields: %+v", i, e.Snapshot)
+		if e.Commit.Ancestors != nil || e.Commit.Meta != nil {
+			t.Fatalf("entry %d retained redundant summary fields: %+v", i, e.Commit)
 		}
 	}
-	if got.Entries[1].Snapshot.Signature == nil || got.Entries[1].Snapshot.Signature.Signature != "sig" {
-		t.Fatalf("entry 1 lost signature: %+v", got.Entries[1].Snapshot.Signature)
+	if got.Entries[1].Commit.Signature == nil || got.Entries[1].Commit.Signature.Signature != "sig" {
+		t.Fatalf("entry 1 lost signature: %+v", got.Entries[1].Commit.Signature)
 	}
-	if !got.Entries[0].Snapshot.CreatedAt.Equal(s1.CreatedAt) {
-		t.Fatalf("created_at = %v, want %v", got.Entries[0].Snapshot.CreatedAt, s1.CreatedAt)
+	if !got.Entries[0].Commit.CreatedAt.Equal(s1.CreatedAt) {
+		t.Fatalf("created_at = %v, want %v", got.Entries[0].Commit.CreatedAt, s1.CreatedAt)
 	}
-	if got.Entries[0].Snapshot.Parents != nil || len(got.Entries[1].Snapshot.Parents) != 2 {
+	if got.Entries[0].Commit.Parents != nil || len(got.Entries[1].Commit.Parents) != 2 {
 		t.Fatalf("parents mismatch: %+v", got.Entries)
 	}
 }
 
 func TestDecodeCommitLogChunkRejectsCorrupt(t *testing.T) {
-	anchor := snapTestHash("anchor")
+	anchor := commitTestHash("anchor")
 	chunk := &CommitLogChunk{
 		Anchor:  anchor,
-		Entries: []CommitLogEntry{{Hash: anchor, Snapshot: snapCodecTestSnapshot()}},
+		Entries: []CommitLogEntry{{Hash: anchor, Commit: commitCodecTestCommit()}},
 	}
 	valid, err := EncodeCommitLogChunk(chunk)
 	if err != nil {
@@ -353,48 +353,48 @@ func TestDecodeCommitLogChunkRejectsCorrupt(t *testing.T) {
 	}
 }
 
-func FuzzDecodeSnapshotBinary(f *testing.F) {
-	snap := snapCodecTestSnapshot()
-	snap.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
-	seed, err := EncodeSnapshot(snap)
+func FuzzDecodeCommitBinary(f *testing.F) {
+	commit := commitCodecTestCommit()
+	commit.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
+	seed, err := EncodeCommit(commit)
 	if err == nil {
 		f.Add(seed)
-		for _, n := range []int{0, 8, snapshotHeaderSize, snapshotHeaderSize + 3, len(seed) / 2, len(seed) - 1} {
+		for _, n := range []int{0, 8, commitHeaderSize, commitHeaderSize + 3, len(seed) / 2, len(seed) - 1} {
 			if n > 0 && n < len(seed) {
 				f.Add(seed[:n])
 			}
 		}
 		f.Add(append(append([]byte(nil), seed...), 0))
 	}
-	f.Add([]byte(snapshotMagic))
+	f.Add([]byte(commitMagic))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		got, derr := decodeSnapshotBinary(data)
+		got, derr := decodeCommitBinary(data)
 		if derr != nil {
 			return
 		}
 		// Valid decodes must re-encode deterministically and decode again.
-		again, eerr := EncodeSnapshot(*got)
+		again, eerr := EncodeCommit(*got)
 		if eerr != nil {
-			t.Fatalf("decoded snapshot failed to re-encode: %v", eerr)
+			t.Fatalf("decoded commit failed to re-encode: %v", eerr)
 		}
-		if _, derr := decodeSnapshotBinary(again); derr != nil {
-			t.Fatalf("re-encoded snapshot failed to decode: %v", derr)
+		if _, derr := decodeCommitBinary(again); derr != nil {
+			t.Fatalf("re-encoded commit failed to decode: %v", derr)
 		}
 	})
 }
 
 func FuzzDecodeCommitLogChunkBinary(f *testing.F) {
-	anchor := snapTestHash("anchor")
+	anchor := commitTestHash("anchor")
 	chunk := &CommitLogChunk{
 		Anchor: anchor,
-		Next:   snapTestHash("next"),
+		Next:   commitTestHash("next"),
 		Entries: []CommitLogEntry{
-			{Hash: anchor, Snapshot: snapCodecTestSnapshot()},
-			{Hash: snapTestHash("older"), Snapshot: Snapshot{Version: 1, Manifest: snapTestHash("m"), Message: "older"}},
+			{Hash: anchor, Commit: commitCodecTestCommit()},
+			{Hash: commitTestHash("older"), Commit: Commit{Version: 1, Manifest: commitTestHash("m"), Message: "older"}},
 		},
 	}
-	chunk.Entries[0].Snapshot.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
+	chunk.Entries[0].Commit.Signature = &furlcrypto.Signature{Format: "sshsig", PublicKey: "k", Signature: "sig"}
 	seed, err := encodeCommitLogChunk(chunk)
 	if err == nil {
 		f.Add(seed)

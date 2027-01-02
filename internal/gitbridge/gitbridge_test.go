@@ -306,11 +306,11 @@ func TestGitImportHonorsRepoChunkerConfig(t *testing.T) {
 	if _, err := Import(ctx, r, ImportOptions{GitDir: gitDir, Materialize: true}); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
-	snap, err := r.HeadSnapshot(ctx)
+	commit, err := r.HeadCommit(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	m, err := manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,11 +463,11 @@ func TestIncrementalGitImportWritesAcceleratorsWhenLeavesOnlyInRemote(t *testing
 	if err != nil {
 		t.Fatalf("alice ReadRef: %v", err)
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, alice.Content, ref.Snapshot, alice.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, alice.Content, ref.Commit, alice.Cipher)
 	if err != nil {
-		t.Fatalf("alice ReadSnapshot: %v", err)
+		t.Fatalf("alice ReadCommit: %v", err)
 	}
-	root, err := manifest.LoadSealed(ctx, alice.Content, snap.Manifest, alice.Cipher)
+	root, err := manifest.LoadSealed(ctx, alice.Content, commit.Manifest, alice.Cipher)
 	if err != nil {
 		t.Fatalf("alice LoadSealed root: %v", err)
 	}
@@ -522,23 +522,23 @@ func TestIncrementalGitImportWritesAcceleratorsWhenLeavesOnlyInRemote(t *testing
 		if rerr != nil {
 			t.Fatalf("ReadRef(%s): %v", branch, rerr)
 		}
-		bsnap, serr := manifest.ReadSnapshotSealed(ctx, bob.Content, bref.Snapshot, bob.Cipher)
+		bcommit, serr := manifest.ReadCommitSealed(ctx, bob.Content, bref.Commit, bob.Cipher)
 		if serr != nil {
-			t.Fatalf("ReadSnapshot(%s): %v", branch, serr)
+			t.Fatalf("ReadCommit(%s): %v", branch, serr)
 		}
-		broot, lerr := manifest.LoadSealed(ctx, bob.Content, bsnap.Manifest, bob.Cipher)
+		broot, lerr := manifest.LoadSealed(ctx, bob.Content, bcommit.Manifest, bob.Cipher)
 		if lerr != nil {
 			t.Fatalf("LoadSealed root(%s): %v", branch, lerr)
 		}
 		if len(broot.Pages) < 2 {
 			t.Fatalf("%s manifest has %d leaf page(s), want multi-leaf", branch, len(broot.Pages))
 		}
-		dirs, derr := manifest.ReadDirIndexSealed(ctx, bob.Local, bsnap.Manifest, bob.Cipher)
+		dirs, derr := manifest.ReadDirIndexSealed(ctx, bob.Local, bcommit.Manifest, bob.Cipher)
 		if derr != nil {
 			t.Fatalf("%s dirs/ sidecar: %v", branch, derr)
 		}
-		if dirs.ManifestHash != bsnap.Manifest {
-			t.Fatalf("%s dirs/ manifest hash = %q, want %q", branch, dirs.ManifestHash, bsnap.Manifest)
+		if dirs.ManifestHash != bcommit.Manifest {
+			t.Fatalf("%s dirs/ manifest hash = %q, want %q", branch, dirs.ManifestHash, bcommit.Manifest)
 		}
 		for _, page := range broot.Pages {
 			locs, lerr := manifest.ReadLeafChunkLocsSealed(ctx, bob.Local, page.Hash, bob.Cipher)
@@ -767,7 +767,7 @@ func TestGitCoexistenceHooksAndExclude(t *testing.T) {
 
 // TestGitMasterOnlyAndSubmoduleRoundTrip verifies that importing a `master`-only
 // Git repo prunes furl's empty placeholder `main` branch AND preserves `160000`
-// gitlink submodules in snapshot metadata so round-trip `^{tree}` stays 100% exact.
+// gitlink submodules in commit metadata so round-trip `^{tree}` stays 100% exact.
 func TestGitMasterOnlyAndSubmoduleRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	subGit := t.TempDir()
@@ -816,10 +816,10 @@ func TestGitMasterOnlyAndSubmoduleRoundTrip(t *testing.T) {
 }
 
 // TestGitBridgeReviewRegressions covers:
-//  1. Mid-import failure (missing LFS object) leaves zero dangling snapshots so
+//  1. Mid-import failure (missing LFS object) leaves zero dangling commits so
 //     retrying with --incremental produces a clean repo passing `check --deep`.
 //  2. Corrupt LFS object of matching byte length fails SHA-256 verification.
-//  3. Incremental import on a cloned repo sees remote-backed snapshots via r.Content.
+//  3. Incremental import on a cloned repo sees remote-backed commits via r.Content.
 //  4. Export refuses to overwrite a non-empty destination directory.
 //  5. InstallHooks(--push) fails atomically without writing post-commit if a
 //     custom pre-push hook already exists.
@@ -852,7 +852,7 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 		}
 		defer r.Close()
 
-		// Attempt 1: missing LFS object -> Import MUST fail and write ZERO new snapshots!
+		// Attempt 1: missing LFS object -> Import MUST fail and write ZERO new commits!
 		if _, err := Import(ctx, r, ImportOptions{GitDir: srcGit, ResolveLFS: true, SkipSubmodules: true}); err == nil {
 			t.Fatal("expected Import with missing LFS object to fail")
 		}
@@ -885,7 +885,7 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 		}
 	})
 
-	// 3. Cloned repo sees remote-backed snapshots during --incremental import.
+	// 3. Cloned repo sees remote-backed commits during --incremental import.
 	t.Run("incremental_on_cloned_remote_repo", func(t *testing.T) {
 		srcGit := t.TempDir()
 		gitExec(t, srcGit, nil, "init", "-b", "main")
@@ -907,7 +907,7 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Bob clones from remote (so g1's snapshot lives in remote, and we remove it from local-store to be certain).
+		// Bob clones from remote (so g1's commit lives in remote, and we remove it from local-store to be certain).
 		bobDir := t.TempDir()
 		bob, err := repo.Clone(ctx, remoteURI, bobDir, "main", view.FullSpec(), "", false, false)
 		if err != nil {

@@ -41,10 +41,10 @@ func TestFetchHistoryPointPathScopedAndOffline(t *testing.T) {
 	bNew := []byte(strings.Repeat("B-new-", 4000))
 	writeFile(t, aliceDir, "a.txt", aOld)
 	writeFile(t, aliceDir, "b.txt", bOld)
-	snapOld := mustSnap(t, alice, "old")
+	commitOld := mustCommit(t, alice, "old")
 	writeFile(t, aliceDir, "a.txt", aNew)
 	writeFile(t, aliceDir, "b.txt", bNew)
-	mustSnap(t, alice, "new")
+	mustCommit(t, alice, "new")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -55,20 +55,20 @@ func TestFetchHistoryPointPathScopedAndOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bob.Close()
-	if _, _, err := bob.Local.Get(ctx, "commits/"+snapOld+".json"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("old snapshot unexpectedly local before history fetch: %v", err)
+	if _, _, err := bob.Local.Get(ctx, "commits/"+commitOld+".json"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old commit unexpectedly local before history fetch: %v", err)
 	}
 
 	rep, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:  []string{snapOld},
+		Refs:  []string{commitOld},
 		Depth: 1,
 		Paths: []string{"a.txt"},
 	})
 	if err != nil {
 		t.Fatalf("FetchHistory: %v", err)
 	}
-	if rep.Snapshots != 1 {
-		t.Fatalf("snapshots = %d, want 1 (point depth)", rep.Snapshots)
+	if rep.Commits != 1 {
+		t.Fatalf("commits = %d, want 1 (point depth)", rep.Commits)
 	}
 	if rep.Manifests == 0 || rep.Chunks == 0 {
 		t.Fatalf("unexpected report: %+v", rep)
@@ -76,18 +76,18 @@ func TestFetchHistoryPointPathScopedAndOffline(t *testing.T) {
 
 	goOfflineForHistoryTest(t, bob)
 	var got bytes.Buffer
-	if err := bob.Cat(ctx, snapOld, "a.txt", &got); err != nil {
+	if err := bob.Cat(ctx, commitOld, "a.txt", &got); err != nil {
 		t.Fatalf("offline cat fetched old a.txt: %v", err)
 	}
 	if !bytes.Equal(got.Bytes(), aOld) {
 		t.Fatalf("old a.txt bytes mismatch: got %d want %d", got.Len(), len(aOld))
 	}
 	var other bytes.Buffer
-	if err := bob.Cat(ctx, snapOld, "b.txt", &other); err == nil {
+	if err := bob.Cat(ctx, commitOld, "b.txt", &other); err == nil {
 		t.Fatal("unselected b.txt content was fetched")
 	}
 	if _, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:  []string{snapOld},
+		Refs:  []string{commitOld},
 		Depth: 1,
 		Paths: []string{"missing.txt"},
 	}); err == nil || !strings.Contains(err.Error(), "matched no tracked files") {
@@ -107,12 +107,12 @@ func TestFetchHistoryDepthAllIncludesDeletedPathWithoutOtherContent(t *testing.T
 
 	writeFile(t, aliceDir, "keep.txt", []byte(strings.Repeat("keep-v1-", 3000)))
 	writeFile(t, aliceDir, "deleted.txt", []byte(strings.Repeat("gone-v1-", 3000)))
-	snap1 := mustSnap(t, alice, "v1")
+	commit1 := mustCommit(t, alice, "v1")
 	writeFile(t, aliceDir, "keep.txt", []byte(strings.Repeat("keep-v2-", 3000)))
 	if err := os.Remove(filepath.Join(aliceDir, "deleted.txt")); err != nil {
 		t.Fatal(err)
 	}
-	snap2 := mustSnap(t, alice, "v2")
+	commit2 := mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -125,26 +125,26 @@ func TestFetchHistoryDepthAllIncludesDeletedPathWithoutOtherContent(t *testing.T
 	defer bob.Close()
 
 	rep, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:  []string{snap2},
+		Refs:  []string{commit2},
 		Depth: 0,
 		Paths: []string{"deleted.txt"},
 	})
 	if err != nil {
 		t.Fatalf("FetchHistory: %v", err)
 	}
-	if rep.Snapshots < 3 {
-		t.Fatalf("depth-all snapshots = %d, want at least 3 (tip, v1, initial)", rep.Snapshots)
+	if rep.Commits < 3 {
+		t.Fatalf("depth-all commits = %d, want at least 3 (tip, v1, initial)", rep.Commits)
 	}
 	goOfflineForHistoryTest(t, bob)
 	var deleted bytes.Buffer
-	if err := bob.Cat(ctx, snap1, "deleted.txt", &deleted); err != nil {
+	if err := bob.Cat(ctx, commit1, "deleted.txt", &deleted); err != nil {
 		t.Fatalf("offline cat deleted path at v1: %v", err)
 	}
 	if !bytes.Equal(deleted.Bytes(), []byte(strings.Repeat("gone-v1-", 3000))) {
 		t.Fatal("deleted.txt v1 content mismatch")
 	}
 	var keep bytes.Buffer
-	if err := bob.Cat(ctx, snap1, "keep.txt", &keep); err == nil {
+	if err := bob.Cat(ctx, commit1, "keep.txt", &keep); err == nil {
 		t.Fatal("unselected keep.txt content was fetched")
 	}
 }
@@ -160,9 +160,9 @@ func TestFetchHistoryMetadataOnlyAndPathLogOffline(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "keep.txt", []byte("keep v1\n"))
-	snap1 := mustSnap(t, alice, "v1")
+	commit1 := mustCommit(t, alice, "v1")
 	writeFile(t, aliceDir, "keep.txt", []byte("keep v2\n"))
-	snap2 := mustSnap(t, alice, "v2")
+	commit2 := mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestFetchHistoryMetadataOnlyAndPathLogOffline(t *testing.T) {
 	defer bob.Close()
 
 	rep, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:         []string{snap2},
+		Refs:         []string{commit2},
 		Depth:        0,
 		Paths:        []string{"keep.txt"},
 		MetadataOnly: true,
@@ -186,18 +186,18 @@ func TestFetchHistoryMetadataOnlyAndPathLogOffline(t *testing.T) {
 		t.Fatalf("metadata-only report = %+v", rep)
 	}
 	goOfflineForHistoryTest(t, bob)
-	log, err := bob.LogWithFilter(ctx, LogOptions{Ref: snap2, Path: "keep.txt"})
+	log, err := bob.LogWithFilter(ctx, LogOptions{Ref: commit2, Path: "keep.txt"})
 	if err != nil {
 		t.Fatalf("offline path log: %v", err)
 	}
 	if len(log) < 2 {
 		t.Fatalf("path log entries = %d, want at least 2: %+v", len(log), log)
 	}
-	if log[0].Hash != snap2 || log[1].Hash != snap1 {
-		t.Fatalf("log entries = %s, %s; want %s, %s", log[0].Hash, log[1].Hash, snap2, snap1)
+	if log[0].Hash != commit2 || log[1].Hash != commit1 {
+		t.Fatalf("log entries = %s, %s; want %s, %s", log[0].Hash, log[1].Hash, commit2, commit1)
 	}
 	var got bytes.Buffer
-	if err := bob.Cat(ctx, snap1, "keep.txt", &got); err == nil {
+	if err := bob.Cat(ctx, commit1, "keep.txt", &got); err == nil {
 		t.Fatal("metadata-only fetch unexpectedly made old content readable")
 	}
 }
@@ -215,10 +215,10 @@ func TestFetchHistoryDefaultsToActiveView(t *testing.T) {
 	writeFile(t, aliceDir, ".furl/views/default.view", []byte("code/**\n"))
 	writeFile(t, aliceDir, "code/app.py", []byte("print('old')\n"))
 	writeFile(t, aliceDir, "weights/model.bin", []byte("weights-old-bytes"))
-	snapOld := mustSnap(t, alice, "old")
+	commitOld := mustCommit(t, alice, "old")
 	writeFile(t, aliceDir, "code/app.py", []byte("print('new')\n"))
 	writeFile(t, aliceDir, "weights/model.bin", []byte("weights-new-bytes"))
-	mustSnap(t, alice, "new")
+	mustCommit(t, alice, "new")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestFetchHistoryDefaultsToActiveView(t *testing.T) {
 	}
 
 	rep, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:  []string{snapOld},
+		Refs:  []string{commitOld},
 		Depth: 1,
 	})
 	if err != nil {
@@ -244,14 +244,14 @@ func TestFetchHistoryDefaultsToActiveView(t *testing.T) {
 	}
 	goOfflineForHistoryTest(t, bob)
 	var code bytes.Buffer
-	if err := bob.Cat(ctx, snapOld, "code/app.py", &code); err != nil {
+	if err := bob.Cat(ctx, commitOld, "code/app.py", &code); err != nil {
 		t.Fatalf("offline cat view path: %v", err)
 	}
 	if code.String() != "print('old')\n" {
 		t.Fatalf("view path bytes = %q", code.String())
 	}
 	var weights bytes.Buffer
-	if err := bob.Cat(ctx, snapOld, "weights/model.bin", &weights); err == nil {
+	if err := bob.Cat(ctx, commitOld, "weights/model.bin", &weights); err == nil {
 		t.Fatal("path outside active view was fetched")
 	}
 }
@@ -267,15 +267,15 @@ func TestFetchHistoryAllRefsCachesRemoteBranchAndTags(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "file.txt", []byte("exp-content-v1"))
-	snap1 := mustSnap(t, alice, "v1")
-	if err := alice.CreateBranch(ctx, "exp", snap1); err != nil {
+	commit1 := mustCommit(t, alice, "v1")
+	if err := alice.CreateBranch(ctx, "exp", commit1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := alice.CreateTag(ctx, "v1.0", snap1, false); err != nil {
+	if _, err := alice.CreateTag(ctx, "v1.0", commit1, false); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, aliceDir, "file.txt", []byte("main-content-v2"))
-	mustSnap(t, alice, "v2")
+	mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -308,17 +308,17 @@ func TestFetchHistoryAllRefsCachesRemoteBranchAndTags(t *testing.T) {
 	}
 
 	goOfflineForHistoryTest(t, bob)
-	if got, err := bob.ResolveRef(ctx, "remote/exp"); err != nil || got != snap1 {
-		t.Fatalf("offline resolve remote/exp = (%s, %v), want %s", got, err, snap1)
+	if got, err := bob.ResolveRef(ctx, "remote/exp"); err != nil || got != commit1 {
+		t.Fatalf("offline resolve remote/exp = (%s, %v), want %s", got, err, commit1)
 	}
-	if got, err := bob.ResolveRef(ctx, "exp"); err != nil || got != snap1 {
-		t.Fatalf("offline resolve exp = (%s, %v), want %s", got, err, snap1)
+	if got, err := bob.ResolveRef(ctx, "exp"); err != nil || got != commit1 {
+		t.Fatalf("offline resolve exp = (%s, %v), want %s", got, err, commit1)
 	}
-	if got, err := bob.ResolveRef(ctx, "v1.0"); err != nil || got != snap1 {
-		t.Fatalf("offline resolve tag v1.0 = (%s, %v), want %s", got, err, snap1)
+	if got, err := bob.ResolveRef(ctx, "v1.0"); err != nil || got != commit1 {
+		t.Fatalf("offline resolve tag v1.0 = (%s, %v), want %s", got, err, commit1)
 	}
 	var got bytes.Buffer
-	if err := bob.Cat(ctx, snap1, "file.txt", &got); err != nil {
+	if err := bob.Cat(ctx, commit1, "file.txt", &got); err != nil {
 		t.Fatalf("offline cat exp content: %v", err)
 	}
 	if got.String() != "exp-content-v1" {
@@ -339,7 +339,7 @@ func TestFetchPathsUnionsDirectoriesViewsAndRejectsAllPathsConflicts(t *testing.
 	writeFile(t, dir, "docs/readme.md", []byte("# readme\n"))
 	writeFile(t, dir, "other.txt", []byte("other\n"))
 	writeFile(t, dir, ".furl/views/code.view", []byte("docs/**\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse-fetch-paths", "", view.ViewSpec{Include: []string{"other.txt"}})
 	if err != nil {
@@ -374,15 +374,15 @@ func TestFetchHistoryExplicitRemoteBranchAndTagOffline(t *testing.T) {
 	}
 	defer alice.Close()
 	writeFile(t, aliceDir, "file.txt", []byte("explicit-old-content"))
-	snapOld := mustSnap(t, alice, "v1")
-	if err := alice.CreateBranch(ctx, "exp", snapOld); err != nil {
+	commitOld := mustCommit(t, alice, "v1")
+	if err := alice.CreateBranch(ctx, "exp", commitOld); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := alice.CreateTag(ctx, "v1.0", snapOld, false); err != nil {
+	if _, err := alice.CreateTag(ctx, "v1.0", commitOld, false); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, aliceDir, "file.txt", []byte("main-new-content"))
-	mustSnap(t, alice, "v2")
+	mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -410,17 +410,17 @@ func TestFetchHistoryExplicitRemoteBranchAndTagOffline(t *testing.T) {
 		t.Fatalf("fetch created local exp branch: %v", err)
 	}
 	goOfflineForHistoryTest(t, bob)
-	if got, err := bob.ResolveRef(ctx, "exp"); err != nil || got != snapOld {
-		t.Fatalf("offline exp = (%s, %v), want %s", got, err, snapOld)
+	if got, err := bob.ResolveRef(ctx, "exp"); err != nil || got != commitOld {
+		t.Fatalf("offline exp = (%s, %v), want %s", got, err, commitOld)
 	}
-	if got, err := bob.ResolveRef(ctx, "remote/exp"); err != nil || got != snapOld {
-		t.Fatalf("offline remote/exp = (%s, %v), want %s", got, err, snapOld)
+	if got, err := bob.ResolveRef(ctx, "remote/exp"); err != nil || got != commitOld {
+		t.Fatalf("offline remote/exp = (%s, %v), want %s", got, err, commitOld)
 	}
-	if got, err := bob.ResolveRef(ctx, "v1.0"); err != nil || got != snapOld {
-		t.Fatalf("offline v1.0 = (%s, %v), want %s", got, err, snapOld)
+	if got, err := bob.ResolveRef(ctx, "v1.0"); err != nil || got != commitOld {
+		t.Fatalf("offline v1.0 = (%s, %v), want %s", got, err, commitOld)
 	}
 	var got bytes.Buffer
-	if err := bob.Cat(ctx, snapOld, "file.txt", &got); err != nil {
+	if err := bob.Cat(ctx, commitOld, "file.txt", &got); err != nil {
 		t.Fatalf("offline cat explicit ref content: %v", err)
 	}
 	if got.String() != "explicit-old-content" {
@@ -471,13 +471,13 @@ func TestListAllRefsExcludesCachedRemoteExceptGC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifest.WriteRef(ctx, st, "main", manifest.Ref{Snapshot: "s1"}, ""); err != nil {
+	if _, err := manifest.WriteRef(ctx, st, "main", manifest.Ref{Commit: "s1"}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifest.WriteTag(ctx, st, "v1", manifest.Ref{Snapshot: "s1"}, ""); err != nil {
+	if _, err := manifest.WriteTag(ctx, st, "v1", manifest.Ref{Commit: "s1"}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCachedRemoteBranchRef(ctx, st, "origin", "exp", manifest.Ref{Snapshot: "s2"}); err != nil {
+	if err := writeCachedRemoteBranchRef(ctx, st, "origin", "exp", manifest.Ref{Commit: "s2"}); err != nil {
 		t.Fatal(err)
 	}
 	refs, err := listAllRefs(ctx, st)
@@ -511,18 +511,18 @@ func TestFetchHistoryDepthUsesLevelsAcrossMergeParents(t *testing.T) {
 	}
 	defer r.Close()
 	writeFile(t, dir, "file.txt", []byte("merge-depth\n"))
-	base := mustSnap(t, r, "base")
-	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, base, r.Cipher)
+	base := mustCommit(t, r, "base")
+	baseCommit, err := manifest.ReadCommitSealed(ctx, r.Content, base, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	child := func(msg string) string {
-		h, err := manifest.WriteSnapshotSealed(ctx, r.Content, manifest.Snapshot{
+		h, err := manifest.WriteCommitSealed(ctx, r.Content, manifest.Commit{
 			Version:   1,
 			Parents:   []string{base},
-			Manifest:  baseSnap.Manifest,
-			CreatedAt: baseSnap.CreatedAt,
-			Author:    baseSnap.Author,
+			Manifest:  baseCommit.Manifest,
+			CreatedAt: baseCommit.CreatedAt,
+			Author:    baseCommit.Author,
 			Message:   msg,
 		}, r.Cipher)
 		if err != nil {
@@ -532,12 +532,12 @@ func TestFetchHistoryDepthUsesLevelsAcrossMergeParents(t *testing.T) {
 	}
 	left := child("left")
 	right := child("right")
-	mergeHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, manifest.Snapshot{
+	mergeHash, err := manifest.WriteCommitSealed(ctx, r.Content, manifest.Commit{
 		Version:   1,
 		Parents:   []string{left, right},
-		Manifest:  baseSnap.Manifest,
-		CreatedAt: baseSnap.CreatedAt,
-		Author:    baseSnap.Author,
+		Manifest:  baseCommit.Manifest,
+		CreatedAt: baseCommit.CreatedAt,
+		Author:    baseCommit.Author,
 		Message:   "merge",
 	}, r.Cipher)
 	if err != nil {
@@ -547,14 +547,14 @@ func TestFetchHistoryDepthUsesLevelsAcrossMergeParents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep1.Snapshots != 1 {
-		t.Fatalf("depth 1 snapshots = %d, want 1", rep1.Snapshots)
+	if rep1.Commits != 1 {
+		t.Fatalf("depth 1 commits = %d, want 1", rep1.Commits)
 	}
 	rep2, err := r.FetchHistory(ctx, FetchHistoryOptions{Refs: []string{mergeHash}, Depth: 2, AllPaths: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep2.Snapshots != 3 {
-		t.Fatalf("depth 2 merge snapshots = %d, want 3 (tip + both parents)", rep2.Snapshots)
+	if rep2.Commits != 3 {
+		t.Fatalf("depth 2 merge commits = %d, want 3 (tip + both parents)", rep2.Commits)
 	}
 }

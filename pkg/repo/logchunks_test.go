@@ -9,35 +9,35 @@ import (
 	"github.com/lobsterco/furl/pkg/manifest"
 )
 
-func makeSnapshotChain(t *testing.T, r *Repo, commits int) []string {
+func makeCommitChain(t *testing.T, r *Repo, commits int) []string {
 	t.Helper()
 	ctx := context.Background()
-	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	baseCommit, err := manifest.ReadCommitSealed(ctx, r.Content, r.Info.Head, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hashes := []string{r.Info.Head}
 	prev := r.Info.Head
-	prevSnap := baseSnap
+	prevCommit := baseCommit
 	now := time.Now().UTC()
 	for i := 1; i < commits; i++ {
-		snap := manifest.Snapshot{
+		commit := manifest.Commit{
 			Version:   1,
 			Parents:   []string{prev},
-			Manifest:  baseSnap.Manifest,
+			Manifest:  baseCommit.Manifest,
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
 			Author:    "Test <t@example.com>",
 			Message:   fmt.Sprintf("commit %03d", i),
-			Ancestors: manifest.BuildAncestors(prev, prevSnap),
+			Ancestors: manifest.BuildAncestors(prev, prevCommit),
 		}
-		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		h, werr := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 		if werr != nil {
 			t.Fatal(werr)
 		}
 		hashes = append(hashes, h)
 		prev = h
-		sc := snap
-		prevSnap = &sc
+		sc := commit
+		prevCommit = &sc
 	}
 	r.Info.Head = prev
 	if err := r.setLocalRef(ctx, "main", prev); err != nil {
@@ -55,7 +55,7 @@ func TestCommitLogChunksPaginationAndBackfillIdempotent(t *testing.T) {
 	}
 	defer r.Close()
 	const commits = 120
-	hashes := makeSnapshotChain(t, r, commits)
+	hashes := makeCommitChain(t, r, commits)
 
 	rep, err := r.Backfill(ctx, BackfillOptions{Objects: []string{"logs"}})
 	if err != nil {
@@ -115,7 +115,7 @@ func TestBuildCommitLogChunkLegacyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	base, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	base, err := manifest.ReadCommitSealed(ctx, r.Content, r.Info.Head, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +123,8 @@ func TestBuildCommitLogChunkLegacyFallback(t *testing.T) {
 	prev := r.Info.Head
 	hashes = append(hashes, prev)
 	for i := 1; i < 5; i++ {
-		snap := manifest.Snapshot{Version: 1, Parents: []string{prev}, Manifest: base.Manifest, Author: "Legacy <l@example.com>", Message: fmt.Sprintf("legacy %d", i)}
-		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		commit := manifest.Commit{Version: 1, Parents: []string{prev}, Manifest: base.Manifest, Author: "Legacy <l@example.com>", Message: fmt.Sprintf("legacy %d", i)}
+		h, werr := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 		if werr != nil {
 			t.Fatal(werr)
 		}

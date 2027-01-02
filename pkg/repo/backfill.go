@@ -20,19 +20,19 @@ import (
 // derived immutable accelerator sidecars without rewriting canonical VCS
 // objects.
 type BackfillOptions struct {
-	Remote       bool     // target the remote bucket instead of local storage
-	RemoteName   string   // optional named remote (implies Remote=true)
-	AllSnapshots bool     // upgrade every snapshot instead of branch/tag tips
-	Objects      []string // subset of dirs,locs,logs (nil/empty = all)
-	DryRun       bool
-	Concurrency  int // default 8
+	Remote      bool     // target the remote bucket instead of local storage
+	RemoteName  string   // optional named remote (implies Remote=true)
+	AllCommits  bool     // upgrade every commit instead of branch/tag tips
+	Objects     []string // subset of dirs,locs,logs (nil/empty = all)
+	DryRun      bool
+	Concurrency int // default 8
 }
 
 // BackfillReport summarizes one backfill run.
 type BackfillReport struct {
 	Target      string   `json:"target"`
 	DryRun      bool     `json:"dry_run,omitempty"`
-	Snapshots   int      `json:"snapshots"`
+	Commits     int      `json:"snapshots"`
 	Manifests   int      `json:"manifests"`
 	DirsWritten int      `json:"dirs_written"`
 	DirsPresent int      `json:"dirs_present"`
@@ -85,18 +85,18 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		target = r.Local
 	}
 
-	// 1. Discover target snapshots (ref tips, or every snapshots/ object).
+	// 1. Discover target commits (ref tips, or every commits/ object).
 	refs, err := listAllRefs(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	snapSet := map[string]struct{}{}
+	commitSet := map[string]struct{}{}
 	for _, ref := range refs {
-		if ref.Snapshot != "" {
-			snapSet[ref.Snapshot] = struct{}{}
+		if ref.Commit != "" {
+			commitSet[ref.Commit] = struct{}{}
 		}
 	}
-	if opts.AllSnapshots {
+	if opts.AllCommits {
 		infos, lerr := target.List(ctx, "commits/")
 		if lerr != nil {
 			return nil, lerr
@@ -107,16 +107,16 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			}
 			h := strings.TrimSuffix(strings.TrimPrefix(info.Key, "commits/"), ".json")
 			if h != "" {
-				snapSet[h] = struct{}{}
+				commitSet[h] = struct{}{}
 			}
 		}
 	}
-	snapHashes := make([]string, 0, len(snapSet))
-	for h := range snapSet {
-		snapHashes = append(snapHashes, h)
+	commitHashes := make([]string, 0, len(commitSet))
+	for h := range commitSet {
+		commitHashes = append(commitHashes, h)
 	}
-	sort.Strings(snapHashes)
-	rep.Snapshots = len(snapHashes)
+	sort.Strings(commitHashes)
+	rep.Commits = len(commitHashes)
 
 	// 2. List existing sidecar keys once per prefix.
 	existingDirs := map[string]struct{}{}
@@ -150,21 +150,21 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 
-	// 3. Read target snapshots in bounded parallel batches, collecting unique
+	// 3. Read target commits in bounded parallel batches, collecting unique
 	// manifest roots.
 	manifestSet := map[string]struct{}{}
-	for start := 0; start < len(snapHashes); start += 256 {
+	for start := 0; start < len(commitHashes); start += 256 {
 		end := start + 256
-		if end > len(snapHashes) {
-			end = len(snapHashes)
+		if end > len(commitHashes) {
+			end = len(commitHashes)
 		}
 		reportProgress(ctx, ProgressEvent{
 			Phase:      "backfill",
-			Label:      "snapshots",
+			Label:      "commits",
 			DoneItems:  int64(start),
-			TotalItems: int64(len(snapHashes)),
+			TotalItems: int64(len(commitHashes)),
 		})
-		hashes := snapHashes[start:end]
+		hashes := commitHashes[start:end]
 		if pf := store.AsGetPrefetcher(target); pf != nil && len(hashes) > 1 {
 			keys := make([]string, len(hashes))
 			for i, h := range hashes {
@@ -172,32 +172,32 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 			}
 			_ = pf.PrefetchGetURLs(ctx, keys)
 		}
-		snaps := make([]*manifest.Snapshot, len(hashes))
+		commits := make([]*manifest.Commit, len(hashes))
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(16)
 		for i, h := range hashes {
 			i, h := i, h
 			g.Go(func() error {
-				s, serr := manifest.ReadSnapshotSealed(gctx, target, h, r.Cipher)
+				s, serr := manifest.ReadCommitSealed(gctx, target, h, r.Cipher)
 				if serr != nil {
 					return serr
 				}
-				snaps[i] = s
+				commits[i] = s
 				return nil
 			})
 		}
 		if werr := g.Wait(); werr != nil {
-			addErr("read snapshots: %v", werr)
+			addErr("read commits: %v", werr)
 			reportProgress(ctx, ProgressEvent{
 				Phase:      "backfill",
-				Label:      "snapshots",
+				Label:      "commits",
 				DoneItems:  int64(end),
-				TotalItems: int64(len(snapHashes)),
+				TotalItems: int64(len(commitHashes)),
 			})
 			continue
 		}
 		for i := range hashes {
-			s := snaps[i]
+			s := commits[i]
 			if s == nil {
 				continue
 			}
@@ -207,9 +207,9 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 		reportProgress(ctx, ProgressEvent{
 			Phase:      "backfill",
-			Label:      "snapshots",
+			Label:      "commits",
 			DoneItems:  int64(end),
-			TotalItems: int64(len(snapHashes)),
+			TotalItems: int64(len(commitHashes)),
 		})
 	}
 
@@ -446,8 +446,8 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 	if want["logs"] {
 		refTipSet := map[string]struct{}{}
 		for _, ref := range refs {
-			if ref.Snapshot != "" {
-				refTipSet[ref.Snapshot] = struct{}{}
+			if ref.Commit != "" {
+				refTipSet[ref.Commit] = struct{}{}
 			}
 		}
 		tips := make([]string, 0, len(refTipSet))
@@ -525,12 +525,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 
-	if len(snapHashes) > 0 {
+	if len(commitHashes) > 0 {
 		reportProgress(ctx, ProgressEvent{
 			Phase:      "backfill",
-			Label:      "snapshots",
-			DoneItems:  int64(len(snapHashes)),
-			TotalItems: int64(len(snapHashes)),
+			Label:      "commits",
+			DoneItems:  int64(len(commitHashes)),
+			TotalItems: int64(len(commitHashes)),
 			Done:       true,
 		})
 	}

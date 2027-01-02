@@ -105,7 +105,7 @@ func (s *auditStore) Reset() {
 	s.mu.Unlock()
 }
 
-func (s *auditStore) Snapshot() auditCounts {
+func (s *auditStore) Commit() auditCounts {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := s.c
@@ -366,7 +366,7 @@ func (a *perfAudit) record(scenario, op string, st *auditStore, wall time.Durati
 		AllocMB:  float64(allocBytes) / (1 << 20),
 	}
 	if st != nil {
-		c := st.Snapshot()
+		c := st.Commit()
 		row.Gets, row.Ranges, row.Puts, row.Lists, row.Other = c.Gets, c.Ranges, c.Puts, c.Lists, c.Other
 		row.GetBytes, row.RangeBytes, row.PutBytes = c.GetBytes, c.RangeBytes, c.PutBytes
 	}
@@ -482,11 +482,11 @@ func auditWrite(t *testing.T, dir, rel string, data []byte) {
 
 func auditCommit(t *testing.T, r *Repo, ctx context.Context, msg string) string {
 	t.Helper()
-	snap, err := r.Commit(ctx, msg, nil, false)
+	commit, err := r.Commit(ctx, msg, nil, false)
 	if err != nil {
 		t.Fatalf("commit %q: %v", msg, err)
 	}
-	return snap
+	return commit
 }
 
 // TestPerfAuditCoreMatrix runs the core scenario matrix used by
@@ -538,8 +538,8 @@ func TestPerfAuditCoreMatrix(t *testing.T) {
 	auditWrite(t, srcDir, "weights/model.bin", largeBytes)
 	auditWrite(t, srcDir, "deep/a/b/c/d/e/f.txt", []byte("deep file\n"))
 	auditWrite(t, srcDir, ".furl/views/src.view", []byte("src/**\n"))
-	baseSnap := auditCommit(t, src, ctx, "base")
-	if err := src.CreateBranch(ctx, "old", baseSnap); err != nil {
+	baseCommit := auditCommit(t, src, ctx, "base")
+	if err := src.CreateBranch(ctx, "old", baseCommit); err != nil {
 		t.Fatalf("CreateBranch old: %v", err)
 	}
 	audit.measure("setup", "push-base", srcRemote, func() error { return src.Push(ctx) })

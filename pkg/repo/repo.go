@@ -58,7 +58,7 @@ type InitOptions struct {
 	Sign        bool     // require signed commits in this repository
 }
 
-// ErrNothingToDo signals a no-op command such as snapshotting a clean tree.
+// ErrNothingToDo signals a no-op command such as committing a clean tree.
 var ErrNothingToDo = errors.New("repo: nothing to do")
 
 // Init creates an unencrypted repository at dir, optionally bound to a remote
@@ -72,7 +72,7 @@ func Init(dir, remoteURI, endpoint string, pathStyle bool) (*Repo, error) {
 }
 
 // initSkeleton creates .furl/repo.json, .furl/checkout.json, and opens stores
-// without writing config.json or an initial snapshot yet. Used by Init and Clone.
+// without writing config.json or an initial commit yet. Used by Init and Clone.
 func initSkeleton(dir, remoteURI, endpoint string, pathStyle bool) (r *Repo, cleanup func(), err error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -208,7 +208,7 @@ func InitWithOptionsContext(ctx context.Context, dir string, opts InitOptions) (
 		return nil, err
 	}
 
-	if r.Info.Head, err = r.createInitialSnapshot(ctx); err != nil {
+	if r.Info.Head, err = r.createInitialCommit(ctx); err != nil {
 		return nil, err
 	}
 	if err = workspace.SaveCheckout(r.Dir, r.Info); err != nil {
@@ -576,7 +576,7 @@ func (r *Repo) Config() furlconfig.Resolved {
 	return furlconfig.Resolve(r.RepoRoot, r.RepoRoot)
 }
 
-func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
+func (r *Repo) createInitialCommit(ctx context.Context) (string, error) {
 	built, err := manifest.BuildWithCipher(nil, r.Cipher)
 	if err != nil {
 		return "", err
@@ -589,7 +589,7 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 		return "", err
 	}
 	cfg := r.Config()
-	snap := manifest.Snapshot{
+	commit := manifest.Commit{
 		Version:     1,
 		Parents:     nil,
 		Manifest:    manifestHash,
@@ -600,40 +600,40 @@ func (r *Repo) createInitialSnapshot(ctx context.Context) (string, error) {
 		Message:     "initial commit",
 	}
 	if r.Cfg.RequireSigned || cfg.CommitSign {
-		if err := snap.Sign(cfg.SigningKey); err != nil {
+		if err := commit.Sign(cfg.SigningKey); err != nil {
 			return "", fmt.Errorf("repo: sign initial commit: %w", err)
 		}
 	}
-	snapHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	commitHash, err := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 	if err != nil {
 		return "", err
 	}
 	if err := r.FlushHistory(ctx); err != nil {
 		return "", err
 	}
-	ref := manifest.RefForSnapshot(snapHash, &snap, time.Now().UTC(), cfg.AuthorDisplay())
+	ref := manifest.RefForCommit(commitHash, &commit, time.Now().UTC(), cfg.AuthorDisplay())
 	if _, err := manifest.WriteRef(ctx, r.Local, r.Info.Branch, ref, ""); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 		return "", err
 	}
-	return snapHash, nil
+	return commitHash, nil
 }
 
-// HeadSnapshot loads the snapshot the checkout currently points at.
-func (r *Repo) HeadSnapshot(ctx context.Context) (*manifest.Snapshot, error) {
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+// HeadCommit loads the commit the checkout currently points at.
+func (r *Repo) HeadCommit(ctx context.Context) (*manifest.Commit, error) {
+	commit, err := manifest.ReadCommitSealed(ctx, r.Content, r.Info.Head, r.Cipher)
 	if err != nil {
-		return nil, fmt.Errorf("repo: read head snapshot %s: %w", r.Info.Head, err)
+		return nil, fmt.Errorf("repo: read head commit %s: %w", r.Info.Head, err)
 	}
-	return snap, nil
+	return commit, nil
 }
 
 // HeadManifest loads the manifest for the current head.
 func (r *Repo) HeadManifest(ctx context.Context) (*manifest.Manifest, error) {
-	snap, err := r.HeadSnapshot(ctx)
+	commit, err := r.HeadCommit(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	return manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 }
 
 // SyncLocalIndexes merges any uningested pack indexes from local-store into
@@ -877,14 +877,14 @@ func (r *Repo) SaveCheckoutInfo() error {
 	return r.register()
 }
 
-// MaterializeHead updates checkout metadata to branch/snapHash and writes the
-// working tree to match snapHash under the checkout's active view.
-func (r *Repo) MaterializeHead(ctx context.Context, branch, snapHash string) error {
-	if err := r.setLocalRef(ctx, branch, snapHash); err != nil {
+// MaterializeHead updates checkout metadata to branch/commitHash and writes the
+// working tree to match commitHash under the checkout's active view.
+func (r *Repo) MaterializeHead(ctx context.Context, branch, commitHash string) error {
+	if err := r.setLocalRef(ctx, branch, commitHash); err != nil {
 		return err
 	}
 	r.Info.Branch = branch
-	return r.applySnapshot(ctx, snapHash, r.Info.View, r.Dir)
+	return r.applyCommit(ctx, commitHash, r.Info.View, r.Dir)
 }
 
 // fetchChunk resolves one chunk through the local cache, then the stores,
@@ -966,7 +966,7 @@ type StatusMergeConflict struct {
 // StatusMerge describes an in-progress conflicted merge for status output.
 type StatusMerge struct {
 	Ref       string                `json:"ref"`
-	Snapshot  string                `json:"snapshot"`
+	Commit    string                `json:"snapshot"`
 	Base      string                `json:"base,omitempty"`
 	Message   string                `json:"message,omitempty"`
 	Remaining int                   `json:"remaining"`
@@ -1003,7 +1003,7 @@ func (r *Repo) StatusPaths(ctx context.Context, paths []string) (*StatusResult, 
 	}
 	merging := append([]workspace.MergeRef(nil), r.Info.Merging...)
 	if pm := r.Info.PendingMerge; pm != nil {
-		merging = append(merging, workspace.MergeRef{Ref: pm.Ref, Snapshot: pm.Snapshot})
+		merging = append(merging, workspace.MergeRef{Ref: pm.Ref, Commit: pm.Commit})
 	}
 	mergeInfo, err := r.statusMergeInfo(ctx)
 	if err != nil {
@@ -1028,7 +1028,7 @@ func (r *Repo) statusMergeInfo(ctx context.Context) (*StatusMerge, error) {
 	}
 	sm := &StatusMerge{
 		Ref:       pm.Ref,
-		Snapshot:  pm.Snapshot,
+		Commit:    pm.Commit,
 		Base:      pm.Base,
 		Message:   pm.Message,
 		Conflicts: make([]StatusMergeConflict, 0, len(pm.Conflicts)),
@@ -1113,7 +1113,7 @@ func (r *Repo) CommitPaths(ctx context.Context, message string, meta map[string]
 	})
 }
 
-// CommitWithOptions creates a snapshot with full control over path scoping and
+// CommitWithOptions creates a commit with full control over path scoping and
 // SSH commit signing.
 func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (string, error) {
 	message := opts.Message
@@ -1135,7 +1135,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	} else if err := r.ensureNoPendingMergeForCommit(); err != nil {
 		return "", err
 	}
-	headSnap, err := r.HeadSnapshot(ctx)
+	headCommit, err := r.HeadCommit(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1179,22 +1179,22 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	}
 	parents := []string{r.Info.Head}
 	seenParent := map[string]struct{}{r.Info.Head: {}}
-	addParent := func(snapshot string) {
-		if snapshot == "" {
+	addParent := func(commit string) {
+		if commit == "" {
 			return
 		}
-		if _, dup := seenParent[snapshot]; dup {
+		if _, dup := seenParent[commit]; dup {
 			return
 		}
-		seenParent[snapshot] = struct{}{}
-		parents = append(parents, snapshot)
+		seenParent[commit] = struct{}{}
+		parents = append(parents, commit)
 	}
 	if len(paths) == 0 {
 		for _, m := range r.Info.Merging {
-			addParent(m.Snapshot)
+			addParent(m.Commit)
 		}
 		if r.Info.PendingMerge != nil {
-			addParent(r.Info.PendingMerge.Snapshot)
+			addParent(r.Info.PendingMerge.Commit)
 		}
 	}
 	if len(res.changes) == 0 {
@@ -1227,8 +1227,8 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	}()
 	go func() {
 		defer prepWG.Done()
-		if headSnap != nil && headSnap.Manifest != "" {
-			prevBuilt, _ = manifest.LoadBuiltSealed(ctx, r.Content, headSnap.Manifest, r.Cipher)
+		if headCommit != nil && headCommit.Manifest != "" {
+			prevBuilt, _ = manifest.LoadBuiltSealed(ctx, r.Content, headCommit.Manifest, r.Cipher)
 		}
 		built, buildErr = manifest.BuildIncrementalWithCipher(res.entries, prevBuilt, r.Cipher)
 	}()
@@ -1281,7 +1281,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	}
 
 	cfg := r.Config()
-	snap := manifest.Snapshot{
+	commit := manifest.Commit{
 		Version:     1,
 		Parents:     parents,
 		Manifest:    manifestHash,
@@ -1291,7 +1291,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		AuthorEmail: cfg.UserEmail,
 		Message:     message,
 		Meta:        opts.Meta,
-		Ancestors:   manifest.BuildAncestors(r.Info.Head, headSnap),
+		Ancestors:   manifest.BuildAncestors(r.Info.Head, headCommit),
 	}
 
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
@@ -1306,21 +1306,21 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		if keySpec == "" {
 			keySpec = cfg.SigningKey
 		}
-		if err := snap.Sign(keySpec); err != nil {
+		if err := commit.Sign(keySpec); err != nil {
 			return "", fmt.Errorf("repo: sign commit: %w", err)
 		}
 	}
 
-	snapHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	commitHash, err := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 	if err != nil {
 		return "", err
 	}
 
-	if err := r.advanceBranch(ctx, snapHash, manifestHash); err != nil {
+	if err := r.advanceBranch(ctx, commitHash, manifestHash); err != nil {
 		return "", err
 	}
 
-	r.Info.Head = snapHash
+	r.Info.Head = commitHash
 	if len(paths) == 0 {
 		r.Info.Merging = nil
 		r.Info.PendingMerge = nil
@@ -1359,7 +1359,7 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	if err := r.register(); err != nil {
 		return "", err
 	}
-	return snapHash, nil
+	return commitHash, nil
 }
 
 func (r *Repo) indexLocalPacks(ctx context.Context, packs []chunk.PackInfo) error {
@@ -1389,7 +1389,7 @@ func (r *Repo) indexLocalPacks(ctx context.Context, packs []chunk.PackInfo) erro
 	return err
 }
 
-func (r *Repo) advanceBranch(ctx context.Context, snapHash, manifestHash string) error {
+func (r *Repo) advanceBranch(ctx context.Context, commitHash, manifestHash string) error {
 	if err := r.FlushHistory(ctx); err != nil {
 		return err
 	}
@@ -1397,7 +1397,7 @@ func (r *Repo) advanceBranch(ctx context.Context, snapHash, manifestHash string)
 		// Detached checkout: update HEAD only, never write a branch ref.
 		return nil
 	}
-	ref := manifest.Ref{Snapshot: snapHash, Manifest: manifestHash, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	ref := manifest.Ref{Commit: commitHash, Manifest: manifestHash, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	if _, _, err := manifest.ReadRef(ctx, r.Local, r.Info.Branch); err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			return err
@@ -1413,7 +1413,7 @@ func (r *Repo) advanceBranch(ctx context.Context, snapHash, manifestHash string)
 	return err
 }
 
-// LogEntry is one snapshot in history.
+// LogEntry is one commit in history.
 type LogEntry struct {
 	Hash        string                   `json:"hash"`
 	Parents     []string                 `json:"parents"`
@@ -1469,11 +1469,11 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 
 	var out []LogEntry
 	seen := map[string]struct{}{}
-	includeSnap := func(hash string, snap *manifest.Snapshot) error {
+	includeCommit := func(hash string, commit *manifest.Commit) error {
 		include := true
 		var err error
 		if filterPath != "" {
-			include, err = r.snapshotTouchesPath(ctx, snap, filterPath)
+			include, err = r.commitTouchesPath(ctx, commit, filterPath)
 			if err != nil {
 				return err
 			}
@@ -1481,17 +1481,17 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 		if include {
 			entry := LogEntry{
 				Hash:        hash,
-				Parents:     snap.Parents,
-				Message:     snap.Message,
-				Author:      snap.DisplayAuthor(),
-				AuthorName:  snap.AuthorName,
-				AuthorEmail: snap.AuthorEmail,
-				CreatedAt:   snap.CreatedAt,
-				Meta:        snap.Meta,
-				Signed:      snap.Signature != nil,
+				Parents:     commit.Parents,
+				Message:     commit.Message,
+				Author:      commit.DisplayAuthor(),
+				AuthorName:  commit.AuthorName,
+				AuthorEmail: commit.AuthorEmail,
+				CreatedAt:   commit.CreatedAt,
+				Meta:        commit.Meta,
+				Signed:      commit.Signature != nil,
 			}
 			if opts.Verify {
-				vr := snap.Verify(allowed)
+				vr := commit.Verify(allowed)
 				entry.Verify = &vr
 			}
 			out = append(out, entry)
@@ -1502,29 +1502,29 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 	if cur == "" {
 		return out, nil
 	}
-	tipSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+	tipCommit, err := manifest.ReadCommitSealed(ctx, r.Content, cur, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
 	seen[cur] = struct{}{}
-	if err := includeSnap(cur, tipSnap); err != nil {
+	if err := includeCommit(cur, tipCommit); err != nil {
 		return nil, err
 	}
-	if limitReached() || len(tipSnap.Parents) == 0 {
+	if limitReached() || len(tipCommit.Parents) == 0 {
 		return out, nil
 	}
-	curSnap := tipSnap
-	next := tipSnap.Parents[0]
+	curCommit := tipCommit
+	next := tipCommit.Parents[0]
 
 	// Walk first-parent history in repeated Ancestor-hint windows. Each fetched
-	// window's last snapshot carries the next ~49 first-parent hints, so
+	// window's last commit carries the next ~49 first-parent hints, so
 	// arbitrary -n / full-history logs proceed in parallel waves instead of
-	// falling back to one sequential snapshot GET per commit after the first 49.
+	// falling back to one sequential commit GET per commit after the first 49.
 	for next != "" && !limitReached() {
 		if _, ok := seen[next]; ok {
 			break
 		}
-		chain := curSnap.Ancestors
+		chain := curCommit.Ancestors
 		if len(chain) > 0 {
 			n := len(chain)
 			if opts.Limit > 0 {
@@ -1536,21 +1536,21 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 				hashes := make([]string, n)
 				copy(hashes, chain[:n])
 				if pf := store.AsGetPrefetcher(r.Content); pf != nil {
-					snapKeys := make([]string, n)
+					commitKeys := make([]string, n)
 					for i := range hashes {
-						snapKeys[i] = "commits/" + hashes[i] + ".json"
+						commitKeys[i] = "commits/" + hashes[i] + ".json"
 					}
-					_ = pf.PrefetchGetURLs(ctx, snapKeys)
+					_ = pf.PrefetchGetURLs(ctx, commitKeys)
 				}
-				snaps := make([]*manifest.Snapshot, n)
+				commits := make([]*manifest.Commit, n)
 				g, gctx := errgroup.WithContext(ctx)
 				g.SetLimit(16)
 				for i := range hashes {
 					i := i
 					g.Go(func() error {
-						s, serr := manifest.ReadSnapshotSealed(gctx, r.Content, hashes[i], r.Cipher)
+						s, serr := manifest.ReadCommitSealed(gctx, r.Content, hashes[i], r.Cipher)
 						if serr == nil {
-							snaps[i] = s
+							commits[i] = s
 						}
 						return nil
 					})
@@ -1564,20 +1564,20 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 					if _, dup := seen[h]; dup {
 						break
 					}
-					if snaps[i] == nil || h != next {
+					if commits[i] == nil || h != next {
 						break
 					}
 					seen[h] = struct{}{}
-					if err := includeSnap(h, snaps[i]); err != nil {
+					if err := includeCommit(h, commits[i]); err != nil {
 						return nil, err
 					}
 					progressed = true
-					curSnap = snaps[i]
-					if len(snaps[i].Parents) == 0 {
+					curCommit = commits[i]
+					if len(commits[i].Parents) == 0 {
 						next = ""
 						break
 					}
-					next = snaps[i].Parents[0]
+					next = commits[i].Parents[0]
 					if limitReached() {
 						return out, nil
 					}
@@ -1587,21 +1587,21 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 				}
 			}
 		}
-		// Fallback for snapshots without embedded ancestor hints.
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, next, r.Cipher)
+		// Fallback for commits without embedded ancestor hints.
+		commit, err := manifest.ReadCommitSealed(ctx, r.Content, next, r.Cipher)
 		if err != nil {
 			return nil, err
 		}
 		h := next
 		seen[h] = struct{}{}
-		if err := includeSnap(h, snap); err != nil {
+		if err := includeCommit(h, commit); err != nil {
 			return nil, err
 		}
-		curSnap = snap
-		if len(snap.Parents) == 0 {
+		curCommit = commit
+		if len(commit.Parents) == 0 {
 			break
 		}
-		next = snap.Parents[0]
+		next = commit.Parents[0]
 	}
 	return out, nil
 }
@@ -1619,15 +1619,15 @@ func normalizeLogFilterPath(p string) string {
 	return p
 }
 
-func (r *Repo) snapshotTouchesPath(ctx context.Context, snap *manifest.Snapshot, path string) (bool, error) {
-	curEntries, err := r.entriesAtPath(ctx, snap.Manifest, path)
+func (r *Repo) commitTouchesPath(ctx context.Context, commit *manifest.Commit, path string) (bool, error) {
+	curEntries, err := r.entriesAtPath(ctx, commit.Manifest, path)
 	if err != nil {
 		return false, err
 	}
-	if len(snap.Parents) == 0 {
+	if len(commit.Parents) == 0 {
 		return len(curEntries) > 0, nil
 	}
-	parent, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap.Parents[0], r.Cipher)
+	parent, err := manifest.ReadCommitSealed(ctx, r.Content, commit.Parents[0], r.Cipher)
 	if err != nil {
 		return false, err
 	}
@@ -1674,9 +1674,9 @@ func entriesEqual(a, b []manifest.Entry) bool {
 	return true
 }
 
-// VerifyReport describes the signature verification outcome for one snapshot.
+// VerifyReport describes the signature verification outcome for one commit.
 type VerifyReport struct {
-	Snapshot                 string `json:"snapshot"`
+	Commit                   string `json:"snapshot"`
 	Author                   string `json:"author"`
 	AuthorName               string `json:"author_name,omitempty"`
 	AuthorEmail              string `json:"author_email,omitempty"`
@@ -1687,36 +1687,36 @@ type VerifyReport struct {
 }
 
 // ResolveRef resolves a branch name, tag name, "HEAD", "remote/<branch>", or
-// snapshot hash prefix to its full snapshot hash.
+// commit hash prefix to its full commit hash.
 func (r *Repo) ResolveRef(ctx context.Context, ref string) (string, error) {
-	snap, err := r.resolveSnapshot(ctx, ref)
+	commit, err := r.resolveCommit(ctx, ref)
 	if err == nil {
-		return snap, nil
+		return commit, nil
 	}
 	name := strings.TrimSpace(ref)
 	if name != "" && name != "HEAD" {
 		if obj, _, terr := manifest.ReadTag(ctx, r.Local, name); terr == nil {
-			return obj.Snapshot, nil
+			return obj.Commit, nil
 		}
 		if r.Remote != nil {
 			if obj, _, terr := manifest.ReadTag(ctx, r.Remote, name); terr == nil {
-				return obj.Snapshot, nil
+				return obj.Commit, nil
 			}
 		}
 	}
 	return "", err
 }
 
-// Verify checks the SSH signature on a ref or snapshot hash.
+// Verify checks the SSH signature on a ref or commit hash.
 func (r *Repo) Verify(ctx context.Context, ref string) (*VerifyReport, error) {
 	if ref == "" {
 		ref = "HEAD"
 	}
-	snapHash, err := r.ResolveRef(ctx, ref)
+	commitHash, err := r.ResolveRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, r.Content, commitHash, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
@@ -1724,13 +1724,13 @@ func (r *Repo) Verify(ctx context.Context, ref string) (*VerifyReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	vr := snap.Verify(allowed)
+	vr := commit.Verify(allowed)
 	return &VerifyReport{
-		Snapshot:                 snapHash,
-		Author:                   snap.DisplayAuthor(),
-		AuthorName:               snap.AuthorName,
-		AuthorEmail:              snap.AuthorEmail,
-		Message:                  snap.Message,
+		Commit:                   commitHash,
+		Author:                   commit.DisplayAuthor(),
+		AuthorName:               commit.AuthorName,
+		AuthorEmail:              commit.AuthorEmail,
+		Message:                  commit.Message,
 		AllowedSigners:           len(allowed),
 		AllowedSignersConfigured: r.hasAllowedSignersFile(),
 		VerifyResult:             vr,
@@ -1954,13 +1954,13 @@ func (r *Repo) manifestForRef(ctx context.Context, ref string) (*manifest.Manife
 	if ref == "" || ref == "HEAD" {
 		return r.HeadManifest(ctx)
 	}
-	snapHash, err := r.resolveSnapshot(ctx, ref)
+	commitHash, err := r.resolveCommit(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, r.Content, commitHash, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
-	return manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	return manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 }

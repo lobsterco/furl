@@ -26,7 +26,7 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, expDir, "exp.txt", []byte("exp\n"))
-	expSnap := mustSnap(t, exp, "exp commit")
+	expCommit := mustCommit(t, exp, "exp commit")
 	_ = exp.Close()
 
 	for _, tc := range []struct {
@@ -58,8 +58,8 @@ func TestCreateAndForkRefuseExistingLocalAndRemoteNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ref.Snapshot != expSnap {
-		t.Fatalf("existing exp ref moved: %s -> %s", expSnap, ref.Snapshot)
+	if ref.Commit != expCommit {
+		t.Fatalf("existing exp ref moved: %s -> %s", expCommit, ref.Commit)
 	}
 
 	// Put a branch on the default remote with no local ref; both create and
@@ -100,7 +100,7 @@ func TestCreateBranchRefOnlyThenRootSwitch(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	if err := r.CreateBranch(ctx, "feature", ""); err != nil {
 		t.Fatalf("CreateBranch: %v", err)
@@ -110,8 +110,8 @@ func TestCreateBranchRefOnlyThenRootSwitch(t *testing.T) {
 		t.Fatalf("feature ref missing: %v", err)
 	}
 	mainRef, _, err := manifest.ReadRef(ctx, r.Local, "main")
-	if err != nil || ref.Snapshot != mainRef.Snapshot {
-		t.Fatalf("feature snapshot = %q, want main %q (err=%v)", ref.Snapshot, mainRef.Snapshot, err)
+	if err != nil || ref.Commit != mainRef.Commit {
+		t.Fatalf("feature commit = %q, want main %q (err=%v)", ref.Commit, mainRef.Commit, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".furl", "work", "feature")); !os.IsNotExist(err) {
 		t.Fatalf("branch create should not create a worktree: %v", err)
@@ -144,7 +144,7 @@ func TestForkRefusesNonEmptyWorkDirAndCleansRef(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	stuck := filepath.Join(workspaceWorkDir(dir), "stuck")
 	writeFile(t, stuck, "keep.txt", []byte("do-not-touch\n"))
@@ -197,7 +197,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	baseSnap := mustSnap(t, r, "base")
+	baseCommit := mustCommit(t, r, "base")
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 		t.Fatalf("switch --drop --force should remove dirty worktree: %v", err)
 	}
 
-	// --drop on a branch without a worktree is a no-op; on a snapshot it errors.
+	// --drop on a branch without a worktree is a no-op; on a commit it errors.
 	if err := r.CreateBranch(ctx, "refonly", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -268,8 +268,8 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 	if r.Info.Branch != "refonly" {
 		t.Fatalf("root branch = %q, want refonly", r.Info.Branch)
 	}
-	if err := r.SwitchWithOptions(ctx, baseSnap, view.FullSpec(), SwitchOptions{Drop: true}); err == nil || !strings.Contains(err.Error(), "--drop requires") {
-		t.Fatalf("switch --drop on snapshot should fail, got %v", err)
+	if err := r.SwitchWithOptions(ctx, baseCommit, view.FullSpec(), SwitchOptions{Drop: true}); err == nil || !strings.Contains(err.Error(), "--drop requires") {
+		t.Fatalf("switch --drop on commit should fail, got %v", err)
 	}
 
 	// --drop refuses a target worktree that is mid-merge, even with --force.
@@ -288,7 +288,7 @@ func TestSwitchRootOnlyAndDropSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mergeInfo.PendingMerge = &workspace.PendingMerge{Ref: "main", Snapshot: mainRef.Snapshot}
+	mergeInfo.PendingMerge = &workspace.PendingMerge{Ref: "main", Commit: mainRef.Commit}
 	if err := workspace.SaveCheckout(mergeDir, *mergeInfo); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestBranchDropAndDeleteSemantics(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestEnsureCheckoutNonEmptyAndStaleRowsAndConcurrentCreation(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	if err := r.CreateBranch(ctx, "lazy", ""); err != nil {
 		t.Fatal(err)
@@ -507,7 +507,7 @@ func TestConcurrentForkVsEnsureCheckoutAndForkVsSwitch(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	// Fork vs EnsureCheckout for the same new branch: EnsureCheckout may either
 	// wait and reuse the completed worktree or fail "not found" if it runs

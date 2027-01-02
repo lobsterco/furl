@@ -18,12 +18,12 @@ import (
 )
 
 type catTarget struct {
-	p            string
-	refLabel     string
-	snapManifest string
-	entry        *manifest.Entry
-	leafHash     string
-	accelLocs    map[string]chunk.Location
+	p              string
+	refLabel       string
+	commitManifest string
+	entry          *manifest.Entry
+	leafHash       string
+	accelLocs      map[string]chunk.Location
 }
 
 func (r *Repo) resolveCatTarget(ctx context.Context, ref, relPath string) (*catTarget, error) {
@@ -38,22 +38,22 @@ func (r *Repo) resolveCatTarget(ctx context.Context, ref, relPath string) (*catT
 	if err := manifest.ValidateEntryPath(p); err != nil {
 		return nil, fmt.Errorf("repo: cat %q: %w", relPath, err)
 	}
-	snapHash, err := r.ResolveRef(ctx, ref)
+	commitHash, err := r.ResolveRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	if snapHash == "" {
-		return nil, fmt.Errorf("repo: ref %q has no snapshots yet", ref)
+	if commitHash == "" {
+		return nil, fmt.Errorf("repo: ref %q has no commits yet", ref)
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, snapHash, r.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, r.Content, commitHash, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
-	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	m, err := manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
-	entry, leafHash, accelLocs, err := manifest.FindEntryAcceleratedSealed(ctx, r.Content, m, snap.Manifest, p, r.Cipher)
+	entry, leafHash, accelLocs, err := manifest.FindEntryAcceleratedSealed(ctx, r.Content, m, commit.Manifest, p, r.Cipher)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
@@ -64,7 +64,7 @@ func (r *Repo) resolveCatTarget(ctx context.Context, ref, relPath string) (*catT
 		}
 		return nil, fmt.Errorf("repo: path %q not found at %s: %w", p, ref, store.ErrNotFound)
 	}
-	return &catTarget{p: p, refLabel: ref, snapManifest: snap.Manifest, entry: entry, leafHash: leafHash, accelLocs: accelLocs}, nil
+	return &catTarget{p: p, refLabel: ref, commitManifest: commit.Manifest, entry: entry, leafHash: leafHash, accelLocs: accelLocs}, nil
 }
 
 // Cat streams the contents of relPath at ref (default "HEAD") to w without
@@ -88,7 +88,7 @@ func (r *Repo) writeCatTarget(ctx context.Context, target *catTarget, w io.Write
 	entry := target.entry
 	locHash := target.leafHash
 	if locHash == "" {
-		locHash = target.snapManifest
+		locHash = target.commitManifest
 	}
 	// Fast path: coalesce the file's chunk range reads in bounded windows using
 	// the leaf accelerator/locs sidecar (one range GET per contiguous group).

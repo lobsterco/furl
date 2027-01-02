@@ -61,11 +61,11 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 			if !ok {
 				return nil, fmt.Errorf("gitbridge: furl branch %q not found", b)
 			}
-			selectedBranches[b] = ref.Snapshot
+			selectedBranches[b] = ref.Commit
 		}
 	} else {
 		for b, ref := range allBranches {
-			selectedBranches[b] = ref.Snapshot
+			selectedBranches[b] = ref.Commit
 		}
 	}
 
@@ -76,15 +76,15 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 			return nil, err
 		}
 		for tg, ref := range tags {
-			selectedTags[tg] = ref.Snapshot
+			selectedTags[tg] = ref.Commit
 		}
 	}
 	if len(selectedBranches) == 0 && len(selectedTags) == 0 {
 		return nil, fmt.Errorf("gitbridge: no branches or tags to export")
 	}
 
-	// 2. Walk reachable snapshot DAG and topologically sort parents before children.
-	snaps := map[string]*manifest.Snapshot{}
+	// 2. Walk reachable commit DAG and topologically sort parents before children.
+	commits := map[string]*manifest.Commit{}
 	var order []string
 	visiting := map[string]bool{}
 	visited := map[string]bool{}
@@ -94,14 +94,14 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 			return nil
 		}
 		if visiting[hash] {
-			return fmt.Errorf("gitbridge: cycle detected at snapshot %s", hash)
+			return fmt.Errorf("gitbridge: cycle detected at commit %s", hash)
 		}
 		visiting[hash] = true
-		s, err := manifest.ReadSnapshotSealed(ctx, r.Content, hash, r.Cipher)
+		s, err := manifest.ReadCommitSealed(ctx, r.Content, hash, r.Cipher)
 		if err != nil {
-			return fmt.Errorf("gitbridge: read snapshot %s: %w", hash, err)
+			return fmt.Errorf("gitbridge: read commit %s: %w", hash, err)
 		}
-		snaps[hash] = s
+		commits[hash] = s
 		for _, p := range s.Parents {
 			if err := dfs(p); err != nil {
 				return err
@@ -174,24 +174,24 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 
 	const tmpRef = "refs/furl-export/tmp"
 
-	for _, snapHash := range order {
+	for _, commitHash := range order {
 		if ctx.Err() != nil {
 			_ = stdinPipe.Close()
 			_ = cmd.Wait()
 			return nil, ctx.Err()
 		}
-		snap := snaps[snapHash]
-		m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+		commit := commits[commitHash]
+		m, err := manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 		if err != nil {
 			_ = stdinPipe.Close()
 			_ = cmd.Wait()
-			return nil, fmt.Errorf("gitbridge: load manifest %s: %w", snap.Manifest, err)
+			return nil, fmt.Errorf("gitbridge: load manifest %s: %w", commit.Manifest, err)
 		}
 		entries, err := manifest.EntriesSealed(ctx, r.Content, m, r.Cipher)
 		if err != nil {
 			_ = stdinPipe.Close()
 			_ = cmd.Wait()
-			return nil, fmt.Errorf("gitbridge: read manifest entries %s: %w", snap.Manifest, err)
+			return nil, fmt.Errorf("gitbridge: read manifest entries %s: %w", commit.Manifest, err)
 		}
 
 		// Emit any unseen blobs before emitting the commit referencing them.
@@ -253,7 +253,7 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 
 		// Clear tmpRef before any 0-parent root/orphan commit so fast-import does
 		// not implicitly attach the previous tmpRef commit as a parent.
-		if len(snap.Parents) == 0 {
+		if len(commit.Parents) == 0 {
 			if _, err := fmt.Fprintf(w, "reset %s\n\n", tmpRef); err != nil {
 				_ = stdinPipe.Close()
 				_ = cmd.Wait()
@@ -262,25 +262,25 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 		}
 
 		cm := allocMark()
-		commitMarks[snapHash] = cm
+		commitMarks[commitHash] = cm
 
-		authorName, authorEmail := resolveSnapshotAuthor(snap)
+		authorName, authorEmail := resolveCommitAuthor(commit)
 		authorTZ := "+0000"
-		if tz := snap.Meta["git_author_tz"]; isValidGitTZ(tz) {
+		if tz := commit.Meta["git_author_tz"]; isValidGitTZ(tz) {
 			authorTZ = tz
 		}
-		authorUnix := snap.CreatedAt.Unix()
+		authorUnix := commit.CreatedAt.Unix()
 
 		committerName, committerEmail := authorName, authorEmail
 		committerUnix, committerTZ := authorUnix, authorTZ
-		if rawC := snap.Meta["git_committer"]; rawC != "" {
+		if rawC := commit.Meta["git_committer"]; rawC != "" {
 			cn, ce := furlconfig.ParseAuthorString(rawC)
 			committerName = sanitizeGitIdentField(cn)
 			committerEmail = sanitizeGitIdentField(ce)
-			if ct, err := strconv.ParseInt(snap.Meta["git_committer_time"], 10, 64); err == nil {
+			if ct, err := strconv.ParseInt(commit.Meta["git_committer_time"], 10, 64); err == nil {
 				committerUnix = ct
 			}
-			if ctz := snap.Meta["git_committer_tz"]; isValidGitTZ(ctz) {
+			if ctz := commit.Meta["git_committer_tz"]; isValidGitTZ(ctz) {
 				committerTZ = ctz
 			}
 		}
@@ -300,7 +300,7 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 			_ = cmd.Wait()
 			return nil, err
 		}
-		msgBytes := []byte(snap.Message)
+		msgBytes := []byte(commit.Message)
 		if _, err := fmt.Fprintf(w, "data %d\n", len(msgBytes)); err != nil {
 			_ = stdinPipe.Close()
 			_ = cmd.Wait()
@@ -317,7 +317,7 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 			return nil, err
 		}
 
-		for idx, p := range snap.Parents {
+		for idx, p := range commit.Parents {
 			pm, ok := commitMarks[p]
 			if !ok {
 				_ = stdinPipe.Close()
@@ -351,7 +351,7 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 				return nil, err
 			}
 		}
-		if rawSubs := snap.Meta["git_submodules"]; rawSubs != "" {
+		if rawSubs := commit.Meta["git_submodules"]; rawSubs != "" {
 			var subs map[string]string
 			if err := json.Unmarshal([]byte(rawSubs), &subs); err == nil {
 				for _, subPath := range sortedKeys(subs) {
@@ -448,7 +448,7 @@ func Export(ctx context.Context, r *repo.Repo, opts ExportOptions) (*ExportRepor
 	return rep, nil
 }
 
-func resolveSnapshotAuthor(s *manifest.Snapshot) (string, string) {
+func resolveCommitAuthor(s *manifest.Commit) (string, string) {
 	name := s.AuthorName
 	email := s.AuthorEmail
 	if name == "" && email == "" && s.Author != "" {

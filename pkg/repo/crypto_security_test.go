@@ -75,7 +75,7 @@ func TestEncryptedThreeUserKeyDelegationAndRevocation(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "src/model.py", []byte("step = 1\n"))
-	mustSnap(t, alice, "alice seed")
+	mustCommit(t, alice, "alice seed")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestEncryptedThreeUserKeyDelegationAndRevocation(t *testing.T) {
 		t.Fatalf("bob add carol: %v", err)
 	}
 	writeFile(t, bobDir, "src/model.py", []byte("step = 2\n"))
-	mustSnap(t, bob, "bob step 2")
+	mustCommit(t, bob, "bob step 2")
 	if err := bob.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestEncryptedThreeUserKeyDelegationAndRevocation(t *testing.T) {
 		t.Fatalf("carol decrypted model.py = %q err=%v", got, err)
 	}
 	writeFile(t, carolDir, "src/model.py", []byte("step = 3\n"))
-	mustSnap(t, carol, "carol step 3")
+	mustCommit(t, carol, "carol step 3")
 	if err := carol.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -190,40 +190,40 @@ func TestEncryptedCiphertextSwapAndTamperAttacks(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("version one\n"))
-	s1 := mustSnap(t, r, "first")
+	s1 := mustCommit(t, r, "first")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, dir, "a.txt", []byte("version two\n"))
-	s2 := mustSnap(t, r, "second")
+	s2 := mustCommit(t, r, "second")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. Manifest AAD swap attack: overwrite manifest(s2) bytes with valid
 	// ciphertext from manifest(s1).
-	snap1, err := manifest.ReadSnapshotSealed(ctx, r.Remote, s1, r.Cipher)
+	commit1, err := manifest.ReadCommitSealed(ctx, r.Remote, s1, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap2, err := manifest.ReadSnapshotSealed(ctx, r.Remote, s2, r.Cipher)
+	commit2, err := manifest.ReadCommitSealed(ctx, r.Remote, s2, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc1, _, err := r.Remote.Get(ctx, "manifests/"+snap1.Manifest+".zst")
+	rc1, _, err := r.Remote.Get(ctx, "manifests/"+commit1.Manifest+".zst")
 	if err != nil {
 		t.Fatal(err)
 	}
 	m1Bytes, _ := io.ReadAll(rc1)
 	_ = rc1.Close()
 
-	m2Key := "manifests/" + snap2.Manifest + ".zst"
+	m2Key := "manifests/" + commit2.Manifest + ".zst"
 	rawRemote, err := store.NewLocalFS(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	restore := corruptPackedMember(t, ctx, rawRemote, r.Cipher, m2Key, m1Bytes)
-	if _, err := manifest.LoadSealed(ctx, r.Remote, snap2.Manifest, r.Cipher); err == nil || !strings.Contains(err.Error(), "decrypt") {
+	if _, err := manifest.LoadSealed(ctx, r.Remote, commit2.Manifest, r.Cipher); err == nil || !strings.Contains(err.Error(), "decrypt") {
 		restore()
 		t.Fatalf("manifest AAD swap attack was NOT rejected: err=%v", err)
 	}
@@ -300,7 +300,7 @@ func TestEncryptedSparseFetchEvictRMAndClean(t *testing.T) {
 	writeFile(t, srcDir, "src/app.py", []byte("v1\n"))
 	writeFile(t, srcDir, "weights/a.bin", bytes.Repeat([]byte("A"), 50000))
 	writeFile(t, srcDir, "weights/b.bin", bytes.Repeat([]byte("B"), 50000))
-	mustSnap(t, src, "seed")
+	mustCommit(t, src, "seed")
 	if err := src.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestEncryptedSparseFetchEvictRMAndClean(t *testing.T) {
 	if n, err := cloned.Remove(ctx, "weights/b.bin", false); err != nil || n != 1 {
 		t.Fatalf("encrypted remote rm: n=%d err=%v", n, err)
 	}
-	mustSnap(t, cloned, "rm b.bin")
+	mustCommit(t, cloned, "rm b.bin")
 	if err := cloned.Push(ctx); err != nil {
 		t.Fatal(err)
 	}

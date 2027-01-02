@@ -13,7 +13,7 @@ type ProgressEvent struct {
 	TotalBytes int64
 	Done       bool
 	// Indeterminate marks an activity stage with no byte/item total yet (for
-	// example resolving a snapshot manifest before the checkout plan is known).
+	// example resolving a commit manifest before the checkout plan is known).
 	// Reporters should show the Label with elapsed time rather than a bar.
 	Indeterminate bool
 }

@@ -1,6 +1,6 @@
 package manifest
 
-// Canonical binary commit record (snapshot) encoding.
+// Canonical binary commit record (commit) encoding.
 //
 // Commit records were previously canonical JSON. They are small but extremely
 // high frequency: every history walk, log page, merge, checkout, and import
@@ -10,9 +10,9 @@ package manifest
 //
 //	offset size  field
 //	0      8     magic "FURLSNPS"
-//	8      4     format version (u32 = SnapshotFormatVersion = 2)
+//	8      4     format version (u32 = CommitFormatVersion = 2)
 //	12     4     flags (bit 0 = signature present; other bits must be zero)
-//	16     4     schema version (Snapshot.Version)
+//	16     4     schema version (Commit.Version)
 //	20     4     reserved (must be zero)
 //	24     ...   hash-string manifest
 //	...          u32 parent_count | parent_count hash-strings
@@ -38,7 +38,7 @@ package manifest
 //
 // refs, tags, and event records remain JSON; only commit records (and the
 // derived commit-log chunks / accelerators that embed them) are binary. Go
-// structs keep their JSON tags for CLI/Hub JSON views via EncodeSnapshotJSON.
+// structs keep their JSON tags for CLI/Hub JSON views via EncodeCommitJSON.
 
 import (
 	"bytes"
@@ -52,36 +52,36 @@ import (
 )
 
 const (
-	snapshotMagic         = "FURLSNPS"
-	SnapshotFormatVersion = 2
-	snapshotHeaderSize    = 24
-	snapshotFlagSigned    = 1 << 0
+	commitMagic         = "FURLSNPS"
+	CommitFormatVersion = 2
+	commitHeaderSize    = 24
+	commitFlagSigned    = 1 << 0
 	// Bounds count fields against remaining input before allocation.
-	minSnapshotStringBytes = 4
-	minHashStringBytes     = 1 // hash-string tag 0 (empty) is one byte
+	minCommitStringBytes = 4
+	minHashStringBytes   = 1 // hash-string tag 0 (empty) is one byte
 )
 
-type snapshotEncoder struct {
+type commitEncoder struct {
 	bw binaryWriter
 }
 
-func (e *snapshotEncoder) stringField(s string) error {
+func (e *commitEncoder) stringField(s string) error {
 	if len(s) > math.MaxUint32 || !validUTF8(s) {
-		return fmt.Errorf("manifest: snapshot field is not valid UTF-8 or too large")
+		return fmt.Errorf("manifest: commit field is not valid UTF-8 or too large")
 	}
 	e.bw.str(s)
 	return nil
 }
 
-func encodeSnapshotRecord(s Snapshot, includeSignature bool) ([]byte, error) {
-	w := &snapshotEncoder{bw: binaryWriter{buf: make([]byte, 0, snapshotHeaderSize+256)}}
+func encodeCommitRecord(s Commit, includeSignature bool) ([]byte, error) {
+	w := &commitEncoder{bw: binaryWriter{buf: make([]byte, 0, commitHeaderSize+256)}}
 	flags := uint32(0)
 	hasSig := includeSignature && s.Signature != nil
 	if hasSig {
-		flags |= snapshotFlagSigned
+		flags |= commitFlagSigned
 	}
-	w.bw.buf = append(w.bw.buf, snapshotMagic...)
-	w.bw.u32(SnapshotFormatVersion)
+	w.bw.buf = append(w.bw.buf, commitMagic...)
+	w.bw.u32(CommitFormatVersion)
 	w.bw.u32(flags)
 	w.bw.u32(uint32(s.Version))
 	w.bw.u32(0) // reserved
@@ -89,7 +89,7 @@ func encodeSnapshotRecord(s Snapshot, includeSignature bool) ([]byte, error) {
 		return nil, err
 	}
 	if len(s.Parents) > math.MaxUint32 {
-		return nil, fmt.Errorf("manifest: snapshot has too many parents")
+		return nil, fmt.Errorf("manifest: commit has too many parents")
 	}
 	w.bw.u32(uint32(len(s.Parents)))
 	for _, p := range s.Parents {
@@ -98,7 +98,7 @@ func encodeSnapshotRecord(s Snapshot, includeSignature bool) ([]byte, error) {
 		}
 	}
 	if len(s.Meta) > math.MaxUint32 {
-		return nil, fmt.Errorf("manifest: snapshot has too much metadata")
+		return nil, fmt.Errorf("manifest: commit has too much metadata")
 	}
 	metaKeys := make([]string, 0, len(s.Meta))
 	for k := range s.Meta {
@@ -115,7 +115,7 @@ func encodeSnapshotRecord(s Snapshot, includeSignature bool) ([]byte, error) {
 		}
 	}
 	if len(s.Ancestors) > math.MaxUint32 {
-		return nil, fmt.Errorf("manifest: snapshot has too many ancestors")
+		return nil, fmt.Errorf("manifest: commit has too many ancestors")
 	}
 	w.bw.u32(uint32(len(s.Ancestors)))
 	for _, a := range s.Ancestors {
@@ -152,12 +152,12 @@ func encodeSnapshotRecord(s Snapshot, includeSignature bool) ([]byte, error) {
 	return w.bw.buf, nil
 }
 
-func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
-	if len(data) < snapshotHeaderSize {
-		return nil, fmt.Errorf("manifest: snapshot record too small")
+func decodeCommitBinary(data []byte) (*Commit, error) {
+	if len(data) < commitHeaderSize {
+		return nil, fmt.Errorf("manifest: commit record too small")
 	}
-	if string(data[:8]) != snapshotMagic {
-		return nil, fmt.Errorf("manifest: bad snapshot record magic")
+	if string(data[:8]) != commitMagic {
+		return nil, fmt.Errorf("manifest: bad commit record magic")
 	}
 	r := binaryReader{data: data, pos: 8}
 	version, ok1 := r.u32()
@@ -165,25 +165,25 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 	schemaVersion, ok3 := r.u32()
 	reserved, ok4 := r.u32()
 	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return nil, fmt.Errorf("manifest: truncated snapshot header")
+		return nil, fmt.Errorf("manifest: truncated commit header")
 	}
-	if version != SnapshotFormatVersion {
-		return nil, fmt.Errorf("manifest: unsupported snapshot record version %d", version)
+	if version != CommitFormatVersion {
+		return nil, fmt.Errorf("manifest: unsupported commit record version %d", version)
 	}
-	if flags&^uint32(snapshotFlagSigned) != 0 {
-		return nil, fmt.Errorf("manifest: unsupported snapshot flags %d", flags)
+	if flags&^uint32(commitFlagSigned) != 0 {
+		return nil, fmt.Errorf("manifest: unsupported commit flags %d", flags)
 	}
 	if reserved != 0 {
-		return nil, fmt.Errorf("manifest: snapshot reserved field set")
+		return nil, fmt.Errorf("manifest: commit reserved field set")
 	}
-	arena := &manifestStringArena{hexSize: snapshotArenaSize(len(data))}
+	arena := &manifestStringArena{hexSize: commitArenaSize(len(data))}
 	manifestHash, ok := r.hashString(arena)
 	if !ok {
-		return nil, fmt.Errorf("manifest: invalid snapshot manifest hash")
+		return nil, fmt.Errorf("manifest: invalid commit manifest hash")
 	}
 	parentCount, ok := r.u32()
 	if !ok || int64(parentCount) > int64(r.remaining()/minHashStringBytes) {
-		return nil, fmt.Errorf("manifest: invalid snapshot parent count")
+		return nil, fmt.Errorf("manifest: invalid commit parent count")
 	}
 	var parents []string
 	if parentCount > 0 {
@@ -191,14 +191,14 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 		for i := range parents {
 			p, ok := r.hashString(arena)
 			if !ok {
-				return nil, fmt.Errorf("manifest: invalid snapshot parent hash")
+				return nil, fmt.Errorf("manifest: invalid commit parent hash")
 			}
 			parents[i] = p
 		}
 	}
 	metaCount, ok := r.u32()
-	if !ok || int64(metaCount) > int64(r.remaining()/(2*minSnapshotStringBytes)) {
-		return nil, fmt.Errorf("manifest: invalid snapshot meta count")
+	if !ok || int64(metaCount) > int64(r.remaining()/(2*minCommitStringBytes)) {
+		return nil, fmt.Errorf("manifest: invalid commit meta count")
 	}
 	var meta map[string]string
 	if metaCount > 0 {
@@ -207,14 +207,14 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 		for i := uint32(0); i < metaCount; i++ {
 			k, ok := r.str()
 			if !ok {
-				return nil, fmt.Errorf("manifest: invalid snapshot meta key")
+				return nil, fmt.Errorf("manifest: invalid commit meta key")
 			}
 			v, ok := r.str()
 			if !ok {
-				return nil, fmt.Errorf("manifest: invalid snapshot meta value")
+				return nil, fmt.Errorf("manifest: invalid commit meta value")
 			}
 			if i > 0 && k <= prevKey {
-				return nil, fmt.Errorf("manifest: snapshot meta keys not sorted")
+				return nil, fmt.Errorf("manifest: commit meta keys not sorted")
 			}
 			prevKey = k
 			meta[k] = v
@@ -222,7 +222,7 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 	}
 	ancestorCount, ok := r.u32()
 	if !ok || int64(ancestorCount) > int64(r.remaining()/minHashStringBytes) {
-		return nil, fmt.Errorf("manifest: invalid snapshot ancestor count")
+		return nil, fmt.Errorf("manifest: invalid commit ancestor count")
 	}
 	var ancestors []string
 	if ancestorCount > 0 {
@@ -230,7 +230,7 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 		for i := range ancestors {
 			a, ok := r.hashString(arena)
 			if !ok {
-				return nil, fmt.Errorf("manifest: invalid snapshot ancestor hash")
+				return nil, fmt.Errorf("manifest: invalid commit ancestor hash")
 			}
 			ancestors[i] = a
 		}
@@ -238,29 +238,29 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 	sec, ok1 := r.i64()
 	nsec, ok2 := r.u32()
 	if !ok1 || !ok2 || nsec > 999999999 {
-		return nil, fmt.Errorf("manifest: invalid snapshot timestamp")
+		return nil, fmt.Errorf("manifest: invalid commit timestamp")
 	}
 	author, ok1 := r.str()
 	authorName, ok2 := r.str()
 	authorEmail, ok3 := r.str()
 	message, ok4 := r.str()
 	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return nil, fmt.Errorf("manifest: invalid snapshot string field")
+		return nil, fmt.Errorf("manifest: invalid commit string field")
 	}
 	var sig *crypto.Signature
-	if flags&uint32(snapshotFlagSigned) != 0 {
+	if flags&uint32(commitFlagSigned) != 0 {
 		format, ok1 := r.str()
 		key, ok2 := r.str()
 		sigBody, ok3 := r.str()
 		if !ok1 || !ok2 || !ok3 || format == "" || key == "" || sigBody == "" {
-			return nil, fmt.Errorf("manifest: invalid snapshot signature")
+			return nil, fmt.Errorf("manifest: invalid commit signature")
 		}
 		sig = &crypto.Signature{Format: format, PublicKey: key, Signature: sigBody}
 	}
 	if r.remaining() != 0 {
-		return nil, fmt.Errorf("manifest: trailing snapshot record bytes (%d)", r.remaining())
+		return nil, fmt.Errorf("manifest: trailing commit record bytes (%d)", r.remaining())
 	}
-	return &Snapshot{
+	return &Commit{
 		Version:     int(schemaVersion),
 		Parents:     parents,
 		Manifest:    manifestHash,
@@ -275,10 +275,10 @@ func decodeSnapshotBinary(data []byte) (*Snapshot, error) {
 	}, nil
 }
 
-// snapshotArenaSize bounds the per-decode hex-string arena to roughly the
+// commitArenaSize bounds the per-decode hex-string arena to roughly the
 // record's hash payload (2x the input length, since a 32-byte digest expands
 // to 64 hex chars) so small commit records do not allocate a 64 KiB block.
-func snapshotArenaSize(inputLen int) int {
+func commitArenaSize(inputLen int) int {
 	size := 2*inputLen + 64
 	if size < 512 {
 		size = 512
@@ -289,25 +289,25 @@ func snapshotArenaSize(inputLen int) int {
 	return size
 }
 
-// DecodeSnapshot parses a canonical binary commit record from a standalone
+// DecodeCommit parses a canonical binary commit record from a standalone
 // copy of data (the returned strings do not alias the caller's buffer).
-func DecodeSnapshot(data []byte) (Snapshot, error) {
-	snap, err := decodeSnapshotBinary(bytes.Clone(data))
+func DecodeCommit(data []byte) (Commit, error) {
+	commit, err := decodeCommitBinary(bytes.Clone(data))
 	if err != nil {
-		return Snapshot{}, err
+		return Commit{}, err
 	}
-	return *snap, nil
+	return *commit, nil
 }
 
-// EncodeSnapshotJSON renders the JSON view of a commit record for CLI/Hub JSON
-// output. Stored commit records are canonical binary (EncodeSnapshot).
-func EncodeSnapshotJSON(s Snapshot) ([]byte, error) { return json.Marshal(s) }
+// EncodeCommitJSON renders the JSON view of a commit record for CLI/Hub JSON
+// output. Stored commit records are canonical binary (EncodeCommit).
+func EncodeCommitJSON(s Commit) ([]byte, error) { return json.Marshal(s) }
 
-// DecodeSnapshotJSON parses the JSON view of a commit record.
-func DecodeSnapshotJSON(data []byte) (Snapshot, error) {
-	var s Snapshot
+// DecodeCommitJSON parses the JSON view of a commit record.
+func DecodeCommitJSON(data []byte) (Commit, error) {
+	var s Commit
 	if err := json.Unmarshal(data, &s); err != nil {
-		return Snapshot{}, err
+		return Commit{}, err
 	}
 	return s, nil
 }

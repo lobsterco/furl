@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	// SSHSigFormat identifies furl's OpenSSH SSHSIG snapshot signature encoding.
+	// SSHSigFormat identifies furl's OpenSSH SSHSIG commit signature encoding.
 	SSHSigFormat = "sshsig-v1"
-	// SSHSigNamespace domain-separates furl snapshot signatures from other SSHSIG uses.
+	// SSHSigNamespace domain-separates furl commit signatures from other SSHSIG uses.
+	// The literal keeps its historical "furl-snapshot" value for wire compatibility.
 	SSHSigNamespace = "furl-snapshot"
 )
 
-// Signature is a cryptographic signature embedded inside a Snapshot.
+// Signature is a cryptographic signature embedded inside a Commit.
 type Signature struct {
 	Format    string `json:"format"`
 	PublicKey string `json:"public_key"`
@@ -88,7 +89,7 @@ func SignPayloadWithSigner(payload []byte, signer ssh.Signer) (*Signature, error
 // against allowed signers and expectedPrincipal (typically author email).
 func VerifyPayload(payload []byte, sig *Signature, allowed []AllowedSigner, expectedPrincipal string) VerifyResult {
 	if sig == nil {
-		return VerifyResult{Signed: false, Reason: "unsigned snapshot"}
+		return VerifyResult{Signed: false, Reason: "unsigned commit"}
 	}
 	if sig.Format != SSHSigFormat {
 		return VerifyResult{Signed: true, Valid: false, Reason: fmt.Sprintf("unsupported signature format %q", sig.Format)}

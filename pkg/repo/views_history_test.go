@@ -9,7 +9,7 @@ import (
 	"github.com/lobsterco/furl/pkg/view"
 )
 
-func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
+func TestViewsTrackCommitAcrossSwitchAndForkCheckouts(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	r, err := Init(root, "", "", false)
@@ -64,7 +64,7 @@ func TestViewsTrackSnapshotAcrossSwitchAndForkCheckouts(t *testing.T) {
 	}
 
 	// Put the primary checkout on main with the dev view, then switch it to
-	// the older snapshot: tracked view files must follow the snapshot and
+	// the older commit: tracked view files must follow the commit and
 	// recompute the materialized scope from them (dev.view -> src/**).
 	if err := r.Switch(ctx, "main", view.ViewSpec{Views: []string{"dev"}}); err != nil {
 		t.Fatalf("switch root main dev view: %v", err)
@@ -171,7 +171,7 @@ func TestPullPreservesUncommittedViewEditWhenViewUnchanged(t *testing.T) {
 	}
 }
 
-func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
+func TestSwitchToCommitMissingViewLeavesDiskUntouched(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	r, err := Init(root, "", "", false)
@@ -181,7 +181,7 @@ func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, root, "README.md", []byte("base without views\n"))
-	baseSnap, err := r.Commit(ctx, "base without views", nil, false)
+	baseCommit, err := r.Commit(ctx, "base without views", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,8 +202,8 @@ func TestSwitchToSnapshotMissingViewLeavesDiskUntouched(t *testing.T) {
 		t.Fatalf("root dev.view before switch = %q err=%v", before, err)
 	}
 
-	if err := r.Switch(ctx, baseSnap, view.ViewSpec{}); err == nil {
-		t.Fatal("Switch to snapshot lacking referenced dev view should fail")
+	if err := r.Switch(ctx, baseCommit, view.ViewSpec{}); err == nil {
+		t.Fatal("Switch to commit lacking referenced dev view should fail")
 	}
 	if got, err := os.ReadFile(viewPath); err != nil || string(got) != "src/**\n" {
 		t.Fatalf("failed Switch mutated dev.view on disk: %q err=%v", got, err)

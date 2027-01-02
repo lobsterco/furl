@@ -18,7 +18,7 @@ func TestBranchesSkipDirtyAndSharedStores(t *testing.T) {
 	}
 	defer r.Close()
 	writeFile(t, dir, "a.txt", []byte("a\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	forkDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestStatusPathPrunesUnrelatedDirectories(t *testing.T) {
 	writeFile(t, dir, "sub/a.txt", []byte("a\n"))
 	writeFile(t, dir, "sub/deep/b.txt", []byte("b\n"))
 	writeFile(t, dir, "blocked/x.txt", []byte("x\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	writeFile(t, dir, "top.txt", []byte("changed\n"))
 	writeFile(t, dir, "sub/a.txt", []byte("changed\n"))
 	writeFile(t, dir, "sub/deep/b.txt", []byte("changed\n"))

@@ -19,7 +19,7 @@ func TestStatCacheDetectsContentChangeWithRestoredMtime(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("aaaa\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	if _, err := r.Status(ctx); err != nil {
 		t.Fatal(err)
 	}

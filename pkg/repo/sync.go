@@ -118,7 +118,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	reportStage(ctx, "clone", "resolving repository metadata")
 	// The conditional-write probe is independent of metadata reads; run it
 	// concurrently and wait before materialization so its round trips overlap
-	// with snapshot/manifest/locs resolution instead of extending startup.
+	// with commit/manifest/locs resolution instead of extending startup.
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	probeDone := make(chan struct{})
 	var probeErr error
@@ -243,7 +243,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	}
 	r.setCipher(cipher)
 
-	// Tag refs are independent of the snapshot/manifest reads and of the
+	// Tag refs are independent of the commit/manifest reads and of the
 	// working-tree checkout; start syncing them now so their round trips
 	// overlap metadata resolution and the conditional-write probe.
 	tagsCtx, cancelTags := context.WithCancel(ctx)
@@ -269,12 +269,12 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 		return tagsErr
 	}
 
-	reportStage(ctx, "clone", "loading snapshot manifest")
+	reportStage(ctx, "clone", "loading commit manifest")
 	// Prefer leaf chunk-location sidecars (a handful of small objects) over
 	// listing/downloading every historical indexes/* object just to locate the
-	// current snapshot's chunks. Missing locations still fall back to
+	// current commit's chunks. Missing locations still fall back to
 	// SyncIndexes lazily inside prefetchChunks/fetchChunk.
-	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Snapshot, ref.Manifest)
+	entries, locs, err := r.loadCloneMetadata(ctx, r.Remote, ref.Commit, ref.Manifest)
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 
 	reportStage(ctx, "clone", "preparing checkout")
 	r.Info.Branch = branch
-	r.Info.Head = ref.Snapshot
+	r.Info.Head = ref.Commit
 	r.Info.View = spec
 	if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 		return err
@@ -296,7 +296,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 	if err := r.register(); err != nil {
 		return err
 	}
-	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+	if err := r.setLocalRef(ctx, branch, ref.Commit); err != nil {
 		return err
 	}
 	if err := waitProbe(); err != nil {
@@ -353,7 +353,7 @@ func cloneFromRemote(ctx context.Context, r *Repo, branch string, spec view.View
 
 // PushOptions configures remote tag handling during a push.
 type PushOptions struct {
-	// ForceTags overwrites remote tags whose snapshot differs from the local
+	// ForceTags overwrites remote tags whose commit differs from the local
 	// tag. Without it, such conflicts fail the push instead of being ignored.
 	ForceTags bool
 }
@@ -441,10 +441,10 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 	// Fast preflight on Hub remotes: fail in one round-trip on protected
 	// branches, read-only repos, or missing signatures before uploading any packs.
 	localSigned := false
-	var localSnap *manifest.Snapshot
-	if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, localRef.Snapshot, r.Cipher); serr == nil {
-		localSnap = snap
-		localSigned = snap.Signature != nil
+	var localCommit *manifest.Commit
+	if commit, serr := manifest.ReadCommitSealed(ctx, r.Content, localRef.Commit, r.Cipher); serr == nil {
+		localCommit = commit
+		localSigned = commit.Signature != nil
 	}
 	if err := store.PreflightPush(ctx, dst, branch, localSigned); err != nil {
 		return err
@@ -473,14 +473,14 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 	}
 
 	var (
-		remoteETag string
-		beforeSnap string
+		remoteETag   string
+		beforeCommit string
 	)
 	if remoteRef, etag, err := manifest.ReadRef(ctx, dst, branch); err == nil {
 		remoteETag = etag
-		beforeSnap = remoteRef.Snapshot
-		if remoteRef.Snapshot != localRef.Snapshot {
-			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+		beforeCommit = remoteRef.Commit
+		if remoteRef.Commit != localRef.Commit {
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Commit, localRef.Commit, r.Cipher)
 			if ancErr != nil {
 				return ancErr
 			}
@@ -574,22 +574,22 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 	// If localRef or any newly pushed ancestor commit references chunks pulled
 	// from another remote (e.g. `furl pull gcs && furl push origin`), ensure
 	// their packs & indexes are copied to dst too.
-	if err := r.copyReferencedSecondaryPacks(ctx, dst, dstName, localRef.Snapshot, beforeSnap, conc); err != nil {
+	if err := r.copyReferencedSecondaryPacks(ctx, dst, dstName, localRef.Commit, beforeCommit, conc); err != nil {
 		return err
 	}
 	// Best-effort additive compaction of remote indexes (never fails a push).
 	r.maybeCompactRemoteIndexes(ctx, dst, remoteIndexInfos)
 
 	refManifest := localRef.Manifest
-	if localSnap != nil {
-		refManifest = localSnap.Manifest
+	if localCommit != nil {
+		refManifest = localCommit.Manifest
 	}
-	ref := manifest.Ref{Snapshot: localRef.Snapshot, Manifest: refManifest, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+	ref := manifest.Ref{Commit: localRef.Commit, Manifest: refManifest, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
 	for attempt := 0; attempt < 3; attempt++ {
 		_, err = manifest.WriteRef(ctx, dst, branch, ref, remoteETag)
 		if err == nil {
-			if beforeSnap != localRef.Snapshot {
-				if evErr := r.emitPushEventTo(ctx, dst, branch, beforeSnap, localRef.Snapshot); evErr != nil {
+			if beforeCommit != localRef.Commit {
+				if evErr := r.emitPushEventTo(ctx, dst, branch, beforeCommit, localRef.Commit); evErr != nil {
 					return evErr
 				}
 			}
@@ -603,14 +603,14 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 			return err
 		}
 		if remoteRef, etag, readErr := manifest.ReadRef(ctx, dst, branch); readErr == nil {
-			if remoteRef.Snapshot == localRef.Snapshot {
+			if remoteRef.Commit == localRef.Commit {
 				if tagErr := syncTagsForPush(ctx, r.Local, dst, opts.ForceTags); tagErr != nil {
 					return fmt.Errorf("repo: push tags: %w", tagErr)
 				}
 				r.recordPushSuccess(dstName, rc)
 				return nil
 			}
-			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Snapshot, localRef.Snapshot, r.Cipher)
+			ancestor, ancErr := manifest.IsAncestorSealed(ctx, checkStore, remoteRef.Commit, localRef.Commit, r.Cipher)
 			if ancErr != nil {
 				return ancErr
 			}
@@ -621,10 +621,10 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 				return fmt.Errorf("repo: remote %q has commits you do not have; run `furl pull` first", branch)
 			}
 			remoteETag = etag
-			beforeSnap = remoteRef.Snapshot
+			beforeCommit = remoteRef.Commit
 		} else if errors.Is(readErr, store.ErrNotFound) {
 			remoteETag = ""
-			beforeSnap = ""
+			beforeCommit = ""
 		} else {
 			return readErr
 		}
@@ -785,13 +785,13 @@ func (r *Repo) maybeCompactRemoteIndexes(ctx context.Context, dst store.Store, i
 	}
 }
 
-// copyReferencedSecondaryPacks walks snapHash and its ancestor snapshots (until
-// reaching beforeSnap), checks which referenced packs are NOT yet present on
+// copyReferencedSecondaryPacks walks commitHash and its ancestor commits (until
+// reaching beforeCommit), checks which referenced packs are NOT yet present on
 // dst, and copies indexes & packs only from source remotes that actually hold
 // missing packs (so offline remotes whose packs dst already has are never
 // contacted).
-func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store, dstName, snapHash, beforeSnap string, conc int) error {
-	if snapHash == "" || len(r.Cfg.Remotes) < 2 {
+func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store, dstName, commitHash, beforeCommit string, conc int) error {
+	if commitHash == "" || len(r.Cfg.Remotes) < 2 {
 		return nil
 	}
 	readStore := &layered{local: r.Local, remote: dst}
@@ -800,26 +800,26 @@ func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store
 	}
 
 	visited := map[string]bool{}
-	queue := []string{snapHash}
+	queue := []string{commitHash}
 	neededBySource := map[string]map[string]struct{}{}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if cur == "" || cur == beforeSnap || visited[cur] {
+		if cur == "" || cur == beforeCommit || visited[cur] {
 			continue
 		}
 		visited[cur] = true
-		snap, err := manifest.ReadSnapshotSealed(ctx, readStore, cur, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, readStore, cur, r.Cipher)
 		if err != nil {
-			return fmt.Errorf("repo: inspect pushed snapshot %s: %w", cur, err)
+			return fmt.Errorf("repo: inspect pushed commit %s: %w", cur, err)
 		}
-		m, err := manifest.LoadSealed(ctx, readStore, snap.Manifest, r.Cipher)
+		m, err := manifest.LoadSealed(ctx, readStore, commit.Manifest, r.Cipher)
 		if err != nil {
-			return fmt.Errorf("repo: load manifest for snapshot %s: %w", cur, err)
+			return fmt.Errorf("repo: load manifest for commit %s: %w", cur, err)
 		}
 		entries, err := manifest.EntriesSealed(ctx, readStore, m, r.Cipher)
 		if err != nil {
-			return fmt.Errorf("repo: read entries for snapshot %s: %w", cur, err)
+			return fmt.Errorf("repo: read entries for commit %s: %w", cur, err)
 		}
 		for _, e := range entries {
 			for _, h := range e.Chunks {
@@ -836,8 +836,8 @@ func (r *Repo) copyReferencedSecondaryPacks(ctx context.Context, dst store.Store
 				neededBySource[srcName][loc.PackHash] = struct{}{}
 			}
 		}
-		for _, parent := range snap.Parents {
-			if parent != "" && parent != beforeSnap && !visited[parent] {
+		for _, parent := range commit.Parents {
+			if parent != "" && parent != beforeCommit && !visited[parent] {
 				queue = append(queue, parent)
 			}
 		}
@@ -909,8 +909,8 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if ref.Snapshot == r.Info.Head {
-		if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+	if ref.Commit == r.Info.Head {
+		if err := r.setLocalRef(ctx, branch, ref.Commit); err != nil {
 			return "", err
 		}
 		if err := syncMissingTags(ctx, src, r.Local); err != nil {
@@ -919,14 +919,14 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		return "already up to date", nil
 	}
 	if src != r.Remote {
-		if err := r.cacheRemoteMetadata(ctx, src, ref.Snapshot); err != nil {
+		if err := r.cacheRemoteMetadata(ctx, src, ref.Commit); err != nil {
 			return "", err
 		}
 		if err := r.syncIndexesFromRemote(ctx, src, srcName); err != nil {
 			return "", err
 		}
 	}
-	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Snapshot, r.Cipher)
+	ok, err := manifest.IsAncestorSealed(ctx, r.Content, r.Info.Head, ref.Commit, r.Cipher)
 	if err != nil {
 		return "", fmt.Errorf("pull: check ancestor: %w", err)
 	}
@@ -948,7 +948,7 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 		if merr != nil {
 			return "", merr
 		}
-		newManifest, newHash, merr := r.manifestAndHash(ctx, ref.Snapshot)
+		newManifest, newHash, merr := r.manifestAndHash(ctx, ref.Commit)
 		if merr != nil {
 			return "", merr
 		}
@@ -1004,14 +1004,14 @@ func (r *Repo) PullFrom(ctx context.Context, remoteName string) (string, error) 
 			return "", fmt.Errorf("repo: uncommitted changes would be overwritten by pull: %s (commit or discard them first)", strings.Join(parts, ", "))
 		}
 	}
-	if err := r.applySnapshot(ctx, ref.Snapshot, r.Info.View, r.Dir); err != nil {
-		return "", fmt.Errorf("pull: apply snapshot: %w", err)
+	if err := r.applyCommit(ctx, ref.Commit, r.Info.View, r.Dir); err != nil {
+		return "", fmt.Errorf("pull: apply commit: %w", err)
 	}
-	if err := r.setLocalRef(ctx, branch, ref.Snapshot); err != nil {
+	if err := r.setLocalRef(ctx, branch, ref.Commit); err != nil {
 		return "", err
 	}
 	if err := syncMissingTags(ctx, src, r.Local); err != nil {
 		return "", fmt.Errorf("repo: fetch tags: %w", err)
 	}
-	return "fast-forwarded to " + ref.Snapshot, nil
+	return "fast-forwarded to " + ref.Commit, nil
 }

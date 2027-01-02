@@ -1,5 +1,5 @@
 // Command furl is the single-binary entry point for the furl version control
-// and workspace snapshot engine.
+// and workspace commit engine.
 package main
 
 import (
@@ -299,7 +299,7 @@ Current branch:
   merge --abort [-y]                discard pending merge and restore merge-touched paths
   ls [dir] [-R] [--ref R]            list directory entries with [local]/[remote]/[mixed] tags (-R recursive)
   tree [dir] [--depth N] [--ref R]   indented directory tree with [local] / [remote] tags
-  cat <path> [--ref R] [--out F]     print a file from a snapshot or atomically write it with --out
+  cat <path> [--ref R] [--out F]     print a file from a commit or atomically write it with --out
   fetch [paths...] [--view V]        materialize files, or fetch history metadata/content with --ref/--depth
   evict <path>                       drop local copy from disk (keeps file in repo)
   rm <path>                          delete a [local] or [remote] file in the next commit
@@ -611,7 +611,7 @@ func cmdClone(args []string) error {
 	fs.Var(&only, "only", "path globs to materialize (comma separated, repeatable)")
 	allPaths := fs.Bool("all-paths", false, "materialize every path, ignoring default.view")
 	hiddenBoolFlag(fs, allPaths, "full", "deprecated alias for --all-paths")
-	depth := fs.Int("depth", 1, "history depth in snapshots to fetch after checkout (tip=1; 0 = all reachable)")
+	depth := fs.Int("depth", 1, "history depth in commits to fetch after checkout (tip=1; 0 = all reachable)")
 	allRefs := fs.Bool("all-refs", false, "fetch history for all branches and tags")
 	metadataOnly := fs.Bool("metadata-only", false, "fetch history metadata without file content")
 	endpoint := fs.String("endpoint", "", "endpoint override (S3-compatible, or a GCS emulator)")
@@ -694,9 +694,9 @@ func cmdClone(args []string) error {
 	fmt.Printf("cloned %s into %s (branch %s, view %s)\n", remote, abs, r.Info.Branch, r.Info.View.Describe())
 	if history != nil {
 		if history.MetadataOnly {
-			fmt.Printf("fetched history metadata: %d ref(s), %d snapshot(s), %d manifest(s)\n", history.Refs, history.Snapshots, history.Manifests)
+			fmt.Printf("fetched history metadata: %d ref(s), %d commit(s), %d manifest(s)\n", history.Refs, history.Commits, history.Manifests)
 		} else {
-			fmt.Printf("fetched history: %d ref(s), %d snapshot(s), %d manifest(s), %d content chunk(s)\n", history.Refs, history.Snapshots, history.Manifests, history.Chunks)
+			fmt.Printf("fetched history: %d ref(s), %d commit(s), %d manifest(s), %d content chunk(s)\n", history.Refs, history.Commits, history.Manifests, history.Chunks)
 		}
 	}
 	return nil
@@ -848,7 +848,7 @@ func cmdStatus(args []string) error {
 	} else if len(res.Merging) > 0 {
 		var parts []string
 		for _, m := range res.Merging {
-			parts = append(parts, fmt.Sprintf("%s (%s)", m.Ref, short(m.Snapshot)))
+			parts = append(parts, fmt.Sprintf("%s (%s)", m.Ref, short(m.Commit)))
 		}
 		fmt.Printf("%s %s\n", pal.cyan("merging:"), strings.Join(parts, ", "))
 	}
@@ -1200,7 +1200,7 @@ func cmdBranchList(args []string) error {
 		if b.Dirty {
 			state = " (dirty)"
 		}
-		fmt.Printf("%s %-24s %s%s\n", marker, b.Name, short(b.Snapshot), state)
+		fmt.Printf("%s %-24s %s%s\n", marker, b.Name, short(b.Commit), state)
 		for _, d := range b.Dirs {
 			fmt.Printf("      %s\n", d)
 		}
@@ -1232,11 +1232,11 @@ func cmdBranchCreate(args []string) error {
 		if source == "" {
 			source = "HEAD"
 		}
-		snapshot, err := r.ResolveRef(commandContext(), source)
+		commit, err := r.ResolveRef(commandContext(), source)
 		if err != nil {
 			return err
 		}
-		return emitJSON(map[string]any{"branch": pos[0], "from": source, "snapshot": snapshot})
+		return emitJSON(map[string]any{"branch": pos[0], "from": source, "snapshot": commit})
 	}
 	fmt.Printf("created branch %s\n", pos[0])
 	return nil
@@ -1819,7 +1819,7 @@ func resolveMergePatternsAtRoot(args []string) ([]string, error) {
 
 func cmdPush(args []string) error {
 	fs := newFlagSet("push")
-	forceTags := fs.Bool("force-tags", false, "overwrite remote tags whose snapshot differs from local")
+	forceTags := fs.Bool("force-tags", false, "overwrite remote tags whose commit differs from local")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -2447,9 +2447,9 @@ func cmdFetch(args []string) error {
 	var force bool
 	boolFlag(fs, &force, "f", "force", false, "overwrite existing local files while fetching")
 	var refs stringList
-	fs.Var(&refs, "ref", "history ref to fetch (branch, tag, remote ref, snapshot hash, or HEAD; repeatable)")
+	fs.Var(&refs, "ref", "history ref to fetch (branch, tag, remote ref, commit hash, or HEAD; repeatable)")
 	allRefs := fs.Bool("all-refs", false, "fetch history for all branches and tags")
-	depth := fs.Int("depth", 1, "history depth in snapshots (0 = all reachable)")
+	depth := fs.Int("depth", 1, "history depth in commits (0 = all reachable)")
 	metadataOnly := fs.Bool("metadata-only", false, "fetch history metadata without file content")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
@@ -2515,9 +2515,9 @@ func cmdFetch(args []string) error {
 			return emitJSON(rep)
 		}
 		if rep.MetadataOnly {
-			fmt.Printf("fetched history metadata: %d ref(s), %d snapshot(s), %d manifest(s)\n", rep.Refs, rep.Snapshots, rep.Manifests)
+			fmt.Printf("fetched history metadata: %d ref(s), %d commit(s), %d manifest(s)\n", rep.Refs, rep.Commits, rep.Manifests)
 		} else {
-			fmt.Printf("fetched history: %d ref(s), %d snapshot(s), %d manifest(s), %d content chunk(s)\n", rep.Refs, rep.Snapshots, rep.Manifests, rep.Chunks)
+			fmt.Printf("fetched history: %d ref(s), %d commit(s), %d manifest(s), %d content chunk(s)\n", rep.Refs, rep.Commits, rep.Manifests, rep.Chunks)
 		}
 		return nil
 	}
@@ -2614,7 +2614,7 @@ func cmdRM(args []string) error {
 
 func cmdRestore(args []string) error {
 	fs := newFlagSet("restore")
-	from := fs.String("from", "", "source branch or snapshot hash (default HEAD)")
+	from := fs.String("from", "", "source branch or commit hash (default HEAD)")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -2789,7 +2789,7 @@ func cmdCheck(args []string) error {
 			status = fmt.Sprintf("FAILED (%d error(s))", len(rep.Errors))
 		}
 		fmt.Printf("check %s (%s): %s — %d branch(es), %d commit(s), %d manifest(s), %d chunk(s)\n",
-			rep.Target, mode, status, rep.Branches, rep.Snapshots, rep.Manifests, rep.Chunks)
+			rep.Target, mode, status, rep.Branches, rep.Commits, rep.Manifests, rep.Chunks)
 		for _, e := range rep.Errors {
 			fmt.Fprintf(os.Stderr, "  error: %s\n", e)
 		}
@@ -2957,14 +2957,14 @@ func cmdDiff(args []string) error {
 	var from, to string
 	var rawPaths []string
 	if len(rest) > 0 {
-		if fromSnap, rerr := r.ResolveRef(ctx, rest[0]); rerr == nil {
+		if fromCommit, rerr := r.ResolveRef(ctx, rest[0]); rerr == nil {
 			from = rest[0]
 			rest = rest[1:]
 			if len(rest) > 0 {
 				if _, rerr2 := r.ResolveRef(ctx, rest[0]); rerr2 == nil {
 					to = rest[0]
 					rest = rest[1:]
-				} else if isKnownPath(rest[0], fromSnap) {
+				} else if isKnownPath(rest[0], fromCommit) {
 					rawPaths = append(rawPaths, rest...)
 					rest = nil
 				} else {
@@ -3081,7 +3081,7 @@ func cmdVerify(args []string) error {
 		}
 	} else {
 		pal := stdoutPalette()
-		fmt.Printf("snapshot %s (%s)\n", pal.yellow(short(rep.Snapshot)), rep.Message)
+		fmt.Printf("commit %s (%s)\n", pal.yellow(short(rep.Commit)), rep.Message)
 		if rep.Author != "" {
 			fmt.Printf("  author:  %s\n", rep.Author)
 		}
@@ -3097,13 +3097,13 @@ func cmdVerify(args []string) error {
 		}
 	}
 	if !rep.Signed {
-		return fmt.Errorf("snapshot %s is not signed", short(rep.Snapshot))
+		return fmt.Errorf("commit %s is not signed", short(rep.Commit))
 	}
 	if !rep.Valid {
-		return fmt.Errorf("snapshot %s has an invalid signature: %s", short(rep.Snapshot), rep.Reason)
+		return fmt.Errorf("commit %s has an invalid signature: %s", short(rep.Commit), rep.Reason)
 	}
 	if !rep.Trusted && (rep.AllowedSignersConfigured || rep.AllowedSigners > 0 || *requireTrusted) {
-		return fmt.Errorf("snapshot %s signature is valid but not trusted: %s", short(rep.Snapshot), rep.Reason)
+		return fmt.Errorf("commit %s signature is valid but not trusted: %s", short(rep.Commit), rep.Reason)
 	}
 	return nil
 }

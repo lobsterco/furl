@@ -220,13 +220,13 @@ func TestWatchWatermarkAndClockSkewLookback(t *testing.T) {
 	cursorFile := filepath.Join(t.TempDir(), "watch.cursor.json")
 
 	writeFile(t, dir, "a.txt", []byte("one\n"))
-	mustSnap(t, r, "push one")
+	mustCommit(t, r, "push one")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)
 	writeFile(t, dir, "a.txt", []byte("two\n"))
-	mustSnap(t, r, "push two")
+	mustCommit(t, r, "push two")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}

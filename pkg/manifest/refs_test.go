@@ -20,7 +20,7 @@ func TestRefLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ref := Ref{Snapshot: "snap-a", UpdatedAt: time.Unix(1, 0).UTC(), UpdatedBy: "tester"}
+	ref := Ref{Commit: "commit-a", UpdatedAt: time.Unix(1, 0).UTC(), UpdatedBy: "tester"}
 	etag, err := WriteRef(ctx, lf, "main", ref, "")
 	if err != nil {
 		t.Fatal(err)
@@ -29,14 +29,14 @@ func TestRefLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Snapshot != "snap-a" || gotETag != etag {
+	if got.Commit != "commit-a" || gotETag != etag {
 		t.Fatalf("read back %+v etag=%q", got, gotETag)
 	}
 
-	if _, err := WriteRef(ctx, lf, "main", Ref{Snapshot: "snap-b"}, "stale-etag"); !errors.Is(err, store.ErrPreconditionFailed) {
+	if _, err := WriteRef(ctx, lf, "main", Ref{Commit: "commit-b"}, "stale-etag"); !errors.Is(err, store.ErrPreconditionFailed) {
 		t.Fatalf("stale write: want ErrPreconditionFailed, got %v", err)
 	}
-	if _, err := WriteRef(ctx, lf, "main", Ref{Snapshot: "snap-b"}, etag); err != nil {
+	if _, err := WriteRef(ctx, lf, "main", Ref{Commit: "commit-b"}, etag); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,7 +52,7 @@ func TestRefLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(refs) != 1 || refs["main"].Snapshot != "snap-b" {
+	if len(refs) != 1 || refs["main"].Commit != "commit-b" {
 		t.Fatalf("branches = %+v", refs)
 	}
 }
@@ -100,10 +100,10 @@ func TestListBranchesParallelAndTagsSingleGet(t *testing.T) {
 		tname := fmt.Sprintf("t-%02d", (i*9+5)%count)
 		branchNames = append(branchNames, bname)
 		tagNames = append(tagNames, tname)
-		if _, err := WriteRef(ctx, lf, bname, Ref{Snapshot: fmt.Sprintf("snap-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
+		if _, err := WriteRef(ctx, lf, bname, Ref{Commit: fmt.Sprintf("commit-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
 			t.Fatalf("WriteRef(%s): %v", bname, err)
 		}
-		if _, err := WriteTag(ctx, lf, tname, Ref{Snapshot: fmt.Sprintf("tag-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
+		if _, err := WriteTag(ctx, lf, tname, Ref{Commit: fmt.Sprintf("tag-%d", i), UpdatedAt: time.Unix(int64(i), 0).UTC()}, ""); err != nil {
 			t.Fatalf("WriteTag(%s): %v", tname, err)
 		}
 	}
@@ -191,7 +191,7 @@ func TestAncestryWalk(t *testing.T) {
 	}
 
 	write := func(message string, parents ...string) string {
-		hash, err := WriteSnapshot(ctx, lf, Snapshot{
+		hash, err := WriteCommit(ctx, lf, Commit{
 			Version: 1, Parents: parents, Manifest: "m", CreatedAt: time.Unix(1, 0).UTC(), Author: "t", Message: message,
 		})
 		if err != nil {
@@ -219,7 +219,7 @@ func TestAncestryWalk(t *testing.T) {
 	}
 	ok, err = IsAncestor(ctx, lf, root, root)
 	if err != nil || !ok {
-		t.Fatalf("a snapshot is its own ancestor: %v %v", ok, err)
+		t.Fatalf("a commit is its own ancestor: %v %v", ok, err)
 	}
 	// An unknown ancestor is simply not an ancestor.
 	if ok, err := IsAncestor(ctx, lf, "missing", tip); err != nil || ok {
@@ -283,7 +283,7 @@ func TestFindLCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	write := func(msg string, parents ...string) string {
-		h, err := WriteSnapshot(ctx, lf, Snapshot{
+		h, err := WriteCommit(ctx, lf, Commit{
 			Version: 1, Parents: parents, Manifest: "m", CreatedAt: time.Unix(1, 0).UTC(), Author: "t", Message: msg,
 		})
 		if err != nil {

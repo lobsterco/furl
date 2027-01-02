@@ -34,7 +34,7 @@ type FetchHistoryOptions struct {
 // FetchHistoryReport summarizes one history fetch.
 type FetchHistoryReport struct {
 	Refs         int   `json:"refs"`
-	Snapshots    int   `json:"snapshots"`
+	Commits      int   `json:"snapshots"`
 	Manifests    int   `json:"manifests"`
 	Chunks       int   `json:"chunks,omitempty"`
 	ChunksCopied int   `json:"chunks_copied,omitempty"`
@@ -134,8 +134,8 @@ func (r *Repo) newHistoryPathSelection(opts FetchHistoryOptions) (*historyPathSe
 }
 
 type historyRefTarget struct {
-	Label    string
-	Snapshot string
+	Label  string
+	Commit string
 }
 
 // FetchHistory copies selected history metadata (and by default the referenced
@@ -165,13 +165,13 @@ func (r *Repo) FetchHistory(ctx context.Context, opts FetchHistoryOptions) (*Fet
 		r:                 r,
 		sel:               sel,
 		metadataOnly:      opts.MetadataOnly,
-		selectedSnapshots: map[string]struct{}{},
+		selectedCommits:   map[string]struct{}{},
 		selectedManifests: map[string]struct{}{},
 		chunks:            map[string]struct{}{},
 		chunkLocs:         map[string]chunk.Location{},
 	}
 	for _, target := range targets {
-		if err := f.fetchRef(ctx, target.Snapshot, opts.Depth); err != nil {
+		if err := f.fetchRef(ctx, target.Commit, opts.Depth); err != nil {
 			return nil, err
 		}
 	}
@@ -191,7 +191,7 @@ func (r *Repo) FetchHistory(ctx context.Context, opts FetchHistoryOptions) (*Fet
 	}
 	return &FetchHistoryReport{
 		Refs:         len(targets),
-		Snapshots:    len(f.selectedSnapshots),
+		Commits:      len(f.selectedCommits),
 		Manifests:    len(f.selectedManifests),
 		Chunks:       len(f.chunks),
 		ChunksCopied: copied,
@@ -209,7 +209,7 @@ func (r *Repo) defaultRemoteName() string {
 }
 
 func (r *Repo) resolveHistoryRef(ctx context.Context, label string) (string, error) {
-	snap, err := r.ResolveRef(ctx, label)
+	commit, err := r.ResolveRef(ctx, label)
 	if err != nil {
 		return "", err
 	}
@@ -219,7 +219,7 @@ func (r *Repo) resolveHistoryRef(ctx context.Context, label string) (string, err
 	}
 	switch base {
 	case "", "HEAD":
-		return snap, nil
+		return commit, nil
 	}
 	if strings.HasPrefix(base, "remote/") {
 		branch := strings.TrimPrefix(base, "remote/")
@@ -230,7 +230,7 @@ func (r *Repo) resolveHistoryRef(ctx context.Context, label string) (string, err
 				}
 			}
 		}
-		return snap, nil
+		return commit, nil
 	}
 	if remoteName, branch, ok := r.splitRemoteRef(base); ok {
 		if st, canonical, err := r.openRemoteByName(ctx, remoteName); err == nil {
@@ -240,29 +240,29 @@ func (r *Repo) resolveHistoryRef(ctx context.Context, label string) (string, err
 				}
 			}
 		}
-		return snap, nil
+		return commit, nil
 	}
 	if _, _, err := manifest.ReadRef(ctx, r.Local, base); err == nil {
-		return snap, nil
+		return commit, nil
 	}
 	if _, _, err := manifest.ReadTag(ctx, r.Local, base); err == nil {
-		return snap, nil
+		return commit, nil
 	}
 	if r.Remote != nil {
 		if obj, _, rerr := manifest.ReadRef(ctx, r.Remote, base); rerr == nil {
 			if err := writeCachedRemoteBranchRef(ctx, r.Local, r.defaultRemoteName(), base, *obj); err != nil {
 				return "", err
 			}
-			return snap, nil
+			return commit, nil
 		}
 		if obj, _, rerr := manifest.ReadTag(ctx, r.Remote, base); rerr == nil {
 			if err := manifest.PutTag(ctx, r.Local, base, *obj, false); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
 				return "", err
 			}
-			return snap, nil
+			return commit, nil
 		}
 	}
-	return snap, nil
+	return commit, nil
 }
 
 func (r *Repo) collectHistoryRefs(ctx context.Context, opts FetchHistoryOptions) ([]historyRefTarget, error) {
@@ -277,14 +277,14 @@ func (r *Repo) collectHistoryRefs(ctx context.Context, opts FetchHistoryOptions)
 			if label == "" {
 				label = "HEAD"
 			}
-			snap, err := r.resolveHistoryRef(ctx, label)
+			commit, err := r.resolveHistoryRef(ctx, label)
 			if err != nil {
 				return nil, err
 			}
-			if snap == "" {
-				return nil, fmt.Errorf("repo: ref %q has no snapshots yet", label)
+			if commit == "" {
+				return nil, fmt.Errorf("repo: ref %q has no commits yet", label)
 			}
-			out = append(out, historyRefTarget{Label: label, Snapshot: snap})
+			out = append(out, historyRefTarget{Label: label, Commit: commit})
 		}
 		return out, nil
 	}
@@ -298,10 +298,10 @@ func (r *Repo) collectHistoryRefs(ctx context.Context, opts FetchHistoryOptions)
 		sort.Strings(names)
 		for _, name := range names {
 			ref := refs[name]
-			if ref.Snapshot == "" {
+			if ref.Commit == "" {
 				continue
 			}
-			out = append(out, historyRefTarget{Label: prefix + name, Snapshot: ref.Snapshot})
+			out = append(out, historyRefTarget{Label: prefix + name, Commit: ref.Commit})
 		}
 	}
 
@@ -347,19 +347,19 @@ type historyFetcher struct {
 	sel          *historyPathSelection
 	metadataOnly bool
 
-	selectedSnapshots map[string]struct{}
+	selectedCommits   map[string]struct{}
 	selectedManifests map[string]struct{}
 	matched           bool
 	chunks            map[string]struct{}
 	chunkLocs         map[string]chunk.Location
 }
 
-func (f *historyFetcher) fetchRef(ctx context.Context, snapHash string, depth int) error {
+func (f *historyFetcher) fetchRef(ctx context.Context, commitHash string, depth int) error {
 	type queued struct {
 		hash  string
 		level int
 	}
-	queue := []queued{{hash: snapHash, level: 1}}
+	queue := []queued{{hash: commitHash, level: 1}}
 	seen := map[string]struct{}{}
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -371,18 +371,18 @@ func (f *historyFetcher) fetchRef(ctx context.Context, snapHash string, depth in
 			continue
 		}
 		seen[item.hash] = struct{}{}
-		snap, err := f.loadSnapshot(ctx, item.hash)
+		commit, err := f.loadCommit(ctx, item.hash)
 		if err != nil {
 			return err
 		}
-		if _, processed := f.selectedSnapshots[item.hash]; !processed {
-			f.selectedSnapshots[item.hash] = struct{}{}
-			if err := f.processTree(ctx, item.hash, snap); err != nil {
+		if _, processed := f.selectedCommits[item.hash]; !processed {
+			f.selectedCommits[item.hash] = struct{}{}
+			if err := f.processTree(ctx, item.hash, commit); err != nil {
 				return err
 			}
 		}
 		if depth == 0 || item.level < depth {
-			for _, parent := range snap.Parents {
+			for _, parent := range commit.Parents {
 				if parent != "" {
 					queue = append(queue, queued{hash: parent, level: item.level + 1})
 				}
@@ -392,22 +392,22 @@ func (f *historyFetcher) fetchRef(ctx context.Context, snapHash string, depth in
 	return nil
 }
 
-func (f *historyFetcher) loadSnapshot(ctx context.Context, hash string) (*manifest.Snapshot, error) {
+func (f *historyFetcher) loadCommit(ctx context.Context, hash string) (*manifest.Commit, error) {
 	if _, err := f.copyObject(ctx, "commits/"+hash+".json", true); err != nil {
 		return nil, err
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, f.r.Local, hash, f.r.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, f.r.Local, hash, f.r.Cipher)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := f.copyObject(ctx, manifest.CommitLogChunkKey(hash), false); err != nil {
 		return nil, err
 	}
-	return snap, nil
+	return commit, nil
 }
 
-func (f *historyFetcher) processTree(ctx context.Context, snapHash string, snap *manifest.Snapshot) error {
-	rootHash := snap.Manifest
+func (f *historyFetcher) processTree(ctx context.Context, commitHash string, commit *manifest.Commit) error {
+	rootHash := commit.Manifest
 	if _, err := f.copyObject(ctx, "manifests/"+rootHash+".zst", true); err != nil {
 		return err
 	}

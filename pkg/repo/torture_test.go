@@ -24,12 +24,12 @@ func TestTortureFileDirAndSymlinkSwaps(t *testing.T) {
 	}
 	defer r.Close()
 
-	// Snapshot 1: `item` is a regular file, `link` is a regular file.
+	// Commit 1: `item` is a regular file, `link` is a regular file.
 	writeFile(t, dir, "item", []byte("regular-file\n"))
 	writeFile(t, dir, "link", []byte("not-a-link\n"))
-	s1 := mustSnap(t, r, "s1 file")
+	s1 := mustCommit(t, r, "s1 file")
 
-	// Snapshot 2: `item` becomes a directory containing `item/nested/child.txt`,
+	// Commit 2: `item` becomes a directory containing `item/nested/child.txt`,
 	// and `link` becomes a symlink.
 	if err := os.Remove(filepath.Join(dir, "item")); err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestTortureFileDirAndSymlinkSwaps(t *testing.T) {
 	if err := os.Symlink("item/nested/child.txt", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	s2 := mustSnap(t, r, "s2 dir and symlink")
+	s2 := mustCommit(t, r, "s2 dir and symlink")
 
 	// Switch back to s1 (dir -> file, symlink -> file).
 	if err := r.Switch(ctx, s1, view.FullSpec()); err != nil {
@@ -116,7 +116,7 @@ func TestTortureNastyPathsAndBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mustSnap(t, r, "nasty edge cases")
+	mustCommit(t, r, "nasty edge cases")
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("push nasty repo: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestTortureCorruptionAndStateDBRecovery(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("integrity-check-"), 4000)
 	writeFile(t, dir, "important.bin", payload)
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "exp-recover", "", view.FullSpec())
 	if err != nil {

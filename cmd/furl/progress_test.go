@@ -17,25 +17,25 @@ func TestTransferProgressAggregatesConcurrentPrefixesTTYAndNonTTY(t *testing.T) 
 		p.drawInterval = 0
 
 		p.update(repo.ProgressEvent{Phase: "push", Label: "packs", DoneItems: 1, TotalItems: 2, DoneBytes: 512 << 10, TotalBytes: 1 << 20})
-		p.update(repo.ProgressEvent{Phase: "push", Label: "snapshots", DoneItems: 50, TotalItems: 100, DoneBytes: 50 << 10, TotalBytes: 100 << 10})
+		p.update(repo.ProgressEvent{Phase: "push", Label: "commits", DoneItems: 50, TotalItems: 100, DoneBytes: 50 << 10, TotalBytes: 100 << 10})
 		out := buf.String()
 		if !strings.Contains(out, "pushing [") {
 			t.Fatalf("expected aggregated pushing bar, got %q", out)
 		}
 		if !strings.Contains(out, "51/102 objects") {
-			t.Fatalf("expected aggregated object count across packs+snapshots, got %q", out)
+			t.Fatalf("expected aggregated object count across packs+commits, got %q", out)
 		}
 
 		// Completing only one series should NOT clear the progress line yet.
 		buf.Reset()
 		p.update(repo.ProgressEvent{Phase: "push", Label: "packs", DoneItems: 2, TotalItems: 2, DoneBytes: 1 << 20, TotalBytes: 1 << 20, Done: true})
 		if !p.visible {
-			t.Fatal("progress cleared prematurely while snapshots series is still running")
+			t.Fatal("progress cleared prematurely while commits series is still running")
 		}
 
 		// Completing the final series clears the TTY line.
 		buf.Reset()
-		p.update(repo.ProgressEvent{Phase: "push", Label: "snapshots", DoneItems: 100, TotalItems: 100, DoneBytes: 100 << 10, TotalBytes: 100 << 10, Done: true})
+		p.update(repo.ProgressEvent{Phase: "push", Label: "commits", DoneItems: 100, TotalItems: 100, DoneBytes: 100 << 10, TotalBytes: 100 << 10, Done: true})
 		if p.visible {
 			t.Fatal("expected TTY progress to clear once all series complete")
 		}
@@ -98,7 +98,7 @@ func TestImportProgressTTYAndNonTTY(t *testing.T) {
 		p.clear()
 
 		out := buf.String()
-		for _, want := range []string{"importing commits [", "500/1,000", "120 blobs", "flushing packs & indexes", "writing snapshots [", "1,000/1,000"} {
+		for _, want := range []string{"importing commits [", "500/1,000", "120 blobs", "flushing packs & indexes", "writing commits [", "1,000/1,000"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("TTY import progress missing %q in %q", want, out)
 			}
@@ -131,7 +131,7 @@ func TestImportProgressTTYAndNonTTY(t *testing.T) {
 		if strings.Contains(out, "\r") || strings.Contains(out, "\033") {
 			t.Fatalf("non-TTY import progress must not emit ANSI/CR escapes: %q", out)
 		}
-		for _, want := range []string{"importing commits: 1,200/2,400 (50%", "300 blobs", "flushing packs & indexes", "importing snapshots: 2,400/2,400 (100%"} {
+		for _, want := range []string{"importing commits: 1,200/2,400 (50%", "300 blobs", "flushing packs & indexes", "writing commits: 2,400/2,400 (100%"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("non-TTY import progress missing %q in %q", want, out)
 			}

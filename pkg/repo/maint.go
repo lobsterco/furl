@@ -36,7 +36,7 @@ type CheckReport struct {
 	Deep      bool     `json:"deep"`
 	OK        bool     `json:"ok"`
 	Branches  int      `json:"branches"`
-	Snapshots int      `json:"snapshots"`
+	Commits   int      `json:"snapshots"`
 	Manifests int      `json:"manifests"`
 	Chunks    int      `json:"chunks"`
 	Errors    []string `json:"errors,omitempty"`
@@ -172,7 +172,7 @@ func listAllRefsWithCachedRemote(ctx context.Context, st store.Store, includeCac
 	return out, nil
 }
 
-// Check verifies reachability and integrity of every branch, snapshot,
+// Check verifies reachability and integrity of every branch, commit,
 // manifest, and chunk directly against object storage (without trusting
 // .furl/state/). With Deep set, every reachable chunk is decompressed and checked
 // against its BLAKE3 digest.
@@ -212,14 +212,14 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 	chunkIdx, _, idxErrs := loadStoreChunkIndex(ctx, objStore, r.Cipher)
 	report.Errors = append(report.Errors, idxErrs...)
 
-	seenSnaps := map[string]struct{}{}
+	seenCommits := map[string]struct{}{}
 	seenManifests := map[string]struct{}{}
 	seenChunks := map[string]struct{}{}
 
 	var queue []string
 	for _, ref := range refs {
-		if ref.Snapshot != "" {
-			queue = append(queue, ref.Snapshot)
+		if ref.Commit != "" {
+			queue = append(queue, ref.Commit)
 		}
 	}
 	if !isRemote && r.Info.Head != "" {
@@ -227,39 +227,39 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 	}
 
 	for len(queue) > 0 {
-		snapHash := queue[0]
+		commitHash := queue[0]
 		queue = queue[1:]
-		if _, ok := seenSnaps[snapHash]; ok {
+		if _, ok := seenCommits[commitHash]; ok {
 			continue
 		}
-		seenSnaps[snapHash] = struct{}{}
+		seenCommits[commitHash] = struct{}{}
 
-		snap, err := manifest.ReadSnapshotSealed(ctx, objStore, snapHash, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, objStore, commitHash, r.Cipher)
 		if err != nil {
-			report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: %v", snapHash, err))
+			report.Errors = append(report.Errors, fmt.Sprintf("commit %s: %v", commitHash, err))
 			continue
 		}
-		if snap.Signature != nil {
-			if vr := snap.Verify(nil); !vr.Valid {
-				report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: invalid signature: %s", snapHash, vr.Reason))
+		if commit.Signature != nil {
+			if vr := commit.Verify(nil); !vr.Valid {
+				report.Errors = append(report.Errors, fmt.Sprintf("commit %s: invalid signature: %s", commitHash, vr.Reason))
 			}
-		} else if r.Cfg.RequireSigned && len(snap.Parents) > 0 {
-			report.Errors = append(report.Errors, fmt.Sprintf("snapshot %s: unsigned snapshot (repository requires signed commits)", snapHash))
+		} else if r.Cfg.RequireSigned && len(commit.Parents) > 0 {
+			report.Errors = append(report.Errors, fmt.Sprintf("commit %s: unsigned commit (repository requires signed commits)", commitHash))
 		}
-		for _, p := range snap.Parents {
+		for _, p := range commit.Parents {
 			if p != "" {
 				queue = append(queue, p)
 			}
 		}
 
-		if _, ok := seenManifests[snap.Manifest]; ok {
+		if _, ok := seenManifests[commit.Manifest]; ok {
 			continue
 		}
-		seenManifests[snap.Manifest] = struct{}{}
+		seenManifests[commit.Manifest] = struct{}{}
 
-		root, err := manifest.LoadSealed(ctx, objStore, snap.Manifest, r.Cipher)
+		root, err := manifest.LoadSealed(ctx, objStore, commit.Manifest, r.Cipher)
 		if err != nil {
-			report.Errors = append(report.Errors, fmt.Sprintf("manifest %s (snapshot %s): %v", snap.Manifest, snapHash, err))
+			report.Errors = append(report.Errors, fmt.Sprintf("manifest %s (commit %s): %v", commit.Manifest, commitHash, err))
 			continue
 		}
 
@@ -273,7 +273,7 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 				return nil
 			})
 			if werr != nil {
-				report.Errors = append(report.Errors, fmt.Sprintf("manifest %s: %v", snap.Manifest, werr))
+				report.Errors = append(report.Errors, fmt.Sprintf("manifest %s: %v", commit.Manifest, werr))
 				continue
 			}
 		}
@@ -298,7 +298,7 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 		}
 	}
 
-	report.Snapshots = len(seenSnaps)
+	report.Commits = len(seenCommits)
 	report.Manifests = len(seenManifests)
 	report.Chunks = len(seenChunks)
 	report.OK = len(report.Errors) == 0
@@ -306,10 +306,10 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 }
 
 // Clean reclaims either the local read-through chunk cache (--cache) or
-// unreferenced snapshots, manifests, packs, and indexes older than the grace
+// unreferenced commits, manifests, packs, and indexes older than the grace
 // window (local-store by default, or --remote for S3/GCS).
 //
-// Fail-closed: if any reachable ref, snapshot, manifest, or index cannot be
+// Fail-closed: if any reachable ref, commit, manifest, or index cannot be
 // read while marking live objects, Clean aborts without deleting anything.
 func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, error) {
 	if opts.Cache {
@@ -350,17 +350,17 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		return nil, fmt.Errorf("clean: aborting before delete (could not list refs): %w", err)
 	}
 
-	// Mark every reachable snapshot, manifest (root + leaf), chunk-list recipe,
+	// Mark every reachable commit, manifest (root + leaf), chunk-list recipe,
 	// and chunk hash.
-	liveSnaps := map[string]struct{}{}
+	liveCommits := map[string]struct{}{}
 	liveManifests := map[string]struct{}{}
 	liveRecipes := map[string]struct{}{}
 	liveChunks := map[string]struct{}{}
 
 	var queue []string
 	for _, ref := range refs {
-		if ref.Snapshot != "" {
-			queue = append(queue, ref.Snapshot)
+		if ref.Commit != "" {
+			queue = append(queue, ref.Commit)
 		}
 	}
 	if !isRemote {
@@ -376,13 +376,13 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			queue = append(queue, r.Info.Head)
 		}
 		for _, m := range r.Info.Merging {
-			if m.Snapshot != "" {
-				queue = append(queue, m.Snapshot)
+			if m.Commit != "" {
+				queue = append(queue, m.Commit)
 			}
 		}
 		if pm := r.Info.PendingMerge; pm != nil {
-			if pm.Snapshot != "" {
-				queue = append(queue, pm.Snapshot)
+			if pm.Commit != "" {
+				queue = append(queue, pm.Commit)
 			}
 			if pm.Base != "" {
 				queue = append(queue, pm.Base)
@@ -390,7 +390,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		}
 	}
 
-	// Ancestry may extend into remote-only snapshots on a cloned repo. Walk it
+	// Ancestry may extend into remote-only commits on a cloned repo. Walk it
 	// through the read-through Content store rather than the local tier alone.
 	ancestryStore := st
 	if !isRemote {
@@ -398,35 +398,35 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 	}
 
 	for len(queue) > 0 {
-		snapHash := queue[0]
+		commitHash := queue[0]
 		queue = queue[1:]
-		if _, ok := liveSnaps[snapHash]; ok {
+		if _, ok := liveCommits[commitHash]; ok {
 			continue
 		}
-		liveSnaps[snapHash] = struct{}{}
+		liveCommits[commitHash] = struct{}{}
 
-		snap, err := manifest.ReadSnapshotSealed(ctx, ancestryStore, snapHash, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, ancestryStore, commitHash, r.Cipher)
 		if err != nil {
 			if !isRemote && r.Remote != nil && errors.Is(err, store.ErrNotFound) {
 				// Local GC never aborts because history extends beyond local data.
 				continue
 			}
-			return nil, fmt.Errorf("clean: aborting before delete (unreadable snapshot %s): %w", snapHash, err)
+			return nil, fmt.Errorf("clean: aborting before delete (unreadable commit %s): %w", commitHash, err)
 		}
-		for _, p := range snap.Parents {
+		for _, p := range commit.Parents {
 			if p != "" {
 				queue = append(queue, p)
 			}
 		}
 
-		if _, ok := liveManifests[snap.Manifest]; ok {
+		if _, ok := liveManifests[commit.Manifest]; ok {
 			continue
 		}
-		liveManifests[snap.Manifest] = struct{}{}
+		liveManifests[commit.Manifest] = struct{}{}
 
-		root, err := manifest.LoadSealed(ctx, ancestryStore, snap.Manifest, r.Cipher)
+		root, err := manifest.LoadSealed(ctx, ancestryStore, commit.Manifest, r.Cipher)
 		if err != nil {
-			return nil, fmt.Errorf("clean: aborting before delete (unreadable manifest %s): %w", snap.Manifest, err)
+			return nil, fmt.Errorf("clean: aborting before delete (unreadable manifest %s): %w", commit.Manifest, err)
 		}
 		var entries []manifest.Entry
 		if len(root.Pages) == 0 {
@@ -481,7 +481,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		switch {
 		case strings.HasPrefix(key, "commits/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "commits/"), ".json")
-			_, ok := liveSnaps[h]
+			_, ok := liveCommits[h]
 			return ok
 		case strings.HasPrefix(key, "manifests/") && strings.HasSuffix(key, ".rcp"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".rcp")
@@ -508,7 +508,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			return ok
 		case strings.HasPrefix(key, "logs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "logs/"), ".zst")
-			_, ok := liveSnaps[h]
+			_, ok := liveCommits[h]
 			return ok
 		default:
 			return true

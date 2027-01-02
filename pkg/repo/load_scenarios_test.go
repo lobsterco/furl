@@ -112,7 +112,7 @@ func (s *loadLatencyStore) notePrefix(kind, key string) {
 	m[prefix]++
 }
 
-func (s *loadLatencyStore) Snapshot() loadStoreCounts {
+func (s *loadLatencyStore) Commit() loadStoreCounts {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := s.counts
@@ -287,7 +287,7 @@ func TestRepoLatencyRoundTripBudgets(t *testing.T) {
 		t.Fatalf("Push update: %v", err)
 	}
 	pushDur := time.Since(start)
-	pushCounts := srcSlow.Snapshot()
+	pushCounts := srcSlow.Commit()
 	t.Logf("latency=%v incremental-push %v %s", delay, pushDur.Round(time.Millisecond), pushCounts)
 	if pushCounts.Puts > 16 || pushCounts.Gets > 10 || pushCounts.Gets+pushCounts.Ranges > 20 {
 		t.Fatalf("incremental push round trips grew with file count: %s", pushCounts)
@@ -310,7 +310,7 @@ func TestRepoLatencyRoundTripBudgets(t *testing.T) {
 		t.Fatalf("cloneFromRemote: %v", err)
 	}
 	defer func() { _ = cloned.Close() }()
-	cloneCounts := cloneSlow.Snapshot()
+	cloneCounts := cloneSlow.Commit()
 	t.Logf("latency=%v clone-sparse(%d files) %v %s", delay, smallFiles, cloneDur.Round(time.Millisecond), cloneCounts)
 	if cloneCounts.Puts != 0 {
 		t.Fatalf("clone wrote %d remote objects", cloneCounts.Puts)
@@ -339,7 +339,7 @@ func TestRepoLatencyRoundTripBudgets(t *testing.T) {
 		t.Fatalf("Pull incremental: %v", err)
 	}
 	pullDur := time.Since(start)
-	pullCounts := cloneSlow.Snapshot()
+	pullCounts := cloneSlow.Commit()
 	t.Logf("latency=%v pull-incremental %v %s", delay, pullDur.Round(time.Millisecond), pullCounts)
 	if pullCounts.Puts != 0 || pullCounts.Gets > 40 || pullCounts.Ranges > 8 {
 		t.Fatalf("incremental pull round trips scale with files: %s", pullCounts)
@@ -358,7 +358,7 @@ func TestRepoLatencyRoundTripBudgets(t *testing.T) {
 			t.Fatalf("Fetch big: n=%d err=%v", n, err)
 		}
 		fetchDur := time.Since(start)
-		fetchCounts := cloneSlow.Snapshot()
+		fetchCounts := cloneSlow.Commit()
 		t.Logf("latency=%v fetch-big(%d MiB) %v %s", delay, bigSize>>20, fetchDur.Round(time.Millisecond), fetchCounts)
 		if fetchCounts.Puts != 0 || fetchCounts.Gets > 40 || fetchCounts.Ranges > 12 {
 			t.Fatalf("large-file fetch round trips are not coalesced/bounded: %s", fetchCounts)

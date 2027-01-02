@@ -188,7 +188,7 @@ func TestStreamingLargeFileWindowsCarryDuplicates(t *testing.T) {
 	block := deterministicNoise(4242, blockSize)
 	data := bytes.Repeat(block, 3)
 	writeFile(t, srcDir, "weights/big.bin", data)
-	snap, err := src.Commit(ctx, "big repeated", nil, false)
+	commit, err := src.Commit(ctx, "big repeated", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestStreamingLargeFileWindowsCarryDuplicates(t *testing.T) {
 		rollback()
 		_ = cloned.Close()
 	}()
-	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap, "")
+	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, commit, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestLoadCloneMetadataFallsBackOnStaleRefManifestHint(t *testing.T) {
 	defer src.Close()
 	writeFile(t, srcDir, "src/a.txt", []byte("a"))
 	writeFile(t, srcDir, "src/b.txt", []byte("b"))
-	snap, err := src.Commit(ctx, "base", nil, false)
+	commit, err := src.Commit(ctx, "base", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestLoadCloneMetadataFallsBackOnStaleRefManifestHint(t *testing.T) {
 		rollback()
 		_ = cloned.Close()
 	}()
-	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, snap, strings.Repeat("0", 64))
+	entries, locs, err := cloned.loadCloneMetadata(ctx, cloned.Remote, commit, strings.Repeat("0", 64))
 	if err != nil {
 		t.Fatal(err)
 	}

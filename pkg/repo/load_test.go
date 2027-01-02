@@ -166,10 +166,10 @@ func TestRepoCoreLoad(t *testing.T) {
 		return d
 	}
 
-	var initialSnap string
+	var initialCommit string
 	stage("commit-initial", func() error {
 		h, err := r.Commit(ctx, "initial massive tree", nil, false)
-		initialSnap = h
+		initialCommit = h
 		return err
 	})
 	// Exercise incremental commits with the stat cache warm on a huge tree.
@@ -274,7 +274,7 @@ func TestRepoCoreLoad(t *testing.T) {
 	// Incremental change/push/pull/diff: modify 100 small files and overwrite
 	// the large checkpoint so chunking, upload, fast-forward, and semantic diff
 	// all operate on a real large-file delta.
-	beforeSnap, err := cloned.ResolveRef(ctx, "HEAD")
+	beforeCommit, err := cloned.ResolveRef(ctx, "HEAD")
 	if err != nil {
 		t.Fatalf("ResolveRef: %v", err)
 	}
@@ -285,13 +285,13 @@ func TestRepoCoreLoad(t *testing.T) {
 	if largeSize > 0 {
 		loadTestRepoWrite(t, filepath.Join(srcDir, "large-checkpoint.bin"), loadTestRepoBytes(int(largeSize)+4096))
 	}
-	var afterSnap string
+	var afterCommit string
 	stage("commit-change", func() error {
 		h, err := r.Commit(ctx, "change 100 small files and large checkpoint", nil, false)
-		afterSnap = h
+		afterCommit = h
 		return err
 	})
-	_ = beforeSnap
+	_ = beforeCommit
 	stage("push-incremental", func() error { return r.Push(ctx) })
 	reportStorage("after-incremental")
 	stage("pull-incremental", func() error {
@@ -304,7 +304,7 @@ func TestRepoCoreLoad(t *testing.T) {
 	}
 	var diffFiles int
 	stage("diff-large-change", func() error {
-		rep, err := cloned.Diff(ctx, DiffOptions{From: afterSnap, To: initialSnap, DisablePlugins: true})
+		rep, err := cloned.Diff(ctx, DiffOptions{From: afterCommit, To: initialCommit, DisablePlugins: true})
 		if err != nil {
 			return err
 		}

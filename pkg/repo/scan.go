@@ -1351,8 +1351,8 @@ func entryFromCache(cached *workspace.StatRow, rel string, mode uint32, size int
 	}
 }
 
-// verifyStaged fails when a snapshot references a chunk that was never stored.
-// This is a correctness backstop: a snapshot whose chunks are missing must
+// verifyStaged fails when a commit references a chunk that was never stored.
+// This is a correctness backstop: a commit whose chunks are missing must
 // never be written. If local state cache was rebuilt from scratch on a sparse
 // checkout, lazily sync remote pack indexes once before rejecting a carried-
 // forward chunk.
@@ -1387,7 +1387,7 @@ func (r *Repo) verifyStaged(ctx context.Context, w *chunk.PackWriter, knownChunk
 				}
 				continue
 			}
-			return fmt.Errorf("repo: refusing to snapshot %s: chunk %s was never staged", e.Path, h)
+			return fmt.Errorf("repo: refusing to commit %s: chunk %s was never staged", e.Path, h)
 		}
 	}
 	return ctx.Err()

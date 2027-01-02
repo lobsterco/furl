@@ -187,13 +187,13 @@ func TestIsAncestorUsesEmbeddedAncestorsHintInOneRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	counting := &accelCountingStore{Store: base}
-	desc := Snapshot{
+	desc := Commit{
 		Version:   1,
 		Parents:   []string{"some-parent"},
 		Manifest:  "mh",
 		Ancestors: []string{"anc-target", "older"},
 	}
-	descHash, err := WriteSnapshot(ctx, counting, desc)
+	descHash, err := WriteCommit(ctx, counting, desc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,14 +203,14 @@ func TestIsAncestorUsesEmbeddedAncestorsHintInOneRead(t *testing.T) {
 		t.Fatalf("IsAncestor via Ancestors hint = (%v, %v)", ok, err)
 	}
 	if got := counting.getCount.Load(); got != 1 {
-		t.Fatalf("IsAncestor hint lookup read %d snapshots, want 1 (target absent from store)", got)
+		t.Fatalf("IsAncestor hint lookup read %d commits, want 1 (target absent from store)", got)
 	}
 	// Negative path still walks real parents.
-	parentHash, err := WriteSnapshot(ctx, base, Snapshot{Version: 1, Manifest: "mh"})
+	parentHash, err := WriteCommit(ctx, base, Commit{Version: 1, Manifest: "mh"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	childHash, err := WriteSnapshot(ctx, base, Snapshot{Version: 1, Parents: []string{parentHash}, Manifest: "mh"})
+	childHash, err := WriteCommit(ctx, base, Commit{Version: 1, Parents: []string{parentHash}, Manifest: "mh"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestListBranchesPrefetchRefBodiesAndTagsPackSingleGet(t *testing.T) {
 	ctx := context.Background()
 	base, _ := store.NewLocalFS(t.TempDir())
 	counting := &accelCountingStore{Store: base}
-	ref := Ref{Snapshot: strings.Repeat("1", 64), Manifest: strings.Repeat("2", 64)}
+	ref := Ref{Commit: strings.Repeat("1", 64), Manifest: strings.Repeat("2", 64)}
 	for _, name := range []string{"main", "dev"} {
 		if _, err := WriteRef(ctx, base, name, ref, ""); err != nil {
 			t.Fatal(err)

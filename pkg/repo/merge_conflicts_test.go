@@ -33,7 +33,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	writeFile(t, dir, "del_mod.py", []byte("base\n"))
 	writeFile(t, dir, "both_del.py", []byte("base\n"))
 	writeFile(t, dir, "kind_flip.txt", []byte("regular-base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	// Branch A (exp-a)
 	expADir, err := r.NewWorktree(ctx, "exp-a", "", view.FullSpec())
@@ -55,7 +55,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, expADir, "only_a.py", []byte("incoming from a\n"))
-	expASnap := mustSnap(t, expA, "exp-a changes")
+	expACommit := mustCommit(t, expA, "exp-a changes")
 
 	// Branch B (exp-b) for 3-parent multi-merge test.
 	expBDir, err := r.NewWorktree(ctx, "exp-b", "", view.FullSpec())
@@ -68,7 +68,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	}
 	defer expB.Close()
 	writeFile(t, expBDir, "only_b.py", []byte("incoming from b\n"))
-	expBSnap := mustSnap(t, expB, "exp-b changes")
+	expBCommit := mustCommit(t, expB, "exp-b changes")
 
 	// Main changes:
 	writeFile(t, dir, "mod_del.py", []byte("ours-modified\n"))      // ours modifies, theirs deletes
@@ -77,7 +77,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	writeFile(t, dir, "add_diff.py", []byte("ours-add\n"))          // add/add different
 	writeFile(t, dir, "add_same.py", []byte("identical-new\n"))     // add/add identical
 	writeFile(t, dir, "kind_flip.txt", []byte("ours-regular-v2\n")) // ours regular, theirs symlink
-	mainSnap := mustSnap(t, r, "main changes")
+	mainCommit := mustCommit(t, r, "main changes")
 
 	rep, err := r.Merge(ctx, MergeOptions{Ref: "exp-a"})
 	if err != nil {
@@ -151,13 +151,13 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	if !final.Committed || final.Commit == "" || len(final.Remaining) != 0 {
 		t.Fatalf("last resolution should auto-commit: %+v", final)
 	}
-	mergedSnap := final.Commit
-	snapObj, err := manifest.ReadSnapshot(ctx, r.Content, mergedSnap)
+	mergedCommit := final.Commit
+	commitObj, err := manifest.ReadCommit(ctx, r.Content, mergedCommit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mainSnap || snapObj.Parents[1] != expASnap {
-		t.Fatalf("merge parents = %v, want [%s %s]", snapObj.Parents, mainSnap, expASnap)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != mainCommit || commitObj.Parents[1] != expACommit {
+		t.Fatalf("merge parents = %v, want [%s %s]", commitObj.Parents, mainCommit, expACommit)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "mod_del.py")); err != nil || string(got) != "ours-modified\n" {
 		t.Fatalf("mod_del.py kept as ours = %q err=%v", got, err)
@@ -167,7 +167,7 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	}
 
 	// A subsequent merge of exp-b is clean and auto-commits with parents
-	// [mergedSnap, expBSnap].
+	// [mergedCommit, expBCommit].
 	repB, err := r.Merge(ctx, MergeOptions{Ref: "exp-b"})
 	if err != nil {
 		t.Fatalf("merge exp-b: %v", err)
@@ -175,12 +175,12 @@ func TestMergeAllConflictQuadrants(t *testing.T) {
 	if !repB.Committed || repB.Pending || len(repB.Conflicts) != 0 {
 		t.Fatalf("exp-b merge should be clean and auto-commit: %+v", repB)
 	}
-	snapObj, err = manifest.ReadSnapshot(ctx, r.Content, repB.Commit)
+	commitObj, err = manifest.ReadCommit(ctx, r.Content, repB.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapObj.Parents) != 2 || snapObj.Parents[0] != mergedSnap || snapObj.Parents[1] != expBSnap {
-		t.Fatalf("exp-b merge parents = %v, want [%s %s]", snapObj.Parents, mergedSnap, expBSnap)
+	if len(commitObj.Parents) != 2 || commitObj.Parents[0] != mergedCommit || commitObj.Parents[1] != expBCommit {
+		t.Fatalf("exp-b merge parents = %v, want [%s %s]", commitObj.Parents, mergedCommit, expBCommit)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "only_b.py")); err != nil || string(got) != "incoming from b\n" {
 		t.Fatalf("only_b.py = %q err=%v", got, err)
@@ -231,7 +231,7 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 			}
 			defer alice.Close()
 			writeFile(t, aliceDir, "src/train.py", []byte("lr = 1e-3\nepochs = 10\n"))
-			mustSnap(t, alice, "seed")
+			mustCommit(t, alice, "seed")
 			if err := alice.Push(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -253,7 +253,7 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 			}
 			writeFile(t, aliceDir, "src/train.py", []byte("lr = 3e-4\nepochs = 10\n"))
 			writeFile(t, aliceDir, "src/alice_only.py", []byte("alice = 1\n"))
-			mustSnap(t, alice, "alice tunes lr")
+			mustCommit(t, alice, "alice tunes lr")
 			if err := alice.Push(ctx); err != nil {
 				t.Fatalf("alice push: %v", err)
 			}
@@ -263,7 +263,7 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 			}
 			writeFile(t, bobDir, "src/train.py", []byte("lr = 1e-3\nepochs = 25\n"))
 			writeFile(t, bobDir, "src/bob_only.py", []byte("bob = 1\n"))
-			bobLocalSnap := mustSnap(t, bob, "bob increases epochs")
+			bobLocalCommit := mustCommit(t, bob, "bob increases epochs")
 
 			// Bob's push AND pull must both fail cleanly without clobbering Bob's local ref.
 			if err := bob.Push(ctx); err == nil {
@@ -272,7 +272,7 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 			if _, err := bob.Pull(ctx); err == nil || !strings.Contains(err.Error(), "merge remote/main") {
 				t.Fatalf("bob pull should suggest merge remote/main, got %v", err)
 			}
-			if bob.Info.Head != bobLocalSnap {
+			if bob.Info.Head != bobLocalCommit {
 				t.Fatal("failed pull mutated bob's local HEAD")
 			}
 
@@ -287,7 +287,7 @@ func TestTwoUserRemoteSameFileConflictPingPong(t *testing.T) {
 			if len(rep.Conflicts) != 1 || rep.Conflicts[0].Path != "src/train.py" {
 				t.Fatalf("unexpected conflicts: %+v", rep.Conflicts)
 			}
-			if bob.Info.Head != bobLocalSnap || bob.Info.PendingMerge == nil {
+			if bob.Info.Head != bobLocalCommit || bob.Info.PendingMerge == nil {
 				t.Fatalf("conflicted merge must stay pending without moving HEAD")
 			}
 			// Verify clean base and theirs copies (no conflict markers!).

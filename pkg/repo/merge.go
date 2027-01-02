@@ -75,7 +75,7 @@ type AbortMergeReport struct {
 // `<remote>/<branch>` to reconcile diverged remote branches cleanly.
 func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) {
 	trimmed := strings.Trim(ref, " \t\r\n\v\f")
-	snap, err := r.resolveSnapshot(ctx, trimmed)
+	commit, err := r.resolveCommit(ctx, trimmed)
 	if err != nil {
 		return "", err
 	}
@@ -88,7 +88,7 @@ func (r *Repo) resolveMergeRef(ctx context.Context, ref string) (string, error) 
 			_ = r.SyncIndexes(ctx)
 		}
 	}
-	return snap, nil
+	return commit, nil
 }
 
 // Merge merges Ref into HEAD via their lowest common ancestor.
@@ -114,26 +114,26 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 		return nil, err
 	}
 
-	theirsSnap, err := r.resolveMergeRef(ctx, ref)
+	theirsCommit, err := r.resolveMergeRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	oursSnap := r.Info.Head
+	oursCommit := r.Info.Head
 
-	baseSnap, err := manifest.FindLCASealed(ctx, r.Content, oursSnap, theirsSnap, r.Cipher)
+	baseCommit, err := manifest.FindLCASealed(ctx, r.Content, oursCommit, theirsCommit, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
 
-	baseManifest, baseHash, err := r.manifestAndHash(ctx, baseSnap)
+	baseManifest, baseHash, err := r.manifestAndHash(ctx, baseCommit)
 	if err != nil {
 		return nil, err
 	}
-	oursManifest, oursHash, err := r.manifestAndHash(ctx, oursSnap)
+	oursManifest, oursHash, err := r.manifestAndHash(ctx, oursCommit)
 	if err != nil {
 		return nil, err
 	}
-	theirsManifest, theirsHash, err := r.manifestAndHash(ctx, theirsSnap)
+	theirsManifest, theirsHash, err := r.manifestAndHash(ctx, theirsCommit)
 	if err != nil {
 		return nil, err
 	}
@@ -162,9 +162,9 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 	}
 	report := &MergeReport{
 		Ref:     ref,
-		Base:    baseSnap,
-		Ours:    oursSnap,
-		Theirs:  theirsSnap,
+		Base:    baseCommit,
+		Ours:    oursCommit,
+		Theirs:  theirsCommit,
 		Message: message,
 	}
 
@@ -217,7 +217,7 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 
 	// If theirs is already an ancestor of ours (base == theirs), there is
 	// nothing to apply or commit.
-	if baseSnap == theirsSnap {
+	if baseCommit == theirsCommit {
 		return report, nil
 	}
 	if opts.DryRun {
@@ -229,10 +229,10 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 	}
 
 	pending := &workspace.PendingMerge{
-		Ref:      ref,
-		Snapshot: theirsSnap,
-		Base:     baseSnap,
-		Message:  message,
+		Ref:     ref,
+		Commit:  theirsCommit,
+		Base:    baseCommit,
+		Message: message,
 	}
 	for _, cp := range conflictPairs {
 		pending.Conflicts = append(pending.Conflicts, workspace.MergeConflictState{
@@ -262,7 +262,7 @@ func (r *Repo) Merge(ctx context.Context, opts MergeOptions) (*MergeReport, erro
 		applied[ic.Path] = true
 		return nil
 	}
-	// Apply deletions before writes (mirrors applySnapshot) so file<->directory
+	// Apply deletions before writes (mirrors applyCommit) so file<->directory
 	// transitions cannot prune a directory that was just replaced by a file.
 	for _, ic := range incomingChanges {
 		if ic.Kind != manifest.ChangeDeleted {

@@ -24,7 +24,7 @@ func TestTagLifecycle(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
-	snap1 := mustSnap(t, r, "first")
+	commit1 := mustCommit(t, r, "first")
 
 	tags, err := r.Tags(ctx)
 	if err != nil {
@@ -38,8 +38,8 @@ func TestTagLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTag v1.0: %v", err)
 	}
-	if got != snap1 {
-		t.Fatalf("tag target = %s, want HEAD %s", got, snap1)
+	if got != commit1 {
+		t.Fatalf("tag target = %s, want HEAD %s", got, commit1)
 	}
 
 	// Invalid names are rejected before touching the store.
@@ -57,22 +57,22 @@ func TestTagLifecycle(t *testing.T) {
 		t.Fatalf("duplicate CreateTag err = %v, want ErrTagExists", err)
 	}
 	writeFile(t, dir, "b.txt", []byte("v2\n"))
-	snap2 := mustSnap(t, r, "second")
+	commit2 := mustCommit(t, r, "second")
 	got, err = r.CreateTag(ctx, "v1.0", "", true)
 	if err != nil {
 		t.Fatalf("force CreateTag v1.0: %v", err)
 	}
-	if got != snap2 {
-		t.Fatalf("forced tag target = %s, want %s", got, snap2)
+	if got != commit2 {
+		t.Fatalf("forced tag target = %s, want %s", got, commit2)
 	}
 
 	got, err = r.CreateTag(ctx, "v2", "", false)
-	if err != nil || got != snap2 {
-		t.Fatalf("CreateTag v2 = (%s, %v), want (%s, nil)", got, err, snap2)
+	if err != nil || got != commit2 {
+		t.Fatalf("CreateTag v2 = (%s, %v), want (%s, nil)", got, err, commit2)
 	}
-	got, err = r.CreateTag(ctx, "v1-bis", snap1, false)
-	if err != nil || got != snap1 {
-		t.Fatalf("CreateTag v1-bis = (%s, %v), want (%s, nil)", got, err, snap1)
+	got, err = r.CreateTag(ctx, "v1-bis", commit1, false)
+	if err != nil || got != commit1 {
+		t.Fatalf("CreateTag v1-bis = (%s, %v), want (%s, nil)", got, err, commit1)
 	}
 
 	tags, err = r.Tags(ctx)
@@ -91,8 +91,8 @@ func TestTagLifecycle(t *testing.T) {
 			t.Fatalf("tags[%d].UpdatedAt is zero", i)
 		}
 	}
-	if tags[0].Snapshot != snap1 || tags[1].Snapshot != snap2 || tags[2].Snapshot != snap2 {
-		t.Fatalf("unexpected tag snapshots: %+v", tags)
+	if tags[0].Commit != commit1 || tags[1].Commit != commit2 || tags[2].Commit != commit2 {
+		t.Fatalf("unexpected tag commits: %+v", tags)
 	}
 
 	if err := r.DeleteTag(ctx, "v2"); err != nil {
@@ -119,7 +119,7 @@ func TestCreateTagOnEmptyRepoFails(t *testing.T) {
 	}
 	defer r.Close()
 
-	// Simulate an unborn branch with no snapshot at HEAD.
+	// Simulate an unborn branch with no commit at HEAD.
 	r.Info.Head = ""
 	if _, err := r.CreateTag(ctx, "v1.0", "", false); err == nil {
 		t.Fatal("CreateTag on repo with no commits succeeded, want error")
@@ -150,7 +150,7 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "a.txt", []byte("a\n"))
-	snapA := mustSnap(t, alice, "a")
+	commitA := mustCommit(t, alice, "a")
 	if _, err := alice.CreateTag(ctx, "v1.0", "", false); err != nil {
 		t.Fatalf("alice CreateTag v1.0: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("RemoteTags after push: %v", err)
 	}
 	rm := tagsByName(t, rtags)
-	if len(rtags) != 2 || rm["v1.0"].Snapshot != snapA || rm["release/v1"].Snapshot != snapA {
+	if len(rtags) != 2 || rm["v1.0"].Commit != commitA || rm["release/v1"].Commit != commitA {
 		t.Fatalf("remote tags after alice push = %+v", rtags)
 	}
 
@@ -181,20 +181,20 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("bob Tags after clone: %v", err)
 	}
 	bm := tagsByName(t, btags)
-	if len(btags) != 2 || bm["v1.0"].Snapshot != snapA || bm["release/v1"].Snapshot != snapA {
+	if len(btags) != 2 || bm["v1.0"].Commit != commitA || bm["release/v1"].Commit != commitA {
 		t.Fatalf("bob tags after clone = %+v", btags)
 	}
 
-	// Bob commits snapB, moves local v1.0 to snapB, adds v2, and pushes.
+	// Bob commits commitB, moves local v1.0 to commitB, adds v2, and pushes.
 	// The conflicting remote tag must fail the push loudly and leave the remote
-	// unchanged; restoring the local tag to snapA lets v2 push normally.
+	// unchanged; restoring the local tag to commitA lets v2 push normally.
 	writeFile(t, bobDir, "b.txt", []byte("b\n"))
-	snapB := mustSnap(t, bob, "b")
-	if got, err := bob.CreateTag(ctx, "v1.0", "", true); err != nil || got != snapB {
-		t.Fatalf("bob force v1.0 = (%s, %v), want (%s, nil)", got, err, snapB)
+	commitB := mustCommit(t, bob, "b")
+	if got, err := bob.CreateTag(ctx, "v1.0", "", true); err != nil || got != commitB {
+		t.Fatalf("bob force v1.0 = (%s, %v), want (%s, nil)", got, err, commitB)
 	}
-	if got, err := bob.CreateTag(ctx, "v2", "", false); err != nil || got != snapB {
-		t.Fatalf("bob CreateTag v2 = (%s, %v), want (%s, nil)", got, err, snapB)
+	if got, err := bob.CreateTag(ctx, "v2", "", false); err != nil || got != commitB {
+		t.Fatalf("bob CreateTag v2 = (%s, %v), want (%s, nil)", got, err, commitB)
 	}
 	if err := bob.Push(ctx); err == nil || !strings.Contains(err.Error(), "remote tag(s) differ") {
 		t.Fatalf("bob Push tag conflict err = %v, want remote tag conflict", err)
@@ -204,11 +204,11 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("RemoteTags after conflicted push: %v", err)
 	}
 	rm = tagsByName(t, rtags)
-	if len(rtags) != 2 || rm["v1.0"].Snapshot != snapA || rm["release/v1"].Snapshot != snapA {
+	if len(rtags) != 2 || rm["v1.0"].Commit != commitA || rm["release/v1"].Commit != commitA {
 		t.Fatalf("remote tags after conflicted push = %+v", rtags)
 	}
-	if got, err := bob.CreateTag(ctx, "v1.0", snapA, true); err != nil || got != snapA {
-		t.Fatalf("bob restore local v1.0 = (%s, %v), want (%s, nil)", got, err, snapA)
+	if got, err := bob.CreateTag(ctx, "v1.0", commitA, true); err != nil || got != commitA {
+		t.Fatalf("bob restore local v1.0 = (%s, %v), want (%s, nil)", got, err, commitA)
 	}
 	if err := bob.Push(ctx); err != nil {
 		t.Fatalf("bob Push after resolving tag conflict: %v", err)
@@ -218,13 +218,13 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("RemoteTags after bob push: %v", err)
 	}
 	rm = tagsByName(t, rtags)
-	if rm["v1.0"].Snapshot != snapA {
-		t.Fatalf("remote v1.0 changed: got %s, want %s", rm["v1.0"].Snapshot, snapA)
+	if rm["v1.0"].Commit != commitA {
+		t.Fatalf("remote v1.0 changed: got %s, want %s", rm["v1.0"].Commit, commitA)
 	}
-	if rm["v2"].Snapshot != snapB || rm["release/v1"].Snapshot != snapA {
+	if rm["v2"].Commit != commitB || rm["release/v1"].Commit != commitA {
 		t.Fatalf("remote tags after bob push = %+v", rtags)
 	}
-	if _, err := bob.CreateTag(ctx, "keep-local", snapB, false); err != nil {
+	if _, err := bob.CreateTag(ctx, "keep-local", commitB, false); err != nil {
 		t.Fatalf("bob CreateTag keep-local: %v", err)
 	}
 
@@ -243,7 +243,7 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 	if err := alice.Push(ctx); err != nil {
 		t.Fatalf("alice second Push: %v", err)
 	}
-	if _, err := bob.CreateTag(ctx, "from-alice", snapA, false); err != nil {
+	if _, err := bob.CreateTag(ctx, "from-alice", commitA, false); err != nil {
 		t.Fatalf("bob CreateTag from-alice: %v", err)
 	}
 	if _, err := bob.Pull(ctx); err != nil {
@@ -254,17 +254,17 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("bob Tags after pull: %v", err)
 	}
 	bm = tagsByName(t, btags)
-	if bm["keep-local"].Snapshot != snapB {
-		t.Fatalf("local keep-local clobbered by pull: got %s, want %s", bm["keep-local"].Snapshot, snapB)
+	if bm["keep-local"].Commit != commitB {
+		t.Fatalf("local keep-local clobbered by pull: got %s, want %s", bm["keep-local"].Commit, commitB)
 	}
-	if bm["from-alice"].Snapshot != snapA {
-		t.Fatalf("local from-alice clobbered by pull: got %s, want %s", bm["from-alice"].Snapshot, snapA)
+	if bm["from-alice"].Commit != commitA {
+		t.Fatalf("local from-alice clobbered by pull: got %s, want %s", bm["from-alice"].Commit, commitA)
 	}
-	if bm["new-remote"].Snapshot != snapB {
+	if bm["new-remote"].Commit != commitB {
 		t.Fatalf("pull did not fetch new remote tag new-remote: %+v", btags)
 	}
 
-	// A fresh clone sees the remote's authoritative set (v1.0 == snapA).
+	// A fresh clone sees the remote's authoritative set (v1.0 == commitA).
 	charlieDir := t.TempDir()
 	charlie, err := Clone(ctx, remoteURI, charlieDir, "main", view.FullSpec(), "", false, false)
 	if err != nil {
@@ -276,8 +276,8 @@ func TestTagSyncPushPullCloneNeverOverwrites(t *testing.T) {
 		t.Fatalf("charlie Tags: %v", err)
 	}
 	cm := tagsByName(t, ctags)
-	if cm["v1.0"].Snapshot != snapA || cm["release/v1"].Snapshot != snapA ||
-		cm["v2"].Snapshot != snapB || cm["from-alice"].Snapshot != snapB || cm["new-remote"].Snapshot != snapB {
+	if cm["v1.0"].Commit != commitA || cm["release/v1"].Commit != commitA ||
+		cm["v2"].Commit != commitB || cm["from-alice"].Commit != commitB || cm["new-remote"].Commit != commitB {
 		t.Fatalf("charlie clone tags = %+v", ctags)
 	}
 }
@@ -294,14 +294,14 @@ func TestTagPackPushCloneSingleObject(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "a.txt", []byte("a\n"))
-	snap := mustSnap(t, alice, "a")
+	commit := mustCommit(t, alice, "a")
 	const count = 250
 	refs := make(map[string]manifest.Ref, count)
 	now := time.Now().UTC()
 	for i := 0; i < count; i++ {
 		refs[fmt.Sprintf("v%03d", i)] = manifest.Ref{
-			Snapshot:  snap,
-			Manifest:  mustSnapshotManifest(t, alice, snap),
+			Commit:    commit,
+			Manifest:  mustCommitManifest(t, alice, commit),
 			UpdatedAt: now,
 			UpdatedBy: "tester",
 		}
@@ -346,9 +346,9 @@ func TestTagPackPushCloneSingleObject(t *testing.T) {
 	}
 }
 
-func mustSnapshotManifest(t *testing.T, r *Repo, snap string) string {
+func mustCommitManifest(t *testing.T, r *Repo, commit string) string {
 	t.Helper()
-	obj, err := manifest.ReadSnapshotSealed(context.Background(), r.Content, snap, r.Cipher)
+	obj, err := manifest.ReadCommitSealed(context.Background(), r.Content, commit, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestPushForceTagsAndDeleteRemoteTag(t *testing.T) {
 	}
 	defer alice.Close()
 	writeFile(t, aliceDir, "a.txt", []byte("a\n"))
-	snapA := mustSnap(t, alice, "a")
+	commitA := mustCommit(t, alice, "a")
 	if _, err := alice.CreateTag(ctx, "v1", "", false); err != nil {
 		t.Fatal(err)
 	}
@@ -380,9 +380,9 @@ func TestPushForceTagsAndDeleteRemoteTag(t *testing.T) {
 	}
 	defer bob.Close()
 	writeFile(t, bobDir, "b.txt", []byte("b\n"))
-	snapB := mustSnap(t, bob, "b")
-	if got, err := bob.CreateTag(ctx, "v1", "", true); err != nil || got != snapB {
-		t.Fatalf("bob force v1 = (%s, %v), want (%s, nil)", got, err, snapB)
+	commitB := mustCommit(t, bob, "b")
+	if got, err := bob.CreateTag(ctx, "v1", "", true); err != nil || got != commitB {
+		t.Fatalf("bob force v1 = (%s, %v), want (%s, nil)", got, err, commitB)
 	}
 	if err := bob.Push(ctx); err == nil || !strings.Contains(err.Error(), "force-tags") {
 		t.Fatalf("bob Push conflict err = %v, want force-tags guidance", err)
@@ -394,7 +394,7 @@ func TestPushForceTagsAndDeleteRemoteTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rm := tagsByName(t, rtags); len(rtags) != 1 || rm["v1"].Snapshot != snapB {
+	if rm := tagsByName(t, rtags); len(rtags) != 1 || rm["v1"].Commit != commitB {
 		t.Fatalf("remote tags after --force-tags = %+v", rtags)
 	}
 	if err := bob.DeleteRemoteTag(ctx, "v1", ""); err != nil {
@@ -411,5 +411,5 @@ func TestPushForceTagsAndDeleteRemoteTag(t *testing.T) {
 	if btags, err := bob.Tags(ctx); err != nil || len(btags) != 1 || btags[0].Name != "v1" {
 		t.Fatalf("local tags after remote delete = %+v err=%v", btags, err)
 	}
-	_ = snapA
+	_ = commitA
 }

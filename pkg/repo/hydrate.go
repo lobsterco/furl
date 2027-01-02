@@ -494,8 +494,8 @@ func compileViewMatcherFromContents(spec view.ViewSpec, contents map[string][]by
 }
 
 // syncViewDefs makes targetDir/.furl/views match target (the tracked view
-// files at the checkout's snapshot), restoring/updating present definitions and
-// deleting previously tracked views that disappeared from the snapshot. View
+// files at the checkout's commit), restoring/updating present definitions and
+// deleting previously tracked views that disappeared from the commit. View
 // files unchanged since oldHashes are left alone so uncommitted local edits
 // survive pull; missing files are still materialized. View definitions are
 // always synced regardless of the active sparse view.
@@ -561,7 +561,7 @@ func hasDefaultViewEntry(entries []manifest.Entry) bool {
 
 // resolveCheckoutView picks the effective view when the user did not specify
 // --view, --only, or --all-paths: prefer .furl/views/default.view from the target
-// snapshot when present, otherwise fall back to fallback.
+// commit when present, otherwise fall back to fallback.
 func (r *Repo) resolveCheckoutView(spec, fallback view.ViewSpec, entries []manifest.Entry) view.ViewSpec {
 	if !spec.IsUnspecified() {
 		return spec

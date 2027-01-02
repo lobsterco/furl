@@ -20,7 +20,7 @@ func TestPendingMergeConflictStampAvoidsColdHashAndDetectsRestore(t *testing.T) 
 	defer r.Close()
 
 	writeFile(t, dir, "shared.py", []byte("base\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	expDir, err := r.NewWorktree(ctx, "exp", "", view.FullSpec())
 	if err != nil {
@@ -32,10 +32,10 @@ func TestPendingMergeConflictStampAvoidsColdHashAndDetectsRestore(t *testing.T) 
 	}
 	defer exp.Close()
 	writeFile(t, expDir, "shared.py", []byte("theirs\n"))
-	mustSnap(t, exp, "theirs")
+	mustCommit(t, exp, "theirs")
 
 	writeFile(t, dir, "shared.py", []byte("ours\n"))
-	mustSnap(t, r, "ours")
+	mustCommit(t, r, "ours")
 
 	rep, err := r.Merge(ctx, MergeOptions{Ref: "exp"})
 	if err != nil {

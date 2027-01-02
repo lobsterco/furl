@@ -19,7 +19,7 @@ func TestDirWalkCacheInvalidatesFilelessDirectoryChanges(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a/b/c/tracked.txt", []byte("tracked\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	st, err := r.Status(ctx)
 	if err != nil || len(st.Changes) != 0 {
 		t.Fatalf("clean status = %+v err=%v", st, err)
@@ -62,7 +62,7 @@ func TestDirWalkCacheInvalidatesOnCtimeMismatch(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a/b/c/tracked.txt", []byte("tracked\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	if _, err := r.Status(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestDirWalkCachePrunesDeletedDirectories(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a/b/c/tracked.txt", []byte("tracked\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	if _, err := r.Status(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestDirWalkCacheDetectsRestoredMtime(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a/b/c/tracked.txt", []byte("tracked\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	if _, err := r.Status(ctx); err != nil {
 		t.Fatal(err)
 	}

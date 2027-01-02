@@ -90,7 +90,7 @@ func TestMultiRemoteCRUDAndBackwardsCompat(t *testing.T) {
 
 // TestMultiRemoteCrossCloudMirrorAndMigration proves that cloning from `origin`,
 // adding a second remote `mirror`, and running `PushTo(ctx, "mirror")` copies
-// all packs, indexes, manifests, and snapshots from `origin` to `mirror` in
+// all packs, indexes, manifests, and commits from `origin` to `mirror` in
 // one command (so a fresh clone from `mirror` succeeds cleanly).
 func TestMultiRemoteCrossCloudMirrorAndMigration(t *testing.T) {
 	ctx := context.Background()
@@ -107,7 +107,7 @@ func TestMultiRemoteCrossCloudMirrorAndMigration(t *testing.T) {
 	wantWeights := deterministicNoise(1337, 1<<20)
 	writeFile(t, aliceDir, "src/train.py", []byte("epochs = 10\n"))
 	writeFile(t, aliceDir, "weights/model.bin", wantWeights)
-	mustSnap(t, alice, "v1 on origin")
+	mustCommit(t, alice, "v1 on origin")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestMultiRemoteNamedRefsPullMergeDiffWatchClean(t *testing.T) {
 	}
 
 	writeFile(t, aliceDir, "src/app.py", []byte("v = 1\n"))
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestMultiRemoteNamedRefsPullMergeDiffWatchClean(t *testing.T) {
 	v2Blob := deterministicNoise(2026, 600<<10)
 	writeFile(t, aliceDir, "src/app.py", []byte("v = 2\n"))
 	writeFile(t, aliceDir, "data/from_backup.bin", v2Blob)
-	mustSnap(t, alice, "v2 on backup only")
+	mustCommit(t, alice, "v2 on backup only")
 	if err := alice.PushTo(ctx, "backup"); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeFile(t, dir, "a.txt", []byte("promoted\n"))
-		mustSnap(t, r, "promoted")
+		mustCommit(t, r, "promoted")
 		if err := r.RemoveRemote("first"); err != nil {
 			t.Fatal(err)
 		}
@@ -334,7 +334,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeFile(t, dir, "x.txt", []byte("offline-origin\n"))
-		mustSnap(t, r, "offline origin commit")
+		mustCommit(t, r, "offline origin commit")
 
 		// Remove local config.json and make origin completely unreachable!
 		_ = r.Local.Delete(ctx, "config.json")
@@ -361,7 +361,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		}
 		defer alice.Close()
 		writeFile(t, aliceDir, "m.txt", []byte("v1\n"))
-		mustSnap(t, alice, "v1")
+		mustCommit(t, alice, "v1")
 		if err := alice.Push(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -380,10 +380,10 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Alice pushes v2 to origin; Bob pulls from origin (v2 snapshot lives in origin, not bob.Local)
+		// Alice pushes v2 to origin; Bob pulls from origin (v2 commit lives in origin, not bob.Local)
 		// and pushes ongoing mirror to `mirror`!
 		writeFile(t, aliceDir, "m.txt", []byte("v2\n"))
-		mustSnap(t, alice, "v2")
+		mustCommit(t, alice, "v2")
 		if err := alice.Push(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +394,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 			t.Fatalf("ongoing PushTo mirror after Pull from origin failed: %v", err)
 		}
 		rep, err := bob.Check(ctx, CheckOptions{RemoteName: "mirror", Deep: true})
-		if err != nil || !rep.OK || rep.Snapshots < 3 {
+		if err != nil || !rep.OK || rep.Commits < 3 {
 			t.Fatalf("mirror check after ongoing mirror: rep=%+v err=%v", rep, err)
 		}
 	})
@@ -416,7 +416,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeFile(t, aliceDir, "base.txt", []byte("seed\n"))
-		mustSnap(t, alice, "seed")
+		mustCommit(t, alice, "seed")
 		if err := alice.Push(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -439,9 +439,9 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		blob1 := deterministicNoise(901, 400<<10)
 		blob2 := deterministicNoise(902, 400<<10)
 		writeFile(t, aliceDir, "pack1.bin", blob1)
-		mustSnap(t, alice, "backup pack 1")
+		mustCommit(t, alice, "backup pack 1")
 		writeFile(t, aliceDir, "pack2.bin", blob2)
-		mustSnap(t, alice, "backup pack 2")
+		mustCommit(t, alice, "backup pack 2")
 		if err := alice.PushTo(ctx, "backup"); err != nil {
 			t.Fatal(err)
 		}
@@ -475,7 +475,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		// Bob deletes pack1.bin (so pack1.bin only exists in an ANCESTOR commit!) and pushes to `origin`.
 		// copyReferencedSecondaryPacks must walk ancestors and mirror archive's packs to `origin`!
 		_ = os.Remove(filepath.Join(bobDir, "pack1.bin"))
-		mustSnap(t, bob, "drop pack1.bin")
+		mustCommit(t, bob, "drop pack1.bin")
 		if err := bob.PushTo(ctx, "origin"); err != nil {
 			t.Fatalf("PushTo origin with ancestor secondary packs failed: %v", err)
 		}
@@ -511,7 +511,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		}
 		defer alice.Close()
 		writeFile(t, aliceDir, "base.txt", []byte("from-origin\n"))
-		mustSnap(t, alice, "v1")
+		mustCommit(t, alice, "v1")
 		if err := alice.Push(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -539,7 +539,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		bob.cacheRemoteStore("origin", offline)
 
 		writeFile(t, bobDir, "extra.txt", []byte("while-origin-offline\n"))
-		mustSnap(t, bob, "v2 while origin offline")
+		mustCommit(t, bob, "v2 while origin offline")
 		if err := bob.PushTo(ctx, "backup"); err != nil {
 			t.Fatalf("PushTo backup failed while origin offline (backup already had v1 packs!): %v", err)
 		}
@@ -554,7 +554,7 @@ func TestMultiRemoteEdgeCasesAndReviewRegressions(t *testing.T) {
 		}
 		bob.cacheRemoteStore("backup", offline)
 		writeFile(t, bobDir, "v3.txt", []byte("while-backup-offline\n"))
-		mustSnap(t, bob, "v3 while backup offline")
+		mustCommit(t, bob, "v3 while backup offline")
 		if err := bob.Push(ctx); err != nil {
 			t.Fatalf("Push v3 to origin failed while backup offline: %v", err)
 		}

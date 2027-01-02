@@ -8,9 +8,9 @@ import (
 	"github.com/lobsterco/furl/pkg/store"
 )
 
-func writeTestSnapshot(t *testing.T, ctx context.Context, st store.Store, msg string, parents ...string) string {
+func writeTestCommit(t *testing.T, ctx context.Context, st store.Store, msg string, parents ...string) string {
 	t.Helper()
-	h, err := WriteSnapshot(ctx, st, Snapshot{
+	h, err := WriteCommit(ctx, st, Commit{
 		Version:   1,
 		Parents:   parents,
 		Manifest:  "m-" + msg,
@@ -19,7 +19,7 @@ func writeTestSnapshot(t *testing.T, ctx context.Context, st store.Store, msg st
 		Message:   msg,
 	})
 	if err != nil {
-		t.Fatalf("WriteSnapshot(%s): %v", msg, err)
+		t.Fatalf("WriteCommit(%s): %v", msg, err)
 	}
 	return h
 }
@@ -30,11 +30,11 @@ func TestFindLCACrissCrossDeterministicAndSymmetric(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := writeTestSnapshot(t, ctx, st, "root")
-	x := writeTestSnapshot(t, ctx, st, "x", root)
-	y := writeTestSnapshot(t, ctx, st, "y", root)
-	a := writeTestSnapshot(t, ctx, st, "A", x, y) // merge(X, Y)
-	b := writeTestSnapshot(t, ctx, st, "B", y, x) // merge(Y, X)
+	root := writeTestCommit(t, ctx, st, "root")
+	x := writeTestCommit(t, ctx, st, "x", root)
+	y := writeTestCommit(t, ctx, st, "y", root)
+	a := writeTestCommit(t, ctx, st, "A", x, y) // merge(X, Y)
+	b := writeTestCommit(t, ctx, st, "B", y, x) // merge(Y, X)
 
 	ab, err := FindLCA(ctx, st, a, b)
 	if err != nil {
@@ -60,14 +60,14 @@ func TestFindLCAAsymmetricCrissCrossAndStackedSyncs(t *testing.T) {
 	}
 
 	// Asymmetric criss-cross: X has 2 extra commits on one side, Y has 1.
-	root := writeTestSnapshot(t, ctx, st, "root")
-	x1 := writeTestSnapshot(t, ctx, st, "x1", root)
-	x2 := writeTestSnapshot(t, ctx, st, "x2", x1)
-	y1 := writeTestSnapshot(t, ctx, st, "y1", root)
-	a := writeTestSnapshot(t, ctx, st, "A", x2, y1)
-	y2 := writeTestSnapshot(t, ctx, st, "y2", y1)
-	x3 := writeTestSnapshot(t, ctx, st, "x3", x2)
-	b := writeTestSnapshot(t, ctx, st, "B", y2, x3)
+	root := writeTestCommit(t, ctx, st, "root")
+	x1 := writeTestCommit(t, ctx, st, "x1", root)
+	x2 := writeTestCommit(t, ctx, st, "x2", x1)
+	y1 := writeTestCommit(t, ctx, st, "y1", root)
+	a := writeTestCommit(t, ctx, st, "A", x2, y1)
+	y2 := writeTestCommit(t, ctx, st, "y2", y1)
+	x3 := writeTestCommit(t, ctx, st, "x3", x2)
+	b := writeTestCommit(t, ctx, st, "B", y2, x3)
 
 	ab, err := FindLCA(ctx, st, a, b)
 	if err != nil {
@@ -91,19 +91,19 @@ func TestFindLCAAsymmetricCrissCrossAndStackedSyncs(t *testing.T) {
 	// M1 -> M2 -> M3(M2, A2)
 	// A1 -> A2 -> A3
 	// B1 -> B2 -> B3(B2, A3)
-	m1 := writeTestSnapshot(t, ctx, st, "M1")
-	m2 := writeTestSnapshot(t, ctx, st, "M2", m1)
-	a1 := writeTestSnapshot(t, ctx, st, "A1", m2)
-	a2 := writeTestSnapshot(t, ctx, st, "A2", a1)
-	m3 := writeTestSnapshot(t, ctx, st, "M3", m2, a2)
-	a3 := writeTestSnapshot(t, ctx, st, "A3", a2)
-	b1 := writeTestSnapshot(t, ctx, st, "B1", a3)
-	b2 := writeTestSnapshot(t, ctx, st, "B2", b1)
+	m1 := writeTestCommit(t, ctx, st, "M1")
+	m2 := writeTestCommit(t, ctx, st, "M2", m1)
+	a1 := writeTestCommit(t, ctx, st, "A1", m2)
+	a2 := writeTestCommit(t, ctx, st, "A2", a1)
+	m3 := writeTestCommit(t, ctx, st, "M3", m2, a2)
+	a3 := writeTestCommit(t, ctx, st, "A3", a2)
+	b1 := writeTestCommit(t, ctx, st, "B1", a3)
+	b2 := writeTestCommit(t, ctx, st, "B2", b1)
 	// B1 was forked off A2 originally; make explicit chain B1(A2) -> B2 -> B3(B2, A3)
 	// so that B2's ancestry includes A2 via B1.
-	b1 = writeTestSnapshot(t, ctx, st, "B1b", a2)
-	b2 = writeTestSnapshot(t, ctx, st, "B2b", b1)
-	b3 := writeTestSnapshot(t, ctx, st, "B3", b2, a3)
+	b1 = writeTestCommit(t, ctx, st, "B1b", a2)
+	b2 = writeTestCommit(t, ctx, st, "B2b", b1)
+	b3 := writeTestCommit(t, ctx, st, "B3", b2, a3)
 
 	got, err := FindLCA(ctx, st, m3, b2)
 	if err != nil {
@@ -146,12 +146,12 @@ func TestFindLCAStackedPRMergeDiamond(t *testing.T) {
 	// (M_main = merge(R, C3)), and a divergent child D1 sits on C1.
 	// The LCA of (M_main, D1) must be C1 — never R, even though R is one hop
 	// from M_main and two hops from D1 while C1 is three hops from M_main.
-	r := writeTestSnapshot(t, ctx, st, "R")
-	c1 := writeTestSnapshot(t, ctx, st, "C1", r)
-	c2 := writeTestSnapshot(t, ctx, st, "C2", c1)
-	c3 := writeTestSnapshot(t, ctx, st, "C3", c2)
-	mMain := writeTestSnapshot(t, ctx, st, "M_main", r, c3)
-	d1 := writeTestSnapshot(t, ctx, st, "D1", c1)
+	r := writeTestCommit(t, ctx, st, "R")
+	c1 := writeTestCommit(t, ctx, st, "C1", r)
+	c2 := writeTestCommit(t, ctx, st, "C2", c1)
+	c3 := writeTestCommit(t, ctx, st, "C3", c2)
+	mMain := writeTestCommit(t, ctx, st, "M_main", r, c3)
+	d1 := writeTestCommit(t, ctx, st, "D1", c1)
 
 	got, err := FindLCA(ctx, st, mMain, d1)
 	if err != nil {
@@ -169,11 +169,11 @@ func TestFindLCAStackedPRMergeDiamond(t *testing.T) {
 	}
 
 	// Two-commit stack: R <- C1 <- C2, M_main = merge(R, C2), D1 <- C1.
-	r2 := writeTestSnapshot(t, ctx, st, "R2")
-	x1 := writeTestSnapshot(t, ctx, st, "X1", r2)
-	x2 := writeTestSnapshot(t, ctx, st, "X2", x1)
-	mMain2 := writeTestSnapshot(t, ctx, st, "M_main2", r2, x2)
-	d2 := writeTestSnapshot(t, ctx, st, "D2", x1)
+	r2 := writeTestCommit(t, ctx, st, "R2")
+	x1 := writeTestCommit(t, ctx, st, "X1", r2)
+	x2 := writeTestCommit(t, ctx, st, "X2", x1)
+	mMain2 := writeTestCommit(t, ctx, st, "M_main2", r2, x2)
+	d2 := writeTestCommit(t, ctx, st, "D2", x1)
 
 	got, err = FindLCA(ctx, st, mMain2, d2)
 	if err != nil {

@@ -1,5 +1,5 @@
-// Package manifest defines furl's immutable snapshot graph: the two-level
-// Prolly manifest, snapshots, refs, and ignore rules.
+// Package manifest defines furl's immutable commit graph: the two-level
+// Prolly manifest, commits, refs, and ignore rules.
 package manifest
 
 import (
@@ -97,7 +97,7 @@ type PageRef struct {
 	TotalBytes int64  `json:"total_bytes"`
 }
 
-// Manifest is either a whole snapshot (root, possibly with inlined entries)
+// Manifest is either the full root manifest (possibly with inlined entries)
 // or one leaf page.
 type Manifest struct {
 	Version    int       `json:"version"`

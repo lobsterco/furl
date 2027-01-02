@@ -92,7 +92,7 @@ func toolDefinitions() []toolDef {
 				"ref": map[string]any{
 					"type":        "string",
 					"default":     "HEAD",
-					"description": "Ref to inspect (branch, tag, snapshot hash, or HEAD).",
+					"description": "Ref to inspect (branch, tag, commit hash, or HEAD).",
 				},
 				"recursive": map[string]any{
 					"type":        "boolean",
@@ -131,7 +131,7 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "furl_commit",
-			Description: "Record a new snapshot of the working tree in a furl repository.",
+			Description: "Record a new commit of the working tree in a furl repository.",
 			InputSchema: objectSchema(map[string]any{
 				"dir": dirSchemaProp(),
 				"message": map[string]any{

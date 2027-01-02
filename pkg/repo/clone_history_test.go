@@ -22,11 +22,11 @@ func TestCloneWithOptionsHistoryDepthAndMetadataOnly(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("v1-", 4000)))
-	_ = mustSnap(t, alice, "v1")
+	_ = mustCommit(t, alice, "v1")
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("v2-", 4000)))
-	snap2 := mustSnap(t, alice, "v2")
+	commit2 := mustCommit(t, alice, "v2")
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("v3-", 4000)))
-	mustSnap(t, alice, "v3")
+	mustCommit(t, alice, "v3")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -40,12 +40,12 @@ func TestCloneWithOptionsHistoryDepthAndMetadataOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CloneWithOptions depth 2: %v", err)
 	}
-	if rep == nil || rep.Snapshots != 2 || rep.Chunks == 0 {
+	if rep == nil || rep.Commits != 2 || rep.Chunks == 0 {
 		t.Fatalf("depth-2 clone history report = %+v", rep)
 	}
 	goOfflineForHistoryTest(t, bob)
 	var buf bytes.Buffer
-	if err := bob.Cat(ctx, snap2, "a.txt", &buf); err != nil {
+	if err := bob.Cat(ctx, commit2, "a.txt", &buf); err != nil {
 		t.Fatalf("offline cat depth-2 parent: %v", err)
 	}
 	if !bytes.Equal(buf.Bytes(), []byte(strings.Repeat("v2-", 4000))) {
@@ -53,7 +53,7 @@ func TestCloneWithOptionsHistoryDepthAndMetadataOnly(t *testing.T) {
 	}
 	_ = bob.Close()
 
-	// Metadata-only all-history clone keeps manifests/snapshots offline but
+	// Metadata-only all-history clone keeps manifests/commits offline but
 	// deliberately omits old file chunks.
 	carolDir := t.TempDir()
 	carol, metaRep, err := CloneWithOptions(ctx, remoteURI, carolDir, CloneOptions{
@@ -63,14 +63,14 @@ func TestCloneWithOptionsHistoryDepthAndMetadataOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CloneWithOptions metadata-only: %v", err)
 	}
-	if metaRep == nil || !metaRep.MetadataOnly || metaRep.ChunksCopied != 0 || metaRep.Snapshots < 3 {
+	if metaRep == nil || !metaRep.MetadataOnly || metaRep.ChunksCopied != 0 || metaRep.Commits < 3 {
 		t.Fatalf("metadata-only clone history report = %+v", metaRep)
 	}
 	goOfflineForHistoryTest(t, carol)
-	if entries, err := carol.Tree(ctx, snap2, ""); err != nil || len(entries) == 0 {
+	if entries, err := carol.Tree(ctx, commit2, ""); err != nil || len(entries) == 0 {
 		t.Fatalf("offline metadata tree for parent = %v err=%v", entries, err)
 	}
-	if err := carol.Cat(ctx, snap2, "a.txt", &buf); err == nil {
+	if err := carol.Cat(ctx, commit2, "a.txt", &buf); err == nil {
 		t.Fatal("metadata-only clone unexpectedly had parent content offline")
 	}
 	_ = carol.Close()
@@ -107,7 +107,7 @@ func TestCloneWithOptionsHistoryUsesCloneView(t *testing.T) {
 
 	writeFile(t, aliceDir, "src/keep.txt", []byte(strings.Repeat("keep-", 4000)))
 	writeFile(t, aliceDir, "data/skip.bin", []byte(strings.Repeat("skip-", 4000)))
-	snap := mustSnap(t, alice, "base")
+	commit := mustCommit(t, alice, "base")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -120,15 +120,15 @@ func TestCloneWithOptionsHistoryUsesCloneView(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sparse CloneWithOptions: %v", err)
 	}
-	if rep == nil || rep.Snapshots == 0 {
+	if rep == nil || rep.Commits == 0 {
 		t.Fatalf("sparse clone history report = %+v", rep)
 	}
 	goOfflineForHistoryTest(t, dave)
 	var buf bytes.Buffer
-	if err := dave.Cat(ctx, snap, "src/keep.txt", &buf); err != nil {
+	if err := dave.Cat(ctx, commit, "src/keep.txt", &buf); err != nil {
 		t.Fatalf("offline in-view cat: %v", err)
 	}
-	if err := dave.Cat(ctx, snap, "data/skip.bin", &buf); err == nil {
+	if err := dave.Cat(ctx, commit, "data/skip.bin", &buf); err == nil {
 		t.Fatal("sparse clone history fetched out-of-view content")
 	}
 	_ = dave.Close()
@@ -145,7 +145,7 @@ func TestCloneWithOptionsHistoryResolvedDefaultBranch(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("one-", 4000)))
-	_ = mustSnap(t, alice, "one")
+	_ = mustCommit(t, alice, "one")
 	if err := alice.CreateBranch(ctx, "trunk", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -153,9 +153,9 @@ func TestCloneWithOptionsHistoryResolvedDefaultBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("two-", 4000)))
-	snapOld := mustSnap(t, alice, "two")
+	commitOld := mustCommit(t, alice, "two")
 	writeFile(t, aliceDir, "a.txt", []byte(strings.Repeat("three-", 4000)))
-	mustSnap(t, alice, "three")
+	mustCommit(t, alice, "three")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -173,12 +173,12 @@ func TestCloneWithOptionsHistoryResolvedDefaultBranch(t *testing.T) {
 	if erin.Info.Branch != "trunk" {
 		t.Fatalf("resolved clone branch = %q, want trunk", erin.Info.Branch)
 	}
-	if rep == nil || rep.Snapshots < 3 {
+	if rep == nil || rep.Commits < 3 {
 		t.Fatalf("default-branch history report = %+v", rep)
 	}
 	goOfflineForHistoryTest(t, erin)
 	var buf bytes.Buffer
-	if err := erin.Cat(ctx, snapOld, "a.txt", &buf); err != nil {
+	if err := erin.Cat(ctx, commitOld, "a.txt", &buf); err != nil {
 		t.Fatalf("offline cat resolved-branch history: %v", err)
 	}
 	_ = erin.Close()

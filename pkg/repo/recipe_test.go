@@ -88,23 +88,23 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 	big := deterministicNoise(4242, 20<<20) // >= 20 FastCDC chunks (> recipe threshold)
 	writeFile(t, aliceDir, "weights/big.bin", big)
 	writeFile(t, aliceDir, "src/small.txt", []byte("small v1\n"))
-	snap1 := mustSnap(t, alice, "big file")
+	commit1 := mustCommit(t, alice, "big file")
 
 	// v2 drops the big file so the tip clone does not see its recipe.
 	if err := os.Remove(filepath.Join(aliceDir, "weights", "big.bin")); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, aliceDir, "src/small.txt", []byte("small v2\n"))
-	mustSnap(t, alice, "drop big file")
+	mustCommit(t, alice, "drop big file")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	snapObj1, err := manifest.ReadSnapshotSealed(ctx, alice.Content, snap1, alice.Cipher)
+	commitObj1, err := manifest.ReadCommitSealed(ctx, alice.Content, commit1, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m1, err := manifest.LoadSealed(ctx, alice.Content, snapObj1.Manifest, alice.Cipher)
+	m1, err := manifest.LoadSealed(ctx, alice.Content, commitObj1.Manifest, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 		}
 	}
 	if bigEntry == nil {
-		t.Fatal("big file entry missing from snap1")
+		t.Fatal("big file entry missing from commit1")
 	}
 	if bigEntry.RecipeHash() == "" {
 		t.Fatal("big file entry did not use a chunk-list recipe")
@@ -150,14 +150,14 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 	if _, err := alice.Clean(ctx, CleanOptions{OlderThan: 0}); err != nil {
 		t.Fatalf("Clean: %v", err)
 	}
-	if _, err := manifest.LoadSealed(ctx, alice.Content, snapObj1.Manifest, alice.Cipher); err != nil {
+	if _, err := manifest.LoadSealed(ctx, alice.Content, commitObj1.Manifest, alice.Cipher); err != nil {
 		t.Fatalf("manifest load after clean: %v", err)
 	}
 	if _, _, err := alice.Local.Get(ctx, recipeKey); err != nil {
 		t.Fatalf("recipe missing after clean: %v", err)
 	}
 
-	// A fresh clone of the tip has no big-file entry; FetchHistory of snap1
+	// A fresh clone of the tip has no big-file entry; FetchHistory of commit1
 	// must copy the manifest leaves plus the referenced recipe into local
 	// storage so offline metadata reads work.
 	bobDir := t.TempDir()
@@ -170,7 +170,7 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 		t.Fatalf("tip clone unexpectedly fetched big-file recipes: %v", got)
 	}
 	rep, err := bob.FetchHistory(ctx, FetchHistoryOptions{
-		Refs:         []string{snap1},
+		Refs:         []string{commit1},
 		Depth:        1,
 		AllPaths:     true,
 		MetadataOnly: true,
@@ -178,7 +178,7 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchHistory: %v", err)
 	}
-	if rep.Snapshots != 1 || rep.Manifests == 0 {
+	if rep.Commits != 1 || rep.Manifests == 0 {
 		t.Fatalf("FetchHistory report = %+v", rep)
 	}
 	bobRecipes := listRecipeKeys(t, ctx, bob.Local)
@@ -192,11 +192,11 @@ func TestRecipeIndirectionEndToEndCloneFetchCleanCheck(t *testing.T) {
 		t.Fatalf("fetched recipes %v missing %s", bobRecipes, recipeKey)
 	}
 	goOfflineForHistoryTest(t, bob)
-	offlineEntries, err := bob.Tree(ctx, snap1, "weights/")
+	offlineEntries, err := bob.Tree(ctx, commit1, "weights/")
 	if err != nil {
-		t.Fatalf("offline Tree(snap1): %v", err)
+		t.Fatalf("offline Tree(commit1): %v", err)
 	}
 	if len(offlineEntries) != 1 || offlineEntries[0].Path != "weights/big.bin" || len(offlineEntries[0].Chunks) != len(bigEntry.Chunks) {
-		t.Fatalf("offline Tree(snap1) entries = %+v", offlineEntries)
+		t.Fatalf("offline Tree(commit1) entries = %+v", offlineEntries)
 	}
 }

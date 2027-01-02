@@ -301,7 +301,7 @@ func TestPerfManyFiles(t *testing.T) {
 	indexObjects, _ := prefixBytes(t, ctx, raw, "chunks/indexes/")
 	manifestObjects, _ := prefixBytes(t, ctx, raw, "manifests/")
 
-	// Change one file: snapshot cost and upload should be small.
+	// Change one file: commit cost and upload should be small.
 	if err := os.WriteFile(filepath.Join(dir, "pkg", "000", "file_000000.go"), []byte("package changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

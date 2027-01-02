@@ -18,8 +18,8 @@ func TestCommitLogChunkRoundTripSealedAndConcurrent(t *testing.T) {
 		Anchor: anchor,
 		Next:   strings.Repeat("b", 64),
 		Entries: []CommitLogEntry{
-			{Hash: anchor, Snapshot: Snapshot{Version: 1, Manifest: strings.Repeat("c", 64), Message: "newest", Author: "A <a@x>"}},
-			{Hash: strings.Repeat("d", 64), Snapshot: Snapshot{Version: 1, Manifest: strings.Repeat("c", 64), Message: "older", Author: "A <a@x>"}},
+			{Hash: anchor, Commit: Commit{Version: 1, Manifest: strings.Repeat("c", 64), Message: "newest", Author: "A <a@x>"}},
+			{Hash: strings.Repeat("d", 64), Commit: Commit{Version: 1, Manifest: strings.Repeat("c", 64), Message: "older", Author: "A <a@x>"}},
 		},
 	}
 	for _, tc := range []struct {
@@ -35,7 +35,7 @@ func TestCommitLogChunkRoundTripSealedAndConcurrent(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReadCommitLogChunkSealed: %v", err)
 			}
-			if got.Next != chunk.Next || len(got.Entries) != 2 || got.Entries[1].Snapshot.Message != "older" {
+			if got.Next != chunk.Next || len(got.Entries) != 2 || got.Entries[1].Commit.Message != "older" {
 				t.Fatalf("chunk mismatch: %+v", got)
 			}
 			if tc.c != nil {

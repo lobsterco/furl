@@ -544,7 +544,7 @@ func cmdHubBranch(args []string) error {
 
 type hubBranchRecord struct {
 	Name      string    `json:"name"`
-	Snapshot  string    `json:"snapshot"`
+	Commit    string    `json:"snapshot"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by"`
 	Default   bool      `json:"default"`
@@ -608,7 +608,7 @@ func cmdHubBranchLS(args []string) error {
 		if flagText == "" {
 			flagText = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", b.Name, b.Snapshot, updated, b.UpdatedBy, flagText)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", b.Name, b.Commit, updated, b.UpdatedBy, flagText)
 	}
 	return tw.Flush()
 }
@@ -965,13 +965,13 @@ func cmdHubStatus(args []string) error {
 	}
 }
 
-func resolveHubStatusSnapshot(ctx context.Context, r *repo.Repo, raw string) (string, error) {
+func resolveHubStatusCommit(ctx context.Context, r *repo.Repo, raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		raw = "HEAD"
 	}
-	if snap, err := r.ResolveRef(ctx, raw); err == nil && snap != "" {
-		return snap, nil
+	if commit, err := r.ResolveRef(ctx, raw); err == nil && commit != "" {
+		return commit, nil
 	}
 	if len(raw) == 64 {
 		allHex := true
@@ -985,7 +985,7 @@ func resolveHubStatusSnapshot(ctx context.Context, r *repo.Repo, raw string) (st
 			return strings.ToLower(raw), nil
 		}
 	}
-	return "", fmt.Errorf("unknown snapshot or ref %q", raw)
+	return "", fmt.Errorf("unknown commit or ref %q", raw)
 }
 
 func cmdHubStatusLS(args []string) error {
@@ -997,11 +997,11 @@ func cmdHubStatusLS(args []string) error {
 		return err
 	}
 	if len(pos) > 1 {
-		return fmt.Errorf("hub status ls accepts at most one snapshot ref (got extra argument %q)", pos[1])
+		return fmt.Errorf("hub status ls accepts at most one commit ref (got extra argument %q)", pos[1])
 	}
-	rawSnap := "HEAD"
+	rawCommit := "HEAD"
 	if len(pos) == 1 {
-		rawSnap = pos[0]
+		rawCommit = pos[0]
 	}
 	r, err := open()
 	if err != nil {
@@ -1012,11 +1012,11 @@ func cmdHubStatusLS(args []string) error {
 	if err != nil {
 		return err
 	}
-	snap, err := resolveHubStatusSnapshot(commandContext(), r, rawSnap)
+	commit, err := resolveHubStatusCommit(commandContext(), r, rawCommit)
 	if err != nil {
 		return err
 	}
-	data, err := client.do(http.MethodGet, "/statuses/"+url.PathEscape(snap), nil)
+	data, err := client.do(http.MethodGet, "/statuses/"+url.PathEscape(commit), nil)
 	if err != nil {
 		return err
 	}
@@ -1030,7 +1030,7 @@ func cmdHubStatusLS(args []string) error {
 		return err
 	}
 	if len(out.Statuses) == 0 {
-		fmt.Printf("no statuses for %s\n", short(snap))
+		fmt.Printf("no statuses for %s\n", short(commit))
 		return nil
 	}
 	for _, st := range out.Statuses {
@@ -1058,7 +1058,7 @@ func cmdHubStatusSet(args []string) error {
 		return err
 	}
 	if len(pos) < 2 || len(pos) > 3 {
-		return fmt.Errorf("hub status set requires <context> <state> [snapshot]")
+		return fmt.Errorf("hub status set requires <context> <state> [commit]")
 	}
 	ctxName := strings.TrimSpace(pos[0])
 	if ctxName == "" {
@@ -1070,9 +1070,9 @@ func cmdHubStatusSet(args []string) error {
 	default:
 		return fmt.Errorf("invalid state %q (want pending, success, failure, or error)", state)
 	}
-	rawSnap := "HEAD"
+	rawCommit := "HEAD"
 	if len(pos) == 3 {
-		rawSnap = pos[2]
+		rawCommit = pos[2]
 	}
 	r, err := open()
 	if err != nil {
@@ -1083,11 +1083,11 @@ func cmdHubStatusSet(args []string) error {
 	if err != nil {
 		return err
 	}
-	snap, err := resolveHubStatusSnapshot(commandContext(), r, rawSnap)
+	commit, err := resolveHubStatusCommit(commandContext(), r, rawCommit)
 	if err != nil {
 		return err
 	}
-	data, err := client.do(http.MethodPost, "/statuses/"+url.PathEscape(snap), map[string]string{
+	data, err := client.do(http.MethodPost, "/statuses/"+url.PathEscape(commit), map[string]string{
 		"context":     ctxName,
 		"state":       state,
 		"description": *description,
@@ -1099,7 +1099,7 @@ func cmdHubStatusSet(args []string) error {
 	if *asJSON {
 		return printJSONData(data)
 	}
-	fmt.Printf("set status %s=%s on %s\n", ctxName, state, short(snap))
+	fmt.Printf("set status %s=%s on %s\n", ctxName, state, short(commit))
 	return nil
 }
 

@@ -28,7 +28,7 @@ func TestBatchedLookupChunkMatchesIndividualLookup(t *testing.T) {
 	writeFile(t, dir, "a.bin", mk(7))
 	writeFile(t, dir, "b.bin", mk(7))
 	writeFile(t, dir, "c.bin", mk(8))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	head, err := r.HeadManifest(ctx)
 	if err != nil {

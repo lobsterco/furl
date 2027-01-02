@@ -504,16 +504,16 @@ func (r *Repo) copyManifestRecipeDeps(ctx context.Context, src, dst store.Store,
 	return nil
 }
 
-// loadCloneMetadata imports the snapshot JSON and manifest root+leaf pages
+// loadCloneMetadata imports the commit JSON and manifest root+leaf pages
 // into r.Local so cloned checkouts remain commit- and status-capable offline,
 // and returns the flattened entries plus leaf chunk-location sidecars.
 //
-// Modern refs cache the snapshot's manifest hash (ref.Manifest), letting us
-// fetch snapshot, root manifest, and (for inline manifests) the locs sidecar in
+// Modern refs cache the commit's manifest hash (ref.Manifest), letting us
+// fetch commit, root manifest, and (for inline manifests) the locs sidecar in
 // one parallel wave. Multi-page manifests fetch leaves and locs concurrently
 // after a single batched presign.
-func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, manifestHint string) ([]manifest.Entry, map[string]chunk.Location, error) {
-	if st == nil || snapHash == "" {
+func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, commitHash, manifestHint string) ([]manifest.Entry, map[string]chunk.Location, error) {
+	if st == nil || commitHash == "" {
 		return nil, nil, nil
 	}
 	copyObj := func(key string) error {
@@ -558,7 +558,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 		return locs, nil
 	}
 	var (
-		snap       *manifest.Snapshot
+		commit     *manifest.Commit
 		m          *manifest.Manifest
 		err        error
 		loadedHash string
@@ -575,40 +575,40 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 			locs, lerr := readLocsBestEffort(specCtx, manifestHint)
 			specCh <- locResult{locs: locs, err: lerr}
 		}()
-		var snapCopyErr, rootCopyErr error
+		var commitCopyErr, rootCopyErr error
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			snapCopyErr = copyObj("commits/" + snapHash + ".json")
+			commitCopyErr = copyObj("commits/" + commitHash + ".json")
 		}()
 		go func() {
 			defer wg.Done()
 			rootCopyErr = copyObj("manifests/" + manifestHint + ".zst")
 		}()
 		wg.Wait()
-		if snapCopyErr != nil {
+		if commitCopyErr != nil {
 			cancelSpec()
 			<-specCh
-			return nil, nil, snapCopyErr
+			return nil, nil, commitCopyErr
 		}
-		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		commit, err = manifest.ReadCommitSealed(ctx, r.Local, commitHash, r.Cipher)
 		if err != nil {
 			cancelSpec()
 			<-specCh
 			return nil, nil, err
 		}
-		if rootCopyErr != nil || snap.Manifest != manifestHint {
+		if rootCopyErr != nil || commit.Manifest != manifestHint {
 			cancelSpec()
 			<-specCh
-			if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+			if err := copyObj("manifests/" + commit.Manifest + ".zst"); err != nil {
 				return nil, nil, err
 			}
-			m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+			m, err = manifest.LoadSealed(ctx, r.Local, commit.Manifest, r.Cipher)
 			if err != nil {
 				return nil, nil, err
 			}
-			loadedHash = snap.Manifest
+			loadedHash = commit.Manifest
 		} else {
 			m, err = manifest.LoadSealed(ctx, r.Local, manifestHint, r.Cipher)
 			if err != nil {
@@ -628,41 +628,41 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 			<-specCh
 		}
 	} else {
-		if err := copyObj("commits/" + snapHash + ".json"); err != nil {
+		if err := copyObj("commits/" + commitHash + ".json"); err != nil {
 			return nil, nil, err
 		}
-		snap, err = manifest.ReadSnapshotSealed(ctx, r.Local, snapHash, r.Cipher)
+		commit, err = manifest.ReadCommitSealed(ctx, r.Local, commitHash, r.Cipher)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+		if err := copyObj("manifests/" + commit.Manifest + ".zst"); err != nil {
 			return nil, nil, err
 		}
-		m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+		m, err = manifest.LoadSealed(ctx, r.Local, commit.Manifest, r.Cipher)
 		if err != nil {
 			return nil, nil, err
 		}
-		loadedHash = snap.Manifest
+		loadedHash = commit.Manifest
 	}
 	if len(m.Pages) == 0 {
-		locs, lerr := readLocsBestEffort(ctx, snap.Manifest)
+		locs, lerr := readLocsBestEffort(ctx, commit.Manifest)
 		if lerr != nil {
 			return nil, nil, lerr
 		}
 		return m.Entries, locs, nil
 	}
-	if loadedHash != snap.Manifest {
-		if err := copyObj("manifests/" + snap.Manifest + ".zst"); err != nil {
+	if loadedHash != commit.Manifest {
+		if err := copyObj("manifests/" + commit.Manifest + ".zst"); err != nil {
 			return nil, nil, err
 		}
-		m, err = manifest.LoadSealed(ctx, r.Local, snap.Manifest, r.Cipher)
+		m, err = manifest.LoadSealed(ctx, r.Local, commit.Manifest, r.Cipher)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 	// Ensure every internal/leaf page in the manifest tree is local; prefetch
 	// + coalesced range reads keep this bounded for packed history.
-	if err := r.copyManifestTree(ctx, st, r.Local, snap.Manifest); err != nil {
+	if err := r.copyManifestTree(ctx, st, r.Local, commit.Manifest); err != nil {
 		return nil, nil, err
 	}
 	leafRefs, err := manifest.LeafRefsSealed(ctx, r.Local, m, r.Cipher)
@@ -736,11 +736,11 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, snapHash, 
 	return entries, locs, nil
 }
 
-// cacheRemoteMetadata copies a snapshot's parent chain (stopping at snapshots
+// cacheRemoteMetadata copies a commit's parent chain (stopping at commits
 // already cached locally) and target manifest tree from a secondary remote into
 // r.Local so downstream manifest/diff/merge/log operations work uniformly.
-func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash string) error {
-	if st == nil || snapHash == "" || st == r.Remote {
+func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, commitHash string) error {
+	if st == nil || commitHash == "" || st == r.Remote {
 		return nil
 	}
 	copyObj := func(key string) (bool, error) {
@@ -775,9 +775,9 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 		return true, nil
 	}
 
-	// Copy target snapshot + its manifest root & leaf pages.
+	// Copy target commit + its manifest root & leaf pages.
 	visited := map[string]bool{}
-	queue := []string{snapHash}
+	queue := []string{commitHash}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -785,24 +785,24 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, snapHash
 			continue
 		}
 		visited[cur] = true
-		snapKey := "commits/" + cur + ".json"
-		copied, err := copyObj(snapKey)
+		commitKey := "commits/" + cur + ".json"
+		copied, err := copyObj(commitKey)
 		if err != nil {
 			return err
 		}
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Local, cur, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, r.Local, cur, r.Cipher)
 		if err != nil {
 			return err
 		}
-		// Copy manifest root + all descendant pages for the target snapshot (and
-		// any newly copied snapshot).
-		if (cur == snapHash || copied) && snap.Manifest != "" {
-			if err := r.copyManifestTree(ctx, st, r.Local, snap.Manifest); err != nil {
+		// Copy manifest root + all descendant pages for the target commit (and
+		// any newly copied commit).
+		if (cur == commitHash || copied) && commit.Manifest != "" {
+			if err := r.copyManifestTree(ctx, st, r.Local, commit.Manifest); err != nil {
 				return err
 			}
 		}
 		if copied {
-			for _, parent := range snap.Parents {
+			for _, parent := range commit.Parents {
 				if !visited[parent] {
 					queue = append(queue, parent)
 				}

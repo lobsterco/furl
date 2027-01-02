@@ -391,25 +391,25 @@ func TestDirIndexRoundTripMatchesAggregate(t *testing.T) {
 	}
 }
 
-func TestAncestorsBuilderAndSnapshotPurity(t *testing.T) {
+func TestAncestorsBuilderAndCommitPurity(t *testing.T) {
 	if got := BuildAncestors("", nil); got != nil {
 		t.Fatalf("BuildAncestors(empty) = %v, want nil", got)
 	}
 	if got := BuildAncestors("p1", nil); !reflect.DeepEqual(got, []string{"p1"}) {
 		t.Fatalf("BuildAncestors(p1,nil) = %v", got)
 	}
-	parent := &Snapshot{Ancestors: []string{"p1", "p2", "p3"}}
+	parent := &Commit{Ancestors: []string{"p1", "p2", "p3"}}
 	if got := BuildAncestors("p1", parent); !reflect.DeepEqual(got, []string{"p1", "p2", "p3"}) {
 		t.Fatalf("BuildAncestors dedupe = %v", got)
 	}
-	longParent := &Snapshot{Ancestors: make([]string, 100)}
+	longParent := &Commit{Ancestors: make([]string, 100)}
 	for i := range longParent.Ancestors {
 		longParent.Ancestors[i] = fmt.Sprintf("a%03d", i)
 	}
 	longParent.Ancestors[5] = "newparent"
 	got := BuildAncestors("newparent", longParent)
-	if len(got) != MaxSnapshotAncestors {
-		t.Fatalf("capped ancestors len=%d want %d", len(got), MaxSnapshotAncestors)
+	if len(got) != MaxCommitAncestors {
+		t.Fatalf("capped ancestors len=%d want %d", len(got), MaxCommitAncestors)
 	}
 	if got[0] != "newparent" {
 		t.Fatalf("first ancestor=%q want newparent", got[0])
@@ -422,8 +422,8 @@ func TestAncestorsBuilderAndSnapshotPurity(t *testing.T) {
 		seen[a] = true
 	}
 
-	// Snapshots without Ancestors keep the exact signing payload shape.
-	legacy := Snapshot{Version: 1, Manifest: "m", Message: "msg", CreatedAt: time.Unix(1, 0).UTC()}
+	// Commits without Ancestors keep the exact signing payload shape.
+	legacy := Commit{Version: 1, Manifest: "m", Message: "msg", CreatedAt: time.Unix(1, 0).UTC()}
 	payload, err := legacy.SigningPayload()
 	if err != nil {
 		t.Fatal(err)
@@ -431,10 +431,10 @@ func TestAncestorsBuilderAndSnapshotPurity(t *testing.T) {
 	if strings.Contains(string(payload), "ancestors") {
 		t.Fatalf("legacy signing payload unexpectedly includes ancestors: %s", payload)
 	}
-	if ref := RefForSnapshot("s", &legacy, time.Unix(2, 0).UTC(), "me"); ref.Snapshot != "s" || ref.Manifest != "m" {
-		t.Fatalf("RefForSnapshot = %+v", ref)
+	if ref := RefForCommit("s", &legacy, time.Unix(2, 0).UTC(), "me"); ref.Commit != "s" || ref.Manifest != "m" {
+		t.Fatalf("RefForCommit = %+v", ref)
 	}
-	if ref := RefForSnapshot("s", nil, time.Unix(2, 0).UTC(), "me"); ref.Manifest != "" {
-		t.Fatalf("RefForSnapshot(nil) manifest = %q", ref.Manifest)
+	if ref := RefForCommit("s", nil, time.Unix(2, 0).UTC(), "me"); ref.Manifest != "" {
+		t.Fatalf("RefForCommit(nil) manifest = %q", ref.Manifest)
 	}
 }

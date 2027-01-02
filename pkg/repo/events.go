@@ -115,9 +115,9 @@ func (r *Repo) emitPushEventTo(ctx context.Context, st store.Store, branch, befo
 	now := time.Now().UTC()
 	msg := ""
 	auth := r.Config().AuthorDisplay()
-	if snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, after, r.Cipher); err == nil {
-		msg = snap.Message
-		if da := snap.DisplayAuthor(); da != "" {
+	if commit, err := manifest.ReadCommitSealed(ctx, r.Content, after, r.Cipher); err == nil {
+		msg = commit.Message
+		if da := commit.DisplayAuthor(); da != "" {
 			auth = da
 		}
 	}

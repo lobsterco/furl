@@ -43,7 +43,7 @@ func cloneFiles(m map[string]oracleFile) map[string]oracleFile {
 // TestStatefulOracleFuzz drives furl through randomized multi-branch, sparse,
 // cross-branch restore, fetch, evict, push, pull, clone, and mid-run
 // state.db/cache wipe sequences, asserting bit-for-bit equality against an
-// independent in-memory reference model after every snapshot.
+// independent in-memory reference model after every commit.
 func TestStatefulOracleFuzz(t *testing.T) {
 	seeds := []int64{1, 7, 42, 1337, 2026}
 	for _, seed := range seeds {
@@ -73,7 +73,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 	writeFile(t, primaryDir, ".furl/views/code.view", []byte("src/**\n.furl/views/**\n"))
 	writeFile(t, primaryDir, "src/init.py", []byte("init = 1\n"))
 	writeFile(t, primaryDir, "data/blob.bin", randomPayload(rng, 4096))
-	mustSnap(t, primary, "seed")
+	mustCommit(t, primary, "seed")
 	if err := primary.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 		op := rng.Intn(10)
 		switch {
 		case op < 4:
-			// Mutate 1..3 materialized files and snapshot.
+			// Mutate 1..3 materialized files and commit.
 			matcher, err := r.Matcher()
 			if err != nil {
 				t.Fatalf("step %d: matcher: %v", step, err)
@@ -144,7 +144,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 					}
 					working[p] = oracleFile{data: data, mode: mode}
 					if !matcher.Match(p) {
-						// Untracked new file outside view gets added cleanly on snap.
+						// Untracked new file outside view gets added cleanly on commit.
 					}
 					mutated = true
 				case 2:
@@ -172,13 +172,13 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 				}
 			}
 			if mutated {
-				_, snapErr := r.Commit(ctx, fmt.Sprintf("step-%d", step), nil, false)
-				if snapErr != nil && snapErr != ErrNothingToDo {
-					t.Fatalf("step %d: snap on %s: %v", step, bName, snapErr)
+				_, commitErr := r.Commit(ctx, fmt.Sprintf("step-%d", step), nil, false)
+				if commitErr != nil && commitErr != ErrNothingToDo {
+					t.Fatalf("step %d: commit on %s: %v", step, bName, commitErr)
 				}
 				ob.committed = working
 				ob.view = r.Info.View
-				assertTreeMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d (%s) after snap", step, bName))
+				assertTreeMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d (%s) after commit", step, bName))
 			}
 
 		case op == 4 && len(branchOrder) < 5:
@@ -222,7 +222,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 			assertDiskMatchesOracle(t, ctx, r, ob.committed, fmt.Sprintf("step %d after unfurl", step))
 
 		case op == 6:
-			// Shed data/** if clean and verify snapshot tree is untouched.
+			// Shed data/** if clean and verify commit tree is untouched.
 			if _, err := r.Evict(ctx, "data/**", false); err != nil {
 				t.Fatalf("step %d: shed data/**: %v", step, err)
 			}
@@ -249,7 +249,7 @@ func runOracleSequence(t *testing.T, seed int64, steps int) {
 						t.Fatalf("step %d: restore %s from %s into %s: %v", step, p, otherName, bName, err)
 					}
 					if _, err := r.Commit(ctx, fmt.Sprintf("restore-%s", p), nil, false); err != nil && err != ErrNothingToDo {
-						t.Fatalf("step %d: snap after restore: %v", step, err)
+						t.Fatalf("step %d: commit after restore: %v", step, err)
 					}
 					one := cloneFiles(map[string]oracleFile{p: branches[otherName].committed[p]})
 					ob.committed[p] = one[p]

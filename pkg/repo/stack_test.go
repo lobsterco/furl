@@ -14,7 +14,7 @@ import (
 	"github.com/lobsterco/furl/pkg/view"
 )
 
-func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *testing.T) {
+func TestStackSyncAppendOnlyPreservesCommitHashesAndRequiresNoForcePush(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	remoteDir := filepath.Join(t.TempDir(), "remote")
@@ -25,7 +25,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	defer r.Close()
 
 	writeFile(t, dir, "README.md", []byte("base\n"))
-	baseSnap := mustSnap(t, r, "base")
+	baseCommit := mustCommit(t, r, "base")
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("push main: %v", err)
 	}
@@ -43,7 +43,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	writeFile(t, schemaDir, "schema.sql", []byte("create table v1;\n"))
-	a1 := mustSnap(t, schemaR, "a1")
+	a1 := mustCommit(t, schemaR, "a1")
 	if err := schemaR.Push(ctx); err != nil {
 		t.Fatalf("push feat/schema a1: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	writeFile(t, ingestDir, "ingest.py", []byte("def load(): pass\n"))
-	b1 := mustSnap(t, ingestR, "b1")
+	b1 := mustCommit(t, ingestR, "b1")
 	if err := ingestR.Push(ctx); err != nil {
 		t.Fatalf("push feat/ingest b1: %v", err)
 	}
@@ -79,14 +79,14 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	writeFile(t, evalDir, "eval.py", []byte("print('eval')\n"))
-	e1 := mustSnap(t, evalR, "e1")
+	e1 := mustCommit(t, evalR, "e1")
 	if err := evalR.Push(ctx); err != nil {
 		t.Fatalf("push feat/eval e1: %v", err)
 	}
 
 	// Advance feat/schema with a review fix so downstream branches need sync.
 	writeFile(t, schemaDir, "schema.sql", []byte("create table v1;\ncreate index idx on v1(id);\n"))
-	a2 := mustSnap(t, schemaR, "a2")
+	a2 := mustCommit(t, schemaR, "a2")
 	if err := schemaR.Push(ctx); err != nil {
 		t.Fatalf("push feat/schema a2: %v", err)
 	}
@@ -122,12 +122,12 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		}
 	}
 
-	// Snapshot contents before sync (immutability check).
-	before := map[string]string{a1: "a1", a2: "a2", b1: "b1", e1: "e1", baseSnap: "base"}
+	// Commit contents before sync (immutability check).
+	before := map[string]string{a1: "a1", a2: "a2", b1: "b1", e1: "e1", baseCommit: "base"}
 	for h, msg := range before {
-		snap, err := manifest.ReadSnapshot(ctx, r.Content, h)
-		if err != nil || snap.Message != msg {
-			t.Fatalf("pre-sync snapshot %s = (%+v, %v), want msg %q", h, snap, err, msg)
+		commit, err := manifest.ReadCommit(ctx, r.Content, h)
+		if err != nil || commit.Message != msg {
+			t.Fatalf("pre-sync commit %s = (%+v, %v), want msg %q", h, commit, err, msg)
 		}
 	}
 
@@ -142,30 +142,30 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	ingestNew := res.Synced[0].To
 	evalNew := res.Synced[1].To
 
-	ingestSnap, err := manifest.ReadSnapshot(ctx, r.Content, ingestNew)
+	ingestCommit, err := manifest.ReadCommit(ctx, r.Content, ingestNew)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ingestSnap.Parents) != 2 || ingestSnap.Parents[0] != b1 || ingestSnap.Parents[1] != a2 {
-		t.Fatalf("ingest merge parents = %v, want [%s %s]", ingestSnap.Parents, b1, a2)
+	if len(ingestCommit.Parents) != 2 || ingestCommit.Parents[0] != b1 || ingestCommit.Parents[1] != a2 {
+		t.Fatalf("ingest merge parents = %v, want [%s %s]", ingestCommit.Parents, b1, a2)
 	}
-	evalSnap, err := manifest.ReadSnapshot(ctx, r.Content, evalNew)
+	evalCommit, err := manifest.ReadCommit(ctx, r.Content, evalNew)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evalSnap.Parents) != 2 || evalSnap.Parents[0] != e1 || evalSnap.Parents[1] != ingestNew {
-		t.Fatalf("eval merge parents = %v, want [%s %s]", evalSnap.Parents, e1, ingestNew)
+	if len(evalCommit.Parents) != 2 || evalCommit.Parents[0] != e1 || evalCommit.Parents[1] != ingestNew {
+		t.Fatalf("eval merge parents = %v, want [%s %s]", evalCommit.Parents, e1, ingestNew)
 	}
 
-	// Prior snapshots stay byte-identical and readable.
+	// Prior commits stay byte-identical and readable.
 	for h, msg := range before {
-		snap, err := manifest.ReadSnapshot(ctx, r.Content, h)
-		if err != nil || snap.Message != msg {
-			t.Fatalf("snapshot %s mutated/missing after sync: (%+v, %v)", h, snap, err)
+		commit, err := manifest.ReadCommit(ctx, r.Content, h)
+		if err != nil || commit.Message != msg {
+			t.Fatalf("commit %s mutated/missing after sync: (%+v, %v)", h, commit, err)
 		}
 	}
 
-	// Checked-out working trees were refreshed to the merge snapshot cleanly.
+	// Checked-out working trees were refreshed to the merge commit cleanly.
 	reopenedIngest, err := Open(ingestDir)
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	_ = reopenedEval.Close()
 
 	// Push synced branches cleanly with CAS; no force-push is required because
-	// old heads remain ancestors of the new merge snapshots.
+	// old heads remain ancestors of the new merge commits.
 	if err := r.PushBranchTo(ctx, "feat/ingest", ""); err != nil {
 		t.Fatalf("push synced feat/ingest: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	remEval, _, err := manifest.ReadRef(ctx, remoteSt, "feat/eval")
-	if err != nil || remEval.Snapshot != evalNew {
+	if err != nil || remEval.Commit != evalNew {
 		t.Fatalf("remote feat/eval = (%+v, %v), want %s", remEval, err, evalNew)
 	}
 
@@ -212,7 +212,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	writeFile(t, ingestDir, "shared.txt", []byte("v1\n"))
-	_ = mustSnap(t, ingestR2, "i2 shared v1")
+	_ = mustCommit(t, ingestR2, "i2 shared v1")
 	_ = ingestR2.Close()
 
 	dirtyFile := filepath.Join(evalDir, "dirty-uncommitted.txt")
@@ -225,8 +225,8 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatalf("StackSync with dirty eval = %v (res=%+v), want StackSyncDirtyError", err, resDirty)
 	}
 	evalRef, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval")
-	if evalRef.Snapshot != evalNew {
-		t.Fatalf("dirty branch ref moved: %s -> %s", evalNew, evalRef.Snapshot)
+	if evalRef.Commit != evalNew {
+		t.Fatalf("dirty branch ref moved: %s -> %s", evalNew, evalRef.Commit)
 	}
 	if err := os.Remove(dirtyFile); err != nil {
 		t.Fatal(err)
@@ -250,15 +250,15 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatalf("fork feat/eval-next: %v", err)
 	}
 	nextRef, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval-next")
-	nextHead := nextRef.Snapshot
+	nextHead := nextRef.Commit
 	if r.BranchParent("feat/eval-next") != "feat/eval" {
 		t.Fatalf("feat/eval-next parent = %q", r.BranchParent("feat/eval-next"))
 	}
 
 	writeFile(t, ingestDir, "shared.txt", []byte("ingest-change\n"))
-	i3 := mustSnap(t, ingestR3, "i3 conflict side")
+	i3 := mustCommit(t, ingestR3, "i3 conflict side")
 	writeFile(t, evalDir, "shared.txt", []byte("eval-change\n"))
-	e4 := mustSnap(t, evalR3, "e4 conflict side")
+	e4 := mustCommit(t, evalR3, "e4 conflict side")
 	_ = evalR3.Close()
 	_ = ingestR3.Close()
 
@@ -280,14 +280,14 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatalf("conflict paths = %v, want shared.txt", conflictErr.Paths)
 	}
 	// Downstream branch untouched by the halted sync.
-	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval-next"); ref.Snapshot != nextHead {
-		t.Fatalf("downstream branch moved after conflict: %s -> %s", nextHead, ref.Snapshot)
+	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval-next"); ref.Commit != nextHead {
+		t.Fatalf("downstream branch moved after conflict: %s -> %s", nextHead, ref.Commit)
 	}
-	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/ingest"); ref.Snapshot != i3 {
-		t.Fatalf("conflicting parent branch moved: %s -> %s", i3, ref.Snapshot)
+	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/ingest"); ref.Commit != i3 {
+		t.Fatalf("conflicting parent branch moved: %s -> %s", i3, ref.Commit)
 	}
-	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval"); ref.Snapshot != e4 {
-		t.Fatalf("conflicting child branch moved: %s -> %s", e4, ref.Snapshot)
+	if ref, _, _ := manifest.ReadRef(ctx, r.Local, "feat/eval"); ref.Commit != e4 {
+		t.Fatalf("conflicting child branch moved: %s -> %s", e4, ref.Commit)
 	}
 
 	// --- Branch deletion reparents children + abandoned draft GC ---
@@ -300,7 +300,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatal(err)
 	}
 	writeFile(t, draftDir, "draft.txt", []byte("abandoned\n"))
-	d1 := mustSnap(t, draftR, "draft commit")
+	d1 := mustCommit(t, draftR, "draft commit")
 	_ = draftR.Close()
 	if _, err := r.NewWorktree(ctx, "feat/draft-child", "feat/draft", view.FullSpec()); err != nil {
 		t.Fatalf("fork feat/draft-child: %v", err)
@@ -316,9 +316,9 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 	if _, err := r.Drop(ctx, "feat/draft-child", true, true); err != nil {
 		t.Fatalf("Drop feat/draft-child: %v", err)
 	}
-	// The abandoned draft snapshot is now unreachable and `furl clean` prunes it.
+	// The abandoned draft commit is now unreachable and `furl clean` prunes it.
 	if _, _, gerr := r.Local.Get(ctx, "commits/"+d1+".json"); gerr != nil {
-		t.Fatalf("draft snapshot %s should exist before clean: %v", d1, gerr)
+		t.Fatalf("draft commit %s should exist before clean: %v", d1, gerr)
 	}
 	report, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
@@ -328,7 +328,7 @@ func TestStackSyncAppendOnlyPreservesSnapshotHashesAndRequiresNoForcePush(t *tes
 		t.Fatalf("expected clean to delete abandoned draft objects, report=%+v", report)
 	}
 	if _, _, gerr := r.Local.Get(ctx, "commits/"+d1+".json"); !errors.Is(gerr, store.ErrNotFound) {
-		t.Fatalf("draft snapshot %s still present after clean: %v", d1, gerr)
+		t.Fatalf("draft commit %s still present after clean: %v", d1, gerr)
 	}
 }
 
@@ -344,24 +344,24 @@ func TestStackSyncSparseChildPreservesUnmaterializedFile(t *testing.T) {
 
 	writeFile(t, dir, "code/base.txt", []byte("base code\n"))
 	writeFile(t, dir, "data/big.bin", []byte("big binary payload v1\n"))
-	baseSnap := mustSnap(t, r, "base")
+	baseCommit := mustCommit(t, r, "base")
 	if err := r.Push(ctx); err != nil {
 		t.Fatalf("push main: %v", err)
 	}
 
-	entriesOf := func(snapHash string) map[string]manifest.Entry {
+	entriesOf := func(commitHash string) map[string]manifest.Entry {
 		t.Helper()
-		snap, err := manifest.ReadSnapshot(ctx, r.Content, snapHash)
+		commit, err := manifest.ReadCommit(ctx, r.Content, commitHash)
 		if err != nil {
-			t.Fatalf("ReadSnapshot(%s): %v", snapHash, err)
+			t.Fatalf("ReadCommit(%s): %v", commitHash, err)
 		}
-		m, err := manifest.Load(ctx, r.Content, snap.Manifest)
+		m, err := manifest.Load(ctx, r.Content, commit.Manifest)
 		if err != nil {
-			t.Fatalf("Load(%s): %v", snapHash, err)
+			t.Fatalf("Load(%s): %v", commitHash, err)
 		}
 		entries, err := manifest.Entries(ctx, r.Content, m)
 		if err != nil {
-			t.Fatalf("Entries(%s): %v", snapHash, err)
+			t.Fatalf("Entries(%s): %v", commitHash, err)
 		}
 		out := make(map[string]manifest.Entry, len(entries))
 		for _, e := range entries {
@@ -369,9 +369,9 @@ func TestStackSyncSparseChildPreservesUnmaterializedFile(t *testing.T) {
 		}
 		return out
 	}
-	baseBig, ok := entriesOf(baseSnap)["data/big.bin"]
+	baseBig, ok := entriesOf(baseCommit)["data/big.bin"]
 	if !ok {
-		t.Fatalf("base snapshot missing data/big.bin")
+		t.Fatalf("base commit missing data/big.bin")
 	}
 
 	// Sparse child checkout materializes only code/**; data/big.bin stays remote.
@@ -390,17 +390,17 @@ func TestStackSyncSparseChildPreservesUnmaterializedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, sparseDir, "code/child.txt", []byte("child feature\n"))
-	childSnap := mustSnap(t, sparseR, "child feature")
+	childCommit := mustCommit(t, sparseR, "child feature")
 	_ = sparseR.Close()
-	if _, ok := entriesOf(childSnap)["data/big.bin"]; !ok {
+	if _, ok := entriesOf(childCommit)["data/big.bin"]; !ok {
 		t.Fatalf("child commit dropped unmaterialized data/big.bin")
 	}
 
 	// Advance main in a path outside the child's change set.
 	writeFile(t, dir, "code/main.txt", []byte("main advance\n"))
-	mainSnap := mustSnap(t, r, "main advance")
-	if mainSnap == "" {
-		t.Fatal("empty main snapshot")
+	mainCommit := mustCommit(t, r, "main advance")
+	if mainCommit == "" {
+		t.Fatal("empty main commit")
 	}
 
 	res, err := r.StackSync(ctx, StackSyncOptions{})

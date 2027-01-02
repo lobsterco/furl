@@ -77,7 +77,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"clone": {
 		Synopsis: "furl clone <remote> [dir] [flags]",
-		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --all-paths, --view, or --only is given. Clones keep the current snapshot locally by default; pass `--depth N` (tip=1, 0 = all reachable ancestors), optionally with `--all-refs` (all branches/tags) and `--metadata-only` (no history file content), to fetch selected history into the durable local store too.",
+		Summary:  "Clone a remote repository into [dir] (defaults to a new subdirectory named after the repo, like `git clone`; pass `.` to clone into the current directory). Checks out main by default, or the only remote branch when main is absent. Applies .furl/views/default.view automatically unless --all-paths, --view, or --only is given. Clones keep the current commit locally by default; pass `--depth N` (tip=1, 0 = all reachable ancestors), optionally with `--all-refs` (all branches/tags) and `--metadata-only` (no history file content), to fetch selected history into the durable local store too.",
 		Examples: []string{
 			"furl clone https://hub.furl.sh/org/ml-workbench",
 			"furl clone r2://my-bucket/proj --view code",
@@ -153,7 +153,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"push": {
 		Synopsis: "furl push [remote] [--force-tags]",
-		Summary:  "Upload immutable packs, manifests, and snapshots, then atomically fast-forward the remote branch ref using conditional writes. Pass a remote name to push/mirror to a non-default remote. New local tags are added; if a local tag points at a different snapshot than the remote tag, push fails unless --force-tags is passed (or the remote tag is removed with `furl tag rm <name> --remote`).",
+		Summary:  "Upload immutable packs, manifests, and commits, then atomically fast-forward the remote branch ref using conditional writes. Pass a remote name to push/mirror to a non-default remote. New local tags are added; if a local tag points at a different commit than the remote tag, push fails unless --force-tags is passed (or the remote tag is removed with `furl tag rm <name> --remote`).",
 		Examples: []string{
 			"furl push                        # push to default remote (origin)",
 			"furl push r2                     # push/mirror to named remote 'r2'",
@@ -179,7 +179,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"commit": {
 		Synopsis: "furl commit <message> [paths...] [flags]",
-		Summary:  "Record a snapshot of the working tree (no staging area). Pass paths to commit only selected files/directories while leaving other edits on disk. A clean-tree no-op exits nonzero with `nothing to commit`.",
+		Summary:  "Record a commit of the working tree (no staging area). Pass paths to commit only selected files/directories while leaving other edits on disk. A clean-tree no-op exits nonzero with `nothing to commit`.",
 		Examples: []string{
 			`furl commit "tune learning rate" -k lr=3e-4`,
 			`furl commit -S "signed checkpoint"           # sign with SSH key / ssh-agent`,
@@ -188,7 +188,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"diff": {
 		Synopsis: "furl diff [from] [to] [paths...] [flags]",
-		Summary:  "Compare working tree against HEAD, or compare two branches/snapshots using built-in semantic adapters (text, parquet, csv, ipynb, sqlite, images).",
+		Summary:  "Compare working tree against HEAD, or compare two branches/commits using built-in semantic adapters (text, parquet, csv, ipynb, sqlite, images).",
 		Examples: []string{
 			"furl diff                        # working tree vs HEAD",
 			"furl diff src/                   # working tree vs HEAD under src/",
@@ -214,7 +214,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"merge": {
 		Synopsis: "furl merge <ref> [flags] | furl merge --resolve <paths...> | furl merge --abort [-y]",
-		Summary:  "Merge <ref> into the current branch via the lowest common ancestor. Clean merges apply incoming changes and auto-commit a two-parent merge commit. Conflicted merges leave conflict files at ours (no markers), keep clean base/theirs copies under .furl/merge/<ref>/, and block other mutations until every conflict is accepted with `--resolve` (which auto-commits the last one) or rolled back with `--abort` (prompts unless `-y/--yes`). Because furl has no staging area, that final auto-commit snapshots the whole working tree.",
+		Summary:  "Merge <ref> into the current branch via the lowest common ancestor. Clean merges apply incoming changes and auto-commit a two-parent merge commit. Conflicted merges leave conflict files at ours (no markers), keep clean base/theirs copies under .furl/merge/<ref>/, and block other mutations until every conflict is accepted with `--resolve` (which auto-commits the last one) or rolled back with `--abort` (prompts unless `-y/--yes`). Because furl has no staging area, that final auto-commit commits the whole working tree.",
 		Examples: []string{
 			"furl merge main --dry-run         # preview incoming changes & conflicts",
 			"furl merge main                   # apply + auto-commit, or enter conflict resolution",
@@ -245,7 +245,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"cat": {
 		Synopsis: "furl cat <path> [--ref REF|--from REF] [--out FILE]",
-		Summary:  "Print a file's contents from a snapshot (default HEAD) directly to stdout, or write it atomically with --out (preserving executable mode or symlink target). Works for sparse/evicted remote files too.",
+		Summary:  "Print a file's contents from a commit (default HEAD) directly to stdout, or write it atomically with --out (preserving executable mode or symlink target). Works for sparse/evicted remote files too.",
 		Examples: []string{
 			"furl cat README.md",
 			"furl cat src/train.py --ref main",
@@ -345,7 +345,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"check": {
 		Synopsis: "furl check [remote] [flags]",
-		Summary:  "Verify reachability of all branches, snapshots, manifests, and commit signatures. Pass --remote (or a named remote) to verify a remote bucket, and --deep to verify BLAKE3 digests of every chunk.",
+		Summary:  "Verify reachability of all branches, commits, manifests, and commit signatures. Pass --remote (or a named remote) to verify a remote bucket, and --deep to verify BLAKE3 digests of every chunk.",
 		Examples: []string{
 			"furl check",
 			"furl check --deep --remote",
@@ -424,10 +424,10 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"branch switch": {
 		Synopsis: "furl branch switch <ref> [--drop [--force]] [-y] [flags]",
-		Summary:  "Switch the primary checkout in-place to an existing branch or detached snapshot. Requires a clean primary tree and only works in the primary checkout. If the target branch is open in a worktree, refuses unless --drop removes that clean worktree (keeping the branch ref); --force requires --drop, discards uncommitted changes in that target worktree only, and prompts unless -y/--yes is passed.",
+		Summary:  "Switch the primary checkout in-place to an existing branch or detached commit. Requires a clean primary tree and only works in the primary checkout. If the target branch is open in a worktree, refuses unless --drop removes that clean worktree (keeping the branch ref); --force requires --drop, discards uncommitted changes in that target worktree only, and prompts unless -y/--yes is passed.",
 		Examples: []string{
 			"furl branch switch main",
-			"furl branch switch 73d18f0c          # detached snapshot inspection",
+			"furl branch switch 73d18f0c          # detached commit inspection",
 			"furl branch switch exp-1 --drop      # drop clean exp-1 worktree, switch root",
 			"furl branch switch exp-1 --drop --force -y",
 		},
@@ -706,7 +706,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"hub branch ls": {
 		Synopsis: "furl hub branch ls [--repo OWNER/REPO] [--remote NAME] [--hub URL] [--json]",
-		Summary:  "List branches on a Hub repository with snapshot hash, updated time/author, and default/protected flags.",
+		Summary:  "List branches on a Hub repository with commit hash, updated time/author, and default/protected flags.",
 		Examples: []string{
 			"furl hub branch ls",
 			"furl hub branch ls --repo taylor/reef --json",
@@ -771,16 +771,16 @@ var commandHelp = map[string]cmdHelpSpec{
 		},
 	},
 	"hub status ls": {
-		Synopsis: "furl hub status ls [snapshot] [--remote name] [--json]",
-		Summary:  "List commit statuses for snapshot (default HEAD) on the configured Hub remote.",
+		Synopsis: "furl hub status ls [commit] [--remote name] [--json]",
+		Summary:  "List commit statuses for commit (default HEAD) on the configured Hub remote.",
 		Examples: []string{
 			"furl hub status ls",
 			"furl hub status ls main --remote origin --json",
 		},
 	},
 	"hub status set": {
-		Synopsis: "furl hub status set <context> <state> [snapshot] [--description TEXT] [--url URL] [--remote name] [--json]",
-		Summary:  "Record a commit status where state is one of pending, success, failure, or error. Snapshot defaults to HEAD.",
+		Synopsis: "furl hub status set <context> <state> [commit] [--description TEXT] [--url URL] [--remote name] [--json]",
+		Summary:  "Record a commit status where state is one of pending, success, failure, or error. Commit defaults to HEAD.",
 		Examples: []string{
 			"furl hub status set ci/unit success",
 			"furl hub status set ci/unit failure --description \"2 tests failed\" --url https://ci.example/run/1",
@@ -953,7 +953,7 @@ var commandHelp = map[string]cmdHelpSpec{
 	},
 	"stack sync": {
 		Synopsis: "furl stack sync [--branch NAME] [--json]",
-		Summary:  "Merge parent branch updates forward into stacked branches bottom-up using append-only 2-parent merge snapshots (never force-push). Refuses dirty checkouts and stops cleanly on conflicts.",
+		Summary:  "Merge parent branch updates forward into stacked branches bottom-up using append-only 2-parent merge commits (never force-push). Refuses dirty checkouts and stops cleanly on conflicts.",
 		Examples: []string{
 			"furl stack sync",
 			"furl stack sync --branch feat/ingest",

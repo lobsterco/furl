@@ -49,17 +49,17 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	writeFile(t, aliceDir, "README.md", []byte(readme))
 	writeFile(t, aliceDir, "src/a.txt", []byte("alpha content\n"))
 	writeFile(t, aliceDir, "src/b.txt", []byte("beta content\n"))
-	snap1 := mustSnap(t, alice, "c1")
+	commit1 := mustCommit(t, alice, "c1")
 	writeFile(t, aliceDir, "src/a.txt", []byte("alpha content v2\n"))
-	snap2 := mustSnap(t, alice, "c2")
+	commit2 := mustCommit(t, alice, "c2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	snap2Obj, err := manifest.ReadSnapshotSealed(ctx, alice.Content, snap2, alice.Cipher)
+	commit2Obj, err := manifest.ReadCommitSealed(ctx, alice.Content, commit2, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = snap1
+	_ = commit1
 
 	// Simulate a pre-upgrade bucket with no accelerator sidecars.
 	deleteAccelerators(t, ctx, alice.Remote)
@@ -86,18 +86,18 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 	if len(rep.Errors) != 0 {
 		t.Fatalf("Backfill errors: %v", rep.Errors)
 	}
-	if rep.Snapshots != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
+	if rep.Commits != 1 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("backfill report = %+v", rep)
 	}
 	remoteView := logicalView(t, raw, nil)
-	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteView, snap2, nil)
-	if err != nil || len(logChunk.Entries) != 3 || logChunk.Anchor != snap2 {
+	logChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteView, commit2, nil)
+	if err != nil || len(logChunk.Entries) != 3 || logChunk.Anchor != commit2 {
 		t.Fatalf("backfilled log chunk = %+v err=%v", logChunk, err)
 	}
-	if _, _, err := remoteView.Get(ctx, manifest.DirIndexKey(snap2Obj.Manifest)); err != nil {
+	if _, _, err := remoteView.Get(ctx, manifest.DirIndexKey(commit2Obj.Manifest)); err != nil {
 		t.Fatalf("expected dirs sidecar on remote: %v", err)
 	}
-	idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, snap2Obj.Manifest, nil)
+	idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, commit2Obj.Manifest, nil)
 	if err != nil {
 		t.Fatalf("ReadDirIndexSealed after backfill: %v", err)
 	}
@@ -105,11 +105,11 @@ func TestBackfillAcceleratorsIdempotentDryRunAndSelective(t *testing.T) {
 		t.Fatalf("backfilled dir index missing README entry: %+v", idx.ReadmeEntry)
 	}
 	// All leaf accelerators for the tip manifest should exist and be readable.
-	root, err := manifest.LoadSealed(ctx, remoteView, snap2Obj.Manifest, nil)
+	root, err := manifest.LoadSealed(ctx, remoteView, commit2Obj.Manifest, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leafHashes := []string{snap2Obj.Manifest}
+	leafHashes := []string{commit2Obj.Manifest}
 	if len(root.Pages) > 0 {
 		leafHashes = leafHashes[:0]
 		for _, p := range root.Pages {
@@ -181,7 +181,7 @@ func TestBackfillConcurrentRunsConflictSafe(t *testing.T) {
 	defer alice.Close()
 	writeFile(t, aliceDir, "README.md", []byte("concurrent backfill\n"))
 	writeFile(t, aliceDir, "data/a.bin", deterministicNoise(17, 128<<10))
-	mustSnap(t, alice, "c1")
+	mustCommit(t, alice, "c1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestColdCatCoalescesMultiChunkRanges(t *testing.T) {
 	defer alice.Close()
 	data := deterministicNoise(5150, 1440<<10)
 	writeFile(t, aliceDir, "big.bin", data)
-	mustSnap(t, alice, "big")
+	mustCommit(t, alice, "big")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestPullUpToDateSkipsIndexList(t *testing.T) {
 	}
 	defer alice.Close()
 	writeFile(t, aliceDir, "a.txt", []byte("one\n"))
-	mustSnap(t, alice, "c1")
+	mustCommit(t, alice, "c1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestSyncMissingTagsSkipsExistingWithoutConditionalPuts(t *testing.T) {
 	srcBase, _ := store.NewLocalFS(t.TempDir())
 	dstBase, _ := store.NewLocalFS(t.TempDir())
 	spy := &tagWriteSpy{Store: dstBase}
-	ref := manifest.Ref{Snapshot: strings.Repeat("a", 64), Manifest: strings.Repeat("b", 64)}
+	ref := manifest.Ref{Commit: strings.Repeat("a", 64), Manifest: strings.Repeat("b", 64)}
 	for _, name := range []string{"v1", "v2"} {
 		if _, err := manifest.WriteTag(ctx, srcBase, name, ref, ""); err != nil {
 			t.Fatal(err)
@@ -409,7 +409,7 @@ func TestSyncMissingTagsSkipsExistingWithoutConditionalPuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dstTags) != 3 || dstTags["v3"].Snapshot != ref.Snapshot {
+	if len(dstTags) != 3 || dstTags["v3"].Commit != ref.Commit {
 		t.Fatalf("destination tags after sync = %+v", dstTags)
 	}
 }
@@ -431,7 +431,7 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	defer r.Close()
 	writeFile(t, dir, "README.md", []byte("encrypted readme\n"))
 	writeFile(t, dir, "data.bin", deterministicNoise(33, 100<<10))
-	mustSnap(t, r, "c1")
+	mustCommit(t, r, "c1")
 	deleteAccelerators(t, ctx, r.Local)
 	rep, err := r.Backfill(ctx, BackfillOptions{})
 	if err != nil {
@@ -440,21 +440,21 @@ func TestBackfillEncryptedV2SidecarsAreSealed(t *testing.T) {
 	if len(rep.Errors) != 0 || rep.DirsWritten == 0 || rep.LocsWritten == 0 || rep.LogsWritten == 0 {
 		t.Fatalf("encrypted backfill report = %+v", rep)
 	}
-	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	commitObj, err := manifest.ReadCommitSealed(ctx, r.Content, r.Info.Head, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Reading without cipher must fail; with cipher succeeds.
-	if _, err := manifest.ReadDirIndexSealed(ctx, r.Local, snapObj.Manifest, nil); err == nil {
+	if _, err := manifest.ReadDirIndexSealed(ctx, r.Local, commitObj.Manifest, nil); err == nil {
 		t.Fatal("encrypted dirs readable without cipher")
 	}
-	if idx, err := manifest.ReadDirIndexSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil || idx == nil {
+	if idx, err := manifest.ReadDirIndexSealed(ctx, r.Local, commitObj.Manifest, r.Cipher); err != nil || idx == nil {
 		t.Fatalf("encrypted dirs read = %+v err=%v", idx, err)
 	}
-	if _, err := manifest.ReadLeafAcceleratorSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
+	if _, err := manifest.ReadLeafAcceleratorSealed(ctx, r.Local, commitObj.Manifest, r.Cipher); err != nil {
 		t.Fatalf("encrypted leaf accelerator read: %v", err)
 	}
-	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, snapObj.Manifest, r.Cipher); err != nil {
+	if _, err := manifest.ReadLeafChunkLocsSealed(ctx, r.Local, commitObj.Manifest, r.Cipher); err != nil {
 		t.Fatalf("encrypted leaf chunk locs read: %v", err)
 	}
 	if _, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, r.Info.Head, nil); err == nil {
@@ -501,16 +501,16 @@ func TestBackfillMultiLeafManifestWritesEveryLeafAccelerator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapHash, err := manifest.WriteSnapshot(ctx, r.Local, manifest.Snapshot{
+	commitHash, err := manifest.WriteCommit(ctx, r.Local, manifest.Commit{
 		Version: 1, Manifest: mh, Author: "Test <t@example.com>", Message: "multi-leaf",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = snapHash
+	_ = commitHash
 	// Remove any accelerator sidecars, then backfill only new manifest.
 	deleteAccelerators(t, ctx, r.Local)
-	rep, err := r.Backfill(ctx, BackfillOptions{AllSnapshots: true, Objects: []string{"dirs", "locs"}})
+	rep, err := r.Backfill(ctx, BackfillOptions{AllCommits: true, Objects: []string{"dirs", "locs"}})
 	if err != nil {
 		t.Fatalf("Backfill multi-leaf: %v", err)
 	}
@@ -543,24 +543,24 @@ func TestCommitWritesBinaryAccelerators(t *testing.T) {
 	defer r.Close()
 	writeFile(t, dir, "README.md", []byte("# Dual write\n"))
 	writeFile(t, dir, "a.txt", []byte("alpha\n"))
-	snap := mustSnap(t, r, "c1")
+	commit := mustCommit(t, r, "c1")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, nil)
+	commitObj, err := manifest.ReadCommitSealed(ctx, r.Content, commit, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	remoteView := logicalView(t, raw, nil)
 	for _, key := range []string{
-		manifest.DirIndexKey(snapObj.Manifest),
-		manifest.LeafAcceleratorKey(snapObj.Manifest),
+		manifest.DirIndexKey(commitObj.Manifest),
+		manifest.LeafAcceleratorKey(commitObj.Manifest),
 	} {
 		if _, _, err := remoteView.Get(ctx, key); err != nil {
 			t.Fatalf("expected %s on remote after commit, got %v", key, err)
 		}
 	}
-	if idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, snapObj.Manifest, nil); err != nil || idx == nil {
+	if idx, err := manifest.ReadDirIndexSealed(ctx, remoteView, commitObj.Manifest, nil); err != nil || idx == nil {
 		t.Fatalf("new reader dirs = %+v err=%v", idx, err)
 	}
 }
@@ -614,22 +614,22 @@ func TestCatFallsBackAfterCoalescedWindowFailure(t *testing.T) {
 	if err := writeManifestAccelerators(ctx, r.Content, built, entries, nil, staticAccelLookup(r.lookupChunk)); err != nil {
 		t.Fatal(err)
 	}
-	snapHash, err := manifest.WriteSnapshot(ctx, r.Content, manifest.Snapshot{
+	commitHash, err := manifest.WriteCommit(ctx, r.Content, manifest.Commit{
 		Version: 1, Manifest: mh, Author: "Test <t@example.com>", Message: "many chunks",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Point main at the new snapshot.
+	// Point main at the new commit.
 	existing, etag, rerr := manifest.ReadRef(ctx, r.Local, "main")
 	if rerr == nil {
-		existing.Snapshot = snapHash
+		existing.Commit = commitHash
 		existing.Manifest = mh
 		if _, err := manifest.WriteRef(ctx, r.Local, "main", *existing, etag); err != nil {
 			t.Fatal(err)
 		}
 	} else {
-		if _, err := manifest.WriteRef(ctx, r.Local, "main", manifest.Ref{Snapshot: snapHash, Manifest: mh}, ""); err != nil {
+		if _, err := manifest.WriteRef(ctx, r.Local, "main", manifest.Ref{Commit: commitHash, Manifest: mh}, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -669,33 +669,33 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	baseSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, r.Info.Head, r.Cipher)
+	baseCommit, err := manifest.ReadCommitSealed(ctx, r.Content, r.Info.Head, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const commits = 130
 	hashes := []string{r.Info.Head}
 	prev := r.Info.Head
-	prevSnap := baseSnap
+	prevCommit := baseCommit
 	now := time.Now().UTC()
 	for i := 1; i < commits; i++ {
-		snap := manifest.Snapshot{
+		commit := manifest.Commit{
 			Version:   1,
 			Parents:   []string{prev},
-			Manifest:  baseSnap.Manifest,
+			Manifest:  baseCommit.Manifest,
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
 			Author:    "Test <t@example.com>",
 			Message:   fmt.Sprintf("commit %03d", i),
-			Ancestors: manifest.BuildAncestors(prev, prevSnap),
+			Ancestors: manifest.BuildAncestors(prev, prevCommit),
 		}
-		h, werr := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+		h, werr := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 		if werr != nil {
 			t.Fatal(werr)
 		}
 		hashes = append(hashes, h)
 		prev = h
-		snapCopy := snap
-		prevSnap = &snapCopy
+		commitCopy := commit
+		prevCommit = &commitCopy
 	}
 	r.Info.Head = prev
 
@@ -733,7 +733,7 @@ func TestBackfillRepairsCorruptLogChunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	hashes := makeSnapshotChain(t, r, 12)
+	hashes := makeCommitChain(t, r, 12)
 	tip := hashes[len(hashes)-1]
 	if err := manifest.WriteCommitLogChunkSealed(ctx, r.Local, &manifest.CommitLogChunk{Anchor: tip, Entries: []manifest.CommitLogEntry{{Hash: tip}}}, nil); err != nil {
 		t.Fatal(err)
@@ -767,8 +767,8 @@ func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
 	}
 	defer r.Close()
 	writeFile(t, dir, "a.txt", []byte("live\n"))
-	snap := mustSnap(t, r, "c1")
-	snapObj, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	commit := mustCommit(t, r, "c1")
+	commitObj, err := manifest.ReadCommitSealed(ctx, r.Content, commit, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +784,7 @@ func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
 		}
 	}
 	// Ensure live sidecars exist and must be preserved.
-	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+	for _, k := range []string{manifest.DirIndexKey(commitObj.Manifest), manifest.CommitLogChunkKey(commit)} {
 		if _, perr := r.Local.PutIfAbsent(ctx, k, strings.NewReader("live-sidecar")); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 			t.Fatal(perr)
 		}
@@ -814,7 +814,7 @@ func TestCleanGCsOrphanedDerivedSidecarsAndLogs(t *testing.T) {
 			t.Fatalf("orphan sidecar %s not deleted: %v", k, gerr)
 		}
 	}
-	for _, k := range []string{manifest.DirIndexKey(snapObj.Manifest), manifest.CommitLogChunkKey(snap)} {
+	for _, k := range []string{manifest.DirIndexKey(commitObj.Manifest), manifest.CommitLogChunkKey(commit)} {
 		if _, _, gerr := r.Local.Get(ctx, k); gerr != nil {
 			t.Fatalf("live sidecar %s was deleted: %v", k, gerr)
 		}

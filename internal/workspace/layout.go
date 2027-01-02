@@ -253,8 +253,8 @@ func (c *RepoConfig) Normalize() {
 // MergeRef records a legacy (pre-0.7) pending merge link that will be linked
 // as a secondary parent on the next `furl commit`. New merges use PendingMerge.
 type MergeRef struct {
-	Ref      string `json:"ref"`
-	Snapshot string `json:"snapshot"`
+	Ref    string `json:"ref"`
+	Commit string `json:"snapshot"`
 }
 
 // MergeConflictState records one conflict path in a pending merge.
@@ -279,7 +279,7 @@ type MergeConflictState struct {
 // last conflict auto-commits the merge, and --abort rolls it back.
 type PendingMerge struct {
 	Ref       string               `json:"ref"`
-	Snapshot  string               `json:"snapshot"`
+	Commit    string               `json:"snapshot"`
 	Base      string               `json:"base,omitempty"`
 	Message   string               `json:"message,omitempty"`
 	Conflicts []MergeConflictState `json:"conflicts,omitempty"`
@@ -372,7 +372,7 @@ func CheckoutPath(dir string) string { return filepath.Join(dir, ".furl", "check
 func StatePath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "state") }
 
 // StackPath is .furl/stack.json: strictly local branch parent metadata, never
-// tracked in snapshots or uploaded to a remote store.
+// tracked in commits or uploaded to a remote store.
 func StackPath(repoRoot string) string { return filepath.Join(Dir(repoRoot), "stack.json") }
 
 // CacheDir is the shared chunk cache.

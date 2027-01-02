@@ -35,7 +35,7 @@ func TestRepoPerfPackTargetApplied(t *testing.T) {
 	}
 
 	writeFile(t, dir, "blob.bin", deterministicNoise(9090, 2<<20))
-	mustSnap(t, r, "small pack target")
+	mustCommit(t, r, "small pack target")
 	packs, err := r.Local.List(ctx, "chunks/packs/")
 	if err != nil {
 		t.Fatal(err)

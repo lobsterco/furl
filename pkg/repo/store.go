@@ -313,7 +313,7 @@ func copyPrefixConcurrentListingSinceFiltered(ctx context.Context, src, dst stor
 	// Upload in rolling windows so batch-presigning (PutPrefetcher) starts
 	// transferring immediately instead of blocking on thousands of upfront
 	// sign-batch calls, keeps presigned URL cache memory bounded, and avoids
-	// presigned URL TTL expiry during huge pushes (e.g. 25k+ snapshots).
+	// presigned URL TTL expiry during huge pushes (e.g. 25k+ commits).
 	const uploadPrefetchWindow = 400
 	pf := store.AsPutPrefetcher(dst)
 

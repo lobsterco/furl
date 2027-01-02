@@ -117,7 +117,7 @@ func cmdTagList(args []string) error {
 		if t.UpdatedBy != "" {
 			by = "  " + t.UpdatedBy
 		}
-		fmt.Printf("%-24s %s  %s%s\n", t.Name, short(t.Snapshot), updated, by)
+		fmt.Printf("%-24s %s  %s%s\n", t.Name, short(t.Commit), updated, by)
 	}
 	return nil
 }
@@ -148,7 +148,7 @@ func cmdTagCreate(args []string) error {
 	}
 	defer r.Close()
 
-	snap, err := r.CreateTag(commandContext(), name, target, force)
+	commit, err := r.CreateTag(commandContext(), name, target, force)
 	if err != nil {
 		return err
 	}
@@ -157,9 +157,9 @@ func cmdTagCreate(args []string) error {
 		action = "set"
 	}
 	if *asJSON {
-		return emitJSON(map[string]any{"tag": name, "action": action, "snapshot": snap})
+		return emitJSON(map[string]any{"tag": name, "action": action, "snapshot": commit})
 	}
-	fmt.Printf("%s tag %s -> %s\n", action, name, short(snap))
+	fmt.Printf("%s tag %s -> %s\n", action, name, short(commit))
 	return nil
 }
 

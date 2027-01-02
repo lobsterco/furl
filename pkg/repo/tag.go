@@ -15,10 +15,10 @@ import (
 // ErrTagExists signals that a tag ref already exists locally.
 var ErrTagExists = errors.New("repo: tag already exists")
 
-// TagInfo describes one tag ref and the snapshot it points to.
+// TagInfo describes one tag ref and the commit it points to.
 type TagInfo struct {
 	Name      string    `json:"name"`
-	Snapshot  string    `json:"snapshot"`
+	Commit    string    `json:"snapshot"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
 }
@@ -52,7 +52,7 @@ func listTagInfos(ctx context.Context, st store.Store) ([]TagInfo, error) {
 		ref := refs[name]
 		out = append(out, TagInfo{
 			Name:      name,
-			Snapshot:  ref.Snapshot,
+			Commit:    ref.Commit,
 			UpdatedAt: ref.UpdatedAt,
 			UpdatedBy: ref.UpdatedBy,
 		})
@@ -60,8 +60,8 @@ func listTagInfos(ctx context.Context, st store.Store) ([]TagInfo, error) {
 	return out, nil
 }
 
-// CreateTag creates (or with force moves) a tag locally to the snapshot
-// resolved from targetRef (default "HEAD"). It returns the snapshot hash the
+// CreateTag creates (or with force moves) a tag locally to the commit
+// resolved from targetRef (default "HEAD"). It returns the commit hash the
 // tag now points to.
 func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool) (string, error) {
 	if err := r.ensureNoPendingMerge("tag"); err != nil {
@@ -74,18 +74,18 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 	if targetRef == "" {
 		targetRef = "HEAD"
 	}
-	snap, err := r.ResolveRef(ctx, targetRef)
+	commit, err := r.ResolveRef(ctx, targetRef)
 	if err != nil {
 		return "", err
 	}
-	if snap == "" {
-		return "", fmt.Errorf("repo: ref %q has no snapshots yet", targetRef)
+	if commit == "" {
+		return "", fmt.Errorf("repo: ref %q has no commits yet", targetRef)
 	}
 	now := time.Now().UTC()
 	by := r.Config().AuthorDisplay()
-	ref := manifest.Ref{Snapshot: snap, UpdatedAt: now, UpdatedBy: by}
-	if snapObj, serr := manifest.ReadSnapshotSealed(ctx, r.Content, snap, r.Cipher); serr == nil {
-		ref = manifest.RefForSnapshot(snap, snapObj, now, by)
+	ref := manifest.Ref{Commit: commit, UpdatedAt: now, UpdatedBy: by}
+	if commitObj, serr := manifest.ReadCommitSealed(ctx, r.Content, commit, r.Cipher); serr == nil {
+		ref = manifest.RefForCommit(commit, commitObj, now, by)
 	}
 
 	if err := manifest.PutTag(ctx, r.Local, name, ref, force); err != nil {
@@ -94,7 +94,7 @@ func (r *Repo) CreateTag(ctx context.Context, name, targetRef string, force bool
 		}
 		return "", err
 	}
-	return snap, nil
+	return commit, nil
 }
 
 // DeleteTag removes a tag from the local packed tag map.
@@ -130,13 +130,13 @@ func tagPushConflicts(local, remote map[string]manifest.Ref) []tagPushConflict {
 	var conflicts []tagPushConflict
 	for name, ref := range local {
 		remoteRef, exists := remote[name]
-		if !exists || remoteRef.Snapshot == ref.Snapshot {
+		if !exists || remoteRef.Commit == ref.Commit {
 			continue
 		}
 		conflicts = append(conflicts, tagPushConflict{
 			name:   name,
-			remote: remoteRef.Snapshot,
-			local:  ref.Snapshot,
+			remote: remoteRef.Commit,
+			local:  ref.Commit,
 		})
 	}
 	sort.Slice(conflicts, func(i, j int) bool { return conflicts[i].name < conflicts[j].name })
@@ -146,7 +146,7 @@ func tagPushConflicts(local, remote map[string]manifest.Ref) []tagPushConflict {
 func tagPushConflictError(conflicts []tagPushConflict) error {
 	parts := make([]string, 0, len(conflicts))
 	for _, c := range conflicts {
-		parts = append(parts, fmt.Sprintf("%s (remote %s, local %s)", c.name, shortSnap(c.remote), shortSnap(c.local)))
+		parts = append(parts, fmt.Sprintf("%s (remote %s, local %s)", c.name, shortCommit(c.remote), shortCommit(c.local)))
 	}
 	return fmt.Errorf("repo: remote tag(s) differ from local: %s; use `furl push --force-tags` to overwrite or remove remote tags with `furl tag rm <name> --remote`", strings.Join(parts, ", "))
 }
@@ -170,7 +170,7 @@ func checkTagPushConflicts(ctx context.Context, src, dst store.Store) error {
 }
 
 // syncTagsForPush adds missing remote tags and, when force is set, updates
-// remote tags whose snapshot differs from local. Without force, a conflicting
+// remote tags whose commit differs from local. Without force, a conflicting
 // remote tag fails the push loudly instead of being silently skipped.
 func syncTagsForPush(ctx context.Context, src, dst store.Store, force bool) error {
 	if src == nil || dst == nil || src == dst {
@@ -196,7 +196,7 @@ func syncTagsForPush(ctx context.Context, src, dst store.Store, force bool) erro
 				updates[name] = ref
 				continue
 			}
-			if force && remoteRef.Snapshot != ref.Snapshot {
+			if force && remoteRef.Commit != ref.Commit {
 				updates[name] = ref
 			}
 		}

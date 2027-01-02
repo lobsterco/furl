@@ -46,7 +46,7 @@ func TestStatusSkippedLeafResolvesParentForCollisionAndOverrides(t *testing.T) {
 	for i := 0; i < 2047; i++ {
 		writeFile(t, dir, fmt.Sprintf("src/f%05d.go", i), []byte("x"))
 	}
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	head, err := r.HeadManifest(ctx)
 	if err != nil {

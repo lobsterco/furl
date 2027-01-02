@@ -11,7 +11,7 @@ import (
 func cmdBackfill(args []string) error {
 	fs := newFlagSet("backfill")
 	remote := fs.Bool("remote", false, "upgrade accelerator sidecars in the remote bucket instead of local storage")
-	allSnapshots := fs.Bool("all-snapshots", false, "upgrade every snapshot object instead of just branch/tag tips")
+	allCommits := fs.Bool("all-snapshots", false, "upgrade every commit object instead of just branch/tag tips")
 	only := fs.String("only", "", "comma-separated accelerators to upgrade: dirs,locs,logs")
 	dryRun := fs.Bool("dry-run", false, "report what would be written without writing objects")
 	jobs := fs.Int("jobs", 8, "concurrent sidecar read/write workers")
@@ -31,11 +31,11 @@ func cmdBackfill(args []string) error {
 		remoteName = pos[0]
 	}
 	opts := repo.BackfillOptions{
-		Remote:       *remote || remoteName != "",
-		RemoteName:   remoteName,
-		AllSnapshots: *allSnapshots,
-		DryRun:       *dryRun,
-		Concurrency:  *jobs,
+		Remote:      *remote || remoteName != "",
+		RemoteName:  remoteName,
+		AllCommits:  *allCommits,
+		DryRun:      *dryRun,
+		Concurrency: *jobs,
 	}
 	if *only != "" {
 		opts.Objects = []string{*only}
@@ -66,7 +66,7 @@ func cmdBackfill(args []string) error {
 		if rep.DryRun {
 			verb = "would write"
 		}
-		fmt.Printf("backfill %s: %d snapshot(s), %d manifest(s)\n", rep.Target, rep.Snapshots, rep.Manifests)
+		fmt.Printf("backfill %s: %d commit(s), %d manifest(s)\n", rep.Target, rep.Commits, rep.Manifests)
 		fmt.Printf("  dirs:         %s %d, present %d\n", verb, rep.DirsWritten, rep.DirsPresent)
 		fmt.Printf("  locs leaf:      %s %d, present %d\n", verb, rep.LocsWritten, rep.LocsPresent)
 		fmt.Printf("  logs:         %s %d, present %d\n", verb, rep.LogsWritten, rep.LogsPresent)

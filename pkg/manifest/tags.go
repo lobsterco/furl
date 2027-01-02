@@ -32,7 +32,7 @@ type tagPackWire struct {
 }
 
 type tagWire struct {
-	Snapshot  string `json:"s"`
+	Commit    string `json:"s"`
 	Manifest  string `json:"m,omitempty"`
 	UpdatedAt *int64 `json:"t,omitempty"`
 	UpdatedBy string `json:"u,omitempty"`
@@ -51,7 +51,7 @@ func encodeTagPack(tags map[string]Ref) ([]byte, error) {
 		if err := store.ValidateRefName(name); err != nil {
 			return nil, fmt.Errorf("manifest: invalid tag name %q: %w", name, err)
 		}
-		w := tagWire{Snapshot: ref.Snapshot, Manifest: ref.Manifest, UpdatedBy: ref.UpdatedBy}
+		w := tagWire{Commit: ref.Commit, Manifest: ref.Manifest, UpdatedBy: ref.UpdatedBy}
 		if !ref.UpdatedAt.IsZero() {
 			ns := ref.UpdatedAt.UnixNano()
 			w.UpdatedAt = &ns
@@ -82,7 +82,7 @@ func decodeTagPack(data []byte) (map[string]Ref, error) {
 		if err := store.ValidateRefName(name); err != nil {
 			return nil, fmt.Errorf("manifest: invalid tag %q in tags pack: %w", name, err)
 		}
-		ref := Ref{Snapshot: w.Snapshot, Manifest: w.Manifest, UpdatedBy: w.UpdatedBy}
+		ref := Ref{Commit: w.Commit, Manifest: w.Manifest, UpdatedBy: w.UpdatedBy}
 		if w.UpdatedAt != nil {
 			ref.UpdatedAt = time.Unix(0, *w.UpdatedAt).UTC()
 		}
@@ -247,7 +247,7 @@ func PutTags(ctx context.Context, st store.Store, updates map[string]Ref, overwr
 }
 
 func refsEqual(a, b Ref) bool {
-	return a.Snapshot == b.Snapshot &&
+	return a.Commit == b.Commit &&
 		a.Manifest == b.Manifest &&
 		a.UpdatedBy == b.UpdatedBy &&
 		a.UpdatedAt.Equal(b.UpdatedAt)

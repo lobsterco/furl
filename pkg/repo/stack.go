@@ -224,11 +224,11 @@ func stackAncestorSet(ctx context.Context, r *Repo, head string, max int) map[st
 	for len(queue) > 0 && len(out) < max {
 		cur := queue[0]
 		queue = queue[1:]
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, r.Content, cur, r.Cipher)
 		if err != nil {
 			continue
 		}
-		for _, p := range snap.Parents {
+		for _, p := range commit.Parents {
 			if p == "" {
 				continue
 			}
@@ -258,14 +258,14 @@ func stackAheadCount(ctx context.Context, r *Repo, branchHead string, parentAnc 
 		}
 		seen[cur] = struct{}{}
 		count++
-		snap, err := manifest.ReadSnapshotSealed(ctx, r.Content, cur, r.Cipher)
+		commit, err := manifest.ReadCommitSealed(ctx, r.Content, cur, r.Cipher)
 		if err != nil {
 			break
 		}
-		if len(snap.Parents) == 0 {
+		if len(commit.Parents) == 0 {
 			break
 		}
-		cur = snap.Parents[0]
+		cur = commit.Parents[0]
 	}
 	return count
 }
@@ -358,15 +358,15 @@ func (r *Repo) StackNodes(ctx context.Context) ([]StackNode, error) {
 		node := StackNode{
 			Branch:    b,
 			Parent:    parents[b],
-			Head:      ref.Snapshot,
+			Head:      ref.Commit,
 			IsCurrent: r.Info.Branch == b,
 			Children:  append([]string(nil), children[b]...),
 			Depth:     depth[b],
 		}
 		if p := parents[b]; p != "" {
-			parentHead := refs[p].Snapshot
-			node.AheadOfParent = stackAheadCount(ctx, r, ref.Snapshot, stackAncestorSet(ctx, r, parentHead, 1024), 500)
-			if isAnc, aerr := manifest.IsAncestorSealed(ctx, r.Content, parentHead, ref.Snapshot, r.Cipher); aerr == nil {
+			parentHead := refs[p].Commit
+			node.AheadOfParent = stackAheadCount(ctx, r, ref.Commit, stackAncestorSet(ctx, r, parentHead, 1024), 500)
+			if isAnc, aerr := manifest.IsAncestorSealed(ctx, r.Content, parentHead, ref.Commit, r.Cipher); aerr == nil {
 				node.NeedsSync = !isAnc
 			}
 		}
@@ -406,12 +406,12 @@ func (e *StackSyncDirtyError) Error() string {
 
 // StackSyncedBranch summarizes one branch merged forward by StackSync.
 type StackSyncedBranch struct {
-	Branch         string `json:"branch"`
-	Parent         string `json:"parent,omitempty"`
-	From           string `json:"from,omitempty"`
-	To             string `json:"to,omitempty"`
-	ParentSnapshot string `json:"parent_snapshot,omitempty"`
-	Message        string `json:"message,omitempty"`
+	Branch       string `json:"branch"`
+	Parent       string `json:"parent,omitempty"`
+	From         string `json:"from,omitempty"`
+	To           string `json:"to,omitempty"`
+	ParentCommit string `json:"parent_snapshot,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 // StackSyncResult summarizes what StackSync did.
@@ -422,7 +422,7 @@ type StackSyncResult struct {
 }
 
 // StackSync merges parent branch updates forward into stacked branches
-// bottom-up using append-only 2-parent merge snapshots. Existing snapshots are
+// bottom-up using append-only 2-parent merge commits. Existing commits are
 // never mutated and no force-push is ever required.
 func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSyncResult, error) {
 	if err := r.ensureNoPendingMerge("stack sync"); err != nil {
@@ -505,8 +505,8 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 		if err != nil {
 			continue
 		}
-		childHead := childRef.Snapshot
-		parentHead := parentRef.Snapshot
+		childHead := childRef.Commit
+		parentHead := parentRef.Commit
 		if childHead == parentHead {
 			res.UpToDate = append(res.UpToDate, branch)
 			continue
@@ -546,7 +546,7 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 			return res, derr
 		}
 
-		newSnap, conflicts, mergeErr := r.stackMergeForward(ctx, branch, childHead, parent, parentHead)
+		newCommit, conflicts, mergeErr := r.stackMergeForward(ctx, branch, childHead, parent, parentHead)
 		if mergeErr != nil {
 			return res, mergeErr
 		}
@@ -557,17 +557,17 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 			return res, cerr
 		}
 
-		// CAS-move the local branch ref from childHead to the merge snapshot.
+		// CAS-move the local branch ref from childHead to the merge commit.
 		curRef, etag, rerr := manifest.ReadRef(ctx, r.Local, branch)
 		if rerr != nil {
 			return res, rerr
 		}
-		if curRef.Snapshot != childHead {
+		if curRef.Commit != childHead {
 			return res, fmt.Errorf("repo: branch %q changed concurrently; retry `furl stack sync`", branch)
 		}
-		newRef := manifest.Ref{Snapshot: newSnap, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
-		if snap, serr := manifest.ReadSnapshotSealed(ctx, r.Content, newSnap, r.Cipher); serr == nil {
-			newRef = manifest.RefForSnapshot(newSnap, snap, newRef.UpdatedAt, newRef.UpdatedBy)
+		newRef := manifest.Ref{Commit: newCommit, UpdatedAt: time.Now().UTC(), UpdatedBy: r.Config().AuthorDisplay()}
+		if commit, serr := manifest.ReadCommitSealed(ctx, r.Content, newCommit, r.Cipher); serr == nil {
+			newRef = manifest.RefForCommit(newCommit, commit, newRef.UpdatedAt, newRef.UpdatedBy)
 		}
 		if ferr := r.FlushHistory(ctx); ferr != nil {
 			return nil, ferr
@@ -577,18 +577,18 @@ func (r *Repo) StackSync(ctx context.Context, opts StackSyncOptions) (*StackSync
 		}
 
 		// Refresh every checkout of the branch so it stays clean against the
-		// new merge snapshot.
-		if uerr := r.stackRefreshCheckouts(ctx, branch, newSnap); uerr != nil {
+		// new merge commit.
+		if uerr := r.stackRefreshCheckouts(ctx, branch, newCommit); uerr != nil {
 			return res, uerr
 		}
 
 		res.Synced = append(res.Synced, StackSyncedBranch{
-			Branch:         branch,
-			Parent:         parent,
-			From:           childHead,
-			To:             newSnap,
-			ParentSnapshot: parentHead,
-			Message:        fmt.Sprintf("Merge branch '%s' into %s (sync)", parent, branch),
+			Branch:       branch,
+			Parent:       parent,
+			From:         childHead,
+			To:           newCommit,
+			ParentCommit: parentHead,
+			Message:      fmt.Sprintf("Merge branch '%s' into %s (sync)", parent, branch),
 		})
 	}
 	return res, nil
@@ -652,7 +652,7 @@ func (r *Repo) stackCheckoutsForBranch(ctx context.Context, branch string) ([]st
 	return out, nil
 }
 
-func (r *Repo) stackRefreshCheckouts(ctx context.Context, branch, newSnap string) error {
+func (r *Repo) stackRefreshCheckouts(ctx context.Context, branch, newCommit string) error {
 	rows, err := r.DB.ListCheckouts()
 	if err != nil {
 		return err
@@ -671,10 +671,10 @@ func (r *Repo) stackRefreshCheckouts(ctx context.Context, branch, newSnap string
 		}
 		seen[abs] = true
 		if samePath(row.DirPath, r.Dir) {
-			if err := r.applySnapshot(ctx, newSnap, r.Info.View, ""); err != nil {
+			if err := r.applyCommit(ctx, newCommit, r.Info.View, ""); err != nil {
 				return err
 			}
-			r.Info.Head = newSnap
+			r.Info.Head = newCommit
 			if err := workspace.SaveCheckout(r.Dir, r.Info); err != nil {
 				return err
 			}
@@ -691,11 +691,11 @@ func (r *Repo) stackRefreshCheckouts(ctx context.Context, branch, newSnap string
 		if openErr != nil {
 			continue
 		}
-		if err := sub.applySnapshot(ctx, newSnap, sub.Info.View, ""); err != nil {
+		if err := sub.applyCommit(ctx, newCommit, sub.Info.View, ""); err != nil {
 			_ = sub.Close()
 			return err
 		}
-		sub.Info.Head = newSnap
+		sub.Info.Head = newCommit
 		if err := workspace.SaveCheckout(sub.Dir, sub.Info); err != nil {
 			_ = sub.Close()
 			return err
@@ -707,10 +707,10 @@ func (r *Repo) stackRefreshCheckouts(ctx context.Context, branch, newSnap string
 		_ = sub.Close()
 	}
 	if abs, _ := filepath.Abs(r.Dir); r.Info.Branch == branch && !seen[abs] {
-		if err := r.applySnapshot(ctx, newSnap, r.Info.View, ""); err != nil {
+		if err := r.applyCommit(ctx, newCommit, r.Info.View, ""); err != nil {
 			return err
 		}
-		r.Info.Head = newSnap
+		r.Info.Head = newCommit
 		return workspace.SaveCheckout(r.Dir, r.Info)
 	}
 	return nil
@@ -739,8 +739,8 @@ func stackPathCollisions(byPath map[string]manifest.Entry) []string {
 	return collisions
 }
 
-// stackMergeForward builds a 2-parent merge snapshot merging parentHead into
-// childHead without mutating existing snapshots. Returns conflict paths when
+// stackMergeForward builds a 2-parent merge commit merging parentHead into
+// childHead without mutating existing commits. Returns conflict paths when
 // both sides changed the same path differently.
 func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent, parentHead string) (string, []string, error) {
 	lcaHash, err := manifest.FindLCASealed(ctx, r.Content, childHead, parentHead, r.Cipher)
@@ -750,35 +750,35 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	if lcaHash == "" {
 		return "", nil, fmt.Errorf("repo: branches %q and %q do not share a common ancestor", branch, parent)
 	}
-	lcaSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, lcaHash, r.Cipher)
+	lcaCommit, err := manifest.ReadCommitSealed(ctx, r.Content, lcaHash, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	childSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, childHead, r.Cipher)
+	childCommit, err := manifest.ReadCommitSealed(ctx, r.Content, childHead, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	parentSnap, err := manifest.ReadSnapshotSealed(ctx, r.Content, parentHead, r.Cipher)
+	parentCommit, err := manifest.ReadCommitSealed(ctx, r.Content, parentHead, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	lcaM, err := manifest.LoadSealed(ctx, r.Content, lcaSnap.Manifest, r.Cipher)
+	lcaM, err := manifest.LoadSealed(ctx, r.Content, lcaCommit.Manifest, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	childM, err := manifest.LoadSealed(ctx, r.Content, childSnap.Manifest, r.Cipher)
+	childM, err := manifest.LoadSealed(ctx, r.Content, childCommit.Manifest, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	parentM, err := manifest.LoadSealed(ctx, r.Content, parentSnap.Manifest, r.Cipher)
+	parentM, err := manifest.LoadSealed(ctx, r.Content, parentCommit.Manifest, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	childChanges, err := manifest.DiffManifestsSealed(ctx, r.Content, lcaM, childM, lcaSnap.Manifest, childSnap.Manifest, r.Cipher)
+	childChanges, err := manifest.DiffManifestsSealed(ctx, r.Content, lcaM, childM, lcaCommit.Manifest, childCommit.Manifest, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
-	parentChanges, err := manifest.DiffManifestsSealed(ctx, r.Content, lcaM, parentM, lcaSnap.Manifest, parentSnap.Manifest, r.Cipher)
+	parentChanges, err := manifest.DiffManifestsSealed(ctx, r.Content, lcaM, parentM, lcaCommit.Manifest, parentCommit.Manifest, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
@@ -832,7 +832,7 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	}
 	cfg := r.Config()
 	msg := fmt.Sprintf("Merge branch '%s' into %s (sync)", parent, branch)
-	snap := manifest.Snapshot{
+	commit := manifest.Commit{
 		Version:     1,
 		Parents:     []string{childHead, parentHead},
 		Manifest:    manifestHash,
@@ -841,22 +841,22 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 		AuthorName:  cfg.UserName,
 		AuthorEmail: cfg.UserEmail,
 		Message:     msg,
-		Meta:        childSnap.Meta,
-		Ancestors:   manifest.BuildAncestors(childHead, childSnap),
+		Meta:        childCommit.Meta,
+		Ancestors:   manifest.BuildAncestors(childHead, childCommit),
 	}
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
 	if shouldSign {
 		keySpec := cfg.SigningKey
-		if err := snap.Sign(keySpec); err != nil {
+		if err := commit.Sign(keySpec); err != nil {
 			return "", nil, fmt.Errorf("repo: sign sync commit: %w", err)
 		}
 	}
-	snapHash, err := manifest.WriteSnapshotSealed(ctx, r.Content, snap, r.Cipher)
+	commitHash, err := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 	if err != nil {
 		return "", nil, err
 	}
 	if err := r.FlushHistory(ctx); err != nil {
 		return "", nil, err
 	}
-	return snapHash, nil, nil
+	return commitHash, nil, nil
 }

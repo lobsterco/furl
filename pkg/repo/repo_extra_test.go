@@ -28,7 +28,7 @@ func TestSymlinkAndExecModeRoundTrip(t *testing.T) {
 	if err := os.Symlink("target.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Fatal(err)
 	}
-	mustSnap(t, r, "links")
+	mustCommit(t, r, "links")
 
 	forkDir, err := r.NewWorktree(ctx, "copy", "", view.FullSpec())
 	if err != nil {
@@ -66,7 +66,7 @@ func TestIgnoreFileExcludesPaths(t *testing.T) {
 	writeFile(t, dir, "keep.log", []byte("wanted"))
 	writeFile(t, dir, "main.go", []byte("package main\n"))
 
-	mustSnap(t, r, "with ignore")
+	mustCommit(t, r, "with ignore")
 	entries, err := r.Tree(ctx, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestSwitchRefusesDirtyTree(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("one\n"))
-	mustSnap(t, r, "one")
+	mustCommit(t, r, "one")
 	if err := r.CreateBranch(ctx, "other", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestDropRemovesCheckoutAndBranch(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("one\n"))
-	mustSnap(t, r, "one")
+	mustCommit(t, r, "one")
 
 	forkDir, err := r.NewWorktree(ctx, "temp", "", view.FullSpec())
 	if err != nil {
@@ -153,7 +153,7 @@ func TestShedForceDiscardsModifications(t *testing.T) {
 
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "data/x.bin", []byte("payload"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	forkDir, err := r.NewWorktree(ctx, "sparse", "", view.ViewSpec{Include: []string{"src/**"}})
 	if err != nil {
@@ -186,7 +186,7 @@ func TestUnfurlNamedView(t *testing.T) {
 	writeFile(t, dir, ".furl/views/code.view", []byte("src/**\n"))
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "data/x.bin", []byte("payload"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	// Start narrow (data only) and then hydrate the named code view.
 	forkDir, err := r.NewWorktree(ctx, "narrow", "", view.ViewSpec{Include: []string{"data/**"}})
@@ -221,11 +221,11 @@ func TestDiffBetweenRefsAndPathFilter(t *testing.T) {
 
 	writeFile(t, dir, "src/a.py", []byte("one\n"))
 	writeFile(t, dir, "docs/b.md", []byte("one\n"))
-	first := mustSnap(t, r, "first")
+	first := mustCommit(t, r, "first")
 
 	writeFile(t, dir, "src/a.py", []byte("two\n"))
 	writeFile(t, dir, "docs/b.md", []byte("two\n"))
-	second := mustSnap(t, r, "second")
+	second := mustCommit(t, r, "second")
 
 	all, err := r.Diff(ctx, DiffOptions{From: first, To: second})
 	if err != nil {
@@ -266,7 +266,7 @@ func TestDiffPluginFailureFallsBackToBinary(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	writeFile(t, dir, "notes.txt", []byte("one\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	writeFile(t, dir, "notes.txt", []byte("two\n"))
 
 	report, err := r.Diff(ctx, DiffOptions{})
@@ -295,7 +295,7 @@ func TestBinaryContentUsesBinaryAdapter(t *testing.T) {
 
 	blob := append([]byte{0, 1, 2, 3}, bytes.Repeat([]byte("x"), 100)...)
 	writeFile(t, dir, "data.blob", blob)
-	mustSnap(t, r, "blob")
+	mustCommit(t, r, "blob")
 	writeFile(t, dir, "data.blob", append(blob, 'y'))
 
 	report, err := r.Diff(ctx, DiffOptions{})
@@ -319,7 +319,7 @@ func TestTreeUnderPrefixAndRef(t *testing.T) {
 	writeFile(t, dir, "src/a.py", []byte("a\n"))
 	writeFile(t, dir, "src/deep/b.py", []byte("b\n"))
 	writeFile(t, dir, "docs/c.md", []byte("c\n"))
-	first := mustSnap(t, r, "first")
+	first := mustCommit(t, r, "first")
 
 	entries, err := r.Tree(ctx, "", "src/")
 	if err != nil {
@@ -330,7 +330,7 @@ func TestTreeUnderPrefixAndRef(t *testing.T) {
 	}
 
 	writeFile(t, dir, "src/new.py", []byte("n\n"))
-	mustSnap(t, r, "second")
+	mustCommit(t, r, "second")
 
 	old, err := r.Tree(ctx, first, "src/")
 	if err != nil {
@@ -343,7 +343,7 @@ func TestTreeUnderPrefixAndRef(t *testing.T) {
 	}
 }
 
-// Regression: the report described the resolved snapshot hash as the "from"
+// Regression: the report described the resolved commit hash as the "from"
 // side and put "HEAD" in "to", which reads backwards to anyone consuming
 // `furl diff --json`.
 func TestDiffReportLabels(t *testing.T) {
@@ -356,9 +356,9 @@ func TestDiffReportLabels(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("one\n"))
-	first := mustSnap(t, r, "first")
+	first := mustCommit(t, r, "first")
 	writeFile(t, dir, "a.txt", []byte("two\n"))
-	second := mustSnap(t, r, "second")
+	second := mustCommit(t, r, "second")
 	writeFile(t, dir, "a.txt", []byte("three\n"))
 
 	// HEAD vs working tree.
@@ -398,7 +398,7 @@ func TestTrackedFilesOverrideIgnoreRulesInStatus(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "debug.log", []byte("tracked before ignore\n"))
-	mustSnap(t, r, "track log")
+	mustCommit(t, r, "track log")
 	// A later ignore rule must not make an already-tracked file look deleted.
 	writeFile(t, dir, ".furlignore", []byte("*.log\n"))
 	st, err := r.Status(ctx)

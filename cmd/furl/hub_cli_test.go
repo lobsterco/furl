@@ -91,7 +91,7 @@ func TestBlackBoxTagCLI(t *testing.T) {
 	if len(tags) != 2 || tags[0].Name != "v1.0" || tags[1].Name != "v2" {
 		t.Fatalf("unexpected tags: %+v", tags)
 	}
-	if tags[0].Snapshot == tags[1].Snapshot {
+	if tags[0].Commit == tags[1].Commit {
 		t.Fatalf("expected v1.0 to move to the second commit: %+v", tags)
 	}
 
@@ -772,7 +772,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 		DefaultBranch string `json:"default_branch"`
 		Branches      []struct {
 			Name      string `json:"name"`
-			Snapshot  string `json:"snapshot"`
+			Commit    string `json:"snapshot"`
 			Default   bool   `json:"default"`
 			Protected bool   `json:"protected"`
 		} `json:"branches"`
@@ -785,10 +785,10 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 	// branch create with --from.
 	createOut := mustFurl(t, bin, tmp, env, "hub", "branch", "create", "exp", "--from", "main", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
 	var created struct {
-		Name     string `json:"name"`
-		Snapshot string `json:"snapshot"`
+		Name   string `json:"name"`
+		Commit string `json:"snapshot"`
 	}
-	if err := json.Unmarshal([]byte(createOut), &created); err != nil || created.Name != "exp" || created.Snapshot == "" {
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil || created.Name != "exp" || created.Commit == "" {
 		t.Fatalf("branch create --json invalid: err=%v out=%s", err, createOut)
 	}
 	req = lastReq()
@@ -1031,7 +1031,7 @@ func TestBlackBoxHubStatusCLI(t *testing.T) {
 		})
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		snap, ok := statusPath(r)
+		commit, ok := statusPath(r)
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
@@ -1044,16 +1044,16 @@ func TestBlackBoxHubStatusCLI(t *testing.T) {
 			desc, _ := body["description"].(string)
 			target, _ := body["target_url"].(string)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"snapshot": snap,
+				"snapshot": commit,
 				"status": map[string]any{
-					"snapshot": snap, "context": ctxName, "state": state,
+					"snapshot": commit, "context": ctxName, "state": state,
 					"description": desc, "target_url": target,
 				},
 			})
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statuses": []map[string]any{{
-					"SnapshotHash": snap, "Context": "ci/unit", "State": "success",
+					"SnapshotHash": commit, "Context": "ci/unit", "State": "success",
 					"Description": "all green", "TargetURL": "https://ci.example/1",
 				}},
 			})

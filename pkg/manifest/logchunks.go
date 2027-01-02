@@ -3,11 +3,11 @@ package manifest
 // Commit-log chunk sidecars (logs/<anchor>.zst) are canonical binary pages
 // (magic FURLLGCH, version 2). v1 stored zstd-compressed JSON and embedded the
 // full commit record for every entry, including the 49-ancestor traversal hint
-// and commit metadata; backfilling every snapshot therefore exploded in size.
+// and commit metadata; backfilling every commit therefore exploded in size.
 // v2 stores compact commit summaries: the fields needed to render and traverse
 // log history (hash, manifest, parents, timestamp, author fields, message, and
 // optional signature). Ancestor hints and Meta are omitted from pages and read
-// as nil; callers needing the full commit record read the snapshot itself.
+// as nil; callers needing the full commit record read the commit itself.
 //
 // Layout of the uncompressed chunk payload (the wire object is zstd of these
 // bytes, then sealed with DomainMeta/"logs:v1:<anchor>" when encrypted):
@@ -22,7 +22,7 @@ package manifest
 //	...          hash-string next (tag 0 empty when there is no older page)
 //	...          entry_count entry records in order (newest first):
 //	               hash-string hash
-//	               u32 snapshot schema version
+//	               u32 commit schema version
 //	               hash-string manifest
 //	               u32 parent_count | parent_count hash-strings
 //	               i64 created_unix_seconds | u32 created_nanoseconds (UTC)
@@ -53,20 +53,20 @@ const (
 	// CommitLogChunkVersion is the current commit-log chunk sidecar format version.
 	CommitLogChunkVersion = 2
 	// CommitLogPageSize is the number of first-parent commit summaries per chunk.
-	// Kept equal to MaxSnapshotAncestors+1 so anchor + one embedded Ancestors
-	// window fills a page in a single parallel snapshot wave.
-	CommitLogPageSize = MaxSnapshotAncestors + 1
+	// Kept equal to MaxCommitAncestors+1 so anchor + one embedded Ancestors
+	// window fills a page in a single parallel commit wave.
+	CommitLogPageSize = MaxCommitAncestors + 1
 
 	logChunkMagic      = "FURLLGCH"
 	logChunkHeaderSize = 24
 )
 
 // CommitLogEntry is one compact commit summary inside a commit-log chunk. The
-// embedded Snapshot carries display/traversal fields only: Ancestors and Meta
+// embedded Commit carries display/traversal fields only: Ancestors and Meta
 // are intentionally omitted from pages (v2) and decode as nil.
 type CommitLogEntry struct {
-	Hash     string   `json:"hash"`
-	Snapshot Snapshot `json:"snapshot"`
+	Hash   string `json:"hash"`
+	Commit Commit `json:"snapshot"`
 }
 
 // CommitLogChunk is an immutable page of first-parent commit summaries starting
@@ -79,7 +79,7 @@ type CommitLogChunk struct {
 }
 
 // CommitLogChunkKey returns the content-addressed key for a log page anchored
-// at the given snapshot hash.
+// at the given commit hash.
 func CommitLogChunkKey(anchor string) string { return "logs/" + anchor + ".zst" }
 
 func logChunkStringField(w *binaryWriter, s string) error {
@@ -131,7 +131,7 @@ func encodeCommitLogChunk(chunk *CommitLogChunk) ([]byte, error) {
 		if err := w.hashString(e.Hash); err != nil {
 			return nil, err
 		}
-		s := e.Snapshot
+		s := e.Commit
 		w.u32(uint32(s.Version))
 		if err := w.hashString(s.Manifest); err != nil {
 			return nil, err
@@ -197,7 +197,7 @@ func decodeCommitLogChunkBinary(data []byte) (*CommitLogChunk, error) {
 	if int64(count)*39 > int64(r.remaining()) {
 		return nil, fmt.Errorf("manifest: commit log chunk entry count exceeds payload")
 	}
-	arena := &manifestStringArena{hexSize: snapshotArenaSize(len(data))}
+	arena := &manifestStringArena{hexSize: commitArenaSize(len(data))}
 	anchor, ok := r.hashString(arena)
 	if !ok {
 		return nil, fmt.Errorf("manifest: invalid commit log chunk anchor")
@@ -269,7 +269,7 @@ func decodeCommitLogChunkBinary(data []byte) (*CommitLogChunk, error) {
 		}
 		chunk.Entries[i] = CommitLogEntry{
 			Hash: hash,
-			Snapshot: Snapshot{
+			Commit: Commit{
 				Version:     int(schemaVersion),
 				Parents:     parents,
 				Manifest:    manifestHash,
@@ -307,27 +307,27 @@ func DecodeCommitLogChunk(data []byte) (*CommitLogChunk, error) {
 }
 
 // BuildCommitLogChunk builds a first-parent commit-log page of up to
-// CommitLogPageSize snapshots starting at anchor (newest first), using snapshot
+// CommitLogPageSize commits starting at anchor (newest first), using commit
 // Ancestors hints with parallel prefetching and a sequential legacy fallback.
 func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string, cipher *furlcrypto.Cipher) (*CommitLogChunk, error) {
-	anchorSnap, err := ReadSnapshotSealed(ctx, readSt, anchor, cipher)
+	anchorCommit, err := ReadCommitSealed(ctx, readSt, anchor, cipher)
 	if err != nil {
 		return nil, err
 	}
 	pageSize := CommitLogPageSize
 	entries := make([]CommitLogEntry, 0, pageSize)
-	entries = append(entries, CommitLogEntry{Hash: anchor, Snapshot: *anchorSnap})
+	entries = append(entries, CommitLogEntry{Hash: anchor, Commit: *anchorCommit})
 	seen := map[string]struct{}{anchor: {}}
-	curSnap := anchorSnap
+	curCommit := anchorCommit
 	next := ""
-	if len(anchorSnap.Parents) > 0 {
-		next = anchorSnap.Parents[0]
+	if len(anchorCommit.Parents) > 0 {
+		next = anchorCommit.Parents[0]
 	}
 	for next != "" && len(entries) < pageSize {
 		if _, dup := seen[next]; dup {
 			break
 		}
-		chain := curSnap.Ancestors
+		chain := curCommit.Ancestors
 		if len(chain) > 0 {
 			need := pageSize - len(entries)
 			n := len(chain)
@@ -343,15 +343,15 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 				}
 				_ = pf.PrefetchGetURLs(ctx, keys)
 			}
-			snaps := make([]*Snapshot, n)
+			commits := make([]*Commit, n)
 			g, gctx := errgroup.WithContext(ctx)
 			g.SetLimit(16)
 			for i := range hashes {
 				i := i
 				g.Go(func() error {
-					s, serr := ReadSnapshotSealed(gctx, readSt, hashes[i], cipher)
+					s, serr := ReadCommitSealed(gctx, readSt, hashes[i], cipher)
 					if serr == nil {
-						snaps[i] = s
+						commits[i] = s
 					}
 					return nil
 				})
@@ -365,18 +365,18 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 				if _, dup := seen[h]; dup {
 					break
 				}
-				if snaps[i] == nil || h != next {
+				if commits[i] == nil || h != next {
 					break
 				}
 				seen[h] = struct{}{}
-				entries = append(entries, CommitLogEntry{Hash: h, Snapshot: *snaps[i]})
-				curSnap = snaps[i]
+				entries = append(entries, CommitLogEntry{Hash: h, Commit: *commits[i]})
+				curCommit = commits[i]
 				progressed = true
-				if len(snaps[i].Parents) == 0 {
+				if len(commits[i].Parents) == 0 {
 					next = ""
 					break
 				}
-				next = snaps[i].Parents[0]
+				next = commits[i].Parents[0]
 				if len(entries) >= pageSize {
 					break
 				}
@@ -388,18 +388,18 @@ func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string,
 		if _, dup := seen[next]; dup {
 			break
 		}
-		snap, serr := ReadSnapshotSealed(ctx, readSt, next, cipher)
+		commit, serr := ReadCommitSealed(ctx, readSt, next, cipher)
 		if serr != nil {
 			return nil, serr
 		}
 		seen[next] = struct{}{}
-		entries = append(entries, CommitLogEntry{Hash: next, Snapshot: *snap})
-		curSnap = snap
-		if len(snap.Parents) == 0 {
+		entries = append(entries, CommitLogEntry{Hash: next, Commit: *commit})
+		curCommit = commit
+		if len(commit.Parents) == 0 {
 			next = ""
 			break
 		}
-		next = snap.Parents[0]
+		next = commit.Parents[0]
 	}
 	return &CommitLogChunk{Anchor: anchor, Next: next, Entries: entries}, nil
 }

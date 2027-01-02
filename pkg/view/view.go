@@ -221,7 +221,7 @@ func NewMatcher(root string, spec ViewSpec) (*Matcher, error) {
 
 // IsViewDefinitionPath reports whether p is one of the tracked view definition
 // files under .furl/views/. View definitions are always materialized so they
-// can be evaluated at any snapshot.
+// can be evaluated at any commit.
 func IsViewDefinitionPath(p string) bool {
 	return p == ".furl/views" || strings.HasPrefix(p, ".furl/views/")
 }

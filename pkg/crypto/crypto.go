@@ -6,7 +6,7 @@
 //     1. chunk_id_key:   keyed BLAKE3 for chunk IDs (preserves intra-repo dedup
 //     without cross-repo fingerprinting or dictionary leaks)
 //     2. chunk_aead_key: XChaCha20-Poly1305 for chunk payloads and pack footers
-//     3. meta_aead_key:  XChaCha20-Poly1305 for indexes, manifests, snapshots, events
+//     3. meta_aead_key:  XChaCha20-Poly1305 for indexes, manifests, commits, events
 //   - Every sealed object carries a fresh 24-byte random nonce and binds its
 //     object kind + identifier as AEAD Associated Data (AAD) to prevent swap attacks.
 //   - The master key is wrapped per authorized recipient (age or SSH public key)

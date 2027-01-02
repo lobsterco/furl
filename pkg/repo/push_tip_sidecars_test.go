@@ -22,33 +22,33 @@ func TestPushReplicatesPackedHistoryAndTipSidecars(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "a.txt", []byte("one\n"))
-	snap1 := mustSnap(t, r, "one")
+	commit1 := mustCommit(t, r, "one")
 	writeFile(t, dir, "b.txt", []byte("two\n"))
-	snap2 := mustSnap(t, r, "two")
-	if snap1 == snap2 {
-		t.Fatal("expected distinct snapshots")
+	commit2 := mustCommit(t, r, "two")
+	if commit1 == commit2 {
+		t.Fatal("expected distinct commits")
 	}
-	// Populate dirs/locs/logs for both snapshots locally so the push filter is
+	// Populate dirs/locs/logs for both commits locally so the push filter is
 	// exercised (commit writes dirs/locs; backfill adds logs).
-	if _, err := r.Backfill(ctx, BackfillOptions{AllSnapshots: true, Objects: []string{"dirs", "locs", "logs"}}); err != nil {
+	if _, err := r.Backfill(ctx, BackfillOptions{AllCommits: true, Objects: []string{"dirs", "locs", "logs"}}); err != nil {
 		t.Fatalf("Backfill: %v", err)
 	}
-	s1, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap1, r.Cipher)
+	s1, err := manifest.ReadCommitSealed(ctx, r.Content, commit1, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := manifest.ReadSnapshotSealed(ctx, r.Content, snap2, r.Cipher)
+	s2, err := manifest.ReadCommitSealed(ctx, r.Content, commit2, r.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s1.Manifest == s2.Manifest {
 		t.Fatal("expected distinct manifests")
 	}
-	if err := WriteCommitLogChunkForTip(ctx, r.Content, r.Content, snap1, r.Cipher); err != nil {
+	if err := WriteCommitLogChunkForTip(ctx, r.Content, r.Content, commit1, r.Cipher); err != nil {
 		t.Fatalf("write old log chunk: %v", err)
 	}
-	if rc, _, gerr := r.Local.Get(ctx, manifest.CommitLogChunkKey(snap1)); gerr != nil {
-		t.Fatalf("local log for snap1 missing: %v", gerr)
+	if rc, _, gerr := r.Local.Get(ctx, manifest.CommitLogChunkKey(commit1)); gerr != nil {
+		t.Fatalf("local log for commit1 missing: %v", gerr)
 	} else {
 		_ = rc.Close()
 	}
@@ -82,7 +82,7 @@ func TestPushReplicatesPackedHistoryAndTipSidecars(t *testing.T) {
 
 	mustExist(manifest.DirIndexKey(s2.Manifest))
 	mustExist(manifest.LeafAcceleratorKey(s2.Manifest))
-	mustExist(manifest.CommitLogChunkKey(snap2))
+	mustExist(manifest.CommitLogChunkKey(commit2))
 	// History packs are the replication unit: metadata is never uploaded as
 	// loose logical keys on the remote.
 	if infos, err := remoteFS.List(ctx, "dirs/"); err != nil || len(infos) != 0 {
@@ -93,9 +93,9 @@ func TestPushReplicatesPackedHistoryAndTipSidecars(t *testing.T) {
 	}
 	_ = mustMissing
 
-	// A tag created later on an older snapshot must upload that tag tip's
+	// A tag created later on an older commit must upload that tag tip's
 	// sidecars on the next push even though their local mtimes predate lastPush.
-	if _, err := r.CreateTag(ctx, "v1", snap1, false); err != nil {
+	if _, err := r.CreateTag(ctx, "v1", commit1, false); err != nil {
 		t.Fatalf("CreateTag: %v", err)
 	}
 	if err := r.Push(ctx); err != nil {
@@ -103,5 +103,5 @@ func TestPushReplicatesPackedHistoryAndTipSidecars(t *testing.T) {
 	}
 	mustExist(manifest.DirIndexKey(s1.Manifest))
 	mustExist(manifest.LeafAcceleratorKey(s1.Manifest))
-	mustExist(manifest.CommitLogChunkKey(snap1))
+	mustExist(manifest.CommitLogChunkKey(commit1))
 }

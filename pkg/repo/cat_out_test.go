@@ -25,17 +25,17 @@ func TestCatToFilePreservesModeSymlinkAndAtomicFailure(t *testing.T) {
 	if err := os.Symlink("notes.txt", filepath.Join(dir, "latest")); err != nil {
 		t.Fatal(err)
 	}
-	snap1 := mustSnap(t, r, "v1")
+	commit1 := mustCommit(t, r, "v1")
 
 	writeFile(t, dir, "notes.txt", []byte("v2\n"))
-	mustSnap(t, r, "v2")
+	mustCommit(t, r, "v2")
 
 	outDir := t.TempDir()
 
-	// Regular file from an older snapshot, preserving executable mode and
+	// Regular file from an older commit, preserving executable mode and
 	// creating missing parent directories.
 	outScript := filepath.Join(outDir, "nested", "run.sh")
-	if err := r.CatToFile(ctx, snap1, "bin/run.sh", outScript); err != nil {
+	if err := r.CatToFile(ctx, commit1, "bin/run.sh", outScript); err != nil {
 		t.Fatalf("CatToFile script: %v", err)
 	}
 	if got, _ := os.ReadFile(outScript); string(got) != "#!/bin/sh\necho v1\n" {
@@ -75,7 +75,7 @@ func TestCatToFilePreservesModeSymlinkAndAtomicFailure(t *testing.T) {
 	if err := os.WriteFile(outLink, []byte("regular"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.CatToFile(ctx, snap1, "latest", outLink); err != nil {
+	if err := r.CatToFile(ctx, commit1, "latest", outLink); err != nil {
 		t.Fatalf("CatToFile symlink: %v", err)
 	}
 	target, err := os.Readlink(outLink)

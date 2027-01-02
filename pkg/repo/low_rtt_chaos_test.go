@@ -86,7 +86,7 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "src/a.txt", []byte("version one\n"))
-	snap1 := mustSnap(t, alice, "v1")
+	commit1 := mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -94,16 +94,16 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remoteRef.Snapshot != snap1 {
-		t.Fatalf("remote ref after first push = %s, want %s", remoteRef.Snapshot, snap1)
+	if remoteRef.Commit != commit1 {
+		t.Fatalf("remote ref after first push = %s, want %s", remoteRef.Commit, commit1)
 	}
 	if remoteRef.Manifest == "" {
 		t.Fatal("remote ref missing manifest after first push")
 	}
 
 	writeFile(t, aliceDir, "src/a.txt", []byte("version two changes the pack and manifest\n"))
-	snap2 := mustSnap(t, alice, "v2")
-	snap2Obj, err := manifest.ReadSnapshotSealed(ctx, alice.Content, snap2, alice.Cipher)
+	commit2 := mustCommit(t, alice, "v2")
+	commit2Obj, err := manifest.ReadCommitSealed(ctx, alice.Content, commit2, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,8 +122,8 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remoteRef.Snapshot != snap1 {
-		t.Fatalf("remote ref moved to %s despite failed push, want %s", remoteRef.Snapshot, snap1)
+	if remoteRef.Commit != commit1 {
+		t.Fatalf("remote ref moved to %s despite failed push, want %s", remoteRef.Commit, commit1)
 	}
 
 	// The new sidecars should already be on the remote from before the crash.
@@ -132,7 +132,7 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	foundDir := false
-	wantDirKey := manifest.DirIndexKey(snap2Obj.Manifest)
+	wantDirKey := manifest.DirIndexKey(commit2Obj.Manifest)
 	for _, info := range dirInfos {
 		if info.Key == wantDirKey {
 			foundDir = true
@@ -152,11 +152,11 @@ func TestChaosPushCrashBeforeRefLeavesRefIntactAndRetrySucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remoteRef.Snapshot != snap2 {
-		t.Fatalf("remote ref after retry = %s, want %s", remoteRef.Snapshot, snap2)
+	if remoteRef.Commit != commit2 {
+		t.Fatalf("remote ref after retry = %s, want %s", remoteRef.Commit, commit2)
 	}
-	if remoteRef.Manifest != snap2Obj.Manifest {
-		t.Fatalf("remote ref manifest = %q, want %q", remoteRef.Manifest, snap2Obj.Manifest)
+	if remoteRef.Manifest != commit2Obj.Manifest {
+		t.Fatalf("remote ref manifest = %q, want %q", remoteRef.Manifest, commit2Obj.Manifest)
 	}
 }
 
@@ -199,16 +199,16 @@ func TestChaosCorruptOrMissingLocsFallsBackToIndexes(t *testing.T) {
 			}
 			defer alice.Close()
 			writeFile(t, aliceDir, "src/data.bin", wantBytes)
-			snap := mustSnap(t, alice, "v1")
+			commit := mustCommit(t, alice, "v1")
 			if err := alice.Push(ctx); err != nil {
 				t.Fatal(err)
 			}
-			snapObj, err := manifest.ReadSnapshotSealed(ctx, alice.Content, snap, alice.Cipher)
+			commitObj, err := manifest.ReadCommitSealed(ctx, alice.Content, commit, alice.Cipher)
 			if err != nil {
 				t.Fatal(err)
 			}
 			locsView := logicalView(t, raw, nil)
-			locsKeys := []string{manifest.LeafAcceleratorKey(snapObj.Manifest)}
+			locsKeys := []string{manifest.LeafAcceleratorKey(commitObj.Manifest)}
 			for _, locsKey := range locsKeys {
 				if _, _, err := locsView.Get(ctx, locsKey); err != nil {
 					t.Fatalf("expected locs sidecar %s on remote: %v", locsKey, err)
@@ -269,11 +269,11 @@ func TestChaosCatRecoversWhenOldIndexStillExistsAndNewIndexAlreadyIngested(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, alice.Content, ref.Snapshot, alice.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, alice.Content, ref.Commit, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootM, err := manifest.LoadSealed(ctx, alice.Content, snap.Manifest, alice.Cipher)
+	rootM, err := manifest.LoadSealed(ctx, alice.Content, commit.Manifest, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,11 +438,11 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 	}
 	defer alice.Close()
 	writeFile(t, aliceDir, "keep.txt", keepBytes)
-	aliceSnap := mustSnap(t, alice, "v1")
+	aliceCommit := mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	aliceSnapObj, err := manifest.ReadSnapshotSealed(ctx, alice.Content, aliceSnap, alice.Cipher)
+	aliceCommitObj, err := manifest.ReadCommitSealed(ctx, alice.Content, aliceCommit, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +497,7 @@ func TestChaosCatRecoversFromDeletedPackReferencedByLocs(t *testing.T) {
 	}
 
 	// Confirm the locs sidecar still points at a missing pack.
-	locs, err := manifest.ReadLeafChunkLocs(ctx, logicalView(t, raw, nil), aliceSnapObj.Manifest)
+	locs, err := manifest.ReadLeafChunkLocs(ctx, logicalView(t, raw, nil), aliceCommitObj.Manifest)
 	if err != nil {
 		t.Fatalf("read remote locs sidecar: %v", err)
 	}
@@ -609,11 +609,11 @@ func TestColdCatWithLocsMakesZeroIndexListCalls(t *testing.T) {
 	}
 	defer alice.Close()
 	writeFile(t, aliceDir, "asset.bin", wantBytes)
-	snap := mustSnap(t, alice, "v1")
+	commit := mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	snapObj, err := manifest.ReadSnapshotSealed(ctx, alice.Content, snap, alice.Cipher)
+	commitObj, err := manifest.ReadCommitSealed(ctx, alice.Content, commit, alice.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +640,7 @@ func TestColdCatWithLocsMakesZeroIndexListCalls(t *testing.T) {
 	if n := counter.indexListCount(); n != 0 {
 		t.Fatalf("cold Cat with locs made %d remote List(indexes/) calls, want 0", n)
 	}
-	locsKey := manifest.LeafAcceleratorKey(snapObj.Manifest)
+	locsKey := manifest.LeafAcceleratorKey(commitObj.Manifest)
 	if counter.gets[locsKey] == 0 {
 		t.Fatalf("expected Cat to fetch locs sidecar %s, gets=%v", locsKey, counter.gets)
 	}
@@ -865,12 +865,12 @@ func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
 		}
 		hashes = append(hashes, h)
 	}
-	tipSnap, err := manifest.ReadSnapshotSealed(ctx, newRepo.Content, newRepo.Info.Head, newRepo.Cipher)
+	tipCommit, err := manifest.ReadCommitSealed(ctx, newRepo.Content, newRepo.Info.Head, newRepo.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tipSnap.Ancestors) != 29 {
-		t.Fatalf("tip ancestors = %d, want 29", len(tipSnap.Ancestors))
+	if len(tipCommit.Ancestors) != 29 {
+		t.Fatalf("tip ancestors = %d, want 29", len(tipCommit.Ancestors))
 	}
 
 	concurrent := &concurrentGetStore{Store: newRepo.Local, delay: 2 * time.Millisecond}
@@ -897,36 +897,36 @@ func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
 		t.Fatalf("Log ancestor fetch concurrency = %d, want <= 16", got)
 	}
 
-	// Legacy history: snapshots without Ancestors still walk identically.
+	// Legacy history: commits without Ancestors still walk identically.
 	legacyDir := t.TempDir()
 	legacy, err := Init(legacyDir, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer legacy.Close()
-	baseSnap, err := manifest.ReadSnapshotSealed(ctx, legacy.Content, legacy.Info.Head, legacy.Cipher)
+	baseCommit, err := manifest.ReadCommitSealed(ctx, legacy.Content, legacy.Info.Head, legacy.Cipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacyHashes := []string{legacy.Info.Head}
 	prev := legacy.Info.Head
 	for i := 1; i < 30; i++ {
-		snap := manifest.Snapshot{
+		commit := manifest.Commit{
 			Version:   1,
 			Parents:   []string{prev},
-			Manifest:  baseSnap.Manifest,
+			Manifest:  baseCommit.Manifest,
 			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
 			Author:    "Legacy <legacy@example.com>",
 			Message:   fmt.Sprintf("legacy %d", i),
 		}
-		encoded, jerr := json.Marshal(snap)
+		encoded, jerr := json.Marshal(commit)
 		if jerr != nil {
 			t.Fatal(jerr)
 		}
 		if strings.Contains(string(encoded), "ancestors") {
-			t.Fatal("legacy snapshot unexpectedly serialized ancestors")
+			t.Fatal("legacy commit unexpectedly serialized ancestors")
 		}
-		h, werr := manifest.WriteSnapshotSealed(ctx, legacy.Content, snap, legacy.Cipher)
+		h, werr := manifest.WriteCommitSealed(ctx, legacy.Content, commit, legacy.Cipher)
 		if werr != nil {
 			t.Fatal(werr)
 		}

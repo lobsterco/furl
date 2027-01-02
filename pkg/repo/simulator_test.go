@@ -24,8 +24,8 @@ import (
 //
 // Invariants checked after every remote advance and at the end:
 //  1. Ref monotonicity / linearizability: remote/main NEVER rewinds or drops
-//     an already-pushed ancestor snapshot.
-//  2. Sparse-snapshot safety: unmaterialized files (e.g. weights/pinned.safetensors)
+//     an already-pushed ancestor commit.
+//  2. Sparse-commit safety: unmaterialized files (e.g. weights/pinned.safetensors)
 //     are NEVER accidentally deleted when sparse clients commit, merge, or push.
 //  3. Concurrent convergence: after a parallel push race across all 5 clients,
 //     reconciling via `merge remote/main` preserves every client's
@@ -48,7 +48,7 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 	writeFile(t, seedDir, ".furl/views/default.view", []byte("src/**\n.furl/views/**\n"))
 	writeFile(t, seedDir, "src/shared.txt", []byte("v0\n"))
 	writeFile(t, seedDir, "weights/pinned.safetensors", pinnedWeights)
-	seedSnap := mustSnap(t, seedRepo, "seed")
+	seedCommit := mustCommit(t, seedRepo, "seed")
 	if err := seedRepo.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -81,27 +81,27 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 		}
 	}
 
-	lastRemoteSnap := seedSnap
+	lastRemoteCommit := seedCommit
 	verifyRemoteInvariants := func(step string) {
 		t.Helper()
 		ref, _, err := manifest.ReadRef(ctx, seedRepo.Remote, "main")
 		if err != nil {
 			t.Fatalf("[%s] ReadRef remote/main: %v", step, err)
 		}
-		if ref.Snapshot != lastRemoteSnap {
+		if ref.Commit != lastRemoteCommit {
 			if err := seedRepo.SyncIndexes(ctx); err != nil {
 				t.Fatalf("[%s] SyncIndexes: %v", step, err)
 			}
 			// Invariant 1: Linearizability / ancestry monotonicity (no lost pushed commits!).
-			ok, err := manifest.IsAncestorSealed(ctx, seedRepo.Content, lastRemoteSnap, ref.Snapshot, seedRepo.Cipher)
+			ok, err := manifest.IsAncestorSealed(ctx, seedRepo.Content, lastRemoteCommit, ref.Commit, seedRepo.Cipher)
 			if err != nil {
-				t.Fatalf("[%s] IsAncestor(%s, %s): %v", step, lastRemoteSnap, ref.Snapshot, err)
+				t.Fatalf("[%s] IsAncestor(%s, %s): %v", step, lastRemoteCommit, ref.Commit, err)
 			}
 			if !ok {
-				t.Fatalf("[%s] INVARIANT VIOLATION: remote/main rewound or lost commit %s -> %s", step, lastRemoteSnap, ref.Snapshot)
+				t.Fatalf("[%s] INVARIANT VIOLATION: remote/main rewound or lost commit %s -> %s", step, lastRemoteCommit, ref.Commit)
 			}
 			// Invariant 2: Sparse safety — weights/pinned.safetensors MUST still exist with identical hash!
-			m, err := seedRepo.manifestForRef(ctx, ref.Snapshot)
+			m, err := seedRepo.manifestForRef(ctx, ref.Commit)
 			if err != nil {
 				t.Fatalf("[%s] manifestForRef: %v", step, err)
 			}
@@ -118,7 +118,7 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 			if !foundPinned {
 				t.Fatalf("[%s] INVARIANT VIOLATION: weights/pinned.safetensors disappeared from remote/main!", step)
 			}
-			lastRemoteSnap = ref.Snapshot
+			lastRemoteCommit = ref.Commit
 		}
 	}
 
@@ -266,7 +266,7 @@ func TestMultiClientRandomizedSimulator(t *testing.T) {
 	if err != nil || !checkRep.OK {
 		t.Fatalf("final remote deep check failed: rep=%+v err=%v", checkRep, err)
 	}
-	t.Logf("simulator verified %d snapshots, %d chunks across 5 mixed full/sparse clients with 0 invariant violations", checkRep.Snapshots, checkRep.Chunks)
+	t.Logf("simulator verified %d commits, %d chunks across 5 mixed full/sparse clients with 0 invariant violations", checkRep.Commits, checkRep.Chunks)
 }
 
 // TestEncryptedMultiClientSimulator runs a 5-client encrypted (`--encrypt`)
@@ -314,7 +314,7 @@ func TestEncryptedMultiClientSimulator(t *testing.T) {
 	writeFile(t, seedDir, "src/config.py", []byte("secret = \""+secretMarker+"\"\n"))
 	pinnedWeights := buildBigSafetensors(8080, 256<<10, false)
 	writeFile(t, seedDir, "weights/secret.safetensors", pinnedWeights)
-	mustSnap(t, seedRepo, "encrypted seed")
+	mustCommit(t, seedRepo, "encrypted seed")
 	if err := seedRepo.Push(ctx); err != nil {
 		t.Fatal(err)
 	}

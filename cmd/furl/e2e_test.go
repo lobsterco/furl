@@ -320,7 +320,7 @@ func TestCLIFetchHistorySelectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapOld := srcRepo.Info.Head
+	commitOld := srcRepo.Info.Head
 	_ = srcRepo.Close()
 	writeDemoFile(t, src, "a.txt", "new\n")
 	if err := run([]string{"commit", "new"}); err != nil {
@@ -338,16 +338,16 @@ func TestCLIFetchHistorySelectors(t *testing.T) {
 	if err := run([]string{"clone", remote, "."}); err != nil {
 		t.Fatalf("clone: %v", err)
 	}
-	if err := run([]string{"fetch", "--ref", snapOld, "--depth", "1", "a.txt"}); err != nil {
+	if err := run([]string{"fetch", "--ref", commitOld, "--depth", "1", "a.txt"}); err != nil {
 		t.Fatalf("fetch history point: %v", err)
 	}
-	if err := run([]string{"fetch", "--ref", snapOld, "--depth", "0", "a.txt", "--metadata-only"}); err != nil {
+	if err := run([]string{"fetch", "--ref", commitOld, "--depth", "0", "a.txt", "--metadata-only"}); err != nil {
 		t.Fatalf("fetch history metadata-only: %v", err)
 	}
-	if err := run([]string{"fetch", "--ref", snapOld, "--all-refs"}); err == nil {
+	if err := run([]string{"fetch", "--ref", commitOld, "--all-refs"}); err == nil {
 		t.Fatal("fetch --ref with --all-refs succeeded")
 	}
-	if err := run([]string{"fetch", "--ref", snapOld, "--force"}); err == nil {
+	if err := run([]string{"fetch", "--ref", commitOld, "--force"}); err == nil {
 		t.Fatal("fetch --force in history mode succeeded")
 	}
 	if err := run([]string{"fetch", "--all-paths", "--view", "nope"}); err == nil {

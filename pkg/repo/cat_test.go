@@ -13,7 +13,7 @@ import (
 	"github.com/lobsterco/furl/pkg/view"
 )
 
-func TestCatReadsSnapshotContentsAndErrors(t *testing.T) {
+func TestCatReadsCommitContentsAndErrors(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	r, err := Init(dir, "", "", false)
@@ -24,16 +24,16 @@ func TestCatReadsSnapshotContentsAndErrors(t *testing.T) {
 
 	writeFile(t, dir, "src/a.txt", []byte("one\n"))
 	writeFile(t, dir, "README.md", []byte("# readme\n"))
-	snap1 := mustSnap(t, r, "first")
+	commit1 := mustCommit(t, r, "first")
 	if _, err := r.CreateTag(ctx, "v1", "HEAD", false); err != nil {
 		t.Fatalf("CreateTag: %v", err)
 	}
-	if _, err := r.NewWorktree(ctx, "old", snap1[:12], view.FullSpec()); err != nil {
+	if _, err := r.NewWorktree(ctx, "old", commit1[:12], view.FullSpec()); err != nil {
 		t.Fatalf("Fork old: %v", err)
 	}
 
 	writeFile(t, dir, "src/a.txt", []byte("two\n"))
-	mustSnap(t, r, "second")
+	mustCommit(t, r, "second")
 
 	var buf bytes.Buffer
 	if err := r.Cat(ctx, "", "src/a.txt", &buf); err != nil {
@@ -52,7 +52,7 @@ func TestCatReadsSnapshotContentsAndErrors(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := r.Cat(ctx, snap1[:12], "src/a.txt", &buf); err != nil {
+	if err := r.Cat(ctx, commit1[:12], "src/a.txt", &buf); err != nil {
 		t.Fatalf("Cat short hash: %v", err)
 	}
 	if buf.String() != "one\n" {
@@ -80,7 +80,7 @@ func TestCatReadsSnapshotContentsAndErrors(t *testing.T) {
 	if err := os.Symlink("src/a.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Fatal(err)
 	}
-	mustSnap(t, r, "add symlink")
+	mustCommit(t, r, "add symlink")
 	buf.Reset()
 	if err := r.Cat(ctx, "HEAD", "link.txt", &buf); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("Cat symlink err = %v, want symlink error", err)
@@ -99,7 +99,7 @@ func TestCatSparseRemoteFileDoesNotMaterialize(t *testing.T) {
 	payload := bytes.Repeat([]byte("remote-payload!"), 10000)
 	writeFile(t, aliceDir, "src/a.txt", []byte("local\n"))
 	writeFile(t, aliceDir, "data/big.bin", payload)
-	mustSnap(t, alice, "base")
+	mustCommit(t, alice, "base")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
@@ -138,13 +138,13 @@ func TestLogFilterRefAndPath(t *testing.T) {
 
 	writeFile(t, dir, "a.txt", []byte("a1\n"))
 	writeFile(t, dir, "src/x.go", []byte("x1\n"))
-	snap1 := mustSnap(t, r, "first")
+	commit1 := mustCommit(t, r, "first")
 	writeFile(t, dir, "b.txt", []byte("b1\n"))
-	mustSnap(t, r, "second")
+	mustCommit(t, r, "second")
 	writeFile(t, dir, "a.txt", []byte("a2\n"))
-	mustSnap(t, r, "third")
+	mustCommit(t, r, "third")
 	writeFile(t, dir, "src/x.go", []byte("x2\n"))
-	mustSnap(t, r, "fourth")
+	mustCommit(t, r, "fourth")
 
 	messages := func(entries []LogEntry) []string {
 		var out []string
@@ -162,11 +162,11 @@ func TestLogFilterRefAndPath(t *testing.T) {
 		t.Fatalf("all log len = %d, want 5 (%v)", len(all), messages(all))
 	}
 
-	fromSnap, err := r.LogWithFilter(ctx, LogOptions{Ref: snap1[:12]})
+	fromCommit, err := r.LogWithFilter(ctx, LogOptions{Ref: commit1[:12]})
 	if err != nil {
 		t.Fatalf("LogWithFilter ref: %v", err)
 	}
-	if got := strings.Join(messages(fromSnap), ","); got != "first,initial commit" {
+	if got := strings.Join(messages(fromCommit), ","); got != "first,initial commit" {
 		t.Fatalf("ref filter messages = %q, want %q", got, "first,initial commit")
 	}
 

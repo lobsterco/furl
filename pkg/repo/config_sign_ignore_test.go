@@ -282,18 +282,18 @@ func TestStructuredAuthorConfigAndSSHSignedCommits(t *testing.T) {
 		t.Fatalf("signed commit: %v", err)
 	}
 
-	// Inspect raw snapshot fields: separate AuthorName + AuthorEmail + Signature.
-	snap, err := manifest.ReadSnapshot(ctx, r.Content, h1)
+	// Inspect raw commit fields: separate AuthorName + AuthorEmail + Signature.
+	commit, err := manifest.ReadCommit(ctx, r.Content, h1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.AuthorName != "Alice Researcher" || snap.AuthorEmail != "alice@furl.sh" {
-		t.Fatalf("structured author = (%q, %q)", snap.AuthorName, snap.AuthorEmail)
+	if commit.AuthorName != "Alice Researcher" || commit.AuthorEmail != "alice@furl.sh" {
+		t.Fatalf("structured author = (%q, %q)", commit.AuthorName, commit.AuthorEmail)
 	}
-	if snap.DisplayAuthor() != "Alice Researcher <alice@furl.sh>" {
-		t.Fatalf("DisplayAuthor = %q", snap.DisplayAuthor())
+	if commit.DisplayAuthor() != "Alice Researcher <alice@furl.sh>" {
+		t.Fatalf("DisplayAuthor = %q", commit.DisplayAuthor())
 	}
-	if snap.Signature == nil {
+	if commit.Signature == nil {
 		t.Fatal("expected embedded SSHSIG signature")
 	}
 

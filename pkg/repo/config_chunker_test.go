@@ -45,11 +45,11 @@ func chunkHashes(t *testing.T, opts chunk.Options, data []byte) []string {
 func manifestEntry(t *testing.T, r *Repo, path string) manifest.Entry {
 	t.Helper()
 	ctx := context.Background()
-	snap, err := r.HeadSnapshot(ctx)
+	commit, err := r.HeadCommit(ctx)
 	if err != nil {
-		t.Fatalf("HeadSnapshot: %v", err)
+		t.Fatalf("HeadCommit: %v", err)
 	}
-	m, err := manifest.LoadSealed(ctx, r.Content, snap.Manifest, r.Cipher)
+	m, err := manifest.LoadSealed(ctx, r.Content, commit.Manifest, r.Cipher)
 	if err != nil {
 		t.Fatalf("LoadSealed: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestConfigChunkerOptionsAreAuthoritative(t *testing.T) {
 	}
 	data := deterministicNoise(4242, 128<<10)
 	writeFile(t, dir, "data.bin", data)
-	mustSnap(t, r, "custom chunker")
+	mustCommit(t, r, "custom chunker")
 
 	entry := manifestEntry(t, r, "data.bin")
 	wantCustom := chunkHashes(t, chunk.Options{MinBytes: 4096, AvgBytes: 8192, MaxBytes: 16384}, data)
@@ -104,7 +104,7 @@ func TestConfigChunkerOptionsAreAuthoritative(t *testing.T) {
 	// A later commit must chunk consistently with the same config.
 	data2 := deterministicNoise(4243, 96<<10)
 	writeFile(t, dir, "data.bin", data2)
-	mustSnap(t, r, "second custom chunker commit")
+	mustCommit(t, r, "second custom chunker commit")
 	entry = manifestEntry(t, r, "data.bin")
 	wantCustom2 := chunkHashes(t, chunk.Options{MinBytes: 4096, AvgBytes: 8192, MaxBytes: 16384}, data2)
 	if strings.Join(entry.Chunks, ",") != strings.Join(wantCustom2, ",") {
@@ -131,7 +131,7 @@ func TestCloneCarriesChunkerConfigAndUsesIt(t *testing.T) {
 	}
 	defer src.Close()
 	writeFile(t, srcDir, "seed.bin", deterministicNoise(101, 32<<10))
-	mustSnap(t, src, "seed")
+	mustCommit(t, src, "seed")
 	if err := src.Push(ctx); err != nil {
 		t.Fatalf("push: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestCloneCarriesChunkerConfigAndUsesIt(t *testing.T) {
 	}
 	data := deterministicNoise(102, 64<<10)
 	writeFile(t, cloneDir, "new.bin", data)
-	mustSnap(t, bob, "clone commit")
+	mustCommit(t, bob, "clone commit")
 	entry := manifestEntry(t, bob, "new.bin")
 	want := chunkHashes(t, chunk.Options{MinBytes: 2048, AvgBytes: 4096, MaxBytes: 8192}, data)
 	if strings.Join(entry.Chunks, ",") != strings.Join(want, ",") {

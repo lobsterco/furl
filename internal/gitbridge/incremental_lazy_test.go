@@ -46,13 +46,13 @@ func addLinearGitCommit(t *testing.T, dir string, n int, ts int64) string {
 	return gitExec(t, dir, nil, "rev-parse", "HEAD")
 }
 
-type snapshotReadCounter struct {
+type commitReadCounter struct {
 	store.Store
 	mu   sync.Mutex
 	gets int
 }
 
-func (c *snapshotReadCounter) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+func (c *commitReadCounter) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if strings.HasPrefix(key, "commits/") {
 		c.mu.Lock()
 		c.gets++
@@ -61,14 +61,14 @@ func (c *snapshotReadCounter) Get(ctx context.Context, key string) (io.ReadClose
 	return c.Store.Get(ctx, key)
 }
 
-func (c *snapshotReadCounter) snapshotGets() int {
+func (c *commitReadCounter) commitGets() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.gets
 }
 
 // TestExistingGitIndexSeedsTipsAndResolvesLazily verifies that incremental
-// import state loading reads one snapshot per ref tip (not the entire history)
+// import state loading reads one commit per ref tip (not the entire history)
 // and that resolving an older commit walks only bounded ancestry.
 func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	ctx := context.Background()
@@ -105,7 +105,7 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	}
 	remoteView := history.Wrap(remoteFS)
 	emptyView := history.Wrap(emptyLocal)
-	counting := &snapshotReadCounter{Store: remoteView}
+	counting := &commitReadCounter{Store: remoteView}
 	gitToFurl := map[string]string{}
 	furlAncestors := map[string][]string{}
 	manifestByGit := map[string]string{}
@@ -117,29 +117,29 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newExistingGitIndex: %v", err)
 	}
-	if got := counting.snapshotGets(); got != 1 {
-		t.Fatalf("seed snapshot reads = %d, want 1 (tip only, not %d history snapshots)", got, historyLen)
+	if got := counting.commitGets(); got != 1 {
+		t.Fatalf("seed commit reads = %d, want 1 (tip only, not %d history commits)", got, historyLen)
 	}
 	if len(ix.seedGitSHAs) != 1 || ix.seedGitSHAs[0] != shas[historyLen-1] {
 		t.Fatalf("seedGitSHAs = %v, want [%s]", ix.seedGitSHAs, shas[historyLen-1])
 	}
 	if got := gitToFurl[shas[historyLen-1]]; got == "" {
-		t.Fatal("tip git SHA was not mapped to a furl snapshot")
+		t.Fatal("tip git SHA was not mapped to a furl commit")
 	}
 
 	// Resolving the already-seeded tip must not touch object storage at all.
-	before := counting.snapshotGets()
+	before := counting.commitGets()
 	if _, ok, err := ix.resolveGitSHA(shas[historyLen-1]); err != nil || !ok {
 		t.Fatalf("resolve seeded tip = ok:%v err:%v", ok, err)
 	}
-	if got := counting.snapshotGets(); got != before {
-		t.Fatalf("resolving seeded tip made %d extra snapshot reads, want 0", got-before)
+	if got := counting.commitGets(); got != before {
+		t.Fatalf("resolving seeded tip made %d extra commit reads, want 0", got-before)
 	}
 
 	// Resolving an older commit walks bounded ancestry (Ancestors hint window),
 	// far below a full-history scan.
 	target := shas[historyLen-11]
-	before = counting.snapshotGets()
+	before = counting.commitGets()
 	hash, ok, err := ix.resolveGitSHA(target)
 	if err != nil || !ok {
 		t.Fatalf("resolve older commit = hash:%q ok:%v err:%v", hash, ok, err)
@@ -147,8 +147,8 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	if hash == "" || gitToFurl[target] != hash {
 		t.Fatalf("resolved older commit map = %q, want %q", gitToFurl[target], hash)
 	}
-	if reads := counting.snapshotGets() - before; reads == 0 || reads >= historyLen {
-		t.Fatalf("resolving commit 10 behind tip read %d snapshots, want >0 and < full history (%d)", reads, historyLen)
+	if reads := counting.commitGets() - before; reads == 0 || reads >= historyLen {
+		t.Fatalf("resolving commit 10 behind tip read %d commits, want >0 and < full history (%d)", reads, historyLen)
 	}
 }
 
@@ -272,7 +272,7 @@ func TestGitIncrementalEphemeralMirrorLazyImport(t *testing.T) {
 
 // TestGitIncrementalEphemeralRewind exercises a force-rewound main branch:
 // new commits descending from an old ancestor must reuse that ancestor's
-// existing snapshot mapping while skipping its imported history.
+// existing commit mapping while skipping its imported history.
 func TestGitIncrementalEphemeralRewind(t *testing.T) {
 	ctx := context.Background()
 	srcGit, shas := makeLinearGitHistory(t, 20)
@@ -382,7 +382,7 @@ func TestGitIncrementalEphemeralNoChanges(t *testing.T) {
 
 // TestGitIncrementalEphemeralBranchAliasToOldCommit verifies that a newly
 // selected branch pointing at an older already-imported commit resolves that
-// ancestor's snapshot without reimporting its history.
+// ancestor's commit without reimporting its history.
 func TestGitIncrementalEphemeralBranchAliasToOldCommit(t *testing.T) {
 	ctx := context.Background()
 	srcGit, shas := makeLinearGitHistory(t, 10)
@@ -431,12 +431,12 @@ func TestGitIncrementalEphemeralBranchAliasToOldCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read local alias ref: %v", err)
 	}
-	snap, err := manifest.ReadSnapshotSealed(ctx, runner.Content, ref.Snapshot, runner.Cipher)
+	commit, err := manifest.ReadCommitSealed(ctx, runner.Content, ref.Commit, runner.Cipher)
 	if err != nil {
-		t.Fatalf("read alias snapshot: %v", err)
+		t.Fatalf("read alias commit: %v", err)
 	}
-	if snap.Meta["git_sha"] != shas[aliasCommit] {
-		t.Fatalf("alias snapshot git_sha = %q, want %q", snap.Meta["git_sha"], shas[aliasCommit])
+	if commit.Meta["git_sha"] != shas[aliasCommit] {
+		t.Fatalf("alias commit git_sha = %q, want %q", commit.Meta["git_sha"], shas[aliasCommit])
 	}
 	if chk, err := runner.Check(ctx, repo.CheckOptions{Deep: true}); err != nil || !chk.OK {
 		t.Fatalf("alias runner Check --deep = (%+v, %v)", chk, err)
@@ -453,7 +453,7 @@ func TestGitIncrementalEphemeralBranchAliasToOldCommit(t *testing.T) {
 }
 
 // TestGitIncrementalEncryptedLazyImport verifies the lazy tip-seeded index and
-// resolver decrypt snapshots through r.Cipher on an age-encrypted repository.
+// resolver decrypt commits through r.Cipher on an age-encrypted repository.
 func TestGitIncrementalEncryptedLazyImport(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("FURL_KEY_FILE", "")
@@ -559,7 +559,7 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	localChunk, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, ref.Snapshot, nil)
+	localChunk, err := manifest.ReadCommitLogChunkSealed(ctx, r.Local, ref.Commit, nil)
 	if err != nil || len(localChunk.Entries) != 4 || localChunk.Next != "" {
 		t.Fatalf("local log chunk = %+v err=%v", localChunk, err)
 	}
@@ -571,7 +571,7 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	remoteStore := history.Wrap(remoteFS)
-	remoteChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, ref.Snapshot, nil)
+	remoteChunk, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, ref.Commit, nil)
 	if err != nil || len(remoteChunk.Entries) != 4 {
 		t.Fatalf("remote log chunk after push = %+v err=%v", remoteChunk, err)
 	}
@@ -579,10 +579,10 @@ func TestGitImportWritesLogChunkAndPushUploadsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tagRef.Snapshot == ref.Snapshot {
+	if tagRef.Commit == ref.Commit {
 		t.Fatal("tag fixture must point at a non-tip commit to exercise tag-tip log chunks")
 	}
-	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Snapshot, nil); terr != nil || len(tagChunk.Entries) != 2 {
+	if tagChunk, terr := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, tagRef.Commit, nil); terr != nil || len(tagChunk.Entries) != 2 {
 		t.Fatalf("remote tag log chunk = %+v err=%v", tagChunk, terr)
 	}
 }
@@ -621,15 +621,15 @@ func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for label, snap := range map[string]string{"main": remoteMain.Snapshot, "tag": remoteTag.Snapshot} {
-		if _, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, snap, nil); err != nil {
+	for label, commit := range map[string]string{"main": remoteMain.Commit, "tag": remoteTag.Commit} {
+		if _, err := manifest.ReadCommitLogChunkSealed(ctx, remoteStore, commit, nil); err != nil {
 			t.Fatalf("seed remote %s log chunk: %v", label, err)
 		}
 	}
 
 	// Fresh mirror runner re-imports an unchanged remote: existing branch and tag
 	// tips must not rebuild local sidecars/log chunks (which would trigger serial
-	// remote snapshot reads).
+	// remote commit reads).
 	fresh, err := repo.Init(t.TempDir(), remoteURI, "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -643,12 +643,12 @@ func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
 		fresh.Close()
 		t.Fatalf("unchanged incremental import = imported %d skipped %d, want 0 imported", report.CommitsImported, report.CommitsSkipped)
 	}
-	for label, tip := range map[string]struct{ snap, manifest string }{
-		"main": {remoteMain.Snapshot, remoteMain.Manifest},
-		"tag":  {remoteTag.Snapshot, remoteTag.Manifest},
+	for label, tip := range map[string]struct{ commit, manifest string }{
+		"main": {remoteMain.Commit, remoteMain.Manifest},
+		"tag":  {remoteTag.Commit, remoteTag.Manifest},
 	} {
 		for _, key := range []string{
-			manifest.CommitLogChunkKey(tip.snap),
+			manifest.CommitLogChunkKey(tip.commit),
 			manifest.DirIndexKey(tip.manifest),
 		} {
 			if rc, _, err := fresh.Local.Get(ctx, key); err == nil {
@@ -686,29 +686,29 @@ func TestIncrementalImportSkipsUnchangedRefTipSidecars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh2.Local, newMain.Snapshot, nil); err != nil {
+	if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh2.Local, newMain.Commit, nil); err != nil {
 		t.Fatalf("new branch tip missing local log chunk: %v", err)
 	}
-	newMainSnap, err := manifest.ReadSnapshot(ctx, fresh2.Content, newMain.Snapshot)
+	newMainCommit, err := manifest.ReadCommit(ctx, fresh2.Content, newMain.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(newMainSnap.Manifest)); err != nil {
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(newMainCommit.Manifest)); err != nil {
 		t.Fatalf("new branch tip missing local dirs sidecar: %v", err)
 	} else {
 		_ = rc.Close()
 	}
-	tagSnap, err := manifest.ReadSnapshot(ctx, remoteStore, remoteTag.Snapshot)
+	tagCommit, err := manifest.ReadCommit(ctx, remoteStore, remoteTag.Commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(tagSnap.Manifest)); err == nil {
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.DirIndexKey(tagCommit.Manifest)); err == nil {
 		_ = rc.Close()
-		t.Fatalf("advanced incremental import rebuilt unchanged tag dirs sidecar %s", tagSnap.Manifest)
+		t.Fatalf("advanced incremental import rebuilt unchanged tag dirs sidecar %s", tagCommit.Manifest)
 	}
-	if rc, _, err := fresh2.Local.Get(ctx, manifest.CommitLogChunkKey(remoteTag.Snapshot)); err == nil {
+	if rc, _, err := fresh2.Local.Get(ctx, manifest.CommitLogChunkKey(remoteTag.Commit)); err == nil {
 		_ = rc.Close()
-		t.Fatalf("advanced incremental import rebuilt unchanged tag log chunk %s", remoteTag.Snapshot)
+		t.Fatalf("advanced incremental import rebuilt unchanged tag log chunk %s", remoteTag.Commit)
 	}
 }
 
@@ -751,14 +751,14 @@ func TestIncrementalImportRebuildsSidecarsForMovedAndNewTagsOnOldCommits(t *test
 		if err != nil {
 			t.Fatalf("ReadTag(%s): %v", name, err)
 		}
-		snap, err := manifest.ReadSnapshot(ctx, fresh.Content, ref.Snapshot)
+		commit, err := manifest.ReadCommit(ctx, fresh.Content, ref.Commit)
 		if err != nil {
-			t.Fatalf("ReadSnapshot(%s): %v", name, snap)
+			t.Fatalf("ReadCommit(%s): %v", name, commit)
 		}
-		if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh.Local, ref.Snapshot, nil); err != nil {
+		if _, err := manifest.ReadCommitLogChunkSealed(ctx, fresh.Local, ref.Commit, nil); err != nil {
 			t.Fatalf("tag %s missing rebuilt log chunk: %v", name, err)
 		}
-		if rc, _, err := fresh.Local.Get(ctx, manifest.DirIndexKey(snap.Manifest)); err != nil {
+		if rc, _, err := fresh.Local.Get(ctx, manifest.DirIndexKey(commit.Manifest)); err != nil {
 			t.Fatalf("tag %s missing rebuilt dirs sidecar: %v", name, err)
 		} else {
 			_ = rc.Close()

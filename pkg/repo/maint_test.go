@@ -62,7 +62,7 @@ func TestLocalFurlIgnoreNotTrackedAndAppliesToForks(t *testing.T) {
 	writeFile(t, dir, "scratch_notes.md", []byte("private\n"))
 	writeFile(t, dir, "todo.personal", []byte("private\n"))
 
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 	entries, err := r.Tree(ctx, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestSelectiveCommitPaths(t *testing.T) {
 	writeFile(t, dir, "a.py", []byte("a-v1\n"))
 	writeFile(t, dir, "b.py", []byte("b-v1\n"))
 	writeFile(t, dir, "c.py", []byte("c-v1\n"))
-	mustSnap(t, r, "base")
+	mustCommit(t, r, "base")
 
 	// Modify a & b, delete c, add d & scratch.
 	writeFile(t, dir, "a.py", []byte("a-v2\n"))
@@ -169,7 +169,7 @@ func TestCheckDetectsCorruptPack(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "data.bin", bytes.Repeat([]byte("healthy-bytes-"), 2000))
-	mustSnap(t, r, "healthy")
+	mustCommit(t, r, "healthy")
 
 	okRep, err := r.Check(ctx, CheckOptions{Deep: true})
 	if err != nil {
@@ -214,7 +214,7 @@ func TestCleanGraceWindowAbandonedBranchAndCache(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "keep.txt", []byte("live on main\n"))
-	mustSnap(t, r, "main")
+	mustCommit(t, r, "main")
 
 	// Create an abandoned branch with a unique 200 KiB blob, then delete it.
 	forkDir, err := r.NewWorktree(ctx, "abandoned", "", view.FullSpec())
@@ -226,7 +226,7 @@ func TestCleanGraceWindowAbandonedBranchAndCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, forkDir, "orphan.bin", bytes.Repeat([]byte("ORPHAN-"), 30000))
-	mustSnap(t, fork, "abandoned experiment")
+	mustCommit(t, fork, "abandoned experiment")
 	_ = fork.Close()
 
 	if _, err := r.Drop(ctx, "abandoned", true, false); err != nil {
@@ -251,7 +251,7 @@ func TestCleanGraceWindowAbandonedBranchAndCache(t *testing.T) {
 		t.Fatalf("expected dry-run candidates for abandoned branch: %+v", dryRep)
 	}
 
-	// Real clean deletes abandoned snapshot, manifest, pack, and index.
+	// Real clean deletes abandoned commit, manifest, pack, and index.
 	cleanRep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -295,9 +295,9 @@ func TestCleanLocalClonedRepoWithRemoteAncestry(t *testing.T) {
 	defer src.Close()
 
 	writeFile(t, srcDir, "base.txt", []byte("base\n"))
-	mustSnap(t, src, "base")
+	mustCommit(t, src, "base")
 	writeFile(t, srcDir, "base.txt", []byte("base v2\n"))
-	mustSnap(t, src, "base v2")
+	mustCommit(t, src, "base v2")
 	if err := src.Push(ctx); err != nil {
 		t.Fatalf("push: %v", err)
 	}
@@ -309,9 +309,9 @@ func TestCleanLocalClonedRepoWithRemoteAncestry(t *testing.T) {
 	}
 	defer clone.Close()
 
-	// Add a local commit whose ancestry extends through cloned remote snapshots.
+	// Add a local commit whose ancestry extends through cloned remote commits.
 	writeFile(t, cloneDir, "local.txt", []byte("local change\n"))
-	mustSnap(t, clone, "local change")
+	mustCommit(t, clone, "local change")
 
 	// Local GC with a reachable remote walks remote-only parents via Content.
 	rep, err := clone.Clean(ctx, CleanOptions{OlderThan: 0})
@@ -355,7 +355,7 @@ func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "main.txt", []byte("main\n"))
-	mustSnap(t, r, "main")
+	mustCommit(t, r, "main")
 
 	forkDir, err := r.NewWorktree(ctx, "merge-source", "", view.FullSpec())
 	if err != nil {
@@ -366,25 +366,25 @@ func TestCleanLocalProtectsInProgressMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, forkDir, "merged.txt", bytes.Repeat([]byte("MERGE-"), 5000))
-	mergeSnap := mustSnap(t, fork, "merge source")
+	mergeCommit := mustCommit(t, fork, "merge source")
 	_ = fork.Close()
 	if _, err := r.Drop(ctx, "merge-source", true, false); err != nil {
 		t.Fatalf("drop merge-source: %v", err)
 	}
 
-	r.Info.PendingMerge = &workspace.PendingMerge{Ref: "merge-source", Snapshot: mergeSnap}
+	r.Info.PendingMerge = &workspace.PendingMerge{Ref: "merge-source", Commit: mergeCommit}
 	rep, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// With the merge snapshot protected, none of its objects may be deleted.
+	// With the merge commit protected, none of its objects may be deleted.
 	if rep.DeletedObjects != 0 {
 		t.Fatalf("clean deleted objects referenced by in-progress merge: %+v", rep)
 	}
 
 	// Legacy pending merge links are protected the same way.
 	r.Info.PendingMerge = nil
-	r.Info.Merging = []workspace.MergeRef{{Ref: "merge-source", Snapshot: mergeSnap}}
+	r.Info.Merging = []workspace.MergeRef{{Ref: "merge-source", Commit: mergeCommit}}
 	rep, err = r.Clean(ctx, CleanOptions{OlderThan: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +422,7 @@ func TestRemoteCheckAndClean(t *testing.T) {
 	defer r.Close()
 
 	writeFile(t, dir, "src/a.py", []byte("main\n"))
-	mustSnap(t, r, "main")
+	mustCommit(t, r, "main")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +437,7 @@ func TestRemoteCheckAndClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, forkDir, "junk.bin", bytes.Repeat([]byte("JUNK"), 10000))
-	mustSnap(t, fork, "throwaway")
+	mustCommit(t, fork, "throwaway")
 	if err := fork.Push(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -125,7 +125,7 @@ func TestRemoteRefResolutionEverywhere(t *testing.T) {
 	defer alice.Close()
 
 	writeFile(t, aliceDir, "src/app.py", []byte("version = 1\n"))
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestRemoteRefResolutionEverywhere(t *testing.T) {
 	// Alice commits and pushes v2 (so Bob's local main != remote/main).
 	writeFile(t, aliceDir, "src/app.py", []byte("version = 2\nfeature = True\n"))
 	writeFile(t, aliceDir, "src/remote_only.py", []byte("remote = 1\n"))
-	mustSnap(t, alice, "v2")
+	mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	writeFile(t, aliceDir, "weights/model.safetensors", buildBigSafetensors(101, blobSize, false))
 	writeFile(t, aliceDir, "weights/emb.npy", buildBigNPY(102, blobSize, "<f4", "(1024, 768)"))
 	writeFile(t, aliceDir, "blobs/raw.bin", deterministicNoise(103, blobSize))
-	mustSnap(t, alice, "v1")
+	mustCommit(t, alice, "v1")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	writeFile(t, aliceDir, "weights/model.safetensors", buildBigSafetensors(201, blobSize, true))
 	writeFile(t, aliceDir, "weights/emb.npy", buildBigNPY(202, blobSize, "<f2", "(2048, 1024)"))
 	writeFile(t, aliceDir, "blobs/raw.bin", deterministicNoise(203, blobSize+1024))
-	mustSnap(t, alice, "v2")
+	mustCommit(t, alice, "v2")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	corruptST.Write(deterministicNoise(303, blobSize))
 	corruptSize := int64(corruptST.Len())
 	writeFile(t, aliceDir, "weights/corrupt.safetensors", corruptST.Bytes())
-	mustSnap(t, alice, "v3 corrupt st")
+	mustCommit(t, alice, "v3 corrupt st")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestRemoteDiffHeaderOnlyAndSizeGuard(t *testing.T) {
 	//    multi-chunk .safetensors file (> MaxRemoteBytes) must propagate the
 	//    error rather than silently falling through to remoteStatDiff.
 	writeFile(t, aliceDir, "weights/uncached.safetensors", buildBigSafetensors(404, blobSize, true))
-	mustSnap(t, alice, "v4 uncached st")
+	mustCommit(t, alice, "v4 uncached st")
 	if err := alice.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -405,9 +405,9 @@ func TestDiffLocalBlobsWithRemoteUsesLocalPacks(t *testing.T) {
 
 	payload := deterministicNoise(9876, 128<<10)
 	writeFile(t, dir, "weights/blob.bin", payload)
-	s1 := mustSnap(t, r, "v1")
+	s1 := mustCommit(t, r, "v1")
 	writeFile(t, dir, "weights/blob.bin", append(append([]byte(nil), payload...), []byte("changed-tail\n")...))
-	s2 := mustSnap(t, r, "v2")
+	s2 := mustCommit(t, r, "v2")
 
 	counter := &packCountingStore{Store: r.Remote}
 	r.Remote = counter

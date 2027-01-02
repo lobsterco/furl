@@ -34,20 +34,20 @@ func TestResetHardSoftForceAndProtectedMainFlow(t *testing.T) {
 	// Unborn branch with empty HEAD must refuse Reset("HEAD") cleanly.
 	savedHead := r.Info.Head
 	r.Info.Head = ""
-	if _, err := r.Reset(ctx, "HEAD", false, true); err == nil || !strings.Contains(err.Error(), "no snapshots yet") {
+	if _, err := r.Reset(ctx, "HEAD", false, true); err == nil || !strings.Contains(err.Error(), "no commits yet") {
 		t.Fatalf("expected unborn HEAD reset to fail, got %v", err)
 	}
 	r.Info.Head = savedHead
 
 	writeFile(t, dir, "a.txt", []byte("v1\n"))
-	s1 := mustSnap(t, r, "v1")
+	s1 := mustCommit(t, r, "v1")
 	if err := r.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	// Oops: commit on local main!
 	writeFile(t, dir, "test.csv", []byte("1\n2\n3\n"))
-	s2 := mustSnap(t, r, "accidental commit on main")
+	s2 := mustCommit(t, r, "accidental commit on main")
 
 	// Save the commit on branch `first`.
 	firstDir, err := r.NewWorktree(ctx, "first", "", view.FullSpec())
@@ -241,11 +241,11 @@ func TestProbeRemoteCompatibleAndIncompatible(t *testing.T) {
 	}
 }
 
-// TestResolveShortSnapshotHashAndRelativeRefs verifies that 4..63-char hex
-// snapshot prefixes (including 12-char `furl log` hashes, uppercase hex,
-// remote-only snapshots, and ambiguity errors) plus `~N`/`^` parent traversal
-// work consistently through resolveSnapshot and Reset.
-func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
+// TestResolveShortCommitHashAndRelativeRefs verifies that 4..63-char hex
+// commit prefixes (including 12-char `furl log` hashes, uppercase hex,
+// remote-only commits, and ambiguity errors) plus `~N`/`^` parent traversal
+// work consistently through resolveCommit and Reset.
+func TestResolveShortCommitHashAndRelativeRefs(t *testing.T) {
 	ctx := context.Background()
 	remoteDir := filepath.Join(t.TempDir(), "remote")
 	remoteURI := "file://" + remoteDir
@@ -258,20 +258,20 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 	defer r1.Close()
 
 	writeFile(t, dir1, "a.txt", []byte("v1\n"))
-	s1 := mustSnap(t, r1, "v1")
+	s1 := mustCommit(t, r1, "v1")
 	writeFile(t, dir1, "a.txt", []byte("v2\n"))
-	s2 := mustSnap(t, r1, "v2")
+	s2 := mustCommit(t, r1, "v2")
 	writeFile(t, dir1, "a.txt", []byte("v3\n"))
-	s3 := mustSnap(t, r1, "v3")
+	s3 := mustCommit(t, r1, "v3")
 	if err := r1.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. 12-char short hash (exact `furl log` format) & uppercase hex resolve cleanly.
 	for _, query := range []string{s1[:12], strings.ToUpper(s1[:12]), s2[:8], s3[:64]} {
-		got, err := r1.resolveSnapshot(ctx, query)
+		got, err := r1.resolveCommit(ctx, query)
 		if err != nil {
-			t.Fatalf("resolveSnapshot(%q) failed: %v", query, err)
+			t.Fatalf("resolveCommit(%q) failed: %v", query, err)
 		}
 		want := s1
 		if strings.HasPrefix(s2, strings.ToLower(query)) {
@@ -280,7 +280,7 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 			want = s3
 		}
 		if got != want {
-			t.Fatalf("resolveSnapshot(%q) = %s, want %s", query, got, want)
+			t.Fatalf("resolveCommit(%q) = %s, want %s", query, got, want)
 		}
 	}
 
@@ -301,17 +301,17 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 		{s3[:12] + "~2", s1},
 	}
 	for _, tc := range relCases {
-		got, err := r1.resolveSnapshot(ctx, tc.ref)
+		got, err := r1.resolveCommit(ctx, tc.ref)
 		if err != nil {
-			t.Fatalf("resolveSnapshot(%q) failed: %v", tc.ref, err)
+			t.Fatalf("resolveCommit(%q) failed: %v", tc.ref, err)
 		}
 		if got != tc.want {
-			t.Fatalf("resolveSnapshot(%q) = %s, want %s", tc.ref, got, tc.want)
+			t.Fatalf("resolveCommit(%q) = %s, want %s", tc.ref, got, tc.want)
 		}
 	}
 
-	// Stepping past the root snapshot fails cleanly.
-	if _, err := r1.resolveSnapshot(ctx, "HEAD~99"); err == nil || !strings.Contains(err.Error(), "no parent") {
+	// Stepping past the root commit fails cleanly.
+	if _, err := r1.resolveCommit(ctx, "HEAD~99"); err == nil || !strings.Contains(err.Error(), "no parent") {
 		t.Fatalf("expected root overflow error for HEAD~99, got %v", err)
 	}
 
@@ -341,11 +341,11 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, dir1, "remote_only.txt", []byte("from r1\n"))
-	s4 := mustSnap(t, r1, "v4 remote only")
+	s4 := mustCommit(t, r1, "v4 remote only")
 	if err := r1.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
-	gotRemote, err := r2.resolveSnapshot(ctx, s4[:12])
+	gotRemote, err := r2.resolveCommit(ctx, s4[:12])
 	if err != nil || gotRemote != s4 {
 		t.Fatalf("remote-only short hash resolve(%q) = %q, err=%v (want %s)", s4[:12], gotRemote, err, s4)
 	}
@@ -359,7 +359,7 @@ func TestResolveShortSnapshotHashAndRelativeRefs(t *testing.T) {
 	hB := strings.Repeat("a", 63) + "2"
 	_, _ = ambStore.PutIfAbsent(ctx, "commits/"+hA+".json", strings.NewReader("{}"))
 	_, _ = ambStore.PutIfAbsent(ctx, "commits/"+hB+".json", strings.NewReader("{}"))
-	if _, matched, err := resolveSnapshotPrefix(ctx, ambStore, "aaaa", "aaaa"); !matched || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	if _, matched, err := resolveCommitPrefix(ctx, ambStore, "aaaa", "aaaa"); !matched || err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("expected ambiguity error for 'aaaa', got matched=%v err=%v", matched, err)
 	}
 }
@@ -399,12 +399,12 @@ func TestResetForceRemovesUntrackedFiles(t *testing.T) {
 	}
 	defer r.Close()
 	writeFile(t, dir, "a.txt", []byte("a\n"))
-	snap := mustSnap(t, r, "base")
+	commit := mustCommit(t, r, "base")
 	writeFile(t, dir, "untracked.txt", []byte("scratch\n"))
-	if _, err := r.Reset(ctx, snap, false, false); err == nil || !strings.Contains(err.Error(), "uncommitted") {
+	if _, err := r.Reset(ctx, commit, false, false); err == nil || !strings.Contains(err.Error(), "uncommitted") {
 		t.Fatalf("reset over untracked-only tree should require --force, got %v", err)
 	}
-	res, err := r.Reset(ctx, snap, false, true)
+	res, err := r.Reset(ctx, commit, false, true)
 	if err != nil {
 		t.Fatalf("forced reset: %v", err)
 	}
