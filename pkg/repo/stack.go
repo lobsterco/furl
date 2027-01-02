@@ -842,7 +842,6 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 		AuthorEmail: cfg.UserEmail,
 		Message:     msg,
 		Meta:        childCommit.Meta,
-		Ancestors:   manifest.BuildAncestors(childHead, childCommit),
 	}
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
 	if shouldSign {

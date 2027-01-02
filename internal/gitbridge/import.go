@@ -157,11 +157,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	// older parent/merge-base commits lazily instead of walking the entire
 	// commit history on every mirror run.
 	gitToFurl := map[string]string{}
-	furlAncestors := map[string][]string{} // gitSHA -> furl ancestor hint chain
-	manifestByGit := map[string]string{}   // gitSHA -> furl manifest hash
+	manifestByGit := map[string]string{} // gitSHA -> furl manifest hash
 	var existing *existingGitIndex
 	if opts.Incremental {
-		existing, err = loadExistingGitIndex(ctx, r, gitDir, gitToFurl, furlAncestors, manifestByGit)
+		existing, err = loadExistingGitIndex(ctx, r, gitDir, gitToFurl, manifestByGit)
 		if err != nil {
 			return nil, err
 		}
@@ -554,20 +553,11 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			parents = append(parents, pFurl)
 		}
 		ps.commit.Parents = parents
-		if len(parents) > 0 {
-			parentAnc, ok := furlAncestors[ps.parentGitSHA[0]]
-			if !ok {
-				ps.commit.Ancestors = manifest.BuildAncestors(parents[0], nil)
-			} else {
-				ps.commit.Ancestors = manifest.BuildAncestors(parents[0], &manifest.Commit{Ancestors: parentAnc})
-			}
-		}
 		furlHash, err := manifest.WriteCommitSealed(ctx, bulkLocal, ps.commit, r.Cipher)
 		if err != nil {
 			return nil, fmt.Errorf("gitbridge: write commit for %s: %w", ps.gitSHA, err)
 		}
 		gitToFurl[ps.gitSHA] = furlHash
-		furlAncestors[ps.gitSHA] = ps.commit.Ancestors
 		manifestByGit[ps.gitSHA] = ps.commit.Manifest
 		rep.CommitsImported++
 		emitProgress("snapshots", i+1, totalPending, false)
@@ -810,7 +800,6 @@ type existingGitIndex struct {
 	cipher        *furlcrypto.Cipher
 	gitDir        string
 	gitToFurl     map[string]string
-	furlAncestors map[string][]string
 	manifestByGit map[string]string
 	commits       map[string]*manifest.Commit
 	rootHashes    []string
@@ -825,17 +814,17 @@ type existingGitIndex struct {
 // (plus HEAD) and records its Git SHA metadata. Ephemeral mirror runners have
 // no local refs, so this is O(number of refs) object reads instead of
 // O(full commit history).
-func loadExistingGitIndex(ctx context.Context, r *repo.Repo, gitDir string, gitToFurl map[string]string, furlAncestors map[string][]string, manifestByGit map[string]string) (*existingGitIndex, error) {
+func loadExistingGitIndex(ctx context.Context, r *repo.Repo, gitDir string, gitToFurl map[string]string, manifestByGit map[string]string) (*existingGitIndex, error) {
 	return newExistingGitIndex(ctx, gitIndexSources{
 		local:   r.Local,
 		remote:  r.Remote,
 		content: r.Content,
 		head:    r.Info.Head,
 		cipher:  r.Cipher,
-	}, gitDir, gitToFurl, furlAncestors, manifestByGit)
+	}, gitDir, gitToFurl, manifestByGit)
 }
 
-func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string, gitToFurl map[string]string, furlAncestors map[string][]string, manifestByGit map[string]string) (*existingGitIndex, error) {
+func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string, gitToFurl map[string]string, manifestByGit map[string]string) (*existingGitIndex, error) {
 	var rootHashes []string
 	seenHash := map[string]bool{}
 	addHash := func(hash string) {
@@ -894,7 +883,6 @@ func newExistingGitIndex(ctx context.Context, src gitIndexSources, gitDir string
 		cipher:          src.cipher,
 		gitDir:          gitDir,
 		gitToFurl:       gitToFurl,
-		furlAncestors:   furlAncestors,
 		manifestByGit:   manifestByGit,
 		commits:         make(map[string]*manifest.Commit, len(rootHashes)),
 		rootHashes:      rootHashes,
@@ -939,7 +927,6 @@ func (ix *existingGitIndex) recordCommit(hash string, commit *manifest.Commit) {
 	}
 	if sha := commit.Meta["git_sha"]; sha != "" {
 		ix.gitToFurl[sha] = hash
-		ix.furlAncestors[sha] = commit.Ancestors
 		ix.manifestByGit[sha] = commit.Manifest
 	}
 }
@@ -1093,9 +1080,9 @@ func (ix *existingGitIndex) candidateRootHashes(target string) []string {
 	return out
 }
 
-// walkForGitSHA breadth-first searches commit ancestry from roots. It
-// prefetches bounded batches and enqueues commit Ancestors hints so modern
-// commits advance ~49 first-parent commits per object-storage round trip.
+// walkForGitSHA breadth-first searches commit ancestry from roots in bounded
+// prefetch batches. Commits are minimal core objects (FURLCMIT v1 has no
+// embedded ancestor hints), so traversal enqueues each commit's Parents only.
 func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) (string, error) {
 	queue := make([]string, 0, len(roots))
 	queued := map[string]bool{}
@@ -1138,9 +1125,6 @@ func (ix *existingGitIndex) walkForGitSHA(target string, roots []string) (string
 			}
 			for _, parent := range commit.Parents {
 				add(parent)
-			}
-			for _, ancestor := range commit.Ancestors {
-				add(ancestor)
 			}
 		}
 	}

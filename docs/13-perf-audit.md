@@ -11,7 +11,8 @@ This PR grows out of the metadata v4 cold old-commit read regression measured in
    subprocess matrix script) in addition to the existing benchmark suites.
 3. **Binarizes the remaining hot JSON formats** found by the audit: chunk
    indexes (`FURLCHIX` v2), chunk pack footers (`FURLCPFT` v2), commit records
-   (`FURLSNPS` v2), and commit-log chunks (`FURLLGCH` v2).
+   (`FURLSNPS` v2, since replaced by `FURLCMIT` v1 — `docs/16` §2), and
+   commit-log chunks (`FURLLGCH` v2).
 
 All format changes are clean-start magic/version bumps with no legacy shims
 (see [`docs/02`](02-chunks-and-packs.md) and [`docs/03`](03-manifest-and-snapshots.md)).
@@ -66,7 +67,8 @@ end-to-end latency.
   `BenchmarkIndexStoreFirstRead`; `pkg/chunk` and `pkg/manifest` round-trip and
   corrupt-decode tests; fuzz targets for every new decoder
   (`FuzzDecodeIndexBinary`, `FuzzDecodeChunkIndex`, `FuzzDecodeChunkPackFooter`,
-  `FuzzDecodeSnapshotBinary`, `FuzzDecodeCommitLogChunkBinary`).
+  `FuzzDecodeSnapshotBinary` — now `FuzzDecodeCommitBinary` — and
+  `FuzzDecodeCommitLogChunkBinary`).
 
 ---
 
@@ -94,13 +96,19 @@ zstd-wrapped or JSON. Index wire payload stays zstd (and sealed with
 
 ### 2.3 Commit records (`FURLSNPS` v2)
 
+> Superseded: the accelerator wave (slice 2 of `docs/16` §2) replaced this
+> record with `FURLCMIT` v1, which drops the ancestor hint block entirely and
+> rejects legacy `FURLSNPS` v2 records. The measurements below describe the v2
+> record as audited.
+
 Canonical binary commit records with 32-byte raw ancestor/manifest/parent
 digests, sorted meta entries, UTC Unix seconds+nanos timestamps, and optional
 signature strings. The commit hash is BLAKE3 (keyed when encrypted) of the
 canonical bytes; SSHSIG signing/verification covers the canonical bytes with
 the signature omitted; AAD remains `snapshot:<hash>`; the logical key stays
 `commits/<hash>.json`. JSON views for CLI/Hub output are explicit via
-`EncodeSnapshotJSON` / `DecodeSnapshotJSON`.
+`EncodeSnapshotJSON` / `DecodeSnapshotJSON` (now `EncodeCommitJSON` /
+`DecodeCommitJSON`).
 
 ### 2.4 Commit-log chunks (`FURLLGCH` v2)
 
@@ -315,7 +323,7 @@ this host.
   failure recovery, index cold first read): see §6 results below.
 - Fuzz smoke (5s each): `FuzzDecodeIndexBinary`, `FuzzParseIndex`,
   `FuzzDecodeChunkIndex`, `FuzzDecodeChunkPackFooter`,
-  `FuzzDecodeSnapshotBinary`, `FuzzDecodeCommitLogChunkBinary`,
+  `FuzzDecodeSnapshotBinary` (now `FuzzDecodeCommitBinary`), `FuzzDecodeCommitLogChunkBinary`,
   `FuzzDecodeManifestBinary`, `FuzzDecodeDirIndexBinary`,
   `FuzzDecodePackFooter`: PASS.
 - Public claim checks (`FURL_PERF=1 ./internal/perf`, `scripts/bench-workloads
@@ -330,7 +338,7 @@ this host.
 | Cold old-commit `cat`/`log`/`tree` paid 100+ ms JSON history-index parse per process (v4 regression) | docs/12 §6.2.1; ocean audit | Fixed: `FURLHIDX` v3 binary index + ingest optimizations (4.0×/4.5×/3.3× faster; 2–2.5× faster than pre-v4 baseline) |
 | Chunk index sync parsed 11 MB JSON per clone/pull/fetch (~90–100 ms) | ocean chunk index audit | Fixed: `FURLCHIX` v2 binary index (parse 90–101 ms → 8–9 ms; −12.3% bytes) |
 | Chunk pack footers were zstd JSON | format audit | Fixed: `FURLCPFT` v2 binary footer (no zstd), header version 2 |
-| Commit records embedded 49×64-char ancestor hashes + JSON overhead (~4 KB typical) | format audit | Fixed: `FURLSNPS` v2 binary (2,078 B; 3.1× faster decode); raw commit bytes −35.7% in ocean packs |
+| Commit records embedded 49×64-char ancestor hashes + JSON overhead (~4 KB typical) | format audit | Fixed: `FURLSNPS` v2 binary (2,078 B; 3.1× faster decode); raw commit bytes −35.7% in ocean packs (the ancestor block itself was later dropped by `FURLCMIT` v1, `docs/16` §2) |
 | Commit-log pages embedded full snapshots (ancestors + meta) → backfill explosion | format audit | Fixed: `FURLLGCH` v2 summary binary (raw 5.23 MB → 1.06 MB on ocean; decode 27× faster) |
 | Cold `cat` of a non-tip commit without a leaf accelerator pays ~390 ms sys for a 227k-row chunk-location state write | ocean cold-cat audit | **Pre-existing** (present in both variants); binary chunk index cut user CPU by ~270 ms. Documented as follow-up (§5). |
 | No systematic request-count coverage for old-commit/metadata/merge/maintenance/encrypted paths | audit gap | Fixed: in-process audit matrix + CLI audit script + `FURL_LOAD_TEST` index budget + benchmarks |
@@ -354,9 +362,10 @@ commit/push/diff load-budget counts and budgets are unchanged (see §6).
    could reduce repeat-process reads further, but it must key on index hash +
    cipher to stay safe and is not needed to beat the pre-v4 baseline.
 3. **`furl-hub` adoption of binary formats.** Hub imports `pkg/manifest`,
-   `pkg/chunk`, `pkg/history`: it must use `EncodeSnapshotJSON` for JSON views
-   and parse binary snapshot/log/index payloads. Clean-start bump; update Hub
-   after this core PR lands.
+   `pkg/chunk`, `pkg/history`: it must use `EncodeCommitJSON` (named
+   `EncodeSnapshotJSON` at the time of this audit) for JSON views and parse
+   binary commit/log/index payloads. Clean-start bump; update Hub after this
+   core PR lands.
 4. **Tuning on real object-store latency.** `scripts/perf-audit` and the
    in-process audit accept sizes; run them against R2/S3/GCS endpoints to tune
    coalescing/compaction knobs once binary formats are deployed.
@@ -393,8 +402,9 @@ runs; timing rows note this where relevant):
   139.9 MiB peak RSS** with the same remote data still present.
 - Fuzz smoke (5 s each, 11 targets): `FuzzDecodeManifestBinary` (~468k execs),
   `FuzzDecodeDirIndexBinary` (~436k), `FuzzDecodeLeafAcceleratorBinary`
-  (~379k), `FuzzDecodeRecipeBinary` (~84k), `FuzzDecodeSnapshotBinary` (~319k),
-  `FuzzDecodeCommitLogChunkBinary` (~197k), `FuzzDecodeChunkIndex` (~467k),
+  (~379k), `FuzzDecodeRecipeBinary` (~84k), `FuzzDecodeSnapshotBinary` (~319k;
+  now `FuzzDecodeCommitBinary`), `FuzzDecodeCommitLogChunkBinary` (~197k),
+  `FuzzDecodeChunkIndex` (~467k),
   `FuzzDecodeChunkPackFooter` (~368k), `FuzzDecodeIndexBinary` (~368k),
   `FuzzParseIndex` (~371k), `FuzzDecodePackFooter` (~429k) — all PASS.
 - `FURL_PERF=1 go test -run
@@ -423,7 +433,8 @@ flags/reserved, bound counts before allocation, reject trailing bytes and
 non-canonical hash tags, and preserve nil/empty round-trips; SSHSIG, commit
 hashing, AADs, history-pack content verification, compaction/delta, and
 version-mismatch handling remain correct; commit-log readers never depend on
-stripped Ancestors/Meta; the store first-load changes preserve lock/lifetime
+stripped Meta (commit records no longer carry Ancestors at all since `FURLCMIT`
+v1); the store first-load changes preserve lock/lifetime
 safety; no existing test was weakened; and old JSON payloads fail loudly.
 
 Non-blocking findings addressed in the follow-up commit:

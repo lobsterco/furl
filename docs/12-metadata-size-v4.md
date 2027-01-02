@@ -5,8 +5,9 @@ Status: **implemented**. Clean-start format change: manifest tree bumps
 audit PR ([`13-perf-audit.md`](13-perf-audit.md)) bumps the cumulative history
 index to canonical binary `FURLHIDX` v3 (fixing the cold old-commit read
 regression documented in §6.2.1) and binarizes chunk indexes (`FURLCHIX` v2),
-chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS` v2), and
-commit-log chunks (`FURLLGCH` v2). There are no legacy shims; pre-release
+chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS` v2; later
+replaced by `FURLCMIT` v1 without ancestor hints — [`docs/16`](16-commit-graph-and-accelerators.md) §2),
+and commit-log chunks (`FURLLGCH` v2). There are no legacy shims; pre-release
 buckets are reset. Built on top of [`11-metadata-size-v3.md`](11-metadata-size-v3.md)
 and [`10-blob-layout-v2.md`](10-blob-layout-v2.md).
 
@@ -424,7 +425,8 @@ interleaved runs (Apple M4 Max, Go 1.27.3, pre-PR `e28c417` vs post-PR binary):
 The cold old-commit reads now beat the pre-v4 baseline by 2–2.5×. The same PR
 also binarizes chunk indexes (`FURLCHIX` v2: parse 90–101 ms → 8.4–9.4 ms),
 chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS` v2: raw bytes
-−35.7%), and commit-log chunks (`FURLLGCH` v2: raw bytes −79.8%); full numbers,
+−35.7%; since replaced by `FURLCMIT` v1), and commit-log chunks (`FURLLGCH` v2:
+raw bytes −79.8%); full numbers,
 the systematic perf audit matrix, and follow-ups (including the pre-existing
 chunk-location state sync cost for non-tip cold `cat`) are in
 [`13-perf-audit.md`](13-perf-audit.md).

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -391,47 +390,29 @@ func TestDirIndexRoundTripMatchesAggregate(t *testing.T) {
 	}
 }
 
-func TestAncestorsBuilderAndCommitPurity(t *testing.T) {
-	if got := BuildAncestors("", nil); got != nil {
-		t.Fatalf("BuildAncestors(empty) = %v, want nil", got)
-	}
-	if got := BuildAncestors("p1", nil); !reflect.DeepEqual(got, []string{"p1"}) {
-		t.Fatalf("BuildAncestors(p1,nil) = %v", got)
-	}
-	parent := &Commit{Ancestors: []string{"p1", "p2", "p3"}}
-	if got := BuildAncestors("p1", parent); !reflect.DeepEqual(got, []string{"p1", "p2", "p3"}) {
-		t.Fatalf("BuildAncestors dedupe = %v", got)
-	}
-	longParent := &Commit{Ancestors: make([]string, 100)}
-	for i := range longParent.Ancestors {
-		longParent.Ancestors[i] = fmt.Sprintf("a%03d", i)
-	}
-	longParent.Ancestors[5] = "newparent"
-	got := BuildAncestors("newparent", longParent)
-	if len(got) != MaxCommitAncestors {
-		t.Fatalf("capped ancestors len=%d want %d", len(got), MaxCommitAncestors)
-	}
-	if got[0] != "newparent" {
-		t.Fatalf("first ancestor=%q want newparent", got[0])
-	}
-	seen := map[string]bool{}
-	for _, a := range got {
-		if seen[a] {
-			t.Fatalf("duplicate ancestor %q in %v", a, got)
-		}
-		seen[a] = true
-	}
-
-	// Commits without Ancestors keep the exact signing payload shape.
-	legacy := Commit{Version: 1, Manifest: "m", Message: "msg", CreatedAt: time.Unix(1, 0).UTC()}
-	payload, err := legacy.SigningPayload()
+// TestCommitPurityAndSigningPayloadShape verifies commits are pure content:
+// the canonical signing payload is FURLCMIT v1 bytes with no ancestor block,
+// and the JSON view exposes no ancestors field.
+func TestCommitPurityAndSigningPayloadShape(t *testing.T) {
+	minimal := Commit{Version: 1, Manifest: "m", Message: "msg", CreatedAt: time.Unix(1, 0).UTC()}
+	payload, err := minimal.SigningPayload()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(payload), "ancestors") {
-		t.Fatalf("legacy signing payload unexpectedly includes ancestors: %s", payload)
+	if !bytes.HasPrefix(payload, []byte("FURLCMIT")) {
+		t.Fatalf("signing payload magic = %q, want FURLCMIT", payload[:min(8, len(payload))])
 	}
-	if ref := RefForCommit("s", &legacy, time.Unix(2, 0).UTC(), "me"); ref.Commit != "s" || ref.Manifest != "m" {
+	if strings.Contains(string(payload), "ancestors") {
+		t.Fatalf("signing payload unexpectedly includes ancestors: %x", payload)
+	}
+	js, err := EncodeCommitJSON(minimal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(js), "ancestors") {
+		t.Fatalf("commit JSON view unexpectedly includes ancestors: %s", js)
+	}
+	if ref := RefForCommit("s", &minimal, time.Unix(2, 0).UTC(), "me"); ref.Commit != "s" || ref.Manifest != "m" {
 		t.Fatalf("RefForCommit = %+v", ref)
 	}
 	if ref := RefForCommit("s", nil, time.Unix(2, 0).UTC(), "me"); ref.Manifest != "" {

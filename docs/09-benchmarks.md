@@ -544,9 +544,10 @@ methodology in [`13-perf-audit.md`](13-perf-audit.md)). This PR fixes the cold
 old-commit read regression by replacing the history index with canonical binary
 `FURLHIDX` v3 and binarizes the remaining hot JSON formats: chunk indexes
 (`FURLCHIX` v2), chunk pack footers (`FURLCPFT` v2), commit records (`FURLSNPS`
-v2), and commit-log chunks (`FURLLGCH` v2). All format changes are clean-start
+v2; since replaced by `FURLCMIT` v1 without ancestor hints — `docs/16` §2), and
+commit-log chunks (`FURLLGCH` v2). All format changes are clean-start
 magic/version bumps (no shims); refs/tags/events stay JSON and commit JSON views
-use explicit `EncodeSnapshotJSON`.
+use explicit `EncodeCommitJSON`.
 
 Old-commit cold reads (ocean fixture, fresh `furl init`, same logical commit;
 pre-PR = v4 `e28c417`; baseline = `c9018fc` from docs/12 §6.2.1):

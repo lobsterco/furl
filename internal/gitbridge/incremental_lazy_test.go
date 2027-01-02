@@ -107,13 +107,12 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 	emptyView := history.Wrap(emptyLocal)
 	counting := &commitReadCounter{Store: remoteView}
 	gitToFurl := map[string]string{}
-	furlAncestors := map[string][]string{}
 	manifestByGit := map[string]string{}
 	ix, err := newExistingGitIndex(ctx, gitIndexSources{
 		local:   emptyView,
 		remote:  counting,
 		content: counting,
-	}, srcGit, gitToFurl, furlAncestors, manifestByGit)
+	}, srcGit, gitToFurl, manifestByGit)
 	if err != nil {
 		t.Fatalf("newExistingGitIndex: %v", err)
 	}
@@ -136,8 +135,9 @@ func TestExistingGitIndexSeedsTipsAndResolvesLazily(t *testing.T) {
 		t.Fatalf("resolving seeded tip made %d extra commit reads, want 0", got-before)
 	}
 
-	// Resolving an older commit walks bounded ancestry (Ancestors hint window),
-	// far below a full-history scan.
+	// Resolving an older commit walks parent ancestry lazily, far below a
+	// full-history scan (FURLCMIT v1 commits carry no ancestor hints, so each
+	// hop is one commit read).
 	target := shas[historyLen-11]
 	before = counting.commitGets()
 	hash, ok, err := ix.resolveGitSHA(target)

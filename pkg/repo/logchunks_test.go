@@ -18,7 +18,6 @@ func makeCommitChain(t *testing.T, r *Repo, commits int) []string {
 	}
 	hashes := []string{r.Info.Head}
 	prev := r.Info.Head
-	prevCommit := baseCommit
 	now := time.Now().UTC()
 	for i := 1; i < commits; i++ {
 		commit := manifest.Commit{
@@ -28,7 +27,6 @@ func makeCommitChain(t *testing.T, r *Repo, commits int) []string {
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
 			Author:    "Test <t@example.com>",
 			Message:   fmt.Sprintf("commit %03d", i),
-			Ancestors: manifest.BuildAncestors(prev, prevCommit),
 		}
 		h, werr := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 		if werr != nil {
@@ -36,8 +34,6 @@ func makeCommitChain(t *testing.T, r *Repo, commits int) []string {
 		}
 		hashes = append(hashes, h)
 		prev = h
-		sc := commit
-		prevCommit = &sc
 	}
 	r.Info.Head = prev
 	if err := r.setLocalRef(ctx, "main", prev); err != nil {
@@ -132,7 +128,8 @@ func TestBuildCommitLogChunkLegacyFallback(t *testing.T) {
 		prev = h
 	}
 	tip := hashes[len(hashes)-1]
-	// No embedded Ancestors and no sidecar -> sequential fallback.
+	// Commits carry no ancestor hints and no sidecar exists -> sequential
+	// first-parent walk.
 	chunk, err := BuildCommitLogChunk(ctx, r.Content, tip, r.Cipher)
 	if err != nil || len(chunk.Entries) != len(hashes) || chunk.Next != "" {
 		t.Fatalf("legacy build = entries %d next %q err=%v", len(chunk.Entries), chunk.Next, err)

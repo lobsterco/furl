@@ -1,13 +1,16 @@
 # 16 — Commit graph accelerator & metadata accelerator model
 
-Status: **design decisions locked (Jan 2027), not implemented**. This is a
-clean-start format wave: minimal core commits (`FURLSNPS` v3, drop `Ancestors`
-and inline chunk lists/recipes), required file-content tree, depth/hash commit
-graph, directory page tree, chunk-location page tree, epoch-aware `locs`,
-`logs/` retired, uniform binary page-tree codecs, and local caches that mirror
-remote accelerators. Old formats are rejected (no read shims); ocean and local
-repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–`docs/15` describe the
-currently deployed formats until this wave lands.
+Status: **design decisions locked (Jan 2027); implementation in reviewable
+slices on the accelerator-wave branch, partially landed**. This is a clean-start
+format wave: minimal core commits (`FURLCMIT` v1; ancestor hints dropped in slice
+2, inline chunk lists/recipes still to come), required file-content tree,
+depth/hash commit graph, directory page tree, chunk-location page tree,
+epoch-aware `locs`, `logs/` retired, uniform binary page-tree codecs, and local
+caches that mirror remote accelerators. Old formats are rejected (no read
+shims); ocean and local repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–
+`docs/15` describe the formats deployed so far; slice 2 replaced the
+`FURLSNPS` v2 commit record with `FURLCMIT` v1 and made `docs/03` authoritative
+again for commit records.
 
 ## 1. Principles
 
@@ -32,27 +35,28 @@ currently deployed formats until this wave lands.
 
 ## 2. Core commit change: drop embedded `Ancestors`
 
-`FURLSNPS` v2 currently stores up to 49 first-parent ancestor hashes in every
-commit (`max 49 × 32 B ≈ 1.5 KB`), duplicating the same chain in each commit.
-That was a latency shortcut (one snapshot read answers short `IsAncestor` and
-feeds 50-commit log windows in parallel); it freezes an arbitrary window and
-repeats ~49× per linear history.
+`FURLSNPS` v2 stored up to 49 first-parent ancestor hashes in every commit
+(`max 49 × 32 B ≈ 1.5 KB`), duplicating the same chain in each commit. That was
+a latency shortcut (one snapshot read answers short `IsAncestor` and feeds
+50-commit log windows in parallel); it froze an arbitrary window and repeated
+~49× per linear history.
 
-- **Decision:** new commits stop writing `Ancestors`; ancestry/log navigation
-  comes from the commit-graph accelerator. `Parents` remains the ground truth.
-- **Compatibility:** existing commits already have hints baked into their
-  hashes, so old history cannot be stripped without changing commit hashes.
-  The v2 field stays optional/deprecated: readers prefer the graph accelerator,
-  fall back to legacy embedded hints for old commits, then sequential `Parents`.
-- **Versioning options (open):**
-  - *Keep `FURLSNPS` v2 with `Ancestor_count = 0` for new commits* — no commit
-    rewrite, mixed old/new history remains valid.
-  - *Bump `FURLSNPS` v3 dropping the field* — cleaner spec, clean-start repos
-    only or full re-import/reload of ocean (commit hashes/signatures all change;
-    manifests/chunks unchanged). User has said a reload of ocean is acceptable
-    if this is worth it; decide before coding.
-- `BuildCommitLogChunk` / log fallback currently consume `Ancestors`; they must
-  switch to graph pages (or keep a legacy hint path for old commits).
+- **Decision (implemented, slice 2):** commits stop writing ancestor hints
+  entirely; `Parents` remains the ground truth and ancestry/log navigation
+  comes from the commit-graph accelerator once implemented. The new record is
+  `FURLCMIT` v1 (`pkg/manifest/commit_codec.go`), and `Ancestors` is gone from
+  the `Commit` struct, encoder/decoder, validation, and hash/signature payload;
+  `BuildAncestors` / `MaxCommitAncestors` were deleted.
+- **Versioning (resolved):** clean start with a new magic (`FURLCMIT` v1)
+  rather than keeping `FURLSNPS` v2 with an empty ancestor list. Legacy
+  `FURLSNPS` v2 records are rejected (no read shim); ocean commit hashes/
+  signatures all change and its history is re-imported while manifests/chunks
+  stay unchanged.
+- **Log/log-page coupling (resolved in slice 2):** `FURLLGCH` v2 page size is
+  the explicit constant `CommitLogPageSize = 50`, decoupled from the retired
+  hint window. `BuildCommitLogChunk` and the core log fallback walk first-parent
+  `Parents` sequentially until the commit-graph accelerator (depth-tree leaves,
+  §3.5) replaces them; no hint path remains.
 
 ## 3. Commit graph accelerator (new derived `graph/` kind)
 
@@ -176,7 +180,8 @@ manifest, author/time/message, optional signature}`); core commits remain
 minimal and full records are fetched by hash for detail views. Legacy
 `logs/<anchor>` objects are ignored/retired by a clean-start version; log
 chunk builder/lazy-log backfill paths move to the graph builder/lazy graph
-backfill. `FURLLGCH` page-size coupling to `MaxSnapshotAncestors+1` disappears.
+backfill. The `FURLLGCH` page-size coupling to the old ancestor hint window
+already disappeared in slice 2 (`CommitLogPageSize = 50` is explicit).
 
 Depth-range/page semantics for browse: the depth tree is a range index, not a
 `(depth, hash)` cursor. Query depth band `[lo, hi]` returns every commit at
@@ -281,8 +286,8 @@ without self-healing the sidecar.
 | --- | --- | --- | --- | --- |
 | `dirs/` `FURLDIRM` v3 | manifest hash | manifest tree walk | walk manifest | directory listing/README pointers |
 | `locs/` `FURLLOCA` v3 | leaf manifest hash (+ layout epoch/version) | chunk location source + leaf entries | chunk-hash page tree / chunk index / pack footers | per-leaf batch chunk-location cache; stale healing via epoch + lazy rebuild |
-| `logs/` `FURLLGCH` v2 | anchor snapshot hash | first-parent commit walk | snapshot parents / legacy hints | **retired by depth-tree leaves carrying summaries** (legacy objects ignored) |
-| `graph/` (new) | page hashes; root descriptors | core commits | parents BFS / legacy `Ancestors` | depth tree + hash→depth tree; replaces embedded ancestors |
+| `logs/` `FURLLGCH` v2 | anchor commit hash | first-parent commit walk | sequential `Parents` walk (hints removed in `FURLCMIT` v1) | **retired by depth-tree leaves carrying summaries** (legacy objects ignored) |
+| `graph/` (new) | page hashes; root descriptors | core commits | core `Parents` BFS | depth tree + hash→depth tree; replaces the removed embedded ancestors |
 | recipes `FURLRCPE` v1 | recipe hash | manifest entry chunk lists (>16) | none (referenced by manifest) | **core object, not optional accelerator** |
 | chunk indexes `FURLCHIX` v2 | content | chunk pack footers | footer scan (slow) | bulk-sync/transition index; cold point lookup moves to chunk-hash page tree |
 | chunk-location page tree (new) | chunk hash + root descriptors | chunk indexes / pack footers | `FURLCHIX` → pack footers | 2–3-read hash→location fallback; locs still per-leaf batch cache |
@@ -329,25 +334,26 @@ Rename the remaining “snapshot” naming to **commit** consistently in Go
 types/functions/comments and CLI/Hub views (e.g. `Snapshot` → `Commit`,
 `ReadSnapshot`/`WriteSnapshot` → `ReadCommit`/`WriteCommit`, `snapHash` →
 `commitHash`). Wire-format decision for the clean-start wave: rename magic
-`FURLSNPS` → commit magic and drop the legacy `.json` suffix on logical commit
-keys if acceptable alongside the v3 commit format; refs JSON `snapshot` field
-and Hub APIs updated consistently (hard break; no compatibility shim). Do the
-mechanical rename as its own commit/PR slice before/alongside semantic format
-changes so behavior changes stay reviewable.
+`FURLSNPS` → `FURLCMIT` (done in slice 2's hard break to v1) and drop the
+legacy `.json` suffix on logical commit keys as a later slice; refs JSON
+`snapshot` field and Hub APIs updated consistently (hard break; no
+compatibility shim). Do the mechanical rename as its own commit/PR slice
+before/alongside semantic format changes so behavior changes stay reviewable.
 
 ## 5. Access-pattern walkthroughs
 
 - **`furl log` / Hub commits page:** ref → snapshot hash (tip) → (derived depth
   hint or hash→depth lookup) → depth leaf pages downward, collect branch
   commits (overfetch other branches accepted) → optionally render summaries
-  inline or fetch core commits. Missing graph ⇒ fallback to legacy
-  `Ancestors`/parents walking.
+  inline or fetch core commits. Missing graph ⇒ fallback to core `Parents`
+  walking (embedded ancestor hints were removed in `FURLCMIT` v1).
 - **`IsAncestor` / merge-base / PR fast-forward:** hash→depth for both ends;
   prune by depth; walk parent edges via depth pages (or use page skip pointers)
   → fallback core BFS. No embedded 49-window.
 - **Commit-log chunk build/backfill:** read depth leaf pages (or chain pages)
-  for summaries instead of `anchor.Ancestors`; backfill graph from core in one
-  pass; lazily build on gap.
+  for summaries instead of walking first-parent `Parents` sequentially (slice
+  2 removed the former `anchor.Ancestors` source); backfill graph from core in
+  one pass; lazily build on gap.
 
 ## 6. Resolved decisions & remaining open questions
 
@@ -365,15 +371,17 @@ Resolved in Jan 2027 review:
   pack footers remain rebuild source.
 - File-content tree (`fileHash → ordered chunk hashes`) is required core
   metadata; manifests drop inline chunk lists/recipes and the 16 threshold.
-- `FURLSNPS` hard break: drop `Ancestors`; rename snapshot→commit.
+- `FURLCMIT` v1 hard break: drop `Ancestors`; rename snapshot→commit (slice 2
+  landed the record change and the `Parents`-only ancestry/log fallback).
 - Local caches mirror remote accelerator pages; minimal local-only state.
 - One clean-start format wave + ocean reload/reimport/backfill, benchmarked
   against v0.9.2 before release.
 
 Remaining open implementation questions:
 
-1. `FURLSNPS` v2 optional-deprecated `Ancestors` vs clean-start v3 + ocean
-   reload (signatures/hashes change; manifests/chunks unchanged).
+1. **Resolved (slice 2):** clean-start `FURLCMIT` v1 with `Ancestors` dropped
+   and ocean reload/re-import accepted; signature/hashes change,
+   manifests/chunks unchanged.
 2. Depth-tree leaf record contents: summaries inline vs core-commit fetch
    hints; relationship to existing `logs/` chunks.
 3. Page sizes/leaf capacity, tree height thresholds, exact binary layouts,
@@ -409,7 +417,7 @@ Remaining open implementation questions:
 
 Land as **one format wave/release** (e.g. v0.10.0), but implement in reviewable
 slices on an integration branch (mechanical `Snapshot`→`Commit` rename first;
-generic page-tree codec/builder/fuzz; commit v3; file-content tree + manifest
+generic page-tree codec/builder/fuzz; `FURLCMIT` v1 commit record; file-content tree + manifest
 v4; directory tree; commit graph + drop logs; chunk-location tree + locs epoch;
 history index v5 logical kinds/root descriptors; migration/backfill tooling;
 Hub pin/bump; ocean reload). Old v0.9.2 stays installed for A/B benchmarks.

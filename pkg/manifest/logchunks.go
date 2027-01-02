@@ -2,12 +2,13 @@ package manifest
 
 // Commit-log chunk sidecars (logs/<anchor>.zst) are canonical binary pages
 // (magic FURLLGCH, version 2). v1 stored zstd-compressed JSON and embedded the
-// full commit record for every entry, including the 49-ancestor traversal hint
-// and commit metadata; backfilling every commit therefore exploded in size.
-// v2 stores compact commit summaries: the fields needed to render and traverse
-// log history (hash, manifest, parents, timestamp, author fields, message, and
-// optional signature). Ancestor hints and Meta are omitted from pages and read
-// as nil; callers needing the full commit record read the commit itself.
+// full commit record for every entry, including the old 49-ancestor traversal
+// hint and commit metadata; backfilling every commit therefore exploded in
+// size. v2 stores compact commit summaries: the fields needed to render and
+// traverse log history (hash, manifest, parents, timestamp, author fields,
+// message, and optional signature). Meta is omitted from pages and reads as
+// nil; callers needing the full commit record read the commit itself. Commit
+// records are now FURLCMIT v1, so ancestor hints no longer exist at all.
 //
 // Layout of the uncompressed chunk payload (the wire object is zstd of these
 // bytes, then sealed with DomainMeta/"logs:v1:<anchor>" when encrypted):
@@ -43,7 +44,6 @@ import (
 
 	furlcrypto "github.com/lobsterco/furl/pkg/crypto"
 	"github.com/lobsterco/furl/pkg/store"
-	"golang.org/x/sync/errgroup"
 )
 
 // ErrUnsupportedCommitLogChunkVersion indicates a chunk written by a newer format version.
@@ -53,17 +53,19 @@ const (
 	// CommitLogChunkVersion is the current commit-log chunk sidecar format version.
 	CommitLogChunkVersion = 2
 	// CommitLogPageSize is the number of first-parent commit summaries per chunk.
-	// Kept equal to MaxCommitAncestors+1 so anchor + one embedded Ancestors
-	// window fills a page in a single parallel commit wave.
-	CommitLogPageSize = MaxCommitAncestors + 1
+	// It is an explicit page size, decoupled from the retired embedded ancestor
+	// hint window (commits no longer embed hints; the depth-tree log pages in
+	// docs/16 §3.5 will replace these chunks with their own page sizing).
+	CommitLogPageSize = 50
 
 	logChunkMagic      = "FURLLGCH"
 	logChunkHeaderSize = 24
 )
 
 // CommitLogEntry is one compact commit summary inside a commit-log chunk. The
-// embedded Commit carries display/traversal fields only: Ancestors and Meta
-// are intentionally omitted from pages (v2) and decode as nil.
+// embedded Commit carries display/traversal fields only: Meta is intentionally
+// omitted from pages (v2) and decodes as nil (commits no longer carry ancestor
+// hints at all in FURLCMIT v1).
 type CommitLogEntry struct {
 	Hash   string `json:"hash"`
 	Commit Commit `json:"snapshot"`
@@ -90,8 +92,8 @@ func logChunkStringField(w *binaryWriter, s string) error {
 	return nil
 }
 
-// encodeCommitLogChunk encodes a page in the canonical binary layout. Ancestors
-// and Meta are dropped from embedded summaries.
+// encodeCommitLogChunk encodes a page in the canonical binary layout. Meta is
+// dropped from embedded summaries.
 func encodeCommitLogChunk(chunk *CommitLogChunk) ([]byte, error) {
 	if chunk == nil || chunk.Anchor == "" {
 		return nil, fmt.Errorf("manifest: commit log chunk requires anchor")
@@ -307,99 +309,48 @@ func DecodeCommitLogChunk(data []byte) (*CommitLogChunk, error) {
 }
 
 // BuildCommitLogChunk builds a first-parent commit-log page of up to
-// CommitLogPageSize commits starting at anchor (newest first), using commit
-// Ancestors hints with parallel prefetching and a sequential legacy fallback.
+// CommitLogPageSize commits starting at anchor (newest first).
+//
+// Commits are minimal core objects (FURLCMIT v1 has no ancestor hints), and the
+// derived commit-graph accelerator is not implemented yet, so this walks
+// Parents[0] one commit read at a time. Entries are page summaries: Meta is
+// stripped so the in-memory page matches the encoded/decoded wire form. Next
+// names the first parent of the last entry, or is empty when the walk reaches a
+// root (or would revisit an entry, which only a corrupt cyclic chain could
+// cause).
 func BuildCommitLogChunk(ctx context.Context, readSt store.Store, anchor string, cipher *furlcrypto.Cipher) (*CommitLogChunk, error) {
-	anchorCommit, err := ReadCommitSealed(ctx, readSt, anchor, cipher)
-	if err != nil {
-		return nil, err
-	}
 	pageSize := CommitLogPageSize
 	entries := make([]CommitLogEntry, 0, pageSize)
-	entries = append(entries, CommitLogEntry{Hash: anchor, Commit: *anchorCommit})
-	seen := map[string]struct{}{anchor: {}}
-	curCommit := anchorCommit
-	next := ""
-	if len(anchorCommit.Parents) > 0 {
-		next = anchorCommit.Parents[0]
-	}
+	seen := make(map[string]struct{}, pageSize)
+	next := anchor
 	for next != "" && len(entries) < pageSize {
-		if _, dup := seen[next]; dup {
-			break
-		}
-		chain := curCommit.Ancestors
-		if len(chain) > 0 {
-			need := pageSize - len(entries)
-			n := len(chain)
-			if n > need {
-				n = need
-			}
-			hashes := make([]string, n)
-			copy(hashes, chain[:n])
-			if pf := store.AsGetPrefetcher(readSt); pf != nil && n > 1 {
-				keys := make([]string, n)
-				for i, h := range hashes {
-					keys[i] = "commits/" + h + ".json"
-				}
-				_ = pf.PrefetchGetURLs(ctx, keys)
-			}
-			commits := make([]*Commit, n)
-			g, gctx := errgroup.WithContext(ctx)
-			g.SetLimit(16)
-			for i := range hashes {
-				i := i
-				g.Go(func() error {
-					s, serr := ReadCommitSealed(gctx, readSt, hashes[i], cipher)
-					if serr == nil {
-						commits[i] = s
-					}
-					return nil
-				})
-			}
-			if err := g.Wait(); err != nil {
-				return nil, err
-			}
-			progressed := false
-			for i := 0; i < n; i++ {
-				h := hashes[i]
-				if _, dup := seen[h]; dup {
-					break
-				}
-				if commits[i] == nil || h != next {
-					break
-				}
-				seen[h] = struct{}{}
-				entries = append(entries, CommitLogEntry{Hash: h, Commit: *commits[i]})
-				curCommit = commits[i]
-				progressed = true
-				if len(commits[i].Parents) == 0 {
-					next = ""
-					break
-				}
-				next = commits[i].Parents[0]
-				if len(entries) >= pageSize {
-					break
-				}
-			}
-			if progressed {
-				continue
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if _, dup := seen[next]; dup {
+			// Corrupt cyclic first-parent chain: stop pagination instead of
+			// handing back an anchor that was already emitted.
+			next = ""
 			break
 		}
-		commit, serr := ReadCommitSealed(ctx, readSt, next, cipher)
-		if serr != nil {
-			return nil, serr
+		commit, err := ReadCommitSealed(ctx, readSt, next, cipher)
+		if err != nil {
+			return nil, err
 		}
 		seen[next] = struct{}{}
-		entries = append(entries, CommitLogEntry{Hash: next, Commit: *commit})
-		curCommit = commit
+		summary := *commit
+		summary.Meta = nil
+		entries = append(entries, CommitLogEntry{Hash: next, Commit: summary})
 		if len(commit.Parents) == 0 {
 			next = ""
 			break
 		}
 		next = commit.Parents[0]
+	}
+	if len(entries) == 0 {
+		// An empty anchor never enters the loop; encoding rejects an empty
+		// page anyway, so fail here with the clearer error.
+		return nil, fmt.Errorf("manifest: commit log chunk requires anchor")
 	}
 	return &CommitLogChunk{Anchor: anchor, Next: next, Entries: entries}, nil
 }

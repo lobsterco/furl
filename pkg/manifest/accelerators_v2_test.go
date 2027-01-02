@@ -180,33 +180,21 @@ func TestLeafAcceleratorRoundTripAndEntryLookup(t *testing.T) {
 	}
 }
 
-func TestIsAncestorUsesEmbeddedAncestorsHintInOneRead(t *testing.T) {
+// TestIsAncestorWalksParentsOnly verifies ancestry comes from Parents BFS:
+// commits carry no ancestor hints, so a match on a parent hash returns before
+// the ancestor commit itself is read, and a negative answer reads the whole
+// reachable chain.
+func TestIsAncestorWalksParentsOnly(t *testing.T) {
 	ctx := context.Background()
 	base, err := store.NewLocalFS(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	counting := &accelCountingStore{Store: base}
-	desc := Commit{
-		Version:   1,
-		Parents:   []string{"some-parent"},
-		Manifest:  "mh",
-		Ancestors: []string{"anc-target", "older"},
-	}
-	descHash, err := WriteCommit(ctx, counting, desc)
+	rootHash, err := WriteCommit(ctx, base, Commit{Version: 1, Manifest: "mh"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	counting.getCount.Store(0)
-	ok, err := IsAncestor(ctx, counting, "anc-target", descHash)
-	if err != nil || !ok {
-		t.Fatalf("IsAncestor via Ancestors hint = (%v, %v)", ok, err)
-	}
-	if got := counting.getCount.Load(); got != 1 {
-		t.Fatalf("IsAncestor hint lookup read %d commits, want 1 (target absent from store)", got)
-	}
-	// Negative path still walks real parents.
-	parentHash, err := WriteCommit(ctx, base, Commit{Version: 1, Manifest: "mh"})
+	parentHash, err := WriteCommit(ctx, base, Commit{Version: 1, Parents: []string{rootHash}, Manifest: "mh"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +202,37 @@ func TestIsAncestorUsesEmbeddedAncestorsHintInOneRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := IsAncestor(ctx, base, parentHash, childHash); err != nil || !ok {
-		t.Fatalf("parent chain IsAncestor = (%v, %v)", ok, err)
+	// child -> parent -> root: parent is read, root is never fetched.
+	counting := &accelCountingStore{Store: base}
+	if ok, err := IsAncestor(ctx, counting, rootHash, childHash); err != nil || !ok {
+		t.Fatalf("IsAncestor(root, child) = (%v, %v)", ok, err)
+	}
+	if got := counting.getCount.Load(); got != 2 {
+		t.Fatalf("IsAncestor(root, child) read %d commits, want 2 (child + parent, root short-circuited)", got)
+	}
+	// Direct parent match reads only the descendant.
+	counting.getCount.Store(0)
+	if ok, err := IsAncestor(ctx, counting, parentHash, childHash); err != nil || !ok {
+		t.Fatalf("IsAncestor(parent, child) = (%v, %v)", ok, err)
+	}
+	if got := counting.getCount.Load(); got != 1 {
+		t.Fatalf("IsAncestor(parent, child) read %d commits, want 1", got)
+	}
+	// Negative answer walks every reachable commit and reports false.
+	counting.getCount.Store(0)
+	if ok, err := IsAncestor(ctx, counting, "absent-ancestor", childHash); err != nil || ok {
+		t.Fatalf("IsAncestor(absent, child) = (%v, %v), want false,nil", ok, err)
+	}
+	if got := counting.getCount.Load(); got != 3 {
+		t.Fatalf("IsAncestor(absent, child) read %d commits, want 3 (child, parent, root)", got)
+	}
+	// An unrelated commit is not an ancestor.
+	otherHash, err := WriteCommit(ctx, base, Commit{Version: 1, Manifest: "other-mh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := IsAncestor(ctx, base, otherHash, childHash); err != nil || ok {
+		t.Fatalf("IsAncestor(other, child) = (%v, %v), want false,nil", ok, err)
 	}
 }
 

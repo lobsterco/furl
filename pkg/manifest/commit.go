@@ -28,7 +28,6 @@ type Commit struct {
 	Message     string                `json:"message"`
 	Meta        map[string]string     `json:"meta,omitempty"`
 	Signature   *furlcrypto.Signature `json:"signature,omitempty"`
-	Ancestors   []string              `json:"ancestors,omitempty"`
 }
 
 // DisplayAuthor formats the commit's author as "Name <email>", falling back
@@ -100,41 +99,8 @@ func RefForCommit(commitHash string, commit *Commit, updatedAt time.Time, update
 	return ref
 }
 
-// MaxCommitAncestors caps the first-parent ancestor hint stored on commits.
-const MaxCommitAncestors = 49
-
-// BuildAncestors returns the first-parent ancestor hint for a commit whose
-// first parent is parentHash with commit parent.
-func BuildAncestors(parentHash string, parent *Commit) []string {
-	if parentHash == "" {
-		return nil
-	}
-	out := make([]string, 0, MaxCommitAncestors)
-	seen := map[string]struct{}{parentHash: {}}
-	out = append(out, parentHash)
-	if parent != nil {
-		for _, a := range parent.Ancestors {
-			if a == "" {
-				continue
-			}
-			if _, dup := seen[a]; dup {
-				continue
-			}
-			seen[a] = struct{}{}
-			out = append(out, a)
-			if len(out) >= MaxCommitAncestors {
-				break
-			}
-		}
-	}
-	if len(out) > MaxCommitAncestors {
-		out = out[:MaxCommitAncestors]
-	}
-	return out
-}
-
-// EncodeCommit renders the canonical binary commit record (magic FURLSNPS;
-// see snapshot_codec.go). Its BLAKE3 hash (keyed when the repo has a cipher) is
+// EncodeCommit renders the canonical binary commit record (magic FURLCMIT;
+// see commit_codec.go). Its BLAKE3 hash (keyed when the repo has a cipher) is
 // the commit hash.
 func EncodeCommit(s Commit) ([]byte, error) { return encodeCommitRecord(s, true) }
 
@@ -277,7 +243,10 @@ func IsAncestor(ctx context.Context, st store.Store, ancestor, descendant string
 	return IsAncestorSealed(ctx, st, ancestor, descendant, nil)
 }
 
-// IsAncestorSealed walks commit parents, decrypting with cipher when non-nil.
+// IsAncestorSealed walks commit parents breadth-first, decrypting with cipher
+// when non-nil. Parents are the only ancestry source: commits no longer embed
+// ancestor hints (FURLCMIT v1), and the derived commit-graph accelerator is
+// not implemented yet.
 func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant string, cipher *furlcrypto.Cipher) (bool, error) {
 	if ancestor == descendant {
 		return true, nil
@@ -294,11 +263,6 @@ func IsAncestorSealed(ctx context.Context, st store.Store, ancestor, descendant 
 		commit, err := ReadCommitSealed(ctx, st, cur, cipher)
 		if err != nil {
 			return false, err
-		}
-		for _, a := range commit.Ancestors {
-			if a == ancestor {
-				return true, nil
-			}
 		}
 		for _, p := range commit.Parents {
 			if p == ancestor {

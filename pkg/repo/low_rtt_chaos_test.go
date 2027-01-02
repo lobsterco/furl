@@ -846,10 +846,11 @@ func TestLayeredPrefetchGetURLsSkipsLocalKeys(t *testing.T) {
 	}
 }
 
-func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
+func TestLogWalksFirstParentHistory(t *testing.T) {
 	ctx := context.Background()
 
-	// New-style history with Ancestors populated.
+	// Commits produced by Commit() are FURLCMIT v1: no embedded ancestor
+	// hints, and the JSON view exposes no ancestors field.
 	newDir := t.TempDir()
 	newRepo, err := Init(newDir, "", "", false)
 	if err != nil {
@@ -869,8 +870,15 @@ func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tipCommit.Ancestors) != 29 {
-		t.Fatalf("tip ancestors = %d, want 29", len(tipCommit.Ancestors))
+	if raw, eerr := manifest.EncodeCommit(*tipCommit); eerr != nil {
+		t.Fatal(eerr)
+	} else if strings.Contains(string(raw), "ancestors") {
+		t.Fatalf("commit record unexpectedly contains ancestors: %x", raw)
+	}
+	if encodedTip, jerr := manifest.EncodeCommitJSON(*tipCommit); jerr != nil {
+		t.Fatal(jerr)
+	} else if strings.Contains(string(encodedTip), "ancestors") {
+		t.Fatalf("commit JSON view unexpectedly serialized ancestors: %s", encodedTip)
 	}
 
 	concurrent := &concurrentGetStore{Store: newRepo.Local, delay: 2 * time.Millisecond}
@@ -890,14 +898,16 @@ func TestLogFetchesAncestorsInParallelAndLegacyWorks(t *testing.T) {
 			t.Fatalf("Log[%d].Hash = %s, want %s", i, e.Hash, want)
 		}
 	}
-	if got := concurrent.maxInFlight.Load(); got < 2 {
-		t.Fatalf("Log ancestor fetches were not parallel: max in-flight = %d, want >= 2", got)
+	// The core log walk follows Parents one commit read at a time (no
+	// embedded hint windows, no commit-graph accelerator yet).
+	if got := concurrent.maxInFlight.Load(); got != 1 {
+		t.Fatalf("Log max in-flight = %d, want 1 (sequential first-parent walk)", got)
 	}
-	if got := concurrent.maxInFlight.Load(); got > 16 {
-		t.Fatalf("Log ancestor fetch concurrency = %d, want <= 16", got)
+	if got := concurrent.gets.Load(); got < int64(len(hashes)) {
+		t.Fatalf("Log commit reads = %d, want at least %d", got, len(hashes))
 	}
 
-	// Legacy history: commits without Ancestors still walk identically.
+	// Directly written commits (no meta, no hints) walk identically.
 	legacyDir := t.TempDir()
 	legacy, err := Init(legacyDir, "", "", false)
 	if err != nil {

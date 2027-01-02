@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -22,6 +23,136 @@ func writeTestCommit(t *testing.T, ctx context.Context, st store.Store, msg stri
 		t.Fatalf("WriteCommit(%s): %v", msg, err)
 	}
 	return h
+}
+
+// TestIsAncestorLinearMergeCrissCrossAndDeep exercises Ancestry via Parents
+// BFS only (commits no longer embed ancestor hints) across linear, merge,
+// criss-cross, and deep histories.
+func TestIsAncestorLinearMergeCrissCrossAndDeep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Linear history: L0 <- L1 <- ... <- L300.
+	const linearLen = 200
+	linear := make([]string, linearLen)
+	linear[0] = writeTestCommit(t, ctx, st, "L0")
+	for i := 1; i < linearLen; i++ {
+		linear[i] = writeTestCommit(t, ctx, st, fmt.Sprintf("L%d", i), linear[i-1])
+	}
+	tip := linear[linearLen-1]
+	root := linear[0]
+	checks := []struct {
+		anc, desc string
+		want      bool
+	}{
+		{root, tip, true},
+		{tip, root, false},
+		{linear[50], linear[100], true},
+		{linear[100], linear[50], false},
+		{linear[linearLen-2], tip, true},
+		{tip, tip, true},
+		{root, root, true},
+	}
+	for _, c := range checks {
+		got, err := IsAncestor(ctx, st, c.anc, c.desc)
+		if err != nil {
+			t.Fatalf("IsAncestor(%s, %s): %v", c.anc, c.desc, err)
+		}
+		if got != c.want {
+			t.Fatalf("IsAncestor(%s, %s) = %v, want %v", c.anc, c.desc, got, c.want)
+		}
+	}
+
+	// Merge: root2 <- main1; root2 <- feat1 <- feat2; merge(main1, feat2).
+	root2 := writeTestCommit(t, ctx, st, "root2")
+	main1 := writeTestCommit(t, ctx, st, "main1", root2)
+	feat1 := writeTestCommit(t, ctx, st, "feat1", root2)
+	feat2 := writeTestCommit(t, ctx, st, "feat2", feat1)
+	merge := writeTestCommit(t, ctx, st, "merge", main1, feat2)
+	for _, anc := range []string{root2, main1, feat1, feat2, merge} {
+		ok, err := IsAncestor(ctx, st, anc, merge)
+		if err != nil || !ok {
+			t.Fatalf("IsAncestor(%s, merge) = (%v, %v), want true", anc, ok, err)
+		}
+	}
+	if ok, err := IsAncestor(ctx, st, merge, feat2); err != nil || ok {
+		t.Fatalf("IsAncestor(merge, feat2) = (%v, %v), want false", ok, err)
+	}
+	if ok, err := IsAncestor(ctx, st, feat1, main1); err != nil || ok {
+		t.Fatalf("IsAncestor(feat1, main1) = (%v, %v), want false (sibling branch)", ok, err)
+	}
+
+	// Criss-cross: X(root3), Y(root3), A(X, Y), B(Y, X).
+	root3 := writeTestCommit(t, ctx, st, "root3")
+	x := writeTestCommit(t, ctx, st, "cx", root3)
+	y := writeTestCommit(t, ctx, st, "cy", root3)
+	a := writeTestCommit(t, ctx, st, "cA", x, y)
+	b := writeTestCommit(t, ctx, st, "cB", y, x)
+	for _, anc := range []string{root3, x, y} {
+		for _, desc := range []string{a, b} {
+			ok, err := IsAncestor(ctx, st, anc, desc)
+			if err != nil || !ok {
+				t.Fatalf("IsAncestor(%s, %s) = (%v, %v), want true", anc, desc, ok, err)
+			}
+		}
+	}
+	for _, pair := range [][2]string{{x, y}, {y, x}, {a, b}, {b, a}} {
+		ok, err := IsAncestor(ctx, st, pair[0], pair[1])
+		if err != nil || ok {
+			t.Fatalf("IsAncestor(%s, %s) = (%v, %v), want false", pair[0], pair[1], ok, err)
+		}
+	}
+
+	// Unrelated histories share no ancestor.
+	island := writeTestCommit(t, ctx, st, "island")
+	if ok, err := IsAncestor(ctx, st, island, a); err != nil || ok {
+		t.Fatalf("IsAncestor(island, a) = (%v, %v), want false", ok, err)
+	}
+
+	// A missing descendant surfaces the read error.
+	if _, err := IsAncestor(ctx, st, root, "missing-descendant"); err == nil {
+		t.Fatal("IsAncestor with missing descendant succeeded, want error")
+	}
+}
+
+// TestFindLCALinearMergeAndEdgeCases complements the criss-cross/stack LCA
+// tests with linear, merge, and empty/identical inputs.
+func TestFindLCALinearMergeAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := writeTestCommit(t, ctx, st, "lca-root")
+	main1 := writeTestCommit(t, ctx, st, "lca-main1", root)
+	main2 := writeTestCommit(t, ctx, st, "lca-main2", main1)
+	feat1 := writeTestCommit(t, ctx, st, "lca-feat1", root)
+	merge := writeTestCommit(t, ctx, st, "lca-merge", main2, feat1)
+
+	if got, err := FindLCA(ctx, st, "", main2); err != nil || got != "" {
+		t.Fatalf("FindLCA(empty, x) = (%q, %v), want empty", got, err)
+	}
+	if got, err := FindLCA(ctx, st, main2, main2); err != nil || got != main2 {
+		t.Fatalf("FindLCA(x, x) = (%q, %v), want %s", got, err, main2)
+	}
+	if got, err := FindLCA(ctx, st, main1, main2); err != nil || got != main1 {
+		t.Fatalf("FindLCA(main1, main2) = (%q, %v), want %s", got, err, main1)
+	}
+	if got, err := FindLCA(ctx, st, main2, main1); err != nil || got != main1 {
+		t.Fatalf("FindLCA(main2, main1) = (%q, %v), want %s", got, err, main1)
+	}
+	if got, err := FindLCA(ctx, st, feat1, main2); err != nil || got != root {
+		t.Fatalf("FindLCA(feat1, main2) = (%q, %v), want %s", got, err, root)
+	}
+	if got, err := FindLCA(ctx, st, merge, feat1); err != nil || got != feat1 {
+		t.Fatalf("FindLCA(merge, feat1) = (%q, %v), want %s", got, err, feat1)
+	}
+	if got, err := FindLCA(ctx, st, merge, main2); err != nil || got != main2 {
+		t.Fatalf("FindLCA(merge, main2) = (%q, %v), want %s", got, err, main2)
+	}
 }
 
 func TestFindLCACrissCrossDeterministicAndSymmetric(t *testing.T) {

@@ -114,7 +114,8 @@ commit or batched into large history packs during Git import. A member's bytes
 are exactly the existing on-object bytes (existing compression/sealing/AAD).
 As superseded by [`12-metadata-size-v4.md`](12-metadata-size-v4.md) and
 [`13-perf-audit.md`](13-perf-audit.md), history indexes are now canonical
-binary (`FURLHIDX` v3), commit records are canonical binary (`FURLSNPS` v2),
+binary (`FURLHIDX` v3), commit records are canonical binary (`FURLSNPS` v2,
+since replaced by `FURLCMIT` v1 without ancestor hints — [`docs/16`](16-commit-graph-and-accelerators.md) §2),
 commit-log chunks are canonical binary (`FURLLGCH` v2), and chunk indexes/pack
 footers are canonical binary (`FURLCHIX` v2 / `FURLCPFT` v2); the history pack
 footer remains zstd JSON (`FURLHIST` v2) and carries the `(key, kind, hash,

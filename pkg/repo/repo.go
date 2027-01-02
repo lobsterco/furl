@@ -1291,7 +1291,6 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 		AuthorEmail: cfg.UserEmail,
 		Message:     message,
 		Meta:        opts.Meta,
-		Ancestors:   manifest.BuildAncestors(r.Info.Head, headCommit),
 	}
 
 	shouldSign := r.Cfg.RequireSigned || cfg.CommitSign
@@ -1502,92 +1501,15 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 	if cur == "" {
 		return out, nil
 	}
-	tipCommit, err := manifest.ReadCommitSealed(ctx, r.Content, cur, r.Cipher)
-	if err != nil {
-		return nil, err
-	}
-	seen[cur] = struct{}{}
-	if err := includeCommit(cur, tipCommit); err != nil {
-		return nil, err
-	}
-	if limitReached() || len(tipCommit.Parents) == 0 {
-		return out, nil
-	}
-	curCommit := tipCommit
-	next := tipCommit.Parents[0]
-
-	// Walk first-parent history in repeated Ancestor-hint windows. Each fetched
-	// window's last commit carries the next ~49 first-parent hints, so
-	// arbitrary -n / full-history logs proceed in parallel waves instead of
-	// falling back to one sequential commit GET per commit after the first 49.
+	// Walk first-parent history via Parents one commit read at a time. Commits
+	// are minimal core objects (FURLCMIT v1 has no ancestor hint windows) and
+	// the derived commit-graph accelerator is not implemented yet, so this is
+	// the sequential core path.
+	next := cur
 	for next != "" && !limitReached() {
 		if _, ok := seen[next]; ok {
 			break
 		}
-		chain := curCommit.Ancestors
-		if len(chain) > 0 {
-			n := len(chain)
-			if opts.Limit > 0 {
-				if remaining := opts.Limit - len(out); remaining < n {
-					n = remaining
-				}
-			}
-			if n > 0 {
-				hashes := make([]string, n)
-				copy(hashes, chain[:n])
-				if pf := store.AsGetPrefetcher(r.Content); pf != nil {
-					commitKeys := make([]string, n)
-					for i := range hashes {
-						commitKeys[i] = "commits/" + hashes[i] + ".json"
-					}
-					_ = pf.PrefetchGetURLs(ctx, commitKeys)
-				}
-				commits := make([]*manifest.Commit, n)
-				g, gctx := errgroup.WithContext(ctx)
-				g.SetLimit(16)
-				for i := range hashes {
-					i := i
-					g.Go(func() error {
-						s, serr := manifest.ReadCommitSealed(gctx, r.Content, hashes[i], r.Cipher)
-						if serr == nil {
-							commits[i] = s
-						}
-						return nil
-					})
-				}
-				if err := g.Wait(); err != nil {
-					return nil, err
-				}
-				progressed := false
-				for i := 0; i < n; i++ {
-					h := hashes[i]
-					if _, dup := seen[h]; dup {
-						break
-					}
-					if commits[i] == nil || h != next {
-						break
-					}
-					seen[h] = struct{}{}
-					if err := includeCommit(h, commits[i]); err != nil {
-						return nil, err
-					}
-					progressed = true
-					curCommit = commits[i]
-					if len(commits[i].Parents) == 0 {
-						next = ""
-						break
-					}
-					next = commits[i].Parents[0]
-					if limitReached() {
-						return out, nil
-					}
-				}
-				if progressed {
-					continue
-				}
-			}
-		}
-		// Fallback for commits without embedded ancestor hints.
 		commit, err := manifest.ReadCommitSealed(ctx, r.Content, next, r.Cipher)
 		if err != nil {
 			return nil, err
@@ -1597,7 +1519,6 @@ func (r *Repo) LogWithFilter(ctx context.Context, opts LogOptions) ([]LogEntry, 
 		if err := includeCommit(h, commit); err != nil {
 			return nil, err
 		}
-		curCommit = commit
 		if len(commit.Parents) == 0 {
 			break
 		}

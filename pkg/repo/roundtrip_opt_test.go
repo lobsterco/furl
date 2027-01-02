@@ -661,7 +661,7 @@ func (s *failNthRangeStore) GetRange(ctx context.Context, key string, off, lengt
 	return s.Store.GetRange(ctx, key, off, length)
 }
 
-func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
+func TestLogWalksLongFirstParentHistorySequentially(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	r, err := Init(dir, "", "", false)
@@ -676,7 +676,6 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 	const commits = 130
 	hashes := []string{r.Info.Head}
 	prev := r.Info.Head
-	prevCommit := baseCommit
 	now := time.Now().UTC()
 	for i := 1; i < commits; i++ {
 		commit := manifest.Commit{
@@ -686,7 +685,6 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
 			Author:    "Test <t@example.com>",
 			Message:   fmt.Sprintf("commit %03d", i),
-			Ancestors: manifest.BuildAncestors(prev, prevCommit),
 		}
 		h, werr := manifest.WriteCommitSealed(ctx, r.Content, commit, r.Cipher)
 		if werr != nil {
@@ -694,8 +692,6 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 		}
 		hashes = append(hashes, h)
 		prev = h
-		commitCopy := commit
-		prevCommit = &commitCopy
 	}
 	r.Info.Head = prev
 
@@ -714,14 +710,20 @@ func TestLogArbitrarilyFarWalksAncestorWindowsInParallel(t *testing.T) {
 			t.Fatalf("Log[%d].Hash = %s, want %s", i, e.Hash, want)
 		}
 	}
-	if got := counter.maxInFlight.Load(); got < 2 {
-		t.Fatalf("Log over %d commits maxInFlight = %d, want >=2 (batched windows)", commits, got)
+	// FURLCMIT v1 commits carry no ancestor hint windows, so the core log walk
+	// is a sequential first-parent chain (the commit-graph accelerator will
+	// restore batched traversal in a later slice).
+	if got := counter.maxInFlight.Load(); got != 1 {
+		t.Fatalf("Log over %d commits maxInFlight = %d, want 1 (sequential first-parent walk)", commits, got)
 	}
 	// Full history (limit 0) must also terminate cleanly at the root.
 	counter.maxInFlight.Store(0)
 	all, err := r.Log(ctx, 0)
 	if err != nil || len(all) != commits {
 		t.Fatalf("Log(0) = %d entries err=%v, want %d", len(all), err, commits)
+	}
+	if got := counter.maxInFlight.Load(); got != 1 {
+		t.Fatalf("Log(0) maxInFlight = %d, want 1 (sequential first-parent walk)", got)
 	}
 }
 

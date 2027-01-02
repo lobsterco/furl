@@ -40,8 +40,9 @@ below hurts real usage.
   delta/dictionary members, range coalescing + bounded memory/disk caches,
   geometric cold-pack compaction, cumulative index publishing:
   ocean history packs → **469 MB**, remote total → **~2.69 GB**.
-- Binary history index v3, chunk index/footer v2, binary commit records v2,
-  commit-log chunks v2, and systematic perf audit harnesses (`docs/13`).
+- Binary history index v3, chunk index/footer v2, binary commit records v2
+  (later `FURLCMIT` v1 without ancestor hints, `docs/16` §2), commit-log chunks
+  v2, and systematic perf audit harnesses (`docs/13`).
 - Cold old-commit metadata reads are now 2–2.5× faster than the pre-v4
   baseline.
 

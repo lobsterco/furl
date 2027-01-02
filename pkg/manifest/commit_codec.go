@@ -2,15 +2,16 @@ package manifest
 
 // Canonical binary commit record (commit) encoding.
 //
-// Commit records were previously canonical JSON. They are small but extremely
-// high frequency: every history walk, log page, merge, checkout, and import
-// reads them, and each record embeds up to 49 first-parent ancestor hashes
-// (64-char hex strings in JSON). v2 stores commit records as deterministic
-// little-endian binary with an explicit 8-byte magic and u32 format version:
+// Commit records are deterministic little-endian binary with an explicit
+// 8-byte magic and u32 format version. FURLCMIT v1 replaces the prior
+// FURLSNPS v2 snapshot record: the embedded first-parent ancestor hint window
+// is gone (ancestry comes from Parents, and later from the derived commit-graph
+// accelerator), so a commit is exactly its content. Legacy FURLSNPS records are
+// rejected (clean-start format, no read shim).
 //
 //	offset size  field
-//	0      8     magic "FURLSNPS"
-//	8      4     format version (u32 = CommitFormatVersion = 2)
+//	0      8     magic "FURLCMIT"
+//	8      4     format version (u32 = CommitFormatVersion = 1)
 //	12     4     flags (bit 0 = signature present; other bits must be zero)
 //	16     4     schema version (Commit.Version)
 //	20     4     reserved (must be zero)
@@ -18,7 +19,6 @@ package manifest
 //	...          u32 parent_count | parent_count hash-strings
 //	...          u32 meta_count | meta_count (string key, string value) pairs
 //	             sorted by key ascending (duplicate keys rejected)
-//	...          u32 ancestor_count | ancestor_count hash-strings
 //	...          i64 created_unix_seconds | u32 created_nanoseconds (UTC)
 //	...          string author | string author_name | string author_email |
 //	             string message
@@ -28,13 +28,12 @@ package manifest
 //
 // Strings are u32 length + UTF-8 bytes. Hash strings follow the manifest codec
 // convention (tag 0 empty, tag 1 = 32 raw digest bytes for a canonical
-// lowercase 64-char hex digest, tag 2 = non-canonical UTF-8 string). Ancestor
-// hashes therefore shrink from 64 bytes of hex to 32 raw bytes each.
+// lowercase 64-char hex digest, tag 2 = non-canonical UTF-8 string).
 //
 // The commit hash is BLAKE3 (keyed when the repository has a cipher) over
 // these exact uncompressed bytes. SSHSIG signatures cover the same canonical
 // bytes with the signature fields omitted (flags bit 0 clear). Encryption AAD
-// remains "snapshot:<hash>" with DomainMeta.
+// remains "snapshot:<hash>" with DomainMeta until the wire-naming cleanup.
 //
 // refs, tags, and event records remain JSON; only commit records (and the
 // derived commit-log chunks / accelerators that embed them) are binary. Go
@@ -52,8 +51,8 @@ import (
 )
 
 const (
-	commitMagic         = "FURLSNPS"
-	CommitFormatVersion = 2
+	commitMagic         = "FURLCMIT"
+	CommitFormatVersion = 1
 	commitHeaderSize    = 24
 	commitFlagSigned    = 1 << 0
 	// Bounds count fields against remaining input before allocation.
@@ -111,15 +110,6 @@ func encodeCommitRecord(s Commit, includeSignature bool) ([]byte, error) {
 			return nil, err
 		}
 		if err := w.stringField(s.Meta[k]); err != nil {
-			return nil, err
-		}
-	}
-	if len(s.Ancestors) > math.MaxUint32 {
-		return nil, fmt.Errorf("manifest: commit has too many ancestors")
-	}
-	w.bw.u32(uint32(len(s.Ancestors)))
-	for _, a := range s.Ancestors {
-		if err := w.bw.hashString(a); err != nil {
 			return nil, err
 		}
 	}
@@ -220,21 +210,6 @@ func decodeCommitBinary(data []byte) (*Commit, error) {
 			meta[k] = v
 		}
 	}
-	ancestorCount, ok := r.u32()
-	if !ok || int64(ancestorCount) > int64(r.remaining()/minHashStringBytes) {
-		return nil, fmt.Errorf("manifest: invalid commit ancestor count")
-	}
-	var ancestors []string
-	if ancestorCount > 0 {
-		ancestors = make([]string, ancestorCount)
-		for i := range ancestors {
-			a, ok := r.hashString(arena)
-			if !ok {
-				return nil, fmt.Errorf("manifest: invalid commit ancestor hash")
-			}
-			ancestors[i] = a
-		}
-	}
 	sec, ok1 := r.i64()
 	nsec, ok2 := r.u32()
 	if !ok1 || !ok2 || nsec > 999999999 {
@@ -271,7 +246,6 @@ func decodeCommitBinary(data []byte) (*Commit, error) {
 		Message:     message,
 		Meta:        meta,
 		Signature:   sig,
-		Ancestors:   ancestors,
 	}, nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,6 @@ func commitCodecTestCommit() Commit {
 		AuthorEmail: "t@example.com",
 		Message:     "commit message\n\nbody with unicode: ✓\n",
 		Meta:        map[string]string{"lr": "3e-4", "author": "someone"},
-		Ancestors:   []string{commitTestHash("p1"), commitTestHash("a2"), commitTestHash("a3")},
 	}
 }
 
@@ -53,6 +53,9 @@ func TestCommitBinaryRoundTrip(t *testing.T) {
 	}
 	if !bytes.HasPrefix(plain, []byte(commitMagic)) {
 		t.Fatalf("commit record missing magic: %q", plain[:8])
+	}
+	if string(plain[:8]) != "FURLCMIT" {
+		t.Fatalf("commit record magic = %q, want FURLCMIT", plain[:8])
 	}
 	got, err := DecodeCommit(plain)
 	if err != nil {
@@ -70,6 +73,59 @@ func TestCommitBinaryRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCommitBinaryFurlCmitV1Layout pins the exact FURLCMIT v1 wire layout:
+// header, manifest, parents, sorted meta, timestamp, strings, and no ancestor
+// hint block between meta and the timestamp.
+func TestCommitBinaryFurlCmitV1Layout(t *testing.T) {
+	commit := commitCodecTestCommit()
+	plain, err := EncodeCommit(commit)
+	if err != nil {
+		t.Fatalf("EncodeCommit: %v", err)
+	}
+	w := binaryWriter{buf: make([]byte, 0, len(plain))}
+	w.raw([]byte("FURLCMIT"))
+	w.u32(CommitFormatVersion)
+	w.u32(0) // flags
+	w.u32(uint32(commit.Version))
+	w.u32(0) // reserved
+	if err := w.hashString(commit.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	w.u32(uint32(len(commit.Parents)))
+	for _, p := range commit.Parents {
+		if err := w.hashString(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metaKeys := make([]string, 0, len(commit.Meta))
+	for k := range commit.Meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	w.u32(uint32(len(metaKeys)))
+	for _, k := range metaKeys {
+		w.str(k)
+		w.str(commit.Meta[k])
+	}
+	// FURLCMIT v1 goes straight from meta to the timestamp; the ancestor
+	// count/hash block that FURLSNPS v2 carried is gone.
+	w.i64(commit.CreatedAt.Unix())
+	w.u32(uint32(commit.CreatedAt.Nanosecond()))
+	w.str(commit.Author)
+	w.str(commit.AuthorName)
+	w.str(commit.AuthorEmail)
+	w.str(commit.Message)
+	if !bytes.Equal(plain, w.buf) {
+		t.Fatalf("FURLCMIT v1 layout mismatch:\n got=%x\nwant=%x", plain, w.buf)
+	}
+	if CommitFormatVersion != 1 {
+		t.Fatalf("CommitFormatVersion = %d, want 1", CommitFormatVersion)
+	}
+	if got := string(plain[8:12]); got != "\x01\x00\x00\x00" {
+		t.Fatalf("encoded version bytes = %x, want 01000000", got)
+	}
+}
+
 func TestCommitBinaryNilSlicesAndEmptyMeta(t *testing.T) {
 	commit := Commit{Version: 1, Manifest: commitTestHash("m"), CreatedAt: time.Unix(1, 0).UTC(), Message: "legacy"}
 	plain, err := EncodeCommit(commit)
@@ -80,7 +136,7 @@ func TestCommitBinaryNilSlicesAndEmptyMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Parents != nil || got.Ancestors != nil || got.Meta != nil || got.Signature != nil {
+	if got.Parents != nil || got.Meta != nil || got.Signature != nil {
 		t.Fatalf("absent optional fields decoded non-nil: %+v", got)
 	}
 	if !got.CreatedAt.Equal(commit.CreatedAt) {
@@ -212,8 +268,10 @@ func TestDecodeCommitBinaryRejectsCorrupt(t *testing.T) {
 		{"empty", nil},
 		{"short header", valid[:commitHeaderSize-1]},
 		{"bad magic", mut(func(b []byte) []byte { b[0] = 'X'; return b })},
-		{"old version", mut(func(b []byte) []byte { b[8] = 1; return b })},
-		{"future version", mut(func(b []byte) []byte { b[8] = 3; return b })},
+		{"legacy FURLSNPS magic", mut(func(b []byte) []byte { copy(b[:8], "FURLSNPS"); return b })},
+		{"old version 0", mut(func(b []byte) []byte { b[8] = 0; return b })},
+		{"legacy version 2", mut(func(b []byte) []byte { b[8] = 2; return b })},
+		{"future version", mut(func(b []byte) []byte { b[8] = 99; return b })},
 		{"bad flags", mut(func(b []byte) []byte { b[12] |= 0x80; return b })},
 		{"reserved set", mut(func(b []byte) []byte { b[20] = 1; return b })},
 		{"trailing bytes", append(append([]byte(nil), valid...), 0)},
@@ -259,6 +317,183 @@ func TestDecodeCommitBinaryRejectsCorrupt(t *testing.T) {
 	}
 }
 
+// TestDecodeCommitBinaryRejectsMalformedFields covers bounded-count overflow,
+// meta ordering/duplicates, non-UTF-8 strings, timestamp bounds, signature
+// flag validation, and canonical hash-string rules for FURLCMIT v1.
+func TestDecodeCommitBinaryRejectsMalformedFields(t *testing.T) {
+	manifestHash := commitTestHash("manifest")
+	prefix := func() binaryWriter {
+		w := binaryWriter{buf: make([]byte, 0, 128)}
+		w.raw([]byte("FURLCMIT"))
+		w.u32(CommitFormatVersion)
+		w.u32(0) // flags
+		w.u32(1) // schema version
+		w.u32(0) // reserved
+		if err := w.hashString(manifestHash); err != nil {
+			t.Fatalf("hashString manifest: %v", err)
+		}
+		return w
+	}
+	tail := func(w *binaryWriter) {
+		w.i64(1)
+		w.u32(0)
+		w.str("author")
+		w.str("")
+		w.str("")
+		w.str("message")
+	}
+	cases := []struct {
+		name string
+		w    binaryWriter
+	}{
+		{
+			"parent count overflow",
+			func() binaryWriter { w := prefix(); w.u32(0xffffffff); return w }(),
+		},
+		{
+			"meta count overflow",
+			func() binaryWriter { w := prefix(); w.u32(0); w.u32(0xffffffff); return w }(),
+		},
+		{
+			"unsorted meta keys",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(2)
+				w.str("b")
+				w.str("2")
+				w.str("a")
+				w.str("1")
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"duplicate meta keys",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(2)
+				w.str("a")
+				w.str("1")
+				w.str("a")
+				w.str("2")
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"invalid UTF-8 meta key",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(1)
+				w.str("\xff")
+				w.str("v")
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"invalid UTF-8 meta value",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(1)
+				w.str("k")
+				w.str("\xff")
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"invalid UTF-8 author",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(0)
+				w.i64(1)
+				w.u32(0)
+				w.str("\xff")
+				w.str("")
+				w.str("")
+				w.str("message")
+				return w
+			}(),
+		},
+		{
+			"nanoseconds out of range",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(0)
+				w.u32(0)
+				w.i64(1)
+				w.u32(1_000_000_000)
+				w.str("author")
+				w.str("")
+				w.str("")
+				w.str("message")
+				return w
+			}(),
+		},
+		{
+			"signed flag without signature fields",
+			func() binaryWriter {
+				w := prefix()
+				w.buf[12] = commitFlagSigned
+				w.u32(0)
+				w.u32(0)
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"canonical manifest digest encoded as tag 2",
+			func() binaryWriter {
+				w := binaryWriter{buf: make([]byte, 0, 160)}
+				w.raw([]byte("FURLCMIT"))
+				w.u32(CommitFormatVersion)
+				w.u32(0)
+				w.u32(1)
+				w.u32(0)
+				w.u8(hashTagString)
+				w.u32(uint32(len(manifestHash)))
+				w.rawString(manifestHash)
+				w.u32(0)
+				w.u32(0)
+				tail(&w)
+				return w
+			}(),
+		},
+		{
+			"truncated parent hash",
+			func() binaryWriter {
+				w := prefix()
+				w.u32(1)
+				// no parent hash bytes
+				return w
+			}(),
+		},
+	}
+	for _, tc := range cases {
+		if _, err := decodeCommitBinary(tc.w.buf); err == nil {
+			t.Fatalf("decode accepted %s", tc.name)
+		}
+	}
+	// Control: the hand-built valid record decodes.
+	w := prefix()
+	w.u32(0)
+	w.u32(0)
+	tail(&w)
+	got, err := decodeCommitBinary(w.buf)
+	if err != nil {
+		t.Fatalf("valid hand-built record rejected: %v", err)
+	}
+	if got.Manifest != manifestHash || got.Message != "message" || got.Author != "author" {
+		t.Fatalf("decoded hand-built record = %+v", got)
+	}
+}
+
 func TestCommitLogChunkBinaryRoundTripStripsRedundantFields(t *testing.T) {
 	anchor := commitTestHash("anchor")
 	next := commitTestHash("next")
@@ -291,9 +526,9 @@ func TestCommitLogChunkBinaryRoundTripStripsRedundantFields(t *testing.T) {
 	if got.Entries[0].Hash != anchor || got.Entries[0].Commit.Message != s1.Message {
 		t.Fatalf("entry 0 = %+v", got.Entries[0])
 	}
-	// Summary pages omit Ancestors and Meta.
+	// Summary pages omit Meta (FURLCMIT v1 commits carry no ancestor hints).
 	for i, e := range got.Entries {
-		if e.Commit.Ancestors != nil || e.Commit.Meta != nil {
+		if e.Commit.Meta != nil {
 			t.Fatalf("entry %d retained redundant summary fields: %+v", i, e.Commit)
 		}
 	}
