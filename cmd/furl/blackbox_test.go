@@ -1740,10 +1740,13 @@ func TestBlackBoxScriptabilityPorcelainAndJSON(t *testing.T) {
 	tagOut := mustFurl(t, bin, dir, nil, "tag", "create", "v1", "--json")
 	var tagRes struct {
 		Tag    string `json:"tag"`
-		Commit string `json:"snapshot"`
+		Commit string `json:"commit"`
 	}
 	if err := json.Unmarshal([]byte(tagOut), &tagRes); err != nil || tagRes.Tag != "v1" || tagRes.Commit == "" {
 		t.Fatalf("tag create --json = %s err=%v", tagOut, err)
+	}
+	if !strings.Contains(tagOut, `"commit"`) || strings.Contains(tagOut, `"snapshot"`) {
+		t.Fatalf("tag create --json still uses snapshot key: %s", tagOut)
 	}
 	if out := mustFurl(t, bin, dir, nil, "tag", "rm", "v1", "-y", "--json"); !strings.Contains(out, `"deleted": true`) {
 		t.Fatalf("tag rm --json = %s", out)
@@ -1791,8 +1794,11 @@ func TestBlackBoxScriptabilityPorcelainAndJSON(t *testing.T) {
 		t.Fatalf("tree sub --json --depth 1 = %+v", subDepthFiles)
 	}
 	branchOut := mustFurl(t, bin, dir, nil, "branch", "create", "exp", "--json")
-	if !strings.Contains(branchOut, `"branch": "exp"`) {
+	if !strings.Contains(branchOut, `"branch": "exp"`) || !strings.Contains(branchOut, `"commit"`) {
 		t.Fatalf("branch create --json = %s", branchOut)
+	}
+	if strings.Contains(branchOut, `"snapshot"`) {
+		t.Fatalf("branch create --json still uses snapshot key: %s", branchOut)
 	}
 	remoteDir := filepath.Join(tmp, "remote")
 	remoteOut := mustFurl(t, bin, dir, nil, "remote", "add", "backup", "file://"+remoteDir, "--json")

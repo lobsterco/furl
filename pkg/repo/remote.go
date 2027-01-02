@@ -580,7 +580,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, commitHash
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			commitCopyErr = copyObj("commits/" + commitHash + ".json")
+			commitCopyErr = copyObj(manifest.CommitKey(commitHash))
 		}()
 		go func() {
 			defer wg.Done()
@@ -628,7 +628,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, commitHash
 			<-specCh
 		}
 	} else {
-		if err := copyObj("commits/" + commitHash + ".json"); err != nil {
+		if err := copyObj(manifest.CommitKey(commitHash)); err != nil {
 			return nil, nil, err
 		}
 		commit, err = manifest.ReadCommitSealed(ctx, r.Local, commitHash, r.Cipher)
@@ -785,7 +785,7 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, commitHa
 			continue
 		}
 		visited[cur] = true
-		commitKey := "commits/" + cur + ".json"
+		commitKey := manifest.CommitKey(cur)
 		copied, err := copyObj(commitKey)
 		if err != nil {
 			return err

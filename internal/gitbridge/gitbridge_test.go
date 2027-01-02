@@ -914,7 +914,7 @@ func TestGitBridgeReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer bob.Close()
-		_ = bob.Local.Delete(ctx, "commits/"+bob.Info.Head+".json")
+		_ = bob.Local.Delete(ctx, manifest.CommitKey(bob.Info.Head))
 
 		// Add g2 to Git, run incremental import on Bob -> must skip g1 (found in remote via r.Content!) and import only g2!
 		writeTestFile(t, srcGit, "f.txt", []byte("two\n"), 0o644)
@@ -1119,8 +1119,8 @@ func TestGitImportBareSingleBranchAndTreeDiffEdgeCases(t *testing.T) {
 	if _, hasOtherTag := rep.Tags["other-tag"]; hasOtherTag {
 		t.Fatalf("unexpectedly imported unreachable tag other-tag: %+v", rep.Tags)
 	}
-	if strings.Join(seenPhases, ",") != "commits,packs,snapshots" {
-		t.Fatalf("progress phases = %v, want [commits packs snapshots]", seenPhases)
+	if strings.Join(seenPhases, ",") != "commits,packs,commit-records" {
+		t.Fatalf("progress phases = %v, want [commits packs commit-records]", seenPhases)
 	}
 
 	// Export back to Git and prove 100% cryptographic ^{tree} Merkle equality on every commit!

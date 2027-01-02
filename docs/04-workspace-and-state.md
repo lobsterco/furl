@@ -14,7 +14,7 @@ A `furl` repository has **one primary root** holding the shared cache and local 
 <primary-repo>/
 ├── .furl/
 │   ├── repo.json          # repo identity, remote URI, default concurrency, cache budget
-│   ├── checkout.json      # this directory's checkout_id, branch, head snapshot, materialized view
+│   ├── checkout.json      # this directory's checkout_id, branch, head commit, materialized view
 │   ├── state/             # local state caches (never uploaded to S3)
 │   │   ├── checkouts.json # tiny checkout registry document
 │   │   ├── meta.json      # tiny key/value document (push cursors, watch cursors, …)
@@ -35,11 +35,11 @@ When a user runs `furl branch new exp-2` (creating `<primary-repo>/.furl/work/ex
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "checkout_id": "chk_01J...",
   "repo_root": "/abs/path/to/primary-repo",
   "branch": "exp-2",
-  "head": "<snapshot_hash>",
+  "head": "<commit_hash>",
   "view": {
     "views": ["dev"],
     "include": [],
@@ -47,6 +47,11 @@ When a user runs `furl branch new exp-2` (creating `<primary-repo>/.furl/work/ex
   }
 }
 ```
+
+`checkout.json` is versioned (`workspace.CheckoutVersion = 2`): merge state
+(`merging[]`, `merge`) uses the `"commit"` field, and version 1 files (which
+carried `"snapshot"`) are rejected loudly by `LoadCheckoutFile` rather than
+decoding an empty hash.
 
 ### Discovering the Repo (`FindCheckout`)
 
@@ -239,7 +244,7 @@ one-time rehash.
 - After writes: scan shard directory metadata for total size; if it exceeds
   `max_cache_bytes`, evict oldest-mtime files until total ≤ 85% of the budget.
 - **Important:** Unpushed chunks live in `<repo_root>/.furl/local-store/` (never evicted by LRU until pushed). Only the read-through `cache/` is evicted by LRU.
-- `furl fetch` history mode copies selected snapshots/manifests/sidecars and content packs/indexes into `local-store/` so they remain available offline after cache eviction. Remote-only branch pointers fetched as history context are cached locally under `refs/remotes/<remote>/<branch>` (not as local branches/worktrees); local `clean` preserves objects reachable from them, while `check`/`backfill` treat them as a read-only cache rather than local branch/tag refs.
+- `furl fetch` history mode copies selected commits/manifests/sidecars and content packs/indexes into `local-store/` so they remain available offline after cache eviction. Remote-only branch pointers fetched as history context are cached locally under `refs/remotes/<remote>/<branch>` (not as local branches/worktrees); local `clean` preserves objects reachable from them, while `check`/`backfill` treat them as a read-only cache rather than local branch/tag refs.
 
 ---
 
@@ -258,7 +263,7 @@ When `furl branch new <name>` materializes files that already exist with identic
 
 | Command | Behavior |
 |---|---|
-| `furl branch [--json] [--no-dirty]` | Lists all local + known remote branches alongside head snapshot, dirty flag (if checked out), and active checkout directory path. Dirty checks for checked-out worktrees run in bounded parallel; `--no-dirty` skips them for fast listing. |
+| `furl branch [--json] [--no-dirty]` | Lists all local + known remote branches alongside head commit, dirty flag (if checked out), and active checkout directory path. Dirty checks for checked-out worktrees run in bounded parallel; `--no-dirty` skips them for fast listing. |
 | `furl branch create <name> [--from <ref>]` | Creates local branch `<name>` pointing to `<ref>` (default current HEAD) without creating a worktree. Refuses names that exist locally, on the default remote, or in a live checkout. |
 | `furl branch new <name> [--from <ref>] [--view <name>] [--only <glob,...>]` | Creates branch `<name>` and an immutable worktree at `<repo_root>/.furl/work/<name>`, registers it in `checkouts`, materializes files matching the view (CoW reflinks where `file_hash` matches), and prints the directory path. Refuses existing local/remote names, live checkouts, and non-empty target directories. |
 | `furl branch switch <branch\|snap> [--drop [--force]] [-y] [--view <name>]` | Primary checkout only. Refuses dirty trees; updates files in-place (only paths whose `file_hash` changed within view scope). Refuses a branch open in a worktree unless `--drop` removes that clean worktree (keeping the ref); `--force` requires `--drop`, discards only that target worktree’s changes, and prompts unless `-y/--yes` is passed. |

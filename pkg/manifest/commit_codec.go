@@ -13,7 +13,7 @@ package manifest
 //	0      8     magic "FURLCMIT"
 //	8      4     format version (u32 = CommitFormatVersion = 1)
 //	12     4     flags (bit 0 = signature present; other bits must be zero)
-//	16     4     schema version (Commit.Version)
+//	16     4     schema version (u32 = CommitVersion = 1; other values rejected)
 //	20     4     reserved (must be zero)
 //	24     ...   hash-string manifest
 //	...          u32 parent_count | parent_count hash-strings
@@ -32,8 +32,9 @@ package manifest
 //
 // The commit hash is BLAKE3 (keyed when the repository has a cipher) over
 // these exact uncompressed bytes. SSHSIG signatures cover the same canonical
-// bytes with the signature fields omitted (flags bit 0 clear). Encryption AAD
-// remains "snapshot:<hash>" with DomainMeta until the wire-naming cleanup.
+// bytes with the signature fields omitted (flags bit 0 clear) under namespace
+// "furl-commit". Encryption AAD is "commit:<hash>" with DomainMeta. The logical
+// object key is "commits/<hash>" (no ".json" suffix).
 //
 // refs, tags, and event records remain JSON; only commit records (and the
 // derived commit-log chunks / accelerators that embed them) are binary. Go
@@ -42,6 +43,7 @@ package manifest
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -50,11 +52,17 @@ import (
 	"github.com/lobsterco/furl/pkg/crypto"
 )
 
+// ErrUnsupportedCommitVersion reports a commit record whose Commit.Version
+// schema field is not CommitVersion.
+var ErrUnsupportedCommitVersion = errors.New("manifest: unsupported commit schema version")
+
 const (
 	commitMagic         = "FURLCMIT"
 	CommitFormatVersion = 1
-	commitHeaderSize    = 24
-	commitFlagSigned    = 1 << 0
+	// CommitVersion is the only accepted Commit.Version schema version.
+	CommitVersion    = 1
+	commitHeaderSize = 24
+	commitFlagSigned = 1 << 0
 	// Bounds count fields against remaining input before allocation.
 	minCommitStringBytes = 4
 	minHashStringBytes   = 1 // hash-string tag 0 (empty) is one byte
@@ -73,6 +81,9 @@ func (e *commitEncoder) stringField(s string) error {
 }
 
 func encodeCommitRecord(s Commit, includeSignature bool) ([]byte, error) {
+	if s.Version != CommitVersion {
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedCommitVersion, s.Version)
+	}
 	w := &commitEncoder{bw: binaryWriter{buf: make([]byte, 0, commitHeaderSize+256)}}
 	flags := uint32(0)
 	hasSig := includeSignature && s.Signature != nil
@@ -159,6 +170,9 @@ func decodeCommitBinary(data []byte) (*Commit, error) {
 	}
 	if version != CommitFormatVersion {
 		return nil, fmt.Errorf("manifest: unsupported commit record version %d", version)
+	}
+	if schemaVersion != CommitVersion {
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedCommitVersion, schemaVersion)
 	}
 	if flags&^uint32(commitFlagSigned) != 0 {
 		return nil, fmt.Errorf("manifest: unsupported commit flags %d", flags)

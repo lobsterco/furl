@@ -32,7 +32,7 @@ type BackfillOptions struct {
 type BackfillReport struct {
 	Target      string   `json:"target"`
 	DryRun      bool     `json:"dry_run,omitempty"`
-	Commits     int      `json:"snapshots"`
+	Commits     int      `json:"commits"`
 	Manifests   int      `json:"manifests"`
 	DirsWritten int      `json:"dirs_written"`
 	DirsPresent int      `json:"dirs_present"`
@@ -97,16 +97,12 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		}
 	}
 	if opts.AllCommits {
-		infos, lerr := target.List(ctx, "commits/")
+		infos, lerr := target.List(ctx, manifest.CommitKeyPrefix)
 		if lerr != nil {
 			return nil, lerr
 		}
 		for _, info := range infos {
-			if !strings.HasSuffix(info.Key, ".json") {
-				continue
-			}
-			h := strings.TrimSuffix(strings.TrimPrefix(info.Key, "commits/"), ".json")
-			if h != "" {
+			if h, ok := manifest.ParseCommitKey(info.Key); ok {
 				commitSet[h] = struct{}{}
 			}
 		}
@@ -168,7 +164,7 @@ func (r *Repo) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillRep
 		if pf := store.AsGetPrefetcher(target); pf != nil && len(hashes) > 1 {
 			keys := make([]string, len(hashes))
 			for i, h := range hashes {
-				keys[i] = "commits/" + h + ".json"
+				keys[i] = manifest.CommitKey(h)
 			}
 			_ = pf.PrefetchGetURLs(ctx, keys)
 		}

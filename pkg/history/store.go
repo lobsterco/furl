@@ -187,7 +187,7 @@ func (s *Store) Unwrap() store.Store { return s.base }
 func (s *Store) Unsynced() store.Store { return s }
 
 func isMetadataPrefix(prefix string) bool {
-	for _, mp := range []string{"commits/", "manifests/", "dirs/", "locs/", "logs/"} {
+	for _, mp := range []string{commitKeyPrefix, "manifests/", "dirs/", "locs/", "logs/"} {
 		if strings.HasPrefix(prefix, mp) {
 			return true
 		}
@@ -199,7 +199,7 @@ func mayIncludeMetadata(prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	for _, mp := range []string{"commits/", "manifests/", "dirs/", "locs/", "logs/"} {
+	for _, mp := range []string{commitKeyPrefix, "manifests/", "dirs/", "locs/", "logs/"} {
 		if strings.HasPrefix(mp, prefix) || strings.HasPrefix(prefix, mp) {
 			return true
 		}

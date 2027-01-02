@@ -386,7 +386,7 @@ var commandHelp = map[string]cmdHelpSpec{
 		Examples: []string{
 			"furl backfill --dry-run",
 			"furl backfill --remote",
-			"furl backfill r2 --all-snapshots",
+			"furl backfill r2 --all-commits",
 			"furl backfill --remote --only dirs,locs --jobs 16 --json",
 		},
 	},

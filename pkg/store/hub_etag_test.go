@@ -16,7 +16,7 @@ import (
 func TestHubETagNormalizesWeakValidators(t *testing.T) {
 	ctx := context.Background()
 	const (
-		refBody  = `{"snapshot":"abc"}`
+		refBody  = `{"commit":"abc"}`
 		refETag  = "ref-etag-1"
 		refETag2 = "ref-etag-2"
 		objBody  = "pack-bytes"
@@ -62,7 +62,7 @@ func TestHubETagNormalizesWeakValidators(t *testing.T) {
 	if etag != refETag {
 		t.Fatalf("Get ref etag = %q, want %q", etag, refETag)
 	}
-	newETag, err := h.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"snapshot":"def"}`))
+	newETag, err := h.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"commit":"def"}`))
 	if err != nil {
 		t.Fatalf("CompareAndSwap ref: %v", err)
 	}

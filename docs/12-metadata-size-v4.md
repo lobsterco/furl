@@ -141,7 +141,7 @@ identically.
   `3 opaque wire`.
 - `flags`: bit 0 sealed (payload sealed with the repository cipher,
   `DomainMeta`, AAD derived from kind/hash: `manifest:<hash>`,
-  `commits` → `snapshot:<hash>`, `recipe:<hash>`, `dirs:<hash>`, `locs:<hash>`,
+  `commits` → `commit:<hash>`, `recipe:<hash>`, `dirs:<hash>`, `locs:<hash>`,
   `logs:v1:<anchor>`).
 - `raw_len` = canonical plaintext length; `stored_len` = encoded payload
   length; optional `base_offset` for delta members in the same pack; `hint` =

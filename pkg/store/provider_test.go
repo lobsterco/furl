@@ -41,14 +41,14 @@ func TestConditionalSemantics(t *testing.T) {
 	st := storetest.Open(t, ctx, p)
 	storetest.Cleanup(t, st)
 
-	etag, err := st.PutIfAbsent(ctx, "refs/branches/main", strings.NewReader(`{"snapshot":"a"}`))
+	etag, err := st.PutIfAbsent(ctx, "refs/branches/main", strings.NewReader(`{"commit":"a"}`))
 	if err != nil {
 		t.Fatalf("first create: %v", err)
 	}
 	if strings.Contains(etag, `"`) || etag == "" {
 		t.Fatalf("etag must be non-empty and unquoted, got %q", etag)
 	}
-	if _, err := st.PutIfAbsent(ctx, "refs/branches/main", strings.NewReader(`{"snapshot":"b"}`)); !errors.Is(err, store.ErrAlreadyExists) {
+	if _, err := st.PutIfAbsent(ctx, "refs/branches/main", strings.NewReader(`{"commit":"b"}`)); !errors.Is(err, store.ErrAlreadyExists) {
 		t.Fatalf("second create: want ErrAlreadyExists, got %v", err)
 	}
 
@@ -65,14 +65,14 @@ func TestConditionalSemantics(t *testing.T) {
 		t.Fatalf("etag drifted: %q vs %q", gotTag, etag)
 	}
 
-	newTag, err := st.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"snapshot":"c"}`))
+	newTag, err := st.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"commit":"c"}`))
 	if err != nil {
 		t.Fatalf("matching swap: %v", err)
 	}
 	if newTag == etag {
 		t.Fatal("cas must change the etag")
 	}
-	if _, err := st.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"snapshot":"d"}`)); !errors.Is(err, store.ErrPreconditionFailed) {
+	if _, err := st.CompareAndSwap(ctx, "refs/branches/main", etag, strings.NewReader(`{"commit":"d"}`)); !errors.Is(err, store.ErrPreconditionFailed) {
 		t.Fatalf("stale swap: want ErrPreconditionFailed, got %v", err)
 	}
 	body, _, err = st.Get(ctx, "refs/branches/main")

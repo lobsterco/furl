@@ -315,7 +315,7 @@ Identity, Security & Maintenance:
   verify [ref]                       verify SSH commit signature against allowed_signers
   check [remote] [--deep] [--remote] verify reachability, signatures, and (--deep) chunk BLAKE3 hashes
   clean [remote] [--cache|--remote]  reclaim local cache or unreferenced objects older than 24h
-  backfill [remote] [--all-snapshots] upgrade accelerator sidecars (dirs, locs, commit logs)
+  backfill [remote] [--all-commits] upgrade accelerator sidecars (dirs, locs, commit logs)
   compact [remote] [--all] [--remote] delta-pack cold history metadata packs (local by default)
   reindex [remote] [--dry-run]       rebuild the history index from pack footers (format migration)
   watch [remote] [--once] [--json]   poll watermarked push events from a remote
@@ -1236,7 +1236,7 @@ func cmdBranchCreate(args []string) error {
 		if err != nil {
 			return err
 		}
-		return emitJSON(map[string]any{"branch": pos[0], "from": source, "snapshot": commit})
+		return emitJSON(map[string]any{"branch": pos[0], "from": source, "commit": commit})
 	}
 	fmt.Printf("created branch %s\n", pos[0])
 	return nil

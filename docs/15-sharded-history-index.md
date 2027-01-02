@@ -25,9 +25,9 @@ Live ocean cold traces after v0.8.3 (server-stage timings, fresh request):
 
 | page | server wall | notable stages |
 | --- | ---: | --- |
-| repo root | ~1.8 s | meta 255 ms, snapshot hit 16 ms, dirs hit 38 ms, locs 448 ms, readme 551 ms |
+| repo root | ~1.8 s | meta 255 ms, commit hit 16 ms, dirs hit 38 ms, locs 448 ms, readme 551 ms |
 | commits | ~1.1 s | `commits.log` hit 90 ms; remainder ≈ index load |
-| pinned tree (warm objCache) | ~97 ms | snapshot/dirs hits |
+| pinned tree (warm objCache) | ~97 ms | commit/dirs hits |
 | pinned blob | ~2.2 s | entry.ref 182 ms, manifest.load 1333 ms, entry.find 314 ms, locs hit 173 ms |
 
 Most residual cold cost is the full-index fetch/decode (hidden inside prefetch
@@ -153,8 +153,8 @@ offset  size   field
   - Writes (`Flush`) build one v4 doc with pages for touched buckets;
     `Compact`/`maybeCompactLocked` build the full sharded cumulative doc.
   - `rebuildFromPacksLocked` builds descriptors/pages from pack footers.
-  - Short-hash snapshot prefix resolution (`pkg/repo/branch.go`
-    `resolveSnapshotPrefix`, CLI-only) stays a kind-prefix scan; under v4 it
+  - Short-hash commit prefix resolution (`pkg/repo/branch.go`
+    `resolveCommitPrefix`, CLI-only) stays a kind-prefix scan; under v4 it
     loads all pages, roughly the same order as today's full v3 decode. Local
     CLI reads from disk; not a Hub path.
 - Push/replication: index objects remain under `history/indexes/`; no prefix
@@ -232,11 +232,11 @@ Audited all `history.Store` consumers before fixing the bucket function:
   Hub `internal/hub/history_store.go:34,50,91`,
   `internal/hub/compaction.go:184`.
 - **Hot Hub browse/read paths are exact logical-key lookups only.** Prefetch
-  and read keys are `commits/<snap>.json`, `manifests/<hash>.zst`,
+  and read keys are `commits/<commit>`, `manifests/<hash>.zst`,
   `dirs/<hash>.zst` (`manifest.DirIndexKey`), `locs/<hash>.zst`
   (`FindEntryAcceleratedSealed`/`ReadLeafChunkLocs`), `logs/<hash>.zst`
   (`CommitLogChunkKey`) — see `internal/hub/browse.go:618,967,1000,1220` and
-  `internal/hub/server.go:1601`. All hashes come from refs, snapshots, commits,
+  `internal/hub/server.go:1601`. All hashes come from refs, commits,
   or parent manifests, i.e. known before the index lookup.
 - **No kind/prefix metadata `List` in Hub:** `internal/hub` listing calls are
   `chunks/indexes/` (physical) or raw managed-store substores for cleanup/usage
@@ -244,8 +244,8 @@ Audited all `history.Store` consumers before fixing the bucket function:
   history-wrapped.
 - **CLI kind/prefix scans are maintenance/convenience only:** backfill
   (`pkg/repo/backfill.go:100,126,135,144`), push sanity check
-  (`pkg/repo/sync.go:507`), and short-hex snapshot prefix resolution
-  (`pkg/repo/branch.go:288 resolveSnapshotPrefix`, called only there at
+  (`pkg/repo/sync.go:507`), and short-hex commit prefix resolution
+  (`pkg/repo/branch.go:288 resolveCommitPrefix`, called only there at
   `branch.go:248,257`; CLI-only). `gitbridge` lists refs/tags JSON, not
   metadata index entries.
 - **Conclusion:** bucket function stays **hash-only** (no kind bits); the only

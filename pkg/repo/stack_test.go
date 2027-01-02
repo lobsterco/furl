@@ -317,7 +317,7 @@ func TestStackSyncAppendOnlyPreservesCommitHashesAndRequiresNoForcePush(t *testi
 		t.Fatalf("Drop feat/draft-child: %v", err)
 	}
 	// The abandoned draft commit is now unreachable and `furl clean` prunes it.
-	if _, _, gerr := r.Local.Get(ctx, "commits/"+d1+".json"); gerr != nil {
+	if _, _, gerr := r.Local.Get(ctx, manifest.CommitKey(d1)); gerr != nil {
 		t.Fatalf("draft commit %s should exist before clean: %v", d1, gerr)
 	}
 	report, err := r.Clean(ctx, CleanOptions{OlderThan: 0})
@@ -327,7 +327,7 @@ func TestStackSyncAppendOnlyPreservesCommitHashesAndRequiresNoForcePush(t *testi
 	if report.DeletedObjects == 0 {
 		t.Fatalf("expected clean to delete abandoned draft objects, report=%+v", report)
 	}
-	if _, _, gerr := r.Local.Get(ctx, "commits/"+d1+".json"); !errors.Is(gerr, store.ErrNotFound) {
+	if _, _, gerr := r.Local.Get(ctx, manifest.CommitKey(d1)); !errors.Is(gerr, store.ErrNotFound) {
 		t.Fatalf("draft commit %s still present after clean: %v", d1, gerr)
 	}
 }

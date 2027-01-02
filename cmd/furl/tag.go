@@ -157,7 +157,7 @@ func cmdTagCreate(args []string) error {
 		action = "set"
 	}
 	if *asJSON {
-		return emitJSON(map[string]any{"tag": name, "action": action, "snapshot": commit})
+		return emitJSON(map[string]any{"tag": name, "action": action, "commit": commit})
 	}
 	fmt.Printf("%s tag %s -> %s\n", action, name, short(commit))
 	return nil

@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/pem"
 	"net"
 	"os"
@@ -15,6 +16,9 @@ import (
 )
 
 func TestSSHSIGSignAndVerifyWithFileAndAgent(t *testing.T) {
+	if SSHSigNamespace != "furl-commit" {
+		t.Fatalf("SSHSigNamespace = %q, want furl-commit", SSHSigNamespace)
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -144,8 +148,8 @@ func TestParseAllowedSignersOptionsAndEmptyPrincipal(t *testing.T) {
 		t.Fatalf("wrong-namespace key trusted: %+v", vr)
 	}
 
-	// A matching or comma-list namespace including furl-snapshot is accepted.
-	for _, ns := range []string{"furl-snapshot", "git,furl-snapshot"} {
+	// A matching or comma-list namespace including furl-commit is accepted.
+	for _, ns := range []string{"furl-commit", "git,furl-commit"} {
 		allowed, err := ParseAllowedSigners("alice@furl.sh namespaces=\"" + ns + "\" " + pubLine + "\n")
 		if err != nil {
 			t.Fatal(err)
@@ -156,6 +160,32 @@ func TestParseAllowedSignersOptionsAndEmptyPrincipal(t *testing.T) {
 		if vr := VerifyPayload(payload, sig, allowed, "alice@furl.sh"); !vr.Valid || !vr.Trusted {
 			t.Fatalf("namespaces=%s verify failed: %+v", ns, vr)
 		}
+	}
+
+	// The removed furl-snapshot namespace is rejected by allowed_signers
+	// namespace filters and by signature verification.
+	legacyNS, err := ParseAllowedSigners("alice@furl.sh namespaces=\"furl-snapshot\" " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacyNS) != 0 {
+		t.Fatalf("namespaces=furl-snapshot key should be skipped, got %d entries", len(legacyNS))
+	}
+	legacyRaw, err := signer.Sign(rand.Reader, sshSigBlob("furl-snapshot", payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySig := &Signature{
+		Format:    SSHSigFormat,
+		PublicKey: pubLine,
+		Signature: base64.StdEncoding.EncodeToString(ssh.Marshal(legacyRaw)),
+	}
+	matching, err := ParseAllowedSigners("alice@furl.sh " + pubLine + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vr := VerifyPayload(payload, legacySig, matching, "alice@furl.sh"); !vr.Signed || vr.Valid || vr.Trusted {
+		t.Fatalf("signature under removed furl-snapshot namespace verified: %+v", vr)
 	}
 
 	// Expired valid-before keys are skipped; future ones are accepted.

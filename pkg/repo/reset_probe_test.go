@@ -357,8 +357,8 @@ func TestResolveShortCommitHashAndRelativeRefs(t *testing.T) {
 	}
 	hA := strings.Repeat("a", 63) + "1"
 	hB := strings.Repeat("a", 63) + "2"
-	_, _ = ambStore.PutIfAbsent(ctx, "commits/"+hA+".json", strings.NewReader("{}"))
-	_, _ = ambStore.PutIfAbsent(ctx, "commits/"+hB+".json", strings.NewReader("{}"))
+	_, _ = ambStore.PutIfAbsent(ctx, manifest.CommitKey(hA), strings.NewReader("{}"))
+	_, _ = ambStore.PutIfAbsent(ctx, manifest.CommitKey(hB), strings.NewReader("{}"))
 	if _, matched, err := resolveCommitPrefix(ctx, ambStore, "aaaa", "aaaa"); !matched || err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("expected ambiguity error for 'aaaa', got matched=%v err=%v", matched, err)
 	}

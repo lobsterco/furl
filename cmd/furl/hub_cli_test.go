@@ -679,12 +679,12 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 				"default_branch": "main",
 				"branches": []map[string]any{
 					{
-						"name": "main", "snapshot": "1111111111111111111111111111111111111111",
+						"name": "main", "commit": "1111111111111111111111111111111111111111",
 						"updated_at": "2026-01-02T03:04:05Z", "updated_by": "taylor",
 						"default": true, "protected": false,
 					},
 					{
-						"name": "release/v1", "snapshot": "2222222222222222222222222222222222222222",
+						"name": "release/v1", "commit": "2222222222222222222222222222222222222222",
 						"updated_at": "2026-01-03T03:04:05Z", "updated_by": "taylor",
 						"default": false, "protected": true,
 					},
@@ -694,7 +694,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 			name, _ := body["name"].(string)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name": name, "snapshot": "3333333333333333333333333333333333333333",
+				"name": name, "commit": "3333333333333333333333333333333333333333",
 				"updated_at": "2026-01-04T03:04:05Z", "updated_by": "taylor",
 				"default": false, "protected": false,
 			})
@@ -753,7 +753,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 
 	// branch ls human output.
 	lsOut := mustFurl(t, bin, tmp, env, "hub", "branch", "ls", "--repo", "taylor/reef", "--hub", ts.URL)
-	for _, want := range []string{"BRANCH", "main", "release/v1", "2026-01-02T03:04:05Z", "taylor", "default", "protected"} {
+	for _, want := range []string{"BRANCH", "COMMIT", "main", "release/v1", "2026-01-02T03:04:05Z", "taylor", "default", "protected"} {
 		if !strings.Contains(lsOut, want) {
 			t.Fatalf("branch ls human missing %q:\n%s", want, lsOut)
 		}
@@ -772,7 +772,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 		DefaultBranch string `json:"default_branch"`
 		Branches      []struct {
 			Name      string `json:"name"`
-			Commit    string `json:"snapshot"`
+			Commit    string `json:"commit"`
 			Default   bool   `json:"default"`
 			Protected bool   `json:"protected"`
 		} `json:"branches"`
@@ -786,7 +786,7 @@ func TestBlackBoxHubRepoLifecycleAndBranchCLI(t *testing.T) {
 	createOut := mustFurl(t, bin, tmp, env, "hub", "branch", "create", "exp", "--from", "main", "--repo", "taylor/reef", "--hub", ts.URL, "--json")
 	var created struct {
 		Name   string `json:"name"`
-		Commit string `json:"snapshot"`
+		Commit string `json:"commit"`
 	}
 	if err := json.Unmarshal([]byte(createOut), &created); err != nil || created.Name != "exp" || created.Commit == "" {
 		t.Fatalf("branch create --json invalid: err=%v out=%s", err, createOut)
@@ -1044,16 +1044,16 @@ func TestBlackBoxHubStatusCLI(t *testing.T) {
 			desc, _ := body["description"].(string)
 			target, _ := body["target_url"].(string)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"snapshot": commit,
+				"commit": commit,
 				"status": map[string]any{
-					"snapshot": commit, "context": ctxName, "state": state,
+					"commit": commit, "context": ctxName, "state": state,
 					"description": desc, "target_url": target,
 				},
 			})
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statuses": []map[string]any{{
-					"SnapshotHash": commit, "Context": "ci/unit", "State": "success",
+					"CommitHash": commit, "Context": "ci/unit", "State": "success",
 					"Description": "all green", "TargetURL": "https://ci.example/1",
 				}},
 			})

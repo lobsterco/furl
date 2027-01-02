@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,10 +85,59 @@ func (s Commit) Verify(allowed []furlcrypto.AllowedSigner) furlcrypto.VerifyResu
 
 // Ref is the mutable pointer stored under refs/.
 type Ref struct {
-	Commit    string    `json:"snapshot"`
+	Commit    string    `json:"commit"`
 	Manifest  string    `json:"manifest,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
+}
+
+// UnmarshalJSON decodes a ref JSON document and rejects the removed legacy
+// "snapshot" field (the clean-start wire rename to "commit") so an old ref
+// never decodes silently as an empty commit hash.
+func (r *Ref) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if _, legacy := raw["snapshot"]; legacy {
+		return fmt.Errorf("manifest: ref JSON uses removed \"snapshot\" field; expected \"commit\"")
+	}
+	if _, ok := raw["commit"]; !ok {
+		return fmt.Errorf("manifest: ref JSON missing \"commit\" field")
+	}
+	type refWire struct {
+		Commit    string    `json:"commit"`
+		Manifest  string    `json:"manifest,omitempty"`
+		UpdatedAt time.Time `json:"updated_at"`
+		UpdatedBy string    `json:"updated_by,omitempty"`
+	}
+	var w refWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	r.Commit = w.Commit
+	r.Manifest = w.Manifest
+	r.UpdatedAt = w.UpdatedAt
+	r.UpdatedBy = w.UpdatedBy
+	return nil
+}
+
+// CommitKeyPrefix is the logical object-key prefix for commit records.
+const CommitKeyPrefix = "commits/"
+
+// CommitKey returns the logical metadata key for a commit hash. Commit keys are
+// bare hashes (no ".json" suffix); legacy commits/<hash>.json objects are not
+// recognized.
+func CommitKey(hash string) string { return CommitKeyPrefix + hash }
+
+// ParseCommitKey extracts the commit hash from a logical commit key. It
+// rejects empty hashes, nested paths, and the removed ".json" suffix.
+func ParseCommitKey(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, CommitKeyPrefix)
+	if !ok || rest == "" || strings.Contains(rest, "/") || strings.HasSuffix(rest, ".json") {
+		return "", false
+	}
+	return rest, true
 }
 
 // RefForCommit builds a Ref that caches the commit's manifest hash.
@@ -116,8 +166,8 @@ func WriteCommitSealed(ctx context.Context, st store.Store, s Commit, cipher *fu
 		return "", err
 	}
 	hash := chunk.Hex(cipher.ChunkID(plain))
-	key := "commits/" + hash + ".json"
-	if err := putLogicalPlain(ctx, st, key, plain, store.CodecRaw, canonicalAAD(cipher, "snapshot:", hash), cipher); err != nil {
+	key := CommitKey(hash)
+	if err := putLogicalPlain(ctx, st, key, plain, store.CodecRaw, canonicalAAD(cipher, "commit:", hash), cipher); err != nil {
 		return "", err
 	}
 	return hash, nil
@@ -130,7 +180,7 @@ func ReadCommit(ctx context.Context, st store.Store, hash string) (*Commit, erro
 
 // ReadCommitSealed loads and optionally decrypts a commit by hash.
 func ReadCommitSealed(ctx context.Context, st store.Store, hash string, cipher *furlcrypto.Cipher) (*Commit, error) {
-	plain, err := readLogicalPlain(ctx, st, "commits/"+hash+".json", store.CodecRaw, canonicalAAD(cipher, "snapshot:", hash), cipher)
+	plain, err := readLogicalPlain(ctx, st, CommitKey(hash), store.CodecRaw, canonicalAAD(cipher, "commit:", hash), cipher)
 	if err != nil {
 		if errors.Is(err, furlcrypto.ErrCorruptCipher) {
 			return nil, fmt.Errorf("manifest: decrypt commit %s: %w", hash, err)

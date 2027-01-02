@@ -94,7 +94,7 @@ func TestImportProgressTTYAndNonTTY(t *testing.T) {
 
 		p.update(gitbridge.ImportProgress{Phase: "commits", Done: 500, Total: 1000, BlobsChunked: 120, Elapsed: 2 * time.Second})
 		p.update(gitbridge.ImportProgress{Phase: "packs", Done: 0, Total: 1, Elapsed: 3 * time.Second})
-		p.update(gitbridge.ImportProgress{Phase: "snapshots", Done: 1000, Total: 1000, Elapsed: 4 * time.Second})
+		p.update(gitbridge.ImportProgress{Phase: "commit-records", Done: 1000, Total: 1000, Elapsed: 4 * time.Second})
 		p.clear()
 
 		out := buf.String()
@@ -112,7 +112,7 @@ func TestImportProgressTTYAndNonTTY(t *testing.T) {
 
 		p.update(gitbridge.ImportProgress{Phase: "commits", Done: 10, Total: 10, Elapsed: 100 * time.Millisecond})
 		p.update(gitbridge.ImportProgress{Phase: "packs", Done: 1, Total: 1, Elapsed: 120 * time.Millisecond})
-		p.update(gitbridge.ImportProgress{Phase: "snapshots", Done: 10, Total: 10, Elapsed: 150 * time.Millisecond})
+		p.update(gitbridge.ImportProgress{Phase: "commit-records", Done: 10, Total: 10, Elapsed: 150 * time.Millisecond})
 		if buf.Len() != 0 {
 			t.Fatalf("fast non-TTY import should emit zero stderr noise, got %q", buf.String())
 		}
@@ -125,7 +125,7 @@ func TestImportProgressTTYAndNonTTY(t *testing.T) {
 
 		p.update(gitbridge.ImportProgress{Phase: "commits", Done: 1200, Total: 2400, BlobsChunked: 300, Elapsed: 6 * time.Second})
 		p.update(gitbridge.ImportProgress{Phase: "packs", Done: 0, Total: 1, Elapsed: 8 * time.Second})
-		p.update(gitbridge.ImportProgress{Phase: "snapshots", Done: 2400, Total: 2400, Elapsed: 10 * time.Second})
+		p.update(gitbridge.ImportProgress{Phase: "commit-records", Done: 2400, Total: 2400, Elapsed: 10 * time.Second})
 
 		out := buf.String()
 		if strings.Contains(out, "\r") || strings.Contains(out, "\033") {

@@ -1,6 +1,6 @@
 # 01 — Remote Store Interface (`pkg/store`)
 
-`pkg/store` is the only package that touches remote storage (`file://` or `s3://`). Every higher layer—packs, indexes, manifests, snapshots, and refs—talks exclusively to `store.Store`.
+`pkg/store` is the only package that touches remote storage (`file://` or `s3://`). Every higher layer—packs, indexes, manifests, commits, and refs—talks exclusively to `store.Store`.
 
 ---
 
@@ -28,7 +28,7 @@ history/
 ```
 
 Logical history objects keep their types and are resolved through
-`history/indexes/` to a range inside a history pack: `commits/<hash>.json`
+`history/indexes/` to a range inside a history pack: `commits/<hash>` (no `.json` suffix)
 (commit records), `manifests/<hash>.zst`, `dirs/<hash>.zst`,
 `locs/<hash>.zst`, and `logs/<hash>.zst`. Loose logical metadata objects are
 never written in v2; the pack/index format is specified in
@@ -82,7 +82,7 @@ type Store interface {
     // PutIfAbsent creates key only if it does not already exist.
     // Returns ErrAlreadyExists if key already exists.
     // Callers writing immutable content-addressed objects (packs, indexes,
-    // manifests, snapshots) MUST treat ErrAlreadyExists as idempotent success.
+    // manifests, commits) MUST treat ErrAlreadyExists as idempotent success.
     // Callers creating a new branch or the initial packed tags object MUST surface ErrAlreadyExists.
     PutIfAbsent(ctx context.Context, key string, r io.Reader) (etag string, err error)
 
@@ -135,7 +135,7 @@ URI form: `s3://<bucket>/<optional-prefix>`.
 - **Conditional writes:**
   - `PutIfAbsent`: `PutObject` with `IfNoneMatch: aws.String("*")`. Map HTTP `412 Precondition Failed` (or S3 error code `PreconditionFailed`) to `ErrAlreadyExists`.
   - `CompareAndSwap`: if `expectedETag == ""` delegate to `PutIfAbsent`; otherwise `PutObject` with `IfMatch: aws.String("\"" + expectedETag + "\"")`. Map HTTP `412` / `PreconditionFailed` and `404` / `NoSuchKey` to `ErrPreconditionFailed`.
-  - **Important for retries:** `PutObject` may need a seekable body for AWS SDK retries and checksums; buffer small objects (refs, snapshots, manifests, indexes) in `bytes.NewReader` and pass `*os.File` for pack files.
+  - **Important for retries:** `PutObject` may need a seekable body for AWS SDK retries and checksums; buffer small objects (refs, commit records, manifests, indexes) in `bytes.NewReader` and pass `*os.File` for pack files.
 - **Range reads:** `GetRange` calls `GetObject` with `Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))`. Validate `length > 0` (return empty reader for `length == 0`).
 - **Pagination:** `List` MUST paginate through `s3.NewListObjectsV2Paginator` until all pages are consumed.
 - **Capability probe (`ProbeConditionalWrites`):** During `furl init` against S3, write a probe key `.furl-probe-<rand>` with `PutIfAbsent`, confirm a second `PutIfAbsent` returns `ErrAlreadyExists`, confirm `CompareAndSwap` with a bogus ETag returns `ErrPreconditionFailed`, then `Delete` the probe key. Fail fast with a clear error if the S3-compatible endpoint does not support conditional writes.

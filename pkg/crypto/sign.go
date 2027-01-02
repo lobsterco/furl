@@ -23,8 +23,9 @@ const (
 	// SSHSigFormat identifies furl's OpenSSH SSHSIG commit signature encoding.
 	SSHSigFormat = "sshsig-v1"
 	// SSHSigNamespace domain-separates furl commit signatures from other SSHSIG uses.
-	// The literal keeps its historical "furl-snapshot" value for wire compatibility.
-	SSHSigNamespace = "furl-snapshot"
+	// The clean-start wire rename moved it from the legacy "furl-snapshot" value;
+	// signatures made under the old namespace do not verify.
+	SSHSigNamespace = "furl-commit"
 )
 
 // Signature is a cryptographic signature embedded inside a Commit.
@@ -67,7 +68,7 @@ func SignPayload(payload []byte, signingKeySpec string) (*Signature, error) {
 }
 
 // SignPayloadWithSigner signs payload using an explicit ssh.Signer in the
-// OpenSSH SSHSIG format under namespace "furl-snapshot".
+// OpenSSH SSHSIG format under namespace "furl-commit".
 func SignPayloadWithSigner(payload []byte, signer ssh.Signer) (*Signature, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("crypto: nil ssh signer")

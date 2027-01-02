@@ -72,7 +72,7 @@ func TestHistoryLayoutPacksMetadataAndReplicatesPacks(t *testing.T) {
 	if _, err := manifest.ReadDirIndexSealed(ctx, remoteView, commitObj.Manifest, nil); err != nil {
 		t.Fatalf("remote ReadDirIndex: %v", err)
 	}
-	if _, _, err := remoteView.Get(ctx, "commits/"+strings.Repeat("f", 64)+".json"); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := remoteView.Get(ctx, manifest.CommitKey(strings.Repeat("f", 64))); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing commit Get = %v, want ErrNotFound", err)
 	}
 	_ = commit

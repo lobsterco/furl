@@ -36,7 +36,7 @@ type CheckReport struct {
 	Deep      bool     `json:"deep"`
 	OK        bool     `json:"ok"`
 	Branches  int      `json:"branches"`
-	Commits   int      `json:"snapshots"`
+	Commits   int      `json:"commits"`
 	Manifests int      `json:"manifests"`
 	Chunks    int      `json:"chunks"`
 	Errors    []string `json:"errors,omitempty"`
@@ -479,10 +479,13 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 
 	isLive := func(key string) bool {
 		switch {
-		case strings.HasPrefix(key, "commits/"):
-			h := strings.TrimSuffix(strings.TrimPrefix(key, "commits/"), ".json")
-			_, ok := liveCommits[h]
-			return ok
+		case strings.HasPrefix(key, manifest.CommitKeyPrefix):
+			h, ok := manifest.ParseCommitKey(key)
+			if !ok {
+				return false
+			}
+			_, live := liveCommits[h]
+			return live
 		case strings.HasPrefix(key, "manifests/") && strings.HasSuffix(key, ".rcp"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".rcp")
 			_, ok := liveRecipes[h]
@@ -522,7 +525,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		OlderThan: grace.String(),
 	}
 
-	for _, prefix := range []string{"commits/", "manifests/", "chunks/packs/", "chunks/indexes/", "dirs/", "locs/", "logs/"} {
+	for _, prefix := range []string{manifest.CommitKeyPrefix, "manifests/", "chunks/packs/", "chunks/indexes/", "dirs/", "locs/", "logs/"} {
 		objs, err := st.List(ctx, prefix)
 		if err != nil {
 			return nil, err

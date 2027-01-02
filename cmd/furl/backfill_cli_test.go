@@ -43,8 +43,11 @@ func TestBackfillCLIJSONDryRunIdempotentAndHelp(t *testing.T) {
 	if err := json.Unmarshal([]byte(dryOut), &dry); err != nil {
 		t.Fatalf("parse dry-run json: %v\n%s", err, dryOut)
 	}
-	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 {
+	if !dry.DryRun || dry.DirsWritten == 0 || dry.LocsWritten == 0 || dry.Commits == 0 {
 		t.Fatalf("dry-run report = %+v", dry)
+	}
+	if !strings.Contains(dryOut, `"commits"`) || strings.Contains(dryOut, `"snapshots"`) {
+		t.Fatalf("dry-run JSON still uses snapshots key: %s", dryOut)
 	}
 
 	runOut := mustFurl(t, bin, dir, nil, "backfill", "--json")
@@ -68,8 +71,20 @@ func TestBackfillCLIJSONDryRunIdempotentAndHelp(t *testing.T) {
 	if _, stderr, err := runFurl(t, bin, dir, nil, "backfill", "--only", "bogus"); err == nil || !strings.Contains(stderr, "unknown backfill target") {
 		t.Fatalf("bogus --only: err=%v stderr=%q", err, stderr)
 	}
+
+	allOut := mustFurl(t, bin, dir, nil, "backfill", "--all-commits", "--dry-run", "--json")
+	var all repo.BackfillReport
+	if err := json.Unmarshal([]byte(allOut), &all); err != nil {
+		t.Fatalf("parse --all-commits json: %v\n%s", err, allOut)
+	}
+	if !all.DryRun || all.Commits == 0 {
+		t.Fatalf("--all-commits report = %+v", all)
+	}
+	if _, stderr, err := runFurl(t, bin, dir, nil, "backfill", "--all-snapshots", "--dry-run"); err == nil || !strings.Contains(stderr, "all-snapshots") {
+		t.Fatalf("removed --all-snapshots flag accepted: err=%v stderr=%q", err, stderr)
+	}
 	help := mustFurl(t, bin, dir, nil, "backfill", "--help")
-	if !strings.Contains(help, "furl backfill") || !strings.Contains(help, "--all-snapshots") {
+	if !strings.Contains(help, "furl backfill") || !strings.Contains(help, "--all-commits") {
 		t.Fatalf("backfill --help incomplete:\n%s", help)
 	}
 }

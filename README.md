@@ -192,7 +192,7 @@ FURL_TEST_STORE_URI=gs://my-test-bucket \
 - [`DESIGN.md`](DESIGN.md) — system architecture, invariants, and CLI surface
 - [`docs/01-store.md`](docs/01-store.md) — `Store` contract, conditional writes, S3/R2/GCS backends
 - [`docs/02-chunks-and-packs.md`](docs/02-chunks-and-packs.md) — FastCDC, BLAKE3, `.pack` binary format, `.idx` codec
-- [`docs/03-manifest-and-snapshots.md`](docs/03-manifest-and-snapshots.md) — Prolly manifests, ignores, snapshots & refs
+- [`docs/03-manifest-and-snapshots.md`](docs/03-manifest-and-snapshots.md) — Prolly manifests, ignores, commits & refs
 - [`docs/04-workspace-and-state.md`](docs/04-workspace-and-state.md) — `.furl/` layout, SQLite state, LRU cache, CoW branches
 - [`docs/05-views-and-sparse.md`](docs/05-views-and-sparse.md) — `.furl/views/*.view` syntax and sparse-snapshot invariants
 - [`docs/06-diff-protocol.md`](docs/06-diff-protocol.md) — semantic diff `v1` plugin protocol and renderers

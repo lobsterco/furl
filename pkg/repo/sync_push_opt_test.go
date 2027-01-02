@@ -85,7 +85,7 @@ func TestCopyPrefixSkipsRemoteListForSmallMetaAndWindowsPrefetch(t *testing.T) {
 	dst.listPrefixes = nil
 	dst.prefetchBatches = nil
 	for i := 0; i < 950; i++ {
-		key := fmt.Sprintf("commits/s%04d.json", i)
+		key := fmt.Sprintf("commits/s%04d", i)
 		if _, err := src.PutIfAbsent(ctx, key, strings.NewReader(`{"version":1}`)); err != nil {
 			t.Fatal(err)
 		}

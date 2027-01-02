@@ -34,9 +34,9 @@ All remote object keys today (non-test), plus local-only state:
 | --- | --- | --- | --- | --- | --- | --- |
 | `config.json` | format/dedup/encryption params | <1 KiB | `init` (`PutIfAbsent`) | open/clone | Immutable after init; control | No (needs loose open) |
 | `keys/` | age/SSH key wrapped metadata | ~KiB | key setup | clone/open | create/delete control | No |
-| `refs/branches/<name>` | `Ref` JSON (`snapshot`, `manifest`, timestamps) | <1 KiB | push/merge/update via CAS | branch resolution, List | **Mutable CAS** | No |
+| `refs/branches/<name>` | `Ref` JSON (`commit`, `manifest`, timestamps) | <1 KiB | push/merge/update via CAS | branch resolution, List | **Mutable CAS** | No |
 | `refs/tags.pack` | all tag refs in one zstd JSON map | small–medium | tag ops via CAS | tag list/resolve | **Mutable CAS** (already packed) | No (stays CAS) |
-| `snapshots/<hash>.json` | commit record (parents, manifest, author, message, signature, ancestors) | ~0.5–2 KiB | commit / import / merge | log, ancestry, resolve, merge | Immutable | **Yes** (rename `commit`) |
+| `commits/<hash>` | commit record (parents, manifest, author, message, signature) | ~0.5–2 KiB | commit / import / merge | log, ancestry, resolve, merge | Immutable | **Yes** |
 | `manifests/<hash>.zst` | Prolly manifest root + leaf pages | ~2 KiB–hundreds KiB | commit/import/merge | tree, diff, checkout, Hub browse | Immutable | **Yes** |
 | `dirs/<manifestHash>.zst` | dir index v2 accelerator | ~KiB | commit/backfill | ls/tree/Hub fast path | Immutable (derived) | **Yes** |
 | `locs/<leafHash>.zst` | leaf accelerator v2 | ~KiB | commit/backfill | clone/materialize/diff | Immutable (derived) | **Yes** |
@@ -55,7 +55,7 @@ framed logs, `dirwalk.bin`), `.furl/cache/` (chunk cache), `.furl/work/`,
 ### Findings
 
 1. **Metadata object count is the bottleneck.** A typical commit creates
-   `snapshots/<snap>` + root `manifests/<root>` (+ one changed leaf manifest
+   `commits/<hash>` + root `manifests/<root>` (+ one changed leaf manifest
    per changed page in multi-leaf trees) + derived `dirs/`, `locs/`, `logs/`
    for tips. Import of a ~20k-commit Git history multiplies that per commit.
    The ocean mirror first push was **106,904 objects / 13.4 GiB** (~125 KiB
@@ -74,9 +74,10 @@ framed logs, `dirwalk.bin`), `.furl/cache/` (chunk cache), `.furl/work/`,
    superseded indexes on sync. There is no equivalent for metadata, and no
    deletion/GC of superseded objects.
 4. **`snapshots` vs `commit` vocabulary drift.** CLI and user-facing commands
-   say `commit`/`log`; storage, refs, Hub API, and the `Snapshot` Go type say
+   said `commit`/`log`; storage, refs, Hub API, and the `Snapshot` Go type said
    `snapshot`. Since v2 breaks the on-storage layout, align on **commit**
-   everywhere (type, prefix, ref fields, Hub API, docs).
+   everywhere (type, prefix, ref fields, Hub API, docs) — done in the
+   accelerator-wave slices 1–3; Hub follow-up pending.
 5. **Chunk packs are fine for writes but cold history inflates object count.**
    13.4 GiB at 8 MiB target is ~1,600–1,700 chunk pack objects; acceptable,
    but cold-pack merging via the same supersede machinery is a later lever
@@ -108,7 +109,7 @@ history/
   tombstones/<logical-key>   # logical GC tombstones (clean deletes)
 ```
 
-A commit is one logical record (`commits/<hash>.json`) plus new manifest and
+A commit is one logical record (`commits/<hash>`) plus new manifest and
 sidecar members, written together as one small history pack on an online
 commit or batched into large history packs during Git import. A member's bytes
 are exactly the existing on-object bytes (existing compression/sealing/AAD).
@@ -169,7 +170,7 @@ stay loose (`config.json`, `keys/`, `refs/` including `refs/tags.pack`,
   compressed/sealed wire frames. Entry fields: `codec` (`0` raw plaintext,
   `1` zstd(plaintext), `2` zstd with raw dictionary = earlier base member's
   plaintext, `3` opaque wire fallback), `flags` bit 0 = payload sealed with
-  the repo cipher (AAD derived from kind/hash: `manifest:`, `snapshot:` for
+  the repo cipher (AAD derived from kind/hash: `manifest:`, `commit:` for
   commits, `recipe:`, `dirs:`, `locs:`, `logs:v1:`), `raw_len` = plaintext
   length, `base_offset` = earlier delta base member offset in the same pack
   (bounded chain depth 4, base ≤512 KiB), `hint` = content-similarity hint for
@@ -270,17 +271,19 @@ stay loose (`config.json`, `keys/`, `refs/` including `refs/tags.pack`,
   `pkg/manifest`/`pkg/chunk` primitives. Hub key allowlist and max put size must
   include `chunks/` and `history/`; batch presign and range coalescing continue
   to work for pack range reads.
-- **Encryption:** preserve per-object AAD (`locs:<hash>`, manifest/dir/log AAD
+- **Encryption:** preserve per-object AAD (`locs:<hash>`, `commit:<hash>`, manifest/dir/log AAD
   as today) and sealed bytes inside packs. Pack framing itself is not signed or
   encrypted beyond member sealing; no plaintext leak into pack keys/footers
   beyond hashes/kinds/sizes (sizes are already visible in object listings).
 
 ### 3.6 CLI / API consistency
 
-- Storage logical key is `commits/<hash>.json`; hidden `pkg/history` KindCommit
-  tags commit members. The CLI already says commit; a full Go type / Hub API
-  field rename (`Snapshot`/`snapshot` → `Commit`/`commit`) is queued with the
-  matching `furl-hub` PR.
+- Storage logical key is `commits/<hash>` (no `.json` suffix); hidden
+  `pkg/history` KindCommit tags commit members. The CLI, refs JSON (`commit`),
+  commit AAD (`commit:<hash>`), SSHSIG namespace (`furl-commit`), and the Go
+  type rename (`Snapshot`/`snapshot` → `Commit`/`commit`) landed in the
+  accelerator wave's slices 1–3; the matching `furl-hub` PR adopts the same
+  key/JSON/AAD/namespace contract (see `docs/03`).
 - New/updated commands: `furl check`/`furl clean` understand packs; `furl
   backfill` writes derived sidecars into packs; `furl compact`/`gc` (naming
   TBD) for explicit maintenance; Hub admin ops endpoints/jobs for async work.
@@ -352,7 +355,8 @@ it cannot be changed from the `furl` repo). Land clean-start only.
 3. Metadata index format + sync/merge/compaction + local binary cache; reuse
    chunk index patterns.
 4. Commit/manifest/dir/loc/log read+write switch to packs; commit→bundle pack;
-   import batch packs; snapshot→commit rename across packages/CLI/Hub API.
+   import batch packs; snapshot→commit rename across packages/CLI/Hub API
+   (landed in slices 1–3; Hub follow-up pending).
 5. Compaction + GC engine (sync opportunistic writer path, CLI explicit
    dry-run/sync/async, Hub async job + server-side delete + allowlist updates);
    clean/check/backfill/load-scenario updates.

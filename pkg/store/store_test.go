@@ -76,18 +76,18 @@ func RunStoreContractTests(t *testing.T, s Store) {
 
 	t.Run("compare and swap", func(t *testing.T) {
 		key := "refs/branches/main"
-		tag, err := s.PutIfAbsent(ctx, key, strings.NewReader(`{"snapshot":"a"}`))
+		tag, err := s.PutIfAbsent(ctx, key, strings.NewReader(`{"commit":"a"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
-		newTag, err := s.CompareAndSwap(ctx, key, tag, strings.NewReader(`{"snapshot":"b"}`))
+		newTag, err := s.CompareAndSwap(ctx, key, tag, strings.NewReader(`{"commit":"b"}`))
 		if err != nil {
 			t.Fatalf("matching swap: %v", err)
 		}
 		if newTag == tag {
 			t.Fatal("swap must yield a new etag")
 		}
-		if _, err := s.CompareAndSwap(ctx, key, tag, strings.NewReader(`{"snapshot":"c"}`)); !errors.Is(err, ErrPreconditionFailed) {
+		if _, err := s.CompareAndSwap(ctx, key, tag, strings.NewReader(`{"commit":"c"}`)); !errors.Is(err, ErrPreconditionFailed) {
 			t.Fatalf("stale swap: want ErrPreconditionFailed, got %v", err)
 		}
 		if _, err := s.CompareAndSwap(ctx, "refs/branches/absent", "deadbeef", strings.NewReader("x")); !errors.Is(err, ErrPreconditionFailed) {

@@ -108,7 +108,9 @@ canonical bytes; SSHSIG signing/verification covers the canonical bytes with
 the signature omitted; AAD remains `snapshot:<hash>`; the logical key stays
 `commits/<hash>.json`. JSON views for CLI/Hub output are explicit via
 `EncodeSnapshotJSON` / `DecodeSnapshotJSON` (now `EncodeCommitJSON` /
-`DecodeCommitJSON`).
+`DecodeCommitJSON`). Accelerator-wave slice 3 later renamed the AAD to
+`commit:<hash>`, the logical key to `commits/<hash>` (no `.json`), and the
+SSHSIG namespace to `furl-commit`; the measurements below are unchanged.
 
 ### 2.4 Commit-log chunks (`FURLLGCH` v2)
 

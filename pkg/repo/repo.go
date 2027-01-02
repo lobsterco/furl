@@ -966,7 +966,7 @@ type StatusMergeConflict struct {
 // StatusMerge describes an in-progress conflicted merge for status output.
 type StatusMerge struct {
 	Ref       string                `json:"ref"`
-	Commit    string                `json:"snapshot"`
+	Commit    string                `json:"commit"`
 	Base      string                `json:"base,omitempty"`
 	Message   string                `json:"message,omitempty"`
 	Remaining int                   `json:"remaining"`
@@ -1597,7 +1597,7 @@ func entriesEqual(a, b []manifest.Entry) bool {
 
 // VerifyReport describes the signature verification outcome for one commit.
 type VerifyReport struct {
-	Commit                   string `json:"snapshot"`
+	Commit                   string `json:"commit"`
 	Author                   string `json:"author"`
 	AuthorName               string `json:"author_name,omitempty"`
 	AuthorEmail              string `json:"author_email,omitempty"`

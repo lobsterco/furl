@@ -189,7 +189,7 @@ func indexKindString(code uint8) (string, bool) {
 func indexKeyLayout(kind string) (prefix, suffix string, ok bool) {
 	switch kind {
 	case KindCommit:
-		return "commits/", ".json", true
+		return commitKeyPrefix, "", true
 	case KindManifest:
 		return "manifests/", ".zst", true
 	case KindRecipe:

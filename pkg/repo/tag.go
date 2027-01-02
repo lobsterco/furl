@@ -18,7 +18,7 @@ var ErrTagExists = errors.New("repo: tag already exists")
 // TagInfo describes one tag ref and the commit it points to.
 type TagInfo struct {
 	Name      string    `json:"name"`
-	Commit    string    `json:"snapshot"`
+	Commit    string    `json:"commit"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
 }

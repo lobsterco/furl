@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lobsterco/furl/pkg/manifest"
 	"github.com/lobsterco/furl/pkg/repo"
 )
 
@@ -86,8 +87,8 @@ func TestCLICloneHistoryFlags(t *testing.T) {
 	if !ok {
 		t.Fatalf("clone JSON missing history report: %s", out)
 	}
-	if commits, _ := history["snapshots"].(float64); commits < 2 {
-		t.Fatalf("clone history commits = %v, want >= 2 (%s)", history["snapshots"], out)
+	if commits, _ := history["commits"].(float64); commits < 2 {
+		t.Fatalf("clone history commits = %v, want >= 2 (%s)", history["commits"], out)
 	}
 	if chunks, _ := history["chunks"].(float64); chunks == 0 {
 		t.Fatalf("clone history chunks = %v, want > 0 (%s)", history["chunks"], out)
@@ -98,7 +99,7 @@ func TestCLICloneHistoryFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, _, getErr := cloned.Local.Get(context.Background(), "commits/"+commitOld+".json")
+	rc, _, getErr := cloned.Local.Get(context.Background(), manifest.CommitKey(commitOld))
 	if getErr != nil {
 		t.Fatalf("old commit not cached locally: %v", getErr)
 	}

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lobsterco/furl/pkg/chunk"
+	"github.com/lobsterco/furl/pkg/view"
 )
 
 func TestCopyFileCreatesParents(t *testing.T) {
@@ -419,5 +421,52 @@ func TestStatStreamOrderAndIsolation(t *testing.T) {
 	}
 	if err := db.PutStat(StatRow{CheckoutID: "c1", Path: "b.go", MtimeNS: 5, Size: 5, Inode: 5, Mode: 0o644, FileHash: "hb", Chunks: []string{"cb"}}); err != nil {
 		t.Fatalf("DB unusable after stream close: %v", err)
+	}
+}
+
+func TestCheckoutStateVersionAndCommitNaming(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(Dir(root), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Version 1 state (pre-commit-rename) must fail loudly rather than decode
+	// an empty PendingMerge/MergeRef commit hash from the removed field.
+	legacy := `{"version":1,"checkout_id":"chk_old","repo_root":"` + root + `","branch":"main","head":"abc","merging":[{"ref":"exp","snapshot":"def"}],"merge":{"ref":"exp","snapshot":"def"}}`
+	if err := os.WriteFile(CheckoutPath(root), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCheckoutFile(root); err == nil || !strings.Contains(err.Error(), "unsupported checkout state version 1") {
+		t.Fatalf("LoadCheckoutFile(version 1) err=%v, want loud version rejection", err)
+	}
+
+	// Current state round-trips merge commit fields and writes the commit key.
+	info := CheckoutInfo{
+		CheckoutID:   "chk_new",
+		RepoRoot:     root,
+		Branch:       "main",
+		Head:         "abc",
+		View:         view.FullSpec(),
+		Merging:      []MergeRef{{Ref: "exp", Commit: "def"}},
+		PendingMerge: &PendingMerge{Ref: "exp", Commit: "def"},
+	}
+	if err := SaveCheckout(root, info); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(CheckoutPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"commit": "def"`) || strings.Contains(string(raw), `"snapshot"`) {
+		t.Fatalf("checkout.json merge naming = %s", raw)
+	}
+	if !strings.Contains(string(raw), fmt.Sprintf(`"version": %d`, CheckoutVersion)) {
+		t.Fatalf("checkout.json version = %s", raw)
+	}
+	got, err := LoadCheckoutFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != CheckoutVersion || got.PendingMerge == nil || got.PendingMerge.Commit != "def" || len(got.Merging) != 1 || got.Merging[0].Commit != "def" {
+		t.Fatalf("checkout state round-trip = %+v", got)
 	}
 }

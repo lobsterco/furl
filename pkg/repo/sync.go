@@ -504,7 +504,7 @@ func (r *Repo) pushBranchTo(ctx context.Context, branch, remoteName string, opts
 		// Mirror from local + default remote when pushing to a secondary remote,
 		// unless default remote is unreachable/offline (in which case local-only
 		// uploads still proceed cleanly).
-		if _, listErr := r.Remote.List(ctx, "commits/"); listErr == nil {
+		if _, listErr := r.Remote.List(ctx, manifest.CommitKeyPrefix); listErr == nil {
 			src = r.Content
 		}
 	}

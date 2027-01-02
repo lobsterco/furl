@@ -410,7 +410,7 @@ type StackSyncedBranch struct {
 	Parent       string `json:"parent,omitempty"`
 	From         string `json:"from,omitempty"`
 	To           string `json:"to,omitempty"`
-	ParentCommit string `json:"parent_snapshot,omitempty"`
+	ParentCommit string `json:"parent_commit,omitempty"`
 	Message      string `json:"message,omitempty"`
 }
 

@@ -309,7 +309,7 @@ func formatImportTTY(ev gitbridge.ImportProgress) string {
 	switch ev.Phase {
 	case "packs":
 		return fmt.Sprintf("flushing packs & indexes... (%s)", elapsed)
-	case "snapshots":
+	case "commit-records":
 		pct := progressPercent(int64(ev.Done), int64(ev.Total), 0, 0)
 		return fmt.Sprintf("writing commits [%s] %3d%% · %s/%s · %s",
 			progressBar(pct), pct, formatInt(int64(ev.Done)), formatInt(int64(ev.Total)), elapsed)
@@ -332,7 +332,7 @@ func formatImportLine(ev gitbridge.ImportProgress) string {
 	switch ev.Phase {
 	case "packs":
 		return fmt.Sprintf("importing: flushing packs & indexes (elapsed %s)", elapsed)
-	case "snapshots":
+	case "commit-records":
 		pct := progressPercent(int64(ev.Done), int64(ev.Total), 0, 0)
 		return fmt.Sprintf("writing commits: %s/%s (%d%%, elapsed %s)",
 			formatInt(int64(ev.Done)), formatInt(int64(ev.Total)), pct, elapsed)

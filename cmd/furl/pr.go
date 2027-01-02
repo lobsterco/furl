@@ -168,10 +168,10 @@ type prRecord struct {
 	Author       string     `json:"author"`
 	HeadBranch   string     `json:"head_branch"`
 	BaseBranch   string     `json:"base_branch"`
-	HeadCommit   string     `json:"head_snapshot"`
-	BaseCommit   string     `json:"base_snapshot"`
+	HeadCommit   string     `json:"head_commit"`
+	BaseCommit   string     `json:"base_commit"`
 	State        string     `json:"state"`
-	MergedCommit string     `json:"merged_snapshot,omitempty"`
+	MergedCommit string     `json:"merged_commit,omitempty"`
 	MergedBy     string     `json:"merged_by,omitempty"`
 	MergedAt     *time.Time `json:"merged_at,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
@@ -200,10 +200,10 @@ type prViewRecord struct {
 	Author       string            `json:"author"`
 	HeadBranch   string            `json:"head_branch"`
 	BaseBranch   string            `json:"base_branch"`
-	HeadCommit   string            `json:"head_snapshot"`
-	BaseCommit   string            `json:"base_snapshot"`
+	HeadCommit   string            `json:"head_commit"`
+	BaseCommit   string            `json:"base_commit"`
 	State        string            `json:"state"`
-	MergedCommit string            `json:"merged_snapshot,omitempty"`
+	MergedCommit string            `json:"merged_commit,omitempty"`
 	MergedBy     string            `json:"merged_by,omitempty"`
 	MergedAt     *time.Time        `json:"merged_at,omitempty"`
 	CreatedAt    time.Time         `json:"created_at"`
@@ -658,7 +658,7 @@ type prReviewRecord struct {
 	Reviewer   string    `json:"reviewer"`
 	State      string    `json:"state"`
 	Body       string    `json:"body"`
-	CommitHash string    `json:"snapshot_hash,omitempty"`
+	CommitHash string    `json:"commit_hash,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 

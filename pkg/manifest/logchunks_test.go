@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -249,6 +250,49 @@ func TestEncodeCommitLogChunkValidatesPageShape(t *testing.T) {
 	for _, tc := range cases {
 		if _, err := EncodeCommitLogChunk(tc.chunk); err == nil {
 			t.Fatalf("EncodeCommitLogChunk accepted %s", tc.name)
+		}
+	}
+}
+
+func TestCommitLogChunkRejectsUnsupportedSchemaVersion(t *testing.T) {
+	anchor := commitTestHash("anchor")
+	for _, version := range []int{0, 2} {
+		chunk := &CommitLogChunk{Anchor: anchor, Entries: []CommitLogEntry{{
+			Hash:   anchor,
+			Commit: Commit{Version: version, Manifest: commitTestHash("m"), Message: "m"},
+		}}}
+		if _, err := EncodeCommitLogChunk(chunk); !errors.Is(err, ErrUnsupportedCommitVersion) {
+			t.Fatalf("EncodeCommitLogChunk(schema version=%d) err=%v, want ErrUnsupportedCommitVersion", version, err)
+		}
+
+		w := binaryWriter{buf: make([]byte, 0, 128)}
+		w.raw([]byte(logChunkMagic))
+		w.u32(CommitLogChunkVersion)
+		w.u32(0)
+		w.u32(0)
+		w.u32(1)
+		if err := w.hashString(anchor); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.hashString(""); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.hashString(anchor); err != nil {
+			t.Fatal(err)
+		}
+		w.u32(uint32(version))
+		if err := w.hashString(commitTestHash("m")); err != nil {
+			t.Fatal(err)
+		}
+		w.u32(0)
+		w.i64(1)
+		w.u32(0)
+		for _, s := range []string{"", "", "", "m"} {
+			w.str(s)
+		}
+		w.u8(0)
+		if _, err := DecodeCommitLogChunk(w.buf); !errors.Is(err, ErrUnsupportedCommitVersion) {
+			t.Fatalf("DecodeCommitLogChunk(schema version=%d) err=%v, want ErrUnsupportedCommitVersion", version, err)
 		}
 	}
 }

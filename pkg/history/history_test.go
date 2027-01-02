@@ -225,7 +225,7 @@ func TestParseIndexRejectsMalformed(t *testing.T) {
 		PackHash: strings.Repeat("a", 64),
 		PackSize: 100,
 		Entries: []Entry{{
-			Key:       "commits/" + strings.Repeat("b", 64) + ".json",
+			Key:       LogicalKey(KindCommit, strings.Repeat("b", 64)),
 			Kind:      KindCommit,
 			Hash:      strings.Repeat("b", 64),
 			Offset:    90,

@@ -22,7 +22,7 @@ import (
 // BranchInfo describes one branch and where it is checked out locally.
 type BranchInfo struct {
 	Name    string   `json:"name"`
-	Commit  string   `json:"snapshot"`
+	Commit  string   `json:"commit"`
 	Dirs    []string `json:"dirs,omitempty"`
 	Dirty   bool     `json:"dirty,omitempty"`
 	Current bool     `json:"current,omitempty"`
@@ -286,7 +286,7 @@ func shortCommit(h string) string {
 }
 
 func resolveCommitPrefix(ctx context.Context, st store.Store, prefix, rawRef string) (string, bool, error) {
-	objs, err := st.List(ctx, "commits/"+prefix)
+	objs, err := st.List(ctx, manifest.CommitKeyPrefix+prefix)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -296,10 +296,10 @@ func resolveCommitPrefix(ctx context.Context, st store.Store, prefix, rawRef str
 	seen := make(map[string]struct{}, len(objs))
 	var matches []string
 	for _, o := range objs {
-		if !strings.HasPrefix(o.Key, "commits/") || !strings.HasSuffix(o.Key, ".json") {
+		hash, ok := manifest.ParseCommitKey(o.Key)
+		if !ok {
 			continue
 		}
-		hash := strings.TrimSuffix(strings.TrimPrefix(o.Key, "commits/"), ".json")
 		if len(hash) != 64 || !isHexString(hash) || !strings.HasPrefix(hash, prefix) {
 			continue
 		}

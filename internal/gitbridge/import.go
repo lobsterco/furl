@@ -31,7 +31,7 @@ import (
 
 // ImportProgress describes live progress during `Import`.
 type ImportProgress struct {
-	Phase        string        // "commits" | "packs" | "snapshots"
+	Phase        string        // "commits" | "packs" | "commit-records"
 	Done         int           // items processed in current phase
 	Total        int           // total items in current phase
 	Skipped      int           // commits skipped via --incremental
@@ -534,7 +534,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	// 5b. Persist commits in topological order now that every chunk & manifest is durable.
 	totalPending := len(pending)
 	if totalPending > 0 {
-		emitProgress("snapshots", 0, totalPending, true)
+		emitProgress("commit-records", 0, totalPending, true)
 	}
 	for i, ps := range pending {
 		var parents []string
@@ -560,10 +560,10 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 		gitToFurl[ps.gitSHA] = furlHash
 		manifestByGit[ps.gitSHA] = ps.commit.Manifest
 		rep.CommitsImported++
-		emitProgress("snapshots", i+1, totalPending, false)
+		emitProgress("commit-records", i+1, totalPending, false)
 	}
 	if totalPending > 0 {
-		emitProgress("snapshots", totalPending, totalPending, true)
+		emitProgress("commit-records", totalPending, totalPending, true)
 	}
 
 	// Check whether r is a freshly initialized empty repo with only the default
@@ -954,7 +954,7 @@ func (ix *existingGitIndex) fetchCommits(hashes []string) error {
 	if pf := store.AsGetPrefetcher(ix.content); pf != nil {
 		keys := make([]string, len(missing))
 		for i, hash := range missing {
-			keys[i] = "commits/" + hash + ".json"
+			keys[i] = manifest.CommitKey(hash)
 		}
 		_ = pf.PrefetchGetURLs(ix.ctx, keys)
 	}

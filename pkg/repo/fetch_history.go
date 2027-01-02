@@ -34,7 +34,7 @@ type FetchHistoryOptions struct {
 // FetchHistoryReport summarizes one history fetch.
 type FetchHistoryReport struct {
 	Refs         int   `json:"refs"`
-	Commits      int   `json:"snapshots"`
+	Commits      int   `json:"commits"`
 	Manifests    int   `json:"manifests"`
 	Chunks       int   `json:"chunks,omitempty"`
 	ChunksCopied int   `json:"chunks_copied,omitempty"`
@@ -393,7 +393,7 @@ func (f *historyFetcher) fetchRef(ctx context.Context, commitHash string, depth 
 }
 
 func (f *historyFetcher) loadCommit(ctx context.Context, hash string) (*manifest.Commit, error) {
-	if _, err := f.copyObject(ctx, "commits/"+hash+".json", true); err != nil {
+	if _, err := f.copyObject(ctx, manifest.CommitKey(hash), true); err != nil {
 		return nil, err
 	}
 	commit, err := manifest.ReadCommitSealed(ctx, f.r.Local, hash, f.r.Cipher)

@@ -11,7 +11,7 @@ import (
 func cmdBackfill(args []string) error {
 	fs := newFlagSet("backfill")
 	remote := fs.Bool("remote", false, "upgrade accelerator sidecars in the remote bucket instead of local storage")
-	allCommits := fs.Bool("all-snapshots", false, "upgrade every commit object instead of just branch/tag tips")
+	allCommits := fs.Bool("all-commits", false, "upgrade every commit object instead of just branch/tag tips")
 	only := fs.String("only", "", "comma-separated accelerators to upgrade: dirs,locs,logs")
 	dryRun := fs.Bool("dry-run", false, "report what would be written without writing objects")
 	jobs := fs.Int("jobs", 8, "concurrent sidecar read/write workers")

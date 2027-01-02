@@ -544,7 +544,7 @@ func cmdHubBranch(args []string) error {
 
 type hubBranchRecord struct {
 	Name      string    `json:"name"`
-	Commit    string    `json:"snapshot"`
+	Commit    string    `json:"commit"`
 	UpdatedAt time.Time `json:"updated_at"`
 	UpdatedBy string    `json:"updated_by"`
 	Default   bool      `json:"default"`
@@ -591,7 +591,7 @@ func cmdHubBranchLS(args []string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "BRANCH\tSNAPSHOT\tUPDATED_AT\tUPDATED_BY\tFLAGS")
+	fmt.Fprintln(tw, "BRANCH\tCOMMIT\tUPDATED_AT\tUPDATED_BY\tFLAGS")
 	for _, b := range out.Branches {
 		updated := ""
 		if !b.UpdatedAt.IsZero() {

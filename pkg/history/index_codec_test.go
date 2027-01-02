@@ -398,7 +398,7 @@ func indexCodecBenchDoc(entries int) IndexDoc {
 		return fmt.Sprintf("%x", sum[:])
 	}
 	prefixes := []struct{ kind, prefix, suffix string }{
-		{KindCommit, "commits/", ".json"},
+		{KindCommit, "commits/", ""},
 		{KindManifest, "manifests/", ".zst"},
 		{KindManifest, "manifests/", ".zst"},
 		{KindDir, "dirs/", ".zst"},

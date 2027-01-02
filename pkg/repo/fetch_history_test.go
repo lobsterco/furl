@@ -55,7 +55,7 @@ func TestFetchHistoryPointPathScopedAndOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bob.Close()
-	if _, _, err := bob.Local.Get(ctx, "commits/"+commitOld+".json"); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := bob.Local.Get(ctx, manifest.CommitKey(commitOld)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("old commit unexpectedly local before history fetch: %v", err)
 	}
 

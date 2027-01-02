@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -84,8 +85,13 @@ const (
 // ErrCorruptPack means a pack or index failed structural or hash validation.
 var ErrCorruptPack = errors.New("history: corrupt history pack")
 
+// commitKeyPrefix is the logical object-key prefix for commit records. Commit
+// keys are bare hashes (commits/<hash>); the removed ".json" suffix is not
+// recognized.
+const commitKeyPrefix = "commits/"
+
 // Entry locates one logical history object inside a pack. Key is the logical
-// object key (for example commits/<hash>.json) callers use with store.Store;
+// object key (for example commits/<hash>) callers use with store.Store;
 // Kind and Hash are redundant, validated metadata used for reconstruction.
 //
 // Offset/StoredLen describe the encoded payload bytes inside the pack; RawLen
@@ -224,11 +230,24 @@ func hash64(b []byte) uint64 {
 	return binary.LittleEndian.Uint64(sum[:8])
 }
 
+// commitKey returns the logical key for a commit hash.
+func commitKey(hash string) string { return commitKeyPrefix + hash }
+
+// parseCommitKey extracts a commit hash from a logical commit key, rejecting
+// nested paths and the removed ".json" suffix.
+func parseCommitKey(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, commitKeyPrefix)
+	if !ok || rest == "" || strings.Contains(rest, "/") || strings.HasSuffix(rest, ".json") {
+		return "", false
+	}
+	return rest, true
+}
+
 // LogicalKey returns the logical object key for a content kind/hash pair.
 func LogicalKey(kind, hash string) string {
 	switch kind {
 	case KindCommit:
-		return "commits/" + hash + ".json"
+		return commitKey(hash)
 	case KindManifest:
 		return "manifests/" + hash + ".zst"
 	case KindRecipe:
@@ -246,9 +265,10 @@ func LogicalKey(kind, hash string) string {
 
 // ParseLogicalKey classifies a logical metadata key.
 func ParseLogicalKey(key string) (kind, hash string, ok bool) {
+	if h, ok := parseCommitKey(key); ok {
+		return KindCommit, h, true
+	}
 	switch {
-	case len(key) > len("commits/")+len(".json") && key[:len("commits/")] == "commits/" && key[len(key)-len(".json"):] == ".json":
-		return KindCommit, key[len("commits/") : len(key)-len(".json")], true
 	case len(key) > len("manifests/")+len(".zst") && key[:len("manifests/")] == "manifests/" && key[len(key)-len(".zst"):] == ".zst":
 		return KindManifest, key[len("manifests/") : len(key)-len(".zst")], true
 	case len(key) > len("manifests/")+len(".rcp") && key[:len("manifests/")] == "manifests/" && key[len(key)-len(".rcp"):] == ".rcp":
@@ -265,7 +285,7 @@ func ParseLogicalKey(key string) (kind, hash string, ok bool) {
 
 // aadFor derives the per-object AEAD associated data from kind/hash, matching
 // the canonical metadata writers (manifest:<hash>, dirs:<hash>, locs:<hash>,
-// logs:v1:<anchor>, snapshot:<hash>, recipe:<hash>).
+// logs:v1:<anchor>, commit:<hash>, recipe:<hash>).
 func aadFor(kind, hash string) string {
 	switch kind {
 	case KindManifest:
@@ -279,7 +299,7 @@ func aadFor(kind, hash string) string {
 	case KindLog:
 		return "logs:v1:" + hash
 	case KindCommit:
-		return "snapshot:" + hash
+		return "commit:" + hash
 	}
 	return ""
 }

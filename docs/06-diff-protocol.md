@@ -6,7 +6,7 @@
 
 ## 1. Execution Pipeline
 
-Given two refs/snapshots `A` and `B` (default: `HEAD` vs working tree) and optional path filters:
+Given two refs/commits `A` and `B` (default: `HEAD` vs working tree) and optional path filters:
 
 1. **Manifest diff first:** Compute `[]manifest.FileChange` between `A` and `B` (applying optional path filters).
 2. **`--stat` fast path:** If `--stat` is set, print path, status (`A`/`M`/`D`), and byte size deltas directly from the manifests and exit—**zero chunk downloads**.
@@ -73,8 +73,8 @@ Rules:
 ```go
 type DiffReport struct {
     Version int        `json:"version"` // always 1
-    From    string     `json:"from"`    // ref or snapshot hash
-    To      string     `json:"to"`      // ref, snapshot hash, or "working-tree"
+    From    string     `json:"from"`    // ref or commit hash
+    To      string     `json:"to"`      // ref, commit hash, or "working-tree"
     Files   []FileDiff `json:"files"`
 }
 
@@ -163,4 +163,4 @@ type KVItem struct {
 3. **Built-in `ipynb` noise suppression:** Change only `execution_count` in a `.ipynb` file; assert `ipynb` adapter reports 0 changed cell sections. Change 1 code line; assert clean cell hunk.
 4. **Built-in `sqlite` diff:** Create two SQLite files with a schema change + inserted/updated rows; assert `kv` schema diff and `table` row count delta are emitted.
 5. **Built-in `png` diff:** Generate two 64×64 PNGs differing in 10 pixels; assert `diff_pct` ≈ `0.244%` and `diff_file` exists as a valid PNG in scratch dir.
-6. **`--stat` zero-blob fetch:** Diff two snapshots with a counting `Store`; assert `--stat` performs zero `chunks/packs/` GETs.
+6. **`--stat` zero-blob fetch:** Diff two commits with a counting `Store`; assert `--stat` performs zero `chunks/packs/` GETs.

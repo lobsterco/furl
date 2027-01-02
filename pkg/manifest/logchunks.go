@@ -68,7 +68,7 @@ const (
 // hints at all in FURLCMIT v1).
 type CommitLogEntry struct {
 	Hash   string `json:"hash"`
-	Commit Commit `json:"snapshot"`
+	Commit Commit `json:"commit"`
 }
 
 // CommitLogChunk is an immutable page of first-parent commit summaries starting
@@ -134,6 +134,9 @@ func encodeCommitLogChunk(chunk *CommitLogChunk) ([]byte, error) {
 			return nil, err
 		}
 		s := e.Commit
+		if s.Version != CommitVersion {
+			return nil, fmt.Errorf("%w: %d", ErrUnsupportedCommitVersion, s.Version)
+		}
 		w.u32(uint32(s.Version))
 		if err := w.hashString(s.Manifest); err != nil {
 			return nil, err
@@ -223,6 +226,9 @@ func decodeCommitLogChunkBinary(data []byte) (*CommitLogChunk, error) {
 		schemaVersion, ok := r.u32()
 		if !ok {
 			return nil, fmt.Errorf("manifest: invalid commit log chunk entry")
+		}
+		if schemaVersion != CommitVersion {
+			return nil, fmt.Errorf("%w: %d", ErrUnsupportedCommitVersion, schemaVersion)
 		}
 		manifestHash, ok := r.hashString(arena)
 		if !ok {

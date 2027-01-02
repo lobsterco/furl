@@ -254,7 +254,7 @@ func (c *RepoConfig) Normalize() {
 // as a secondary parent on the next `furl commit`. New merges use PendingMerge.
 type MergeRef struct {
 	Ref    string `json:"ref"`
-	Commit string `json:"snapshot"`
+	Commit string `json:"commit"`
 }
 
 // MergeConflictState records one conflict path in a pending merge.
@@ -279,7 +279,7 @@ type MergeConflictState struct {
 // last conflict auto-commits the merge, and --abort rolls it back.
 type PendingMerge struct {
 	Ref       string               `json:"ref"`
-	Commit    string               `json:"snapshot"`
+	Commit    string               `json:"commit"`
 	Base      string               `json:"base,omitempty"`
 	Message   string               `json:"message,omitempty"`
 	Conflicts []MergeConflictState `json:"conflicts,omitempty"`
@@ -337,6 +337,11 @@ type ManifestOverride struct {
 	Chunks     []string `json:"chunks,omitempty"`
 	LinkTarget string   `json:"link_target,omitempty"`
 }
+
+// CheckoutVersion is the on-disk .furl/checkout.json schema version. Version 2
+// renamed the merge "snapshot" fields to "commit"; older state is rejected
+// loudly instead of decoding an empty commit hash.
+const CheckoutVersion = 2
 
 // CheckoutInfo is .furl/checkout.json for one working directory.
 type CheckoutInfo struct {
@@ -421,9 +426,7 @@ func LoadRepoConfig(repoRoot string) (*RepoConfig, error) {
 
 // SaveCheckout writes a checkout's metadata.
 func SaveCheckout(dir string, info CheckoutInfo) error {
-	if info.Version == 0 {
-		info.Version = 1
-	}
+	info.Version = CheckoutVersion
 	if err := os.MkdirAll(filepath.Join(dir, ".furl"), 0o755); err != nil {
 		return err
 	}
@@ -438,6 +441,9 @@ func LoadCheckoutFile(dir string) (*CheckoutInfo, error) {
 			return nil, ErrNotARepo
 		}
 		return nil, err
+	}
+	if info.Version != CheckoutVersion {
+		return nil, fmt.Errorf("workspace: unsupported checkout state version %d in %s (want %d); re-initialize the checkout", info.Version, CheckoutPath(dir), CheckoutVersion)
 	}
 	if info.RepoRoot == "" {
 		info.RepoRoot = dir

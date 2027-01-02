@@ -3,14 +3,17 @@
 Status: **design decisions locked (Jan 2027); implementation in reviewable
 slices on the accelerator-wave branch, partially landed**. This is a clean-start
 format wave: minimal core commits (`FURLCMIT` v1; ancestor hints dropped in slice
-2, inline chunk lists/recipes still to come), required file-content tree,
+2, wire/CLI naming cleanup and commit schema-version validation landed in slice
+3, inline chunk lists/recipes still to come), required file-content tree,
 depth/hash commit graph, directory page tree, chunk-location page tree,
 epoch-aware `locs`, `logs/` retired, uniform binary page-tree codecs, and local
 caches that mirror remote accelerators. Old formats are rejected (no read
 shims); ocean and local repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–
 `docs/15` describe the formats deployed so far; slice 2 replaced the
 `FURLSNPS` v2 commit record with `FURLCMIT` v1 and made `docs/03` authoritative
-again for commit records.
+again for commit records; slice 3 completed the commit naming cleanup (logical
+key, JSON fields, AAD, SSHSIG namespace, CLI flag/env) without changing byte
+layouts.
 
 ## 1. Principles
 
@@ -37,7 +40,7 @@ again for commit records.
 
 `FURLSNPS` v2 stored up to 49 first-parent ancestor hashes in every commit
 (`max 49 × 32 B ≈ 1.5 KB`), duplicating the same chain in each commit. That was
-a latency shortcut (one snapshot read answers short `IsAncestor` and feeds
+a latency shortcut (one commit read answers short `IsAncestor` and feeds
 50-commit log windows in parallel); it froze an arbitrary window and repeated
 ~49× per linear history.
 
@@ -104,7 +107,7 @@ the history index. Two page trees share one page layout/root descriptor:
   hash; internal separator pages `{first_hash, child_page_hash}`; adaptive 2–3
   levels. **Binary search** sorted leaf arrays (`slices.BinarySearchFunc`); do
   not build in-memory maps for a leaf.
-- Used only to enter the graph from an arbitrary commit hash (old snapshot, PR
+- Used only to enter the graph from an arbitrary commit hash (old commit, PR
   head, ancestry start); parent walking stays in depth space. Ref tips may
   carry a derived depth hint in an optional control/cache layer so common tip
   entry skips this lookup.
@@ -191,7 +194,7 @@ depth is capped). Branch commits are selected by following parent hashes from
 the branch tip within returned records; depth gaps after merges simply yield
 fewer branch commits in a band but each band is complete for its depths.
 Refs may carry a derived tip-depth table in the graph root descriptor (plus
-reader-local cache keyed by snapshot hash) so tip → first depth band skips the
+reader-local cache keyed by commit hash) so tip → first depth band skips the
 hash→depth lookup; arbitrary hashes use the hash→depth tree.
 
 ## 3.5b File-content tree (required core metadata: file hash → chunk list)
@@ -328,21 +331,36 @@ No duplicate semantic formats for dirs/graph/file-content/chunk-location
 metadata remotely vs locally. “Cache remote accelerator pages locally” is the
 preferred speedup; genuine local-only state stays mutable-state/cache only.
 
-## 4.2 Naming: commits, not snapshots
+## 4.2 Naming: commits, not snapshots (landed in slices 1–3)
 
 Rename the remaining “snapshot” naming to **commit** consistently in Go
 types/functions/comments and CLI/Hub views (e.g. `Snapshot` → `Commit`,
 `ReadSnapshot`/`WriteSnapshot` → `ReadCommit`/`WriteCommit`, `snapHash` →
-`commitHash`). Wire-format decision for the clean-start wave: rename magic
-`FURLSNPS` → `FURLCMIT` (done in slice 2's hard break to v1) and drop the
-legacy `.json` suffix on logical commit keys as a later slice; refs JSON
-`snapshot` field and Hub APIs updated consistently (hard break; no
-compatibility shim). Do the mechanical rename as its own commit/PR slice
-before/alongside semantic format changes so behavior changes stay reviewable.
+`commitHash`). Slice 1 did the mechanical Go/symbol rename; slice 2 landed the
+clean-start magic break `FURLSNPS` → `FURLCMIT` v1; slice 3 completed the
+wire/CLI cleanup (all hard break, no compatibility shims):
+
+- Commit logical keys are `commits/<hash>` with no `.json` suffix;
+  `manifest.CommitKey`/`ParseCommitKey` and `history.LogicalKey`/
+  `ParseLogicalKey` reject legacy `commits/<hash>.json` keys, and history pack
+  footers/index validation reject them too.
+- Branch refs JSON field is `commit` (`Ref.Commit`); decoding a legacy
+  `"snapshot"` ref fails loudly. `CommitLogEntry` JSON embeds `commit`.
+  Repo/CLI JSON views use `commit`/`commits`/`parent_commit` and Hub PR views
+  use `head_commit`/`base_commit`/`merged_commit`/`commit_hash`; Hub branch
+  records use `commit`.
+- Commit sealing AAD is `commit:<hash>`; SSHSIG namespace is `furl-commit`.
+- Commit schema versions other than `CommitVersion = 1` are rejected by the
+  encoder and decoder (`ErrUnsupportedCommitVersion`), including commit-log
+  summaries.
+- CLI flag `backfill --all-commits` (no alias); generated CI workflow uses
+  `FURL_COMMIT` and `client_payload.commit`. Local `.furl/checkout.json` state
+  is version 2 (version 1 rejected); merge fields are `"commit"`.
+- `furl-hub` must adopt the same key/JSON/AAD/SSHSIG contract (see `docs/03`).
 
 ## 5. Access-pattern walkthroughs
 
-- **`furl log` / Hub commits page:** ref → snapshot hash (tip) → (derived depth
+- **`furl log` / Hub commits page:** ref → commit hash (tip) → (derived depth
   hint or hash→depth lookup) → depth leaf pages downward, collect branch
   commits (overfetch other branches accepted) → optionally render summaries
   inline or fetch core commits. Missing graph ⇒ fallback to core `Parents`
@@ -372,7 +390,8 @@ Resolved in Jan 2027 review:
 - File-content tree (`fileHash → ordered chunk hashes`) is required core
   metadata; manifests drop inline chunk lists/recipes and the 16 threshold.
 - `FURLCMIT` v1 hard break: drop `Ancestors`; rename snapshot→commit (slice 2
-  landed the record change and the `Parents`-only ancestry/log fallback).
+  landed the record change and the `Parents`-only ancestry/log fallback; slice
+  3 landed the wire/CLI naming cleanup and commit schema-version guard).
 - Local caches mirror remote accelerator pages; minimal local-only state.
 - One clean-start format wave + ocean reload/reimport/backfill, benchmarked
   against v0.9.2 before release.
@@ -407,7 +426,7 @@ Remaining open implementation questions:
   reads, missing/corrupt page fallback, concurrent root publishing.
 - Latency model: inject 50–100 ms per object-store read; cold log/ancestry must
   stay within wave budgets; compare against embedded-`Ancestors` baseline
-  (snapshot GET count, bytes, RTT waves, memory).
+  (commit GET count, bytes, RTT waves, memory).
 - Ocean-shaped fixture/backfill benchmark (28k+ commits; deep history, merges,
   tags); ensure log pagination overfetch bounded and hash lookup 2–3 reads.
 - No regressions: full `pkg/history`/`pkg/repo`/Hub tests, `-race`,
@@ -416,8 +435,9 @@ Remaining open implementation questions:
 ## 8. Implementation & benchmark plan (big-bang clean-start wave)
 
 Land as **one format wave/release** (e.g. v0.10.0), but implement in reviewable
-slices on an integration branch (mechanical `Snapshot`→`Commit` rename first;
-generic page-tree codec/builder/fuzz; `FURLCMIT` v1 commit record; file-content tree + manifest
+slices on an integration branch (slice 1 mechanical `Snapshot`→`Commit` rename;
+slice 2 `FURLCMIT` v1 commit record; slice 3 wire/CLI naming cleanup + commit
+version guard; generic page-tree codec/builder/fuzz; file-content tree + manifest
 v4; directory tree; commit graph + drop logs; chunk-location tree + locs epoch;
 history index v5 logical kinds/root descriptors; migration/backfill tooling;
 Hub pin/bump; ocean reload). Old v0.9.2 stays installed for A/B benchmarks.

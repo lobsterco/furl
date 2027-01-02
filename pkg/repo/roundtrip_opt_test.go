@@ -737,7 +737,7 @@ func TestBackfillRepairsCorruptLogChunk(t *testing.T) {
 	defer r.Close()
 	hashes := makeCommitChain(t, r, 12)
 	tip := hashes[len(hashes)-1]
-	if err := manifest.WriteCommitLogChunkSealed(ctx, r.Local, &manifest.CommitLogChunk{Anchor: tip, Entries: []manifest.CommitLogEntry{{Hash: tip}}}, nil); err != nil {
+	if err := manifest.WriteCommitLogChunkSealed(ctx, r.Local, &manifest.CommitLogChunk{Anchor: tip, Entries: []manifest.CommitLogEntry{{Hash: tip, Commit: manifest.Commit{Version: manifest.CommitVersion}}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Corrupt it on disk.
