@@ -186,16 +186,73 @@ Refs may carry a derived tip-depth table in the graph root descriptor (plus
 reader-local cache keyed by snapshot hash) so tip → first depth band skips the
 hash→depth lookup; arbitrary hashes use the hash→depth tree.
 
+## 3.6 Chunk-location page tree (hash → pack location fallback)
+
+Replace the cold fallback of listing and parsing monolithic `FURLCHIX` chunk
+indexes for an arbitrary chunk hash with a hash-ordered content-addressed page
+tree (same generic ordered-page machinery as commits/dirs):
+
+- Leaf (~16–24 KB, 256–512 entries sorted by raw 32-byte chunk hash):
+  `{chunkHash → packHash, offset, storedLen, rawLen, compression}`; internal
+  `{firstHash, lastHash, childHash}`; adaptive 2–3 levels; binary search in
+  leaves; root descriptor; zstd/canonical binary; history-pack metadata pages
+  under a new logical kind/version. No file paths.
+- Lookup: chunk hash → descriptor → [internal] → leaf = 2–3 small reads, then
+  one pack range GET. No `List(chunks/indexes/)` or multi-MB index download.
+- Writes/updates: new packs/chunks insert/rewrite affected leaves + path (COW,
+  splits); unchanged pages shared. Pack compaction/repair changes location
+  values, so those pages are rewritten/compacted (same relocation reality as
+  `FURLCHIX`, but bounded to affected hash ranges). Pack footers (`FURLCPFT`)
+  remain the ultimate rebuild source; index/tree are derived.
+- `FURLCHIX` remains the bulk-sync/transition format unless the page tree
+  proves out as the source of truth; local CLI pack index still parsed from
+  chunk indexes/tree for local lookups.
+- `locs/<leafHash>` remains the per-leaf **batch** cache (all chunks of a
+  manifest leaf in one read); the chunk-hash tree serves arbitrary single-chunk
+  lookups and the locs-miss/stale fallback. File chunk hashes are random in
+  hash space, so a file's chunks would touch many hash-tree leaves — locs still
+  earns its place.
+- Root/versioning/GC/fallback: immutable superseding root descriptor(s), same
+  discovery rules as other page trees; pages content-addressed and shared;
+  missing/corrupt tree falls back to `FURLCHIX` then pack footers; background
+  backfill capability (e.g. `chunkloc`).
+
+## 3.7 `locs/` stale-location healing
+
+Chunk-location values are storage layout and go stale when chunk packs are
+compacted, repaired, or garbage-collected (old packs deleted). `locs/<leafHash>`
+is keyed by leaf hash and cannot be overwritten in place, so today a stale
+sidecar triggers per-chunk fallback (`locateChunksExcluding`) on every request
+without self-healing the sidecar.
+
+- Current fallback correctness is required: on a dead/missing pack range,
+  resolve via the chunk-hash page tree / chunk indexes excluding the dead pack
+  (and pack footers if needed), then serve. CLI repairs only its local cached
+  location.
+- **Layout epoch/versioning (recommended):** chunk-layout generation `G`
+  increments when chunk packs are rewritten/repaired/compacted. `locs` records
+  or keys carry `G` (e.g. `locs/<G>/<leafHash>` or a layout field); readers
+  ignore stale-epoch sidecars and lazily rebuild/backfill the new epoch after a
+  miss. Old sidecars become garbage and are reclaimed with history-pack GC.
+- **Why not rebuild all locs during compaction:** compaction/repair rewrites
+  packs by chunk; there is no chunk→manifest-leaf reverse map, so finding every
+  affected `locs/<leafHash>` would require scanning all manifests. Epoch bump +
+  lazy/backfill rebuild (plus optional tips-first backfill) avoids that.
+- On locs-miss/stale fallback, Hub/lazy backfill should write the new-epoch
+  sidecar (and be observable in `read_trace`/metrics as locs miss/stale vs
+  chunk-tree fallback).
+
 ## 4. Accelerator inventory & consistency review
 
 | Accelerator | Keyed by | Derived from | Fallback | Notes |
 | --- | --- | --- | --- | --- |
 | `dirs/` `FURLDIRM` v3 | manifest hash | manifest tree walk | walk manifest | directory listing/README pointers |
-| `locs/` `FURLLOCA` v3 | leaf manifest hash | chunk indexes + leaf entries | chunk index lookup | chunk locations for file reads |
+| `locs/` `FURLLOCA` v3 | leaf manifest hash (+ layout epoch/version) | chunk location source + leaf entries | chunk-hash page tree / chunk index / pack footers | per-leaf batch chunk-location cache; stale healing via epoch + lazy rebuild |
 | `logs/` `FURLLGCH` v2 | anchor snapshot hash | first-parent commit walk | snapshot parents / legacy hints | **retired by depth-tree leaves carrying summaries** (legacy objects ignored) |
 | `graph/` (new) | page hashes; root descriptors | core commits | parents BFS / legacy `Ancestors` | depth tree + hash→depth tree; replaces embedded ancestors |
 | recipes `FURLRCPE` v1 | recipe hash | manifest entry chunk lists (>16) | none (referenced by manifest) | **core object, not optional accelerator** |
-| chunk indexes `FURLCHIX` v2 | content | chunk pack footers | footer scan (slow) | durable derived index, rebuildable; not optional per-request sidecar |
+| chunk indexes `FURLCHIX` v2 | content | chunk pack footers | footer scan (slow) | bulk-sync/transition index; cold point lookup moves to chunk-hash page tree |
+| chunk-location page tree (new) | chunk hash + root descriptors | chunk indexes / pack footers | `FURLCHIX` → pack footers | 2–3-read hash→location fallback; locs still per-leaf batch cache |
 | history indexes `FURLHIDX` v4 | content | history pack footers | `furl reindex` rebuild | durable metadata location index; sharded lazy pages |
 | local caches (`stat/`, `dirwalk`, `pack/index`, Hub objCache) | local | local state | rebuild/scan | never remote state; bounded |
 
@@ -241,8 +298,10 @@ Review questions to settle together:
    import) and backfill ordering/GC.
 5. Optional-depth hint in refs/control cache; skip pointers for ancestry; hash
    leaf direct depth-page hint.
-6. Does `logs/` get retired or remain as a fast display cache; do `dirs/` and
-   `locs/` remain standalone sidecars under the unified accelerator rules?
+6. **Resolved:** `logs/` retired into depth-tree leaves; `dirs/` becomes a
+   directory page tree; `locs/` stays a per-leaf cache over the chunk-location
+   page tree with layout-epoch stale healing. Open: whether the chunk-hash page
+   tree replaces `FURLCHIX` as source of truth or is derived alongside it.
 7. Migration/rollout: format versions, `furl reindex`/new `furl graph` backfill,
    ocean reload plan, Hub pin bump, benchmark/regression gates.
 
