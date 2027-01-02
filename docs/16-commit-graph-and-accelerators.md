@@ -1,10 +1,13 @@
 # 16 — Commit graph accelerator & metadata accelerator model
 
-Status: **design record / proposal, not implemented**. Captures the Jan 2027
-design discussion: make commits minimal and move ancestry/log navigation into
-derived, rebuildable accelerators; unify the accelerator story across
-`dirs/`, `locs/`, `logs/`, and the new commit graph. Supersedes nothing yet;
-`docs/03` §5, `docs/10`–`docs/15` remain the implemented contracts.
+Status: **design decisions locked (Jan 2027), not implemented**. This is a
+clean-start format wave: minimal core commits (`FURLSNPS` v3, drop `Ancestors`
+and inline chunk lists/recipes), required file-content tree, depth/hash commit
+graph, directory page tree, chunk-location page tree, epoch-aware `locs`,
+`logs/` retired, uniform binary page-tree codecs, and local caches that mirror
+remote accelerators. Old formats are rejected (no read shims); ocean and local
+repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–`docs/15` describe the
+currently deployed formats until this wave lands.
 
 ## 1. Principles
 
@@ -186,6 +189,29 @@ Refs may carry a derived tip-depth table in the graph root descriptor (plus
 reader-local cache keyed by snapshot hash) so tip → first depth band skips the
 hash→depth lookup; arbitrary hashes use the hash→depth tree.
 
+## 3.5b File-content tree (required core metadata: file hash → chunk list)
+
+Remove chunk lists and the 16-chunk recipe threshold from manifest entries and
+make file composition a standalone required tree:
+
+- **Manifest entry (FURLMFMT v4):** path, mode, kind, size, link target,
+  `file_hash` (Merkle root over ordered chunk digests) only — no inline chunk
+  hashes, no chunk_count/recipe ref; symlinks/empty files need no chunk record.
+- **File-content tree (core, canonical, replicated/backed up/GC-preserved like
+  manifests/commits):** ordered page tree keyed by file hash (`F`-tag +
+  fileHash) → ordered chunk hashes. One record per unique file content, deduped
+  globally across paths/commits; values verified against `file_hash`
+  (`BLAKE3(concat chunk digests) == file_hash`) on read; huge lists follow the
+  same page-splitting rules (or recipe refs if needed). It is **not an
+  accelerator** and cannot be rebuilt from chunk pack footers or chunk bytes
+  alone.
+- **Read paths:** with `locs`: manifest leaf + locs gives file/chunk locations
+  directly (one metadata read for the leaf). Without locs: manifest leaf →
+  file-content tree (`fileHash → ordered chunk hashes`) → chunk-location tree
+  (`chunkHash → pack location`) → pack range; Hub asynchronously rebuilds locs
+  after serving. File equality/diff still compares `file_hash`; manifests get
+  much smaller for every browse/diff/commit walk.
+
 ## 3.6 Chunk-location page tree (hash → pack location fallback)
 
 Replace the cold fallback of listing and parsing monolithic `FURLCHIX` chunk
@@ -204,9 +230,12 @@ tree (same generic ordered-page machinery as commits/dirs):
   values, so those pages are rewritten/compacted (same relocation reality as
   `FURLCHIX`, but bounded to affected hash ranges). Pack footers (`FURLCPFT`)
   remain the ultimate rebuild source; index/tree are derived.
-- `FURLCHIX` remains the bulk-sync/transition format unless the page tree
-  proves out as the source of truth; local CLI pack index still parsed from
-  chunk indexes/tree for local lookups.
+- **Decided:** the chunk-hash page tree replaces `FURLCHIX` as the chunk
+  location source of truth; chunk pack footers (`FURLCPFT`) remain the
+  rebuild source. Local CLI/tool caches mirror/derive from the tree pages;
+  bulk sync fetches/rebuilds the local view from the tree (root descriptor can
+  expose the leaf list); no second chunk-index format unless a measured bulk
+  import needs a derived export.
 - `locs/<leafHash>` remains the per-leaf **batch** cache (all chunks of a
   manifest leaf in one read); the chunk-hash tree serves arbitrary single-chunk
   lookups and the locs-miss/stale fallback. File chunk hashes are random in
@@ -226,9 +255,13 @@ sidecar triggers per-chunk fallback (`locateChunksExcluding`) on every request
 without self-healing the sidecar.
 
 - Current fallback correctness is required: on a dead/missing pack range,
-  resolve via the chunk-hash page tree / chunk indexes excluding the dead pack
-  (and pack footers if needed), then serve. CLI repairs only its local cached
-  location.
+  resolve via the file-content tree + chunk-hash page tree excluding the dead
+  pack (then pack footers), serve, and enqueue new-epoch locs rebuild. CLI
+  repairs its local cached location (mirrored accelerator cache).
+- **Invalidation triggers:** chunk **pack** rewrite/relocation (pack
+  compaction, repair/recovery creating a replacement pack, GC deleting/rewriting
+  packs). Chunk-index compaction alone does not move bytes and does not
+  invalidate locs.
 - **Layout epoch/versioning (recommended):** chunk-layout generation `G`
   increments when chunk packs are rewritten/repaired/compacted. `locs` records
   or keys carry `G` (e.g. `locs/<G>/<leafHash>` or a layout field); readers
@@ -271,6 +304,37 @@ Review questions to settle together:
   derived from core; `furl backfill --only dirs,locs,logs,graph`; readers
   tolerate missing/corrupt; local/Hub caches remain bounded LRUs only.
 
+## 4.1 Local caches vs remote accelerators
+
+Preference: **mirror the remote accelerators locally** (same content-addressed
+page/object formats keyed by hash; bounded disk/Object LRU caches) rather than
+inventing parallel local index structures. Local-only structures kept minimal
+and clearly rebuildable/mutable-state only:
+
+- working-tree stat cache and directory-walk cache (dirty detection);
+- checkout/workspace DB, views/merge state;
+- local content/chunk byte cache and downloaded-pack state;
+- small bounded in-memory/LRU caches of remote immutable pages/objects (Hub
+  `objCache`, CLI disk meta cache);
+- any local chunk-location acceleration is derived from cached chunk-location
+  tree pages (or mirrored pages) and treated as a disposable cache.
+
+No duplicate semantic formats for dirs/graph/file-content/chunk-location
+metadata remotely vs locally. “Cache remote accelerator pages locally” is the
+preferred speedup; genuine local-only state stays mutable-state/cache only.
+
+## 4.2 Naming: commits, not snapshots
+
+Rename the remaining “snapshot” naming to **commit** consistently in Go
+types/functions/comments and CLI/Hub views (e.g. `Snapshot` → `Commit`,
+`ReadSnapshot`/`WriteSnapshot` → `ReadCommit`/`WriteCommit`, `snapHash` →
+`commitHash`). Wire-format decision for the clean-start wave: rename magic
+`FURLSNPS` → commit magic and drop the legacy `.json` suffix on logical commit
+keys if acceptable alongside the v3 commit format; refs JSON `snapshot` field
+and Hub APIs updated consistently (hard break; no compatibility shim). Do the
+mechanical rename as its own commit/PR slice before/alongside semantic format
+changes so behavior changes stay reviewable.
+
 ## 5. Access-pattern walkthroughs
 
 - **`furl log` / Hub commits page:** ref → snapshot hash (tip) → (derived depth
@@ -285,7 +349,28 @@ Review questions to settle together:
   for summaries instead of `anchor.Ancestors`; backfill graph from core in one
   pass; lazily build on gap.
 
-## 6. Open questions (decide before implementation)
+## 6. Resolved decisions & remaining open questions
+
+Resolved in Jan 2027 review:
+
+- `logs/` retired; depth tree carries summaries; depth-range bands are complete
+  per depth (cursor is depth, not `(depth,hash)`).
+- `locs/` stays a per-leaf batch cache; chunk-layout epoch + lazy rebuild heals
+  stale locations; invalidation only on chunk pack rewrite/repair/GC.
+- `dirs/` becomes a directory page tree (flat manifest stays core for diff).
+- New accelerator kinds are binary-only content-addressed ordered page trees,
+  adaptive 2–3 levels, COW rewrite/split, binary search leaves, no sibling
+  links, immutable superseding root descriptors (no mutable remote pointers).
+- Chunk-hash page tree replaces `FURLCHIX` as chunk-location source of truth;
+  pack footers remain rebuild source.
+- File-content tree (`fileHash → ordered chunk hashes`) is required core
+  metadata; manifests drop inline chunk lists/recipes and the 16 threshold.
+- `FURLSNPS` hard break: drop `Ancestors`; rename snapshot→commit.
+- Local caches mirror remote accelerator pages; minimal local-only state.
+- One clean-start format wave + ocean reload/reimport/backfill, benchmarked
+  against v0.9.2 before release.
+
+Remaining open implementation questions:
 
 1. `FURLSNPS` v2 optional-deprecated `Ancestors` vs clean-start v3 + ocean
    reload (signatures/hashes change; manifests/chunks unchanged).
@@ -319,3 +404,25 @@ Review questions to settle together:
   tags); ensure log pagination overfetch bounded and hash lookup 2–3 reads.
 - No regressions: full `pkg/history`/`pkg/repo`/Hub tests, `-race`,
   `scripts/bench-workloads`, CLI/Git perf matrix; encrypted-repo sealing tests.
+
+## 8. Implementation & benchmark plan (big-bang clean-start wave)
+
+Land as **one format wave/release** (e.g. v0.10.0), but implement in reviewable
+slices on an integration branch (mechanical `Snapshot`→`Commit` rename first;
+generic page-tree codec/builder/fuzz; commit v3; file-content tree + manifest
+v4; directory tree; commit graph + drop logs; chunk-location tree + locs epoch;
+history index v5 logical kinds/root descriptors; migration/backfill tooling;
+Hub pin/bump; ocean reload). Old v0.9.2 stays installed for A/B benchmarks.
+
+Benchmark gates vs current (v0.9.2):
+- `scripts/bench-workloads -ops -ops-cold` full matrix (no regressions vs Git).
+- Index/accelerator microbenchmarks: cold commit log/ancestry, cold dir
+  listing, cold file read with/without locs, chunk lookup; bytes + GET counts +
+  RTT waves under injected 50–100 ms latency; page sharing across similar
+  commits; pack/index sizes (compressed objects vs current dirs/locs/logs/
+  chunks indexes).
+- Ocean-shaped fixture (28k+ commits, deep dirs, merges, large files): cold
+  Hub page traces on staging/reloaded ocean; memory/RSS; backfill duration;
+  stale-locs fallback/rebuild.
+- Integrity: codec fuzz targets, corrupt/missing page fallbacks, encryption
+  sealing/AAD, `go test -race ./...` both repos, Hub e2e.
