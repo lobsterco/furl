@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	// IndexVersion is the history metadata index format version: v4 is the
+	// IndexVersion is the history metadata index format version: v5 is the
 	// sharded binary layout in index_codec.go (FURLHIDX with bucket pages,
-	// optionally sealed whole). v3 and older indexes are rejected; clean-start
-	// buckets only (use RebuildIndex to migrate a bucket from pack footers).
-	IndexVersion     = 4
+	// optionally sealed whole) with kind code 6 for file-content records. v4 and
+	// older indexes are rejected; clean-start buckets only (use RebuildIndex to
+	// migrate a bucket from pack footers).
+	IndexVersion     = 5
 	compactThreshold = 8
 )
 

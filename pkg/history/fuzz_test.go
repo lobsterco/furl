@@ -189,6 +189,7 @@ func FuzzDecodeShardedIndexPage(f *testing.F) {
 	entries := []Entry{
 		{Key: LogicalKey(KindCommit, h("a")), Kind: KindCommit, Hash: h("a"), Offset: PackHeaderLen, StoredLen: 10, RawLen: 10},
 		{Key: LogicalKey(KindManifest, h("b")), Kind: KindManifest, Hash: h("b"), Offset: PackHeaderLen + 10, StoredLen: 10, RawLen: 20},
+		{Key: LogicalKey(KindFileContent, h("c")), Kind: KindFileContent, Hash: h("c"), Offset: PackHeaderLen + 20, StoredLen: 16, RawLen: 32},
 	}
 	plain, perr := encodeIndexPage([]IndexPack{{
 		PackHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

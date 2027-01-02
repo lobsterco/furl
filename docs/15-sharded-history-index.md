@@ -1,8 +1,14 @@
-# 15 — Sharded history index (implemented, FURLHIDX v4)
+# 15 — Sharded history index (implemented, FURLHIDX v5)
 
 Status: **implemented** on `feat/sharded-history-index-v4` (codec, lazy store
 reader, pack-footer migration via `furl reindex`, fuzz/test coverage; review
-questions resolved in §6, as-built notes in §8). This is the cold-read follow-up to
+questions resolved in §6, as-built notes in §8). **v5 (accelerator wave slice
+4):** the format version bumped to 5 with kind code **6 = `filecontent`**
+(file-content records `files/<fileHash>.flc`; see `docs/03`/`docs/16` §3.5b).
+v4 and older indexes are rejected clean-start; `furl reindex` (pack-footer
+rebuild, now emitting v5) is the migration path and includes file-content
+records automatically because they are history pack members/footer entries.
+This is the cold-read follow-up to
 [`13-perf-audit.md`](13-perf-audit.md) and the Hub cold-only policy (no
 cross-request parsed-index cache). Goal: keep Hub servers small and lean by
 removing the need to download/decode the *entire* cumulative history index on
@@ -55,8 +61,10 @@ state is needed: page reads are pure functions of `(index key, bucket)`.
 ## 3. Proposed layout (v4, clean-start)
 
 Keep `history/indexes/` keys and pack objects unchanged. Bump index version
-(magic `FURLHIDX`, version **4**); v3 remains rejected (no shim), so this is a
-clean-start index format change.
+(magic `FURLHIDX`, version **4** in the original implementation; **current
+version 5** adds entry kind code `6 = filecontent` while keeping the same
+layout); v3 and v4 remain rejected (no shim), so this is a clean-start index
+format change.
 
 - **Bucket:** `bucket = first 2 hex chars of the logical key hash` → 256
   buckets. Uniform distribution; ocean ≈ 640 entries/page. For a lookup, the
@@ -66,7 +74,7 @@ clean-start index format change.
 ```
 offset  size   field
 0       8      magic "FURLHIDX"
-8       4      u32 version = 4
+8       4      u32 version = 5 (v4 layouts with kind codes 0–5 are rejected)
 12      4      u32 flags (bit0 = sealed-whole for encrypted repos)
 16      4      u32 bucket_count = 256 (fixed)
 20      4      u32 supersedes_count
@@ -367,3 +375,30 @@ Audited all `history.Store` consumers before fixing the bucket function:
   targets: `FuzzDecodeShardedIndex` (prefix + full decoder) and
   `FuzzDecodeShardedIndexPage` (page decoder); `FuzzDecodeIndexBinary` and
   `FuzzParseIndex` now seed v4 objects.
+
+## 9. v5 (file-content kind, accelerator wave slice 4)
+
+- **Version bump:** `FURLHIDX` header version is **5**. v4 (and older) indexes
+  are rejected clean-start (`ParseIndex`, `parseIndexPrefix`, and the lazy
+  prefix reader all check `IndexVersion`); run `furl reindex` (or
+  `furl reindex --remote`) to rebuild a bucket from pack footers. The wire
+  layout is unchanged from §3; only an entry kind code was added.
+- **Kind code 6 = `filecontent`:** logical keys `files/<fileHash>.flc`,
+  canonical binary `FURLFLST` v1, stored uncompressed and sealed with AAD
+  `file:<fileHash>`. `indexKindCode`/`indexKindString`/`indexKeyLayout` and
+  `LogicalKey`/`ParseLogicalKey` map it; pack footers validate it via the same
+  logical-key round-trip check. It is treated as canonical for miss-refresh
+  (`resolveMetaLocked`) like commit/manifest/recipe, and `files/` joins the
+  virtual metadata prefixes for `List`/`ListAfter`. Pack member plaintext-hash
+  verification does not apply (the key is the file Merkle root over chunk
+  digests, verified by `manifest.ReadFileContentSealed`), so it is not in
+  `isContentAddressed`.
+- **Rebuild/backfill:** `RebuildIndex` reads pack footers and re-encodes them
+  with the current kind table, so file-content records are included
+  automatically; no separate reindex flag or migration step. Old v4 indexes
+  are not read during migration (delete old indexes is the default).
+- **Tests/fuzz:** codec round-trip includes kind 6; corrupt-version matrix
+  rejects v4 and future versions; `FuzzDecodeShardedIndex`/
+  `FuzzDecodeShardedIndexPage` seeds include file-content entries; history pack
+  round-trip covers unsealed + sealed file-content members and repo
+  clean/check/reindex/clone/fetch paths.

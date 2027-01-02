@@ -581,6 +581,9 @@ func (r *Repo) createInitialCommit(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := manifest.WriteFileContentsSealed(ctx, r.Content, built.Root.Entries, nil, r.Cipher); err != nil {
+		return "", err
+	}
 	manifestHash, err := manifest.PersistAllSealed(ctx, r.Content, built, r.Cipher)
 	if err != nil {
 		return "", err
@@ -1255,8 +1258,11 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 			writtenManifests[prevBuilt.RootHash] = struct{}{}
 		}
 	}
-	// Manifest persistence is canonical; derived accelerators are unsynced and
-	// independent, so overlap their CPU/encoding with the manifest write.
+	// File-content records are required core metadata: write new/changed file
+	// contents before the manifest that references them, skipping hashes
+	// already present in the parent manifests so unchanged files are not
+	// re-encoded or rewritten on every commit.
+	skipFileContent := builtFileContentSkip(prevBuilt)
 	var (
 		manifestHash string
 		persistErr   error
@@ -1266,6 +1272,10 @@ func (r *Repo) CommitWithOptions(ctx context.Context, opts CommitOptions) (strin
 	persistWG.Add(2)
 	go func() {
 		defer persistWG.Done()
+		if err := manifest.WriteFileContentsSealed(ctx, r.Content, res.entries, skipFileContent, r.Cipher); err != nil {
+			persistErr = err
+			return
+		}
 		manifestHash, persistErr = manifest.PersistAllSealedKnown(ctx, r.Content, built, r.Cipher, writtenManifests)
 	}()
 	go func() {

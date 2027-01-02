@@ -204,7 +204,7 @@ func manifestObjectHash(key string) (string, bool) {
 // makes direct upload safe.
 func useDirectMetaUpload(prefix string, count int, totalBytes int64) bool {
 	switch prefix {
-	case "manifests/", manifest.CommitKeyPrefix, "dirs/", "locs/", "logs/", "keys/":
+	case "manifests/", manifest.CommitKeyPrefix, "files/", "dirs/", "locs/", "logs/", "keys/":
 		return count <= smallMetaDirectLimit && totalBytes <= smallMetaMaxBytes
 	default:
 		return false

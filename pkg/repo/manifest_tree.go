@@ -52,6 +52,13 @@ func (r *Repo) copyManifestTree(ctx context.Context, src, dst store.Store, rootH
 					if err := r.copyRecipeRefs(ctx, src, dst, refs); err != nil {
 						return nil, err
 					}
+					fileRefs, ferr := manifest.ManifestPlainFileRefs(obj.Plain)
+					if ferr != nil {
+						return nil, ferr
+					}
+					if err := r.copyFileContentRefs(ctx, src, dst, fileRefs); err != nil {
+						return nil, err
+					}
 					return obj.Plain, nil
 				}
 			}
@@ -68,7 +75,7 @@ func (r *Repo) copyManifestTree(ctx context.Context, src, dst store.Store, rootH
 		if _, perr := dst.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
 			return nil, perr
 		}
-		if err := r.copyManifestRecipeDeps(ctx, src, dst, hash, data); err != nil {
+		if err := r.copyManifestDeps(ctx, src, dst, hash, data); err != nil {
 			return nil, err
 		}
 		return data, nil

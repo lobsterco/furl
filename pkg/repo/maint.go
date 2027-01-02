@@ -215,6 +215,29 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 	seenCommits := map[string]struct{}{}
 	seenManifests := map[string]struct{}{}
 	seenChunks := map[string]struct{}{}
+	seenFiles := map[string]struct{}{}
+	filePaths := map[string]string{} // file hash -> first path (for error messages)
+	var unresolvedEntries []manifest.Entry
+	var unresolvedFilePaths []string
+
+	checkChunks := func(path string, chunks []string) {
+		for _, ch := range chunks {
+			if _, ok := seenChunks[ch]; ok {
+				continue
+			}
+			seenChunks[ch] = struct{}{}
+			loc, ok := chunkIdx[ch]
+			if !ok {
+				report.Errors = append(report.Errors, fmt.Sprintf("missing chunk %s (file %s)", ch, path))
+				continue
+			}
+			if opts.Deep {
+				if _, err := chunk.ReadChunkWithCipher(ctx, objStore, loc.packHash, loc.entry, r.Cipher); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("corrupt chunk %s in pack %s (file %s): %v", ch, loc.packHash, path, err))
+				}
+			}
+		}
+	}
 
 	var queue []string
 	for _, ref := range refs {
@@ -279,21 +302,34 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 		}
 
 		for _, e := range entries {
-			for _, ch := range e.Chunks {
-				if _, ok := seenChunks[ch]; ok {
+			if manifest.EntryHasFileContent(e) {
+				if _, ok := seenFiles[e.FileHash]; !ok {
+					seenFiles[e.FileHash] = struct{}{}
+					filePaths[e.FileHash] = e.Path
+				}
+				if len(e.Chunks) == 0 {
+					unresolvedEntries = append(unresolvedEntries, e)
+					unresolvedFilePaths = append(unresolvedFilePaths, e.Path)
 					continue
 				}
-				seenChunks[ch] = struct{}{}
-				loc, ok := chunkIdx[ch]
-				if !ok {
-					report.Errors = append(report.Errors, fmt.Sprintf("missing chunk %s (file %s)", ch, e.Path))
-					continue
-				}
-				if opts.Deep {
-					if _, err := chunk.ReadChunkWithCipher(ctx, objStore, loc.packHash, loc.entry, r.Cipher); err != nil {
-						report.Errors = append(report.Errors, fmt.Sprintf("corrupt chunk %s in pack %s (file %s): %v", ch, loc.packHash, e.Path, err))
-					}
-				}
+			}
+			checkChunks(e.Path, e.Chunks)
+		}
+	}
+
+	// File-content records are required core metadata: every manifest file
+	// entry must have a readable record whose chunks derive its file hash.
+	for _, h := range sortedStringSet(seenFiles) {
+		if _, err := manifest.ReadFileContentSealed(ctx, objStore, h, r.Cipher); err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("file content %s (file %s): %v", h, filePaths[h], err))
+		}
+	}
+	if len(unresolvedEntries) > 0 {
+		if err := manifest.ResolveEntryChunksSealed(ctx, objStore, unresolvedEntries, r.Cipher); err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("resolve file content: %v", err))
+		} else {
+			for i := range unresolvedEntries {
+				checkChunks(unresolvedFilePaths[i], unresolvedEntries[i].Chunks)
 			}
 		}
 	}
@@ -303,6 +339,17 @@ func (r *Repo) Check(ctx context.Context, opts CheckOptions) (*CheckReport, erro
 	report.Chunks = len(seenChunks)
 	report.OK = len(report.Errors) == 0
 	return report, nil
+}
+
+// sortedStringSet returns set keys in deterministic order so verification
+// errors stay stable across runs.
+func sortedStringSet(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Clean reclaims either the local read-through chunk cache (--cache) or
@@ -351,11 +398,13 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 	}
 
 	// Mark every reachable commit, manifest (root + leaf), chunk-list recipe,
-	// and chunk hash.
+	// file-content record, and chunk hash.
 	liveCommits := map[string]struct{}{}
 	liveManifests := map[string]struct{}{}
 	liveRecipes := map[string]struct{}{}
+	liveFiles := map[string]struct{}{}
 	liveChunks := map[string]struct{}{}
+	var unresolvedEntries []manifest.Entry
 
 	var queue []string
 	for _, ref := range refs {
@@ -444,6 +493,25 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			if rh := e.RecipeHash(); rh != "" {
 				liveRecipes[rh] = struct{}{}
 			}
+			if manifest.EntryHasFileContent(e) {
+				liveFiles[e.FileHash] = struct{}{}
+				if len(e.Chunks) == 0 {
+					// Lean (slice 5) manifests omit inline chunks: walk
+					// commits -> manifests -> file-content records -> chunks.
+					unresolvedEntries = append(unresolvedEntries, e)
+					continue
+				}
+			}
+			for _, ch := range e.Chunks {
+				liveChunks[ch] = struct{}{}
+			}
+		}
+	}
+	if len(unresolvedEntries) > 0 {
+		if err := manifest.ResolveEntryChunksSealed(ctx, ancestryStore, unresolvedEntries, r.Cipher); err != nil {
+			return nil, fmt.Errorf("clean: aborting before delete (unresolvable file content): %w", err)
+		}
+		for _, e := range unresolvedEntries {
 			for _, ch := range e.Chunks {
 				liveChunks[ch] = struct{}{}
 			}
@@ -494,6 +562,10 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "manifests/"), ".zst")
 			_, ok := liveManifests[h]
 			return ok
+		case strings.HasPrefix(key, "files/"):
+			h := strings.TrimSuffix(strings.TrimPrefix(key, "files/"), ".flc")
+			_, ok := liveFiles[h]
+			return ok
 		case strings.HasPrefix(key, "chunks/packs/"):
 			h := strings.TrimSuffix(strings.TrimPrefix(key, "chunks/packs/"), ".pack")
 			_, ok := livePacks[h]
@@ -525,7 +597,7 @@ func (r *Repo) Clean(ctx context.Context, opts CleanOptions) (*CleanReport, erro
 		OlderThan: grace.String(),
 	}
 
-	for _, prefix := range []string{manifest.CommitKeyPrefix, "manifests/", "chunks/packs/", "chunks/indexes/", "dirs/", "locs/", "logs/"} {
+	for _, prefix := range []string{manifest.CommitKeyPrefix, "manifests/", "files/", "chunks/packs/", "chunks/indexes/", "dirs/", "locs/", "logs/"} {
 		objs, err := st.List(ctx, prefix)
 		if err != nil {
 			return nil, err

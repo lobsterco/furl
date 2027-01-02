@@ -8,8 +8,9 @@
 
 Bytes on the wire are **canonical little-endian binary** for every
 content-addressed object — manifests, directory sidecars, leaf accelerators,
-recipes, commit records, commit-log chunks, history indexes, chunk indexes, and
-chunk pack footers — and **UTF-8 JSON** for mutable/small metadata (branch refs,
+recipes, file-content records, commit records, commit-log chunks, history
+indexes, chunk indexes, and chunk pack footers — and **UTF-8 JSON** for
+mutable/small metadata (branch refs,
 tag maps, events) plus CLI/Hub JSON views. Exact byte layouts live in
 `pkg/manifest/codec.go`, `pkg/manifest/commit_codec.go`,
 `pkg/manifest/logchunks.go`, `pkg/history/index_codec.go`, and
@@ -54,6 +55,29 @@ the logical objects, not loose remote objects.
     bytes (keyed when encrypted) and sealed with AAD `recipe:<hash>` on
     encrypted repos. `LoadSealed` resolves recipes into `Entry.Chunks` and keeps
     `Entry.RecipeHash()`; `Decode` returns the raw unresolved wire form.
+    (Slice 4 keeps recipes and inline chunk lists in `FURLMFMT` v3; slice 5
+    removes both in favor of file-content records.)
+  - **File-content records** (`files/<fileHash>.flc`, history kind
+    `filecontent`): required core metadata mapping a file Merkle root to its
+    ordered chunk hash list. Canonical binary `FURLFLST` version 1: `magic(8)
+    "FURLFLST" | u32 version=1 | u32 reserved(0) | u32 chunk_count (>0) | chunk
+    hash list` (same mode+data encoding as recipes/entry chunk lists). Stored
+    uncompressed (`store.CodecRaw`, chunk digests are incompressible); the key
+    is `BLAKE3` over the concatenated raw 32-byte chunk digests (the existing
+    derived file-hash definition), not a hash of the record bytes. On read the
+    decoded chunk list is verified against the requested `fileHash`; repeated
+    identical chunks are valid; empty files and symlinks have no record.
+    Encrypted repos seal records with AAD `file:<fileHash>`. The history index
+    (`FURLHIDX` v5) uses kind code 6 for `filecontent`; `files/` records are
+    packed/replicated/GC-preserved like manifests/commits (not accelerators,
+    not rebuildable from packs alone). Writers (commit, stack merge, gitbridge
+    import) persist records before the referencing manifest/commit and skip
+    hashes already present in parent manifests; `ResolveEntryChunksSealed`
+    populates nil `Entry.Chunks` from records (slice 4 is additive—manifest v3
+    entries still embed chunks, so `LoadSealed` does not resolve records
+    automatically). Decoders validate magic/version/reserved/counts, canonical
+    chunk digests, zero chunks, and trailing bytes; public `DecodeFileContent`
+    clones its input.
   - `PageRef` record: first_path, last_path, binary hash, kind byte
     (`0` leaf, `1` internal), file_count, total_bytes. Pages in one manifest
     must all share the same child kind; page ranges must be strictly sorted and
@@ -126,12 +150,14 @@ the logical objects, not loose remote objects.
 ### Clean-start format policy
 
 There is no JSON↔binary compatibility shim for manifests, dir sidecars, leaf
-accelerators, recipes, commit records, commit-log chunks, history indexes,
-chunk indexes, or chunk pack footers: format changes bump magic/version
-(`FURLMFMT` v3, `FURLDIRM` v3, `FURLLOCA` v3, `FURLRCPE` v1, `FURLCMIT` v1,
-`FURLLGCH` v2, `FURLHIDX` v3, `FURLCHIX` v2, `FURLCPFT` v2, pack header v2),
-and pre-release repos are reset rather than migrated. Legacy `FURLSNPS` v2
-commit records (with embedded ancestor hints) are no longer readable. The
+accelerators, recipes, file-content records, commit records, commit-log chunks,
+history indexes, chunk indexes, or chunk pack footers: format changes bump
+magic/version (`FURLMFMT` v3, `FURLDIRM` v3, `FURLLOCA` v3, `FURLRCPE` v1,
+`FURLFLST` v1, `FURLCMIT` v1, `FURLLGCH` v2, `FURLHIDX` v5, `FURLCHIX` v2,
+`FURLCPFT` v2, pack header v2), and pre-release repos are reset rather than
+migrated. `FURLHIDX` v4 indexes (and older) are rejected; rebuild a bucket's
+index from pack footers with `furl reindex` (see `docs/15`). Legacy `FURLSNPS`
+v2 commit records (with embedded ancestor hints) are no longer readable. The
 wire/naming cleanup is also a hard break: commit records live at
 `commits/<hash>` (legacy `commits/<hash>.json` keys are rejected by key
 parsing, pack footers, and history index validation), refs JSON uses `"commit"`
@@ -368,3 +394,4 @@ history packs are replicated by push; logical sidecar keys are resolved via
 8. **Payload-bounded splitting:** normal manifests keep the reference leaf count/boundaries; pathological 16-chunk-entry leaves split under `MaxLeafEncodedBytes` without losing entries.
 9. **Binary commit records (`FURLCMIT` v1):** encode/decode round-trips every field (parents, manifest, UTC timestamp, structured author, message, sorted meta, signature); no ancestor block is emitted or read; encoding is deterministic across map iteration order; SSHSIG signing/verification covers the canonical bytes without the signature under namespace `furl-commit` (legacy namespace rejected); corrupt magic/version/flags/reserved/overflow counts/meta ordering/UTF-8/trailing bytes are rejected; `Commit.Version` must equal `CommitVersion` (encoder and decoder reject 0/2/huge with `ErrUnsupportedCommitVersion`); `FuzzDecodeCommitBinary` fuzzes the decoder. Legacy `FURLSNPS` v2 records and JSON snapshots are rejected. Commit records are stored at `commits/<hash>` (no `.json`; legacy keys rejected by loose read, history index/pack footer validation, and repo key parsing), sealed AAD is `commit:<hash>` (old AAD fails), branch refs JSON uses `"commit"` (legacy `"snapshot"` refs rejected), and `FURL_COMMIT`/`client_payload.commit` replace the removed workflow env/payload names.
 10. **Commit-log chunks (`FURLLGCH` v2):** binary pages round-trip display/traversal fields and signatures, omit `Meta`, reject corrupt magic/version/flags/counts/duplicate hashes/anchor mismatch/trailing bytes, and stay sealed under `logs:v1:<anchor>`; pages build across the 50-entry boundary from `Parents` alone with correct anchor/`next`/summaries; `FuzzDecodeCommitLogChunkBinary` fuzzes the decoder.
+11. **File-content records (`FURLFLST` v1, slice 4):** `files/<fileHash>.flc` round-trips canonical chunk lists (repeated chunks valid), rejects magic/version/reserved/zero-count/overflow/truncation/non-canonical digests/trailing bytes and wrong-fileHash reads, derives the key from `BLAKE3(concat chunk digests)`, stores uncompressed canonical bytes, seals under AAD `file:<fileHash>`, and is packed as history kind `filecontent` (index kind code 6, `FURLHIDX` v5; v4 rejected); writers skip unchanged parent content, copy/fetch/clone/clean/reindex/check preserve or verify records, and `FuzzDecodeFileContentBinary` fuzzes the decoder.

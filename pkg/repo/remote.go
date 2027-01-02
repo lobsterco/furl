@@ -471,37 +471,93 @@ func objectExists(ctx context.Context, st store.Store, key string) (bool, error)
 	return false, err
 }
 
-// copyManifestRecipeDeps copies chunk-list recipe objects referenced by the
-// encoded manifest bytes for hash from src into dst. Manifest bytes are
-// passed in so callers that just fetched/wrote the object avoid a second read.
-func (r *Repo) copyManifestRecipeDeps(ctx context.Context, src, dst store.Store, hash string, blob []byte) error {
+// copyManifestDeps copies chunk-list recipe objects and file-content records
+// referenced by the encoded manifest bytes for hash from src into dst. Manifest
+// bytes are passed in so callers that just fetched/wrote the object avoid a
+// second read.
+func (r *Repo) copyManifestDeps(ctx context.Context, src, dst store.Store, hash string, blob []byte) error {
 	refs, err := manifest.ManifestObjectRecipeRefs(hash, blob, r.Cipher)
 	if err != nil {
 		return err
 	}
-	for _, ref := range refs {
-		key := manifest.RecipeKey(ref)
-		ok, err := objectExists(ctx, dst, key)
-		if err != nil {
+	if err := r.copyRecipeRefs(ctx, src, dst, refs); err != nil {
+		return err
+	}
+	fileRefs, err := manifest.ManifestObjectFileRefs(hash, blob, r.Cipher)
+	if err != nil {
+		return err
+	}
+	return r.copyFileContentRefs(ctx, src, dst, fileRefs)
+}
+
+// copyFileContentRefs copies file-content records for refs from src into dst,
+// skipping records dst already has. Reads are prefetched and parallelized
+// because a manifest tree can reference one record per unique file content.
+func (r *Repo) copyFileContentRefs(ctx context.Context, src, dst store.Store, refs []string) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	missing := make([]string, 0, len(refs))
+	for _, h := range refs {
+		key := manifest.FileContentKey(h)
+		exists := false
+		if hser, ok := dst.(interface{ Has(string) bool }); ok {
+			exists = hser.Has(key)
+		} else if ex, err := objectExists(ctx, dst, key); err == nil {
+			exists = ex
+		} else {
 			return err
 		}
-		if ok {
-			continue
-		}
-		rc, _, err := src.Get(ctx, key)
-		if err != nil {
-			return fmt.Errorf("repo: copy recipe %s: %w", ref, err)
-		}
-		data, rerr := io.ReadAll(rc)
-		_ = rc.Close()
-		if rerr != nil {
-			return rerr
-		}
-		if _, perr := dst.PutIfAbsent(ctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
-			return perr
+		if !exists {
+			missing = append(missing, h)
 		}
 	}
-	return nil
+	if len(missing) == 0 {
+		return nil
+	}
+	keys := make([]string, len(missing))
+	for i, h := range missing {
+		keys[i] = manifest.FileContentKey(h)
+	}
+	if len(keys) > 1 {
+		if bp, ok := src.(store.BulkPrefetcher); ok {
+			_ = bp.PrefetchObjects(ctx, keys)
+		} else if pf := store.AsGetPrefetcher(src); pf != nil {
+			_ = pf.PrefetchGetURLs(ctx, keys)
+		}
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(32)
+	for _, h := range missing {
+		h := h
+		g.Go(func() error {
+			key := manifest.FileContentKey(h)
+			if so, ok := src.(store.PlainObjectSource); ok {
+				if obj, ok, gerr := so.GetPlainObject(gctx, key); gerr == nil && ok {
+					if pw, ok := dst.(store.PlainObjectWriter); ok {
+						if _, perr := pw.PutPlainObject(gctx, obj); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+							return perr
+						}
+						return nil
+					}
+				}
+			}
+			rc, _, err := src.Get(gctx, key)
+			if err != nil {
+				return fmt.Errorf("repo: copy file content %s: %w", h, err)
+			}
+			data, rerr := io.ReadAll(rc)
+			_ = rc.Close()
+			if rerr != nil {
+				return rerr
+			}
+			if _, perr := dst.PutIfAbsent(gctx, key, bytes.NewReader(data)); perr != nil && !errors.Is(perr, store.ErrAlreadyExists) {
+				return perr
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 // loadCloneMetadata imports the commit JSON and manifest root+leaf pages
@@ -528,7 +584,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, commitHash
 			if rerr != nil {
 				return rerr
 			}
-			return r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
+			return r.copyManifestDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		rc, _, err := st.Get(ctx, key)
 		if err != nil {
@@ -543,7 +599,7 @@ func (r *Repo) loadCloneMetadata(ctx context.Context, st store.Store, commitHash
 			return perr
 		}
 		if isManifest {
-			return r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
+			return r.copyManifestDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		return nil
 	}
@@ -755,7 +811,7 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, commitHa
 			if rerr != nil {
 				return false, rerr
 			}
-			return false, r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
+			return false, r.copyManifestDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		rc, _, err := st.Get(ctx, key)
 		if err != nil {
@@ -770,7 +826,7 @@ func (r *Repo) cacheRemoteMetadata(ctx context.Context, st store.Store, commitHa
 			return false, perr
 		}
 		if isManifest {
-			return true, r.copyManifestRecipeDeps(ctx, st, r.Local, manifestHash, data)
+			return true, r.copyManifestDeps(ctx, st, r.Local, manifestHash, data)
 		}
 		return true, nil
 	}

@@ -823,6 +823,13 @@ func (r *Repo) stackMergeForward(ctx context.Context, branch, childHead, parent,
 	if err != nil {
 		return "", nil, err
 	}
+	// Write file-content records for content introduced by the merge, skipping
+	// hashes already present in the child entries (the parent side's changed
+	// files are incoming content and may not have a local record yet).
+	skipFileContent := fileContentSkipFromEntries(childEntries)
+	if err := manifest.WriteFileContentsSealed(ctx, r.Content, mergedEntries, skipFileContent, r.Cipher); err != nil {
+		return "", nil, err
+	}
 	manifestHash, err := manifest.PersistAllSealed(ctx, r.Content, built, r.Cipher)
 	if err != nil {
 		return "", nil, err

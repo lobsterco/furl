@@ -39,7 +39,7 @@ func codecTestDoc() IndexDoc {
 	entries := []Entry{base, delta}
 	prevOff := delta.Offset + delta.StoredLen
 	prevOff = prevOff - (prevOff % 4)
-	for i, kind := range []string{KindCommit, KindRecipe, KindDir, KindLoc, KindLog} {
+	for i, kind := range []string{KindCommit, KindRecipe, KindFileContent, KindDir, KindLoc, KindLog} {
 		h := hash(fmt.Sprintf("k%d", i))
 		entries = append(entries, Entry{
 			Key: LogicalKey(kind, h), Kind: kind, Hash: h,
@@ -217,7 +217,8 @@ func TestDecodeIndexBinaryRejectsCorrupt(t *testing.T) {
 		{"bad magic", withHeader(valid, func(b []byte) []byte { b[0] = 'X'; return b })},
 		{"old JSON version", withHeader(valid, func(b []byte) []byte { b[8] = 2; return b })},
 		{"old v3 version", withHeader(valid, func(b []byte) []byte { b[8] = 3; return b })},
-		{"future version", withHeader(valid, func(b []byte) []byte { b[8] = 5; return b })},
+		{"old v4 version", withHeader(valid, func(b []byte) []byte { b[8] = 4; return b })},
+		{"future version", withHeader(valid, func(b []byte) []byte { b[8] = 6; return b })},
 		{"unsupported flags", withHeader(valid, func(b []byte) []byte { b[12] = 2; return b })},
 		{"wrong bucket count", withHeader(valid, func(b []byte) []byte { b[16] = 255; return b })},
 		{"reserved set", withHeader(valid, func(b []byte) []byte { b[44] = 1; return b })},
@@ -401,6 +402,7 @@ func indexCodecBenchDoc(entries int) IndexDoc {
 		{KindCommit, "commits/", ""},
 		{KindManifest, "manifests/", ".zst"},
 		{KindManifest, "manifests/", ".zst"},
+		{KindFileContent, "files/", ".flc"},
 		{KindDir, "dirs/", ".zst"},
 		{KindLoc, "locs/", ".zst"},
 	}

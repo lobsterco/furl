@@ -87,6 +87,22 @@ package manifest
 //	16     4     chunk_count (u32, must be > 0)
 //	20     ...   chunk hash list (mode + data as above)
 //
+// File-content records (files/<fileHash>.flc, kind "filecontent", stored
+// uncompressed as canonical binary; AAD "file:<fileHash>" when encrypted):
+//
+//	offset size  field
+//	0      8     magic "FURLFLST"
+//	8      4     format version (u32 = 1)
+//	12     4     reserved (must be zero)
+//	16     4     chunk_count (u32, must be > 0)
+//	20     ...   chunk hash list (mode + data as above)
+//
+// The record key is the file Merkle root: BLAKE3 over the concatenated raw
+// 32-byte chunk digests (the same derived file hash manifests store). Chunks
+// are listed in file order; repeated identical chunks are valid. The record
+// bytes are not hashed to derive the key, so readers verify the decoded chunk
+// list against the requested fileHash.
+//
 // Directory index sidecars (dirs/<manifestHash>.zst):
 //
 //	offset size  field
@@ -146,13 +162,16 @@ const (
 	dirIndexFormatMagic     = "FURLDIRM"
 	acceleratorFormatMagic  = "FURLLOCA"
 	recipeFormatMagic       = "FURLRCPE"
+	fileContentFormatMagic  = "FURLFLST"
 	manifestCodecVersion    = 3
 	dirIndexCodecVersion    = 3
 	acceleratorCodecVersion = 3
 	recipeCodecVersion      = 1
+	fileContentCodecVersion = 1
 	manifestHeaderSize      = 40
 	dirIndexHeaderSize      = 40
 	recipeHeaderSize        = 20
+	fileContentHeaderSize   = 20
 	pageRefHeaderSize       = 26
 	entryHeaderSize         = 29
 	dirChildHeaderSize      = 28
@@ -1387,6 +1406,61 @@ func encodeRecipe(chunks []string) ([]byte, error) {
 		return nil, err
 	}
 	return w.buf, nil
+}
+
+func encodeFileContent(chunks []string) ([]byte, error) {
+	if len(chunks) == 0 {
+		return nil, fmt.Errorf("manifest: file content requires at least one chunk")
+	}
+	if len(chunks) > math.MaxUint32 {
+		return nil, fmt.Errorf("manifest: file content too large")
+	}
+	for _, c := range chunks {
+		if _, ok := decodeCanonicalHash(c); !ok {
+			return nil, fmt.Errorf("manifest: file content chunk hash must be a canonical digest")
+		}
+	}
+	w := binaryWriter{buf: make([]byte, 0, fileContentHeaderSize+1+len(chunks)*32)}
+	w.rawString(fileContentFormatMagic)
+	w.u32(fileContentCodecVersion)
+	w.u32(0)
+	w.u32(uint32(len(chunks)))
+	if err := w.chunkHashes(chunks); err != nil {
+		return nil, err
+	}
+	return w.buf, nil
+}
+
+func decodeFileContentBinary(data []byte) ([]string, error) {
+	if len(data) < fileContentHeaderSize || string(data[0:8]) != fileContentFormatMagic {
+		return nil, fmt.Errorf("manifest: invalid file content header")
+	}
+	ver := binary.LittleEndian.Uint32(data[8:12])
+	if ver != fileContentCodecVersion {
+		return nil, fmt.Errorf("manifest: unsupported file content version %d", ver)
+	}
+	if binary.LittleEndian.Uint32(data[12:16]) != 0 {
+		return nil, fmt.Errorf("manifest: nonzero reserved file content header")
+	}
+	count := binary.LittleEndian.Uint32(data[16:20])
+	if count == 0 {
+		return nil, fmt.Errorf("manifest: empty file content")
+	}
+	r := binaryReader{data: data, pos: fileContentHeaderSize}
+	arena := &manifestStringArena{blockSize: manifestChunkArenaBlock}
+	chunks, _, ok := r.chunkHashes(arena, count)
+	if !ok {
+		return nil, fmt.Errorf("manifest: invalid file content chunk list")
+	}
+	if r.pos != len(data) {
+		return nil, fmt.Errorf("manifest: trailing bytes after file content")
+	}
+	for _, c := range chunks {
+		if _, ok := decodeCanonicalHash(c); !ok {
+			return nil, fmt.Errorf("manifest: non-canonical file content chunk hash")
+		}
+	}
+	return chunks, nil
 }
 
 func decodeRecipeBinary(data []byte) ([]string, error) {

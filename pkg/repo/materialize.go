@@ -1250,6 +1250,11 @@ func (r *Repo) manifestAndHash(ctx context.Context, commitHash string) (*manifes
 		if err != nil {
 			return nil, "", err
 		}
+		// An empty manifest has no file-content entries; call the writer anyway
+		// so any future entries here still persist their records first.
+		if err := manifest.WriteFileContentsSealed(ctx, r.Content, m.Root.Entries, nil, r.Cipher); err != nil {
+			return nil, "", err
+		}
 		hash, err := manifest.PersistAllSealed(ctx, r.Content, m, r.Cipher)
 		return &m.Root, hash, err
 	}

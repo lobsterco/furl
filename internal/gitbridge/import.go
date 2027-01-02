@@ -241,6 +241,7 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 	}
 
 	blobCache := map[string]cachedBlob{}
+	fileContentSeen := map[string]struct{}{} // unique FileHashes written this import
 	linkCache := map[string]string{}
 	treeCache := map[string]string{}                 // gitTreeOID -> furl manifestHash
 	treeSubmodules := map[string]map[string]string{} // gitTreeOID -> submodule path -> commit OID
@@ -283,6 +284,20 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			BlobsReused:  rep.BlobsReused,
 			Elapsed:      now.Sub(started),
 		})
+	}
+
+	// writeFileContent persists the canonical file-content record for one
+	// unique file content. Records are written before the manifest that
+	// references them; repeated blobs/trees/branches share the first write.
+	writeFileContent := func(cb cachedBlob) error {
+		if cb.FileHash == "" || len(cb.Chunks) == 0 {
+			return nil
+		}
+		if _, ok := fileContentSeen[cb.FileHash]; ok {
+			return nil
+		}
+		fileContentSeen[cb.FileHash] = struct{}{}
+		return manifest.WriteFileContentSealed(ctx, bulkLocal, manifest.FileContent{FileHash: cb.FileHash, Chunks: cb.Chunks}, r.Cipher)
 	}
 
 	// stageGitItem converts one Git leaf entry (file, symlink, or submodule)
@@ -352,6 +367,9 @@ func Import(ctx context.Context, r *repo.Repo, opts ImportOptions) (*ImportRepor
 			}
 			blobCache[it.OID] = cb
 			rep.BlobsChunked++
+		}
+		if err := writeFileContent(cb); err != nil {
+			return manifest.Entry{}, false, fmt.Errorf("gitbridge: write file content for %s: %w", it.Path, err)
 		}
 		return manifest.Entry{
 			Path:     it.Path,

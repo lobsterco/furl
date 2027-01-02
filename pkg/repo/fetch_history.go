@@ -525,7 +525,7 @@ func (f *historyFetcher) copyObject(ctx context.Context, key string, required bo
 		copied = true
 	}
 	if isManifest {
-		if err := f.r.copyManifestRecipeDeps(ctx, f.r.Content, f.r.Local, manifestHash, data); err != nil {
+		if err := f.r.copyManifestDeps(ctx, f.r.Content, f.r.Local, manifestHash, data); err != nil {
 			return copied, err
 		}
 	}

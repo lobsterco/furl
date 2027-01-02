@@ -74,12 +74,13 @@ const (
 
 // Logical-kind names stored in pack footers and indexes.
 const (
-	KindCommit   = "commit"
-	KindManifest = "manifest"
-	KindRecipe   = "recipe"
-	KindDir      = "dir"
-	KindLoc      = "loc"
-	KindLog      = "log"
+	KindCommit      = "commit"
+	KindManifest    = "manifest"
+	KindRecipe      = "recipe"
+	KindFileContent = "filecontent"
+	KindDir         = "dir"
+	KindLoc         = "loc"
+	KindLog         = "log"
 )
 
 // ErrCorruptPack means a pack or index failed structural or hash validation.
@@ -252,6 +253,8 @@ func LogicalKey(kind, hash string) string {
 		return "manifests/" + hash + ".zst"
 	case KindRecipe:
 		return "manifests/" + hash + ".rcp"
+	case KindFileContent:
+		return "files/" + hash + ".flc"
 	case KindDir:
 		return "dirs/" + hash + ".zst"
 	case KindLoc:
@@ -273,6 +276,8 @@ func ParseLogicalKey(key string) (kind, hash string, ok bool) {
 		return KindManifest, key[len("manifests/") : len(key)-len(".zst")], true
 	case len(key) > len("manifests/")+len(".rcp") && key[:len("manifests/")] == "manifests/" && key[len(key)-len(".rcp"):] == ".rcp":
 		return KindRecipe, key[len("manifests/") : len(key)-len(".rcp")], true
+	case len(key) > len("files/")+len(".flc") && key[:len("files/")] == "files/" && key[len(key)-len(".flc"):] == ".flc":
+		return KindFileContent, key[len("files/") : len(key)-len(".flc")], true
 	case len(key) > len("dirs/")+len(".zst") && key[:len("dirs/")] == "dirs/" && key[len(key)-len(".zst"):] == ".zst":
 		return KindDir, key[len("dirs/") : len(key)-len(".zst")], true
 	case len(key) > len("locs/")+len(".zst") && key[:len("locs/")] == "locs/" && key[len(key)-len(".zst"):] == ".zst":
@@ -285,13 +290,15 @@ func ParseLogicalKey(key string) (kind, hash string, ok bool) {
 
 // aadFor derives the per-object AEAD associated data from kind/hash, matching
 // the canonical metadata writers (manifest:<hash>, dirs:<hash>, locs:<hash>,
-// logs:v1:<anchor>, commit:<hash>, recipe:<hash>).
+// logs:v1:<anchor>, commit:<hash>, recipe:<hash>, file:<fileHash>).
 func aadFor(kind, hash string) string {
 	switch kind {
 	case KindManifest:
 		return "manifest:" + hash
 	case KindRecipe:
 		return "recipe:" + hash
+	case KindFileContent:
+		return "file:" + hash
 	case KindDir:
 		return "dirs:" + hash
 	case KindLoc:
@@ -314,6 +321,11 @@ func logicalCompressed(kind string) bool {
 	return false
 }
 
+// isContentAddressed reports whether the member hash equals BLAKE3 (or keyed
+// BLAKE3) of its canonical plaintext bytes. File-content records are keyed by
+// their file Merkle root over chunk digests, not a plaintext hash, so their
+// integrity is verified by the manifest decoder (ReadFileContentSealed)
+// instead of the pack layer.
 func isContentAddressed(kind string) bool {
 	switch kind {
 	case KindCommit, KindManifest, KindRecipe:

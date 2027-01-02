@@ -187,7 +187,7 @@ func (s *Store) Unwrap() store.Store { return s.base }
 func (s *Store) Unsynced() store.Store { return s }
 
 func isMetadataPrefix(prefix string) bool {
-	for _, mp := range []string{commitKeyPrefix, "manifests/", "dirs/", "locs/", "logs/"} {
+	for _, mp := range []string{commitKeyPrefix, "manifests/", "files/", "dirs/", "locs/", "logs/"} {
 		if strings.HasPrefix(prefix, mp) {
 			return true
 		}
@@ -199,7 +199,7 @@ func mayIncludeMetadata(prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	for _, mp := range []string{commitKeyPrefix, "manifests/", "dirs/", "locs/", "logs/"} {
+	for _, mp := range []string{commitKeyPrefix, "manifests/", "files/", "dirs/", "locs/", "logs/"} {
 		if strings.HasPrefix(mp, prefix) || strings.HasPrefix(prefix, mp) {
 			return true
 		}
@@ -939,7 +939,7 @@ func (s *Store) resolveMetaLocked(ctx context.Context, key string, allowRefresh 
 		return metaResolution{}, store.ErrNotFound
 	}
 	kind, _, _ := ParseLogicalKey(key)
-	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe
+	canonical := kind == KindCommit || kind == KindManifest || kind == KindRecipe || kind == KindFileContent
 	loc, ok, lerr := s.lookupLocationLocked(ctx, key)
 	if lerr != nil {
 		return metaResolution{}, lerr

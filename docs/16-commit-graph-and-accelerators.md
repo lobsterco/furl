@@ -4,16 +4,18 @@ Status: **design decisions locked (Jan 2027); implementation in reviewable
 slices on the accelerator-wave branch, partially landed**. This is a clean-start
 format wave: minimal core commits (`FURLCMIT` v1; ancestor hints dropped in slice
 2, wire/CLI naming cleanup and commit schema-version validation landed in slice
-3, inline chunk lists/recipes still to come), required file-content tree,
-depth/hash commit graph, directory page tree, chunk-location page tree,
-epoch-aware `locs`, `logs/` retired, uniform binary page-tree codecs, and local
-caches that mirror remote accelerators. Old formats are rejected (no read
-shims); ocean and local repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–
-`docs/15` describe the formats deployed so far; slice 2 replaced the
-`FURLSNPS` v2 commit record with `FURLCMIT` v1 and made `docs/03` authoritative
-again for commit records; slice 3 completed the commit naming cleanup (logical
-key, JSON fields, AAD, SSHSIG namespace, CLI flag/env) without changing byte
-layouts.
+3), required file-content records (slice 4: `FURLFLST` v1 + history index v5
+kind plumbing; inline chunk lists/recipes still to come in slice 5), depth/hash
+commit graph, directory page tree, chunk-location page tree, epoch-aware
+`locs`, `logs/` retired, uniform binary page-tree codecs, and local caches that
+mirror remote accelerators. Old formats are rejected (no read shims); ocean and
+local repos are reloaded/rebuilt. `docs/03` §5 and `docs/10`–`docs/15` describe
+the formats deployed so far; slice 2 replaced the `FURLSNPS` v2 commit record
+with `FURLCMIT` v1 and made `docs/03` authoritative again for commit records;
+slice 3 completed the commit naming cleanup (logical key, JSON fields, AAD,
+SSHSIG namespace, CLI flag/env) without changing byte layouts; slice 4 added
+the required file-content records and bumped the history index to `FURLHIDX`
+v5 (kind `filecontent`, code 6; v4 indexes are rejected clean-start).
 
 ## 1. Principles
 
@@ -197,25 +199,44 @@ Refs may carry a derived tip-depth table in the graph root descriptor (plus
 reader-local cache keyed by commit hash) so tip → first depth band skips the
 hash→depth lookup; arbitrary hashes use the hash→depth tree.
 
-## 3.5b File-content tree (required core metadata: file hash → chunk list)
+## 3.5b File-content records (required core metadata: file hash → chunk list)
 
 Remove chunk lists and the 16-chunk recipe threshold from manifest entries and
-make file composition a standalone required tree:
+make file composition a standalone required record (not an accelerator):
 
-- **Manifest entry (FURLMFMT v4):** path, mode, kind, size, link target,
-  `file_hash` (Merkle root over ordered chunk digests) only — no inline chunk
-  hashes, no chunk_count/recipe ref; symlinks/empty files need no chunk record.
-- **File-content tree (core, canonical, replicated/backed up/GC-preserved like
-  manifests/commits):** ordered page tree keyed by file hash (`F`-tag +
-  fileHash) → ordered chunk hashes. One record per unique file content, deduped
-  globally across paths/commits; values verified against `file_hash`
-  (`BLAKE3(concat chunk digests) == file_hash`) on read; huge lists follow the
-  same page-splitting rules (or recipe refs if needed). It is **not an
-  accelerator** and cannot be rebuilt from chunk pack footers or chunk bytes
-  alone.
+- **Locked design (slice 4 landed): direct immutable content-addressed record
+  keyed by the file Merkle root, not a global page tree.** Logical key
+  `files/<fileHash>.flc`, history kind `filecontent` (`FURLHIDX` v5 index kind
+  code 6), new canonical binary magic `FURLFLST` v1 (`magic(8) "FURLFLST" |
+  u32 version=1 | u32 reserved=0 | u32 chunk_count (>0) | chunk hash list`,
+  same mode+data encoding as recipes/manifest entries), stored uncompressed
+  (`store.CodecRaw`) and sealed with AAD `file:<fileHash>` when encrypted.
+  Direct addressing avoids root discovery/mutable pointers, resolves one GET
+  per unique file, dedupes content globally across paths/commits/branches, and
+  is verified against the key on read:
+  `BLAKE3(concat raw 32-byte chunk digests) == fileHash` using the existing
+  derived file-hash definition. Repeated identical chunks in a file are valid.
+  Empty files and symlinks store no record. `FuzzDecodeFileContentBinary`
+  covers the codec, which validates magic/version/reserved/count bounds/
+  non-canonical hash strings/trailing bytes/zero chunks.
+- **Why required core metadata (not an accelerator):** it cannot be rebuilt
+  from chunk pack footers or chunk bytes alone; manifests/commits and records
+  replicate/back up/index/GC together (`pkg/manifest.FileContent`,
+  `WriteFileContentsSealed`, `ResolveEntryChunksSealed`). Slice 4 is additive:
+  manifest entries (`FURLMFMT` v3) still carry inline chunk lists/recipes so
+  existing readers and `LoadSealed` (no automatic N-record resolution) are
+  unchanged; every writer (commit, stack merge, gitbridge import, empty-manifest
+  paths) writes records before the manifest/commit, skipping hashes already in
+  the parent manifest(s) so unchanged files are not re-encoded or rewritten.
+  Copy/fetch/clone dependency logic carries records; GC liveness walks commits →
+  manifests → file-content records → chunks, preserving live `files/` objects
+  and deleting unreachable ones; `furl check` verifies records loudly.
+- **Manifest entry (slice 5, `FURLMFMT` v4):** path, mode, kind, size, link
+  target, `file_hash` (Merkle root over ordered chunk digests) only — no inline
+  chunk hashes, no chunk_count/recipe ref; symlinks/empty files need no record.
 - **Read paths:** with `locs`: manifest leaf + locs gives file/chunk locations
   directly (one metadata read for the leaf). Without locs: manifest leaf →
-  file-content tree (`fileHash → ordered chunk hashes`) → chunk-location tree
+  file-content record (`fileHash → ordered chunk hashes`) → chunk-location tree
   (`chunkHash → pack location`) → pack range; Hub asynchronously rebuilds locs
   after serving. File equality/diff still compares `file_hash`; manifests get
   much smaller for every browse/diff/commit walk.
@@ -291,10 +312,11 @@ without self-healing the sidecar.
 | `locs/` `FURLLOCA` v3 | leaf manifest hash (+ layout epoch/version) | chunk location source + leaf entries | chunk-hash page tree / chunk index / pack footers | per-leaf batch chunk-location cache; stale healing via epoch + lazy rebuild |
 | `logs/` `FURLLGCH` v2 | anchor commit hash | first-parent commit walk | sequential `Parents` walk (hints removed in `FURLCMIT` v1) | **retired by depth-tree leaves carrying summaries** (legacy objects ignored) |
 | `graph/` (new) | page hashes; root descriptors | core commits | core `Parents` BFS | depth tree + hash→depth tree; replaces the removed embedded ancestors |
-| recipes `FURLRCPE` v1 | recipe hash | manifest entry chunk lists (>16) | none (referenced by manifest) | **core object, not optional accelerator** |
+| recipes `FURLRCPE` v1 | recipe hash | manifest entry chunk lists (>16) | none (referenced by manifest) | **core object, not optional accelerator** (slice 5 removes manifest use) |
+| file-content records `FURLFLST` v1 | file Merkle root | manifest entry chunk lists (v3, transitionally) | none (required; verified on read) | **core metadata, not an accelerator**; `files/<fileHash>.flc`, kind `filecontent`; slice 4 additive, slice 5 drops inline chunks |
 | chunk indexes `FURLCHIX` v2 | content | chunk pack footers | footer scan (slow) | bulk-sync/transition index; cold point lookup moves to chunk-hash page tree |
 | chunk-location page tree (new) | chunk hash + root descriptors | chunk indexes / pack footers | `FURLCHIX` → pack footers | 2–3-read hash→location fallback; locs still per-leaf batch cache |
-| history indexes `FURLHIDX` v4 | content | history pack footers | `furl reindex` rebuild | durable metadata location index; sharded lazy pages |
+| history indexes `FURLHIDX` v5 | content | history pack footers | `furl reindex` rebuild | durable metadata location index; sharded lazy pages; kind code 6 = filecontent |
 | local caches (`stat/`, `dirwalk`, `pack/index`, Hub objCache) | local | local state | rebuild/scan | never remote state; bounded |
 
 Review questions to settle together:
@@ -389,6 +411,9 @@ Resolved in Jan 2027 review:
   pack footers remain rebuild source.
 - File-content tree (`fileHash → ordered chunk hashes`) is required core
   metadata; manifests drop inline chunk lists/recipes and the 16 threshold.
+  Locked implementation (slice 4): direct content-addressed record
+  `files/<fileHash>.flc` (`FURLFLST` v1, kind `filecontent`) rather than a
+  global page tree; `FURLHIDX` v5 adds kind code 6 and rejects v4.
 - `FURLCMIT` v1 hard break: drop `Ancestors`; rename snapshot→commit (slice 2
   landed the record change and the `Parents`-only ancestry/log fallback; slice
   3 landed the wire/CLI naming cleanup and commit schema-version guard).
@@ -437,10 +462,12 @@ Remaining open implementation questions:
 Land as **one format wave/release** (e.g. v0.10.0), but implement in reviewable
 slices on an integration branch (slice 1 mechanical `Snapshot`→`Commit` rename;
 slice 2 `FURLCMIT` v1 commit record; slice 3 wire/CLI naming cleanup + commit
-version guard; generic page-tree codec/builder/fuzz; file-content tree + manifest
-v4; directory tree; commit graph + drop logs; chunk-location tree + locs epoch;
-history index v5 logical kinds/root descriptors; migration/backfill tooling;
-Hub pin/bump; ocean reload). Old v0.9.2 stays installed for A/B benchmarks.
+version guard; slice 4 required `FURLFLST` file-content records + `FURLHIDX` v5
+kind plumbing (additive; manifests still v3); generic page-tree
+codec/builder/fuzz; file-content consumption + manifest v4; directory tree;
+commit graph + drop logs; chunk-location tree + locs epoch; history index
+root descriptors; migration/backfill tooling; Hub pin/bump; ocean reload). Old
+v0.9.2 stays installed for A/B benchmarks.
 
 Benchmark gates vs current (v0.9.2):
 - `scripts/bench-workloads -ops -ops-cold` full matrix (no regressions vs Git).

@@ -1,7 +1,7 @@
 package history
 
 // Canonical binary encoding for sharded history metadata indexes
-// (history/indexes/, FURLHIDX v4; see docs/15-sharded-history-index.md).
+// (history/indexes/, FURLHIDX v5; see docs/15-sharded-history-index.md).
 //
 // Why sharded: a cumulative compacted index for a large repository lists every
 // history member (~160k entries / ~7.6 MB compressed in the ocean repo), and
@@ -32,7 +32,7 @@ package history
 //
 //	offset size  field
 //	0      8     magic "FURLHIDX"
-//	8      4     format version (u32 = IndexVersion = 4)
+//	8      4     format version (u32 = IndexVersion = 5)
 //	12     4     flags (bit0 = sealed-whole; other bits must be zero)
 //	16     4     bucket_count (u32 = 256)
 //	20     4     supersedes_count (u32)
@@ -78,7 +78,8 @@ package history
 //
 // Entry record:
 //
-//	               u8 kind (0 commit, 1 manifest, 2 recipe, 3 dir, 4 loc, 5 log)
+//	               u8 kind (0 commit, 1 manifest, 2 recipe, 6 filecontent,
+//	                          3 dir, 4 loc, 5 log)
 //	               u8 codec (Entry.Codec)
 //	               u8 flags (Entry.Flags)
 //	               u8 reserved (must be zero)
@@ -126,12 +127,13 @@ const (
 	indexPageVersion    = 1
 	indexPageHeaderSize = 24
 
-	indexKindCommit   = 0
-	indexKindManifest = 1
-	indexKindRecipe   = 2
-	indexKindDir      = 3
-	indexKindLoc      = 4
-	indexKindLog      = 5
+	indexKindCommit      = 0
+	indexKindManifest    = 1
+	indexKindRecipe      = 2
+	indexKindDir         = 3
+	indexKindLoc         = 4
+	indexKindLog         = 5
+	indexKindFileContent = 6
 
 	indexHashTagEmpty  = 0
 	indexHashTagDigest = 1
@@ -156,6 +158,8 @@ func indexKindCode(kind string) (uint8, bool) {
 		return indexKindManifest, true
 	case KindRecipe:
 		return indexKindRecipe, true
+	case KindFileContent:
+		return indexKindFileContent, true
 	case KindDir:
 		return indexKindDir, true
 	case KindLoc:
@@ -174,6 +178,8 @@ func indexKindString(code uint8) (string, bool) {
 		return KindManifest, true
 	case indexKindRecipe:
 		return KindRecipe, true
+	case indexKindFileContent:
+		return KindFileContent, true
 	case indexKindDir:
 		return KindDir, true
 	case indexKindLoc:
@@ -194,6 +200,8 @@ func indexKeyLayout(kind string) (prefix, suffix string, ok bool) {
 		return "manifests/", ".zst", true
 	case KindRecipe:
 		return "manifests/", ".rcp", true
+	case KindFileContent:
+		return "files/", ".flc", true
 	case KindDir:
 		return "dirs/", ".zst", true
 	case KindLoc:
